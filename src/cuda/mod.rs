@@ -272,7 +272,7 @@ pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
 
 /// u16 words a cache row of `n` values occupies in mode `m`.
 pub(crate) fn kv_mode_words(m: u32, n: usize) -> usize {
-    match m { 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => n }
+    match m { 1 => n * 17 / 32, 2 | 4 | 6 => n * 9 / 32, 5 => n * 25 / 128, 3 => n * 3 / 16, _ => n }
 }
 
 /// `--kv q8`: KV cache rows in ggml q8_0 form (`kv_mode() == 1`).
