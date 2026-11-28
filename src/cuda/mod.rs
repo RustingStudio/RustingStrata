@@ -45,6 +45,8 @@ struct InkFlags {
     attn_kp4: bool,
     /// `STRATA_DS_ATTN_Q8_SHARED=1` enables shared Q8 prefill.
     attn_q8_shared: bool,
+    /// `STRATA_DS_ATTN_Q8_HD128=1` enables specialized Q8 decode.
+    attn_q8_hd128: bool,
 }
 
 impl InkFlags {
@@ -55,7 +57,7 @@ impl InkFlags {
             Some("0") => false,
             Some(_) => true,
         };
-        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_q8_shared: false }
+        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_q8_shared: false, attn_q8_hd128: false }
     }
     fn from_env() -> Self {
         let multi = std::env::var("STRATA_DS_DEVICES")
@@ -68,6 +70,7 @@ impl InkFlags {
             std::env::var("STRATA_DS_ATTN_KP4").ok().as_deref(),
         );
         flags.attn_q8_shared = std::env::var("STRATA_DS_ATTN_Q8_SHARED").as_deref() == Ok("1");
+        flags.attn_q8_hd128 = std::env::var("STRATA_DS_ATTN_Q8_HD128").as_deref() == Ok("1");
         flags
     }
 }
@@ -657,12 +660,17 @@ impl Gpu {
             fns.insert(n, f);
         }
         for (family, (stat, set, co)) in &smem { crate::say!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        let flags = InkFlags::from_env();
+        if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
+            let name = "ink_attn_q8_hd128";
+            fns.insert(name.to_string(), module.load_function(name).with_context(|| format!("kernel {name}"))?);
+        }
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1003,6 +1011,9 @@ impl Gpu {
     /// the flag is cached in `flags` at `Gpu` creation). The 128-key kernel keeps the relative-bias row in 32
     /// shared floats, so a wider `nr` uses the scalar kernel.
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
+        if hd == 128 && self.kv_mode == 1 && self.flags.attn_q8_hd128 && !self.flags.attn_old {
+            return ("ink_attn_q8_hd128", 64);
+        }
         if hd == 128 && nr <= 32 && self.kv_mode == 0 && self.flags.fast && !self.flags.attn_old { ("ink_attn_128", 128) } else { ("ink_attn", 64) }
     }
 }
