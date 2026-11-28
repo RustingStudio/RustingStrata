@@ -57,13 +57,14 @@ fn q8_attention_cases() {
     let mut file = std::fs::File::create(path).unwrap();
     let mut count = 0;
     for seed in [1, 2, 3] {
-        for (rows, nh, nr, pointer, pos) in [
-            (1, 1, 28, false, 0), (63, 2, 32, false, 62), (64, 4, 40, false, 63),
-            (65, 1, 28, false, 64), (127, 2, 32, false, 126), (128, 4, 40, false, 127),
-            (129, 4, 28, false, 128), (65, 2, 32, true, 63), (65, 2, 32, true, 64),
-            (65, 2, 32, true, 65), (129, 1, 40, true, 130943),
+        for (rows, nh, nr, pointer, pos, hd) in [
+            (1, 1, 28, false, 0, 128), (63, 2, 32, false, 62, 128), (64, 4, 40, false, 63, 128),
+            (65, 1, 28, false, 64, 128), (127, 2, 32, false, 126, 128), (128, 4, 40, false, 127, 128),
+            (129, 4, 28, false, 128, 128), (65, 2, 32, true, 63, 128), (65, 2, 32, true, 64, 128),
+            (65, 2, 32, true, 65, 128), (129, 1, 40, true, 130943, 128),
+            (65, 2, 28, false, 64, 32), (65, 2, 28, false, 64, 64),
         ] {
-            let (nkv, hd, ext) = (1, 128, 8);
+            let (nkv, ext) = (1, 8);
             let q = up(gpu, &values(nh * hd, seed));
             let r = up(gpu, &values(nh * nr, seed + 1));
             let sink = up(gpu, &values(nh, seed + 2));
@@ -83,13 +84,18 @@ fn q8_attention_cases() {
                 gpu.ink_attn(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(), bias.addr(), scratch_addr, out_addr,
                     rows, pos, nh, nkv, hd, nr, ext).unwrap();
             }
-            let name = format!("decode_seed{seed}_rows{rows}_gqa{nh}_nr{nr}_ptr{pointer}_pos{pos}");
+            let name = format!("decode_seed{seed}_rows{rows}_gqa{nh}_hd{hd}_nr{nr}_ptr{pointer}_pos{pos}");
             record(&mut file, &format!("{name}_split"), &read_guarded(gpu, &score, &name));
             record(&mut file, &format!("{name}_out"), &read_guarded(gpu, &out, &name));
             count += 1;
         }
-        for (pos, nt, nh, separate) in [(0, 64, 1, true), (67, 21, 2, true), (33, 64, 4, false), (17, 256, 4, true)] {
-            let (nkv, hd, nr, ext) = (1, 128, 28, 8);
+        for (pos, nt, nh, separate, hd, win) in [
+            (0, 64, 1, true, 128, 0), (67, 21, 2, true, 128, 0),
+            (33, 64, 4, false, 128, 0), (17, 256, 4, true, 128, 0),
+            (17, 21, 2, true, 32, 0), (17, 21, 2, true, 64, 0),
+            (17, 21, 5, true, 128, 0), (17, 21, 2, true, 128, 8),
+        ] {
+            let (nkv, nr, ext) = (1, 28, 8);
             let q = up(gpu, &values(nt * nh * hd, seed));
             let r = up(gpu, &values(nt * nh * nr, seed + 1));
             let sink = up(gpu, &values(nt * nh, seed + 2));
@@ -102,12 +108,12 @@ fn q8_attention_cases() {
             let out = guarded(gpu, nt * nh * hd);
             gpu.ink_attn_prefill(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(),
                 if separate { new_k.addr() } else { 0 }, if separate { new_v.addr() } else { 0 }, bias.addr(),
-                out.addr() + (GUARD * 4) as u64, pos, nt, nh, nkv, hd, nr, ext, pos.max(1), 0).unwrap();
-            let name = format!("prefill_seed{seed}_pos{pos}_nt{nt}_gqa{nh}_new{separate}");
+                out.addr() + (GUARD * 4) as u64, pos, nt, nh, nkv, hd, nr, ext, pos.max(1), win).unwrap();
+            let name = format!("prefill_seed{seed}_pos{pos}_nt{nt}_gqa{nh}_hd{hd}_win{win}_new{separate}");
             record(&mut file, &name, &read_guarded(gpu, &out, &name));
             count += 1;
         }
     }
-    assert_eq!(count, 45, "all required planned cases must execute");
+    assert_eq!(count, 63, "all required planned cases must execute");
     eprintln!("executed {count} Q8 attention cases, with split, output and guard checks");
 }
