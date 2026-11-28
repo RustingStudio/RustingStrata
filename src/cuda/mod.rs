@@ -43,6 +43,8 @@ struct InkFlags {
     attn_old: bool,
     /// `STRATA_DS_ATTN_KP4=1` selects the four-query 128-key tile prefill kernel.
     attn_kp4: bool,
+    /// `STRATA_DS_ATTN_Q8_SHARED=1` enables shared Q8 prefill.
+    attn_q8_shared: bool,
 }
 
 impl InkFlags {
@@ -53,18 +55,20 @@ impl InkFlags {
             Some("0") => false,
             Some(_) => true,
         };
-        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false) }
+        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_q8_shared: false }
     }
     fn from_env() -> Self {
         let multi = std::env::var("STRATA_DS_DEVICES")
             .map_or(false, |v| v.split(',').filter(|d| !d.trim().is_empty()).count() > 1);
-        Self::from_parts(
+        let mut flags = Self::from_parts(
             std::env::var("STRATA_DS_FAST_KERNELS").ok().as_deref(),
             multi,
             std::env::var("STRATA_CTRL_TILE").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_OLD").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_KP4").ok().as_deref(),
-        )
+        );
+        flags.attn_q8_shared = std::env::var("STRATA_DS_ATTN_Q8_SHARED").as_deref() == Ok("1");
+        flags
     }
 }
 
@@ -1510,8 +1514,9 @@ impl Backend for Gpu {
             launch!(self, "ink_attn_prefill_128_old", cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
-        // The shared-memory variant reads a legacy f16 layout and has no WHT; TurboQuant uses the grouped kernel.
-        } else if self.kv_mode == 0 && win == 0 && nkv > 0 && nh % nkv == 0 && g <= 4 {
+        // Shared-memory prefill supports full-context F16 and opt-in Q8.
+        } else if (self.kv_mode == 0 || (self.kv_mode == 1 && hd == 128 && self.flags.attn_q8_shared))
+            && win == 0 && nkv > 0 && nh % nkv == 0 && (1..=4).contains(&g) {
             // Every key: a block is one K/V head and `tb` tokens, with 32 keys of K and V in shared memory.
             let tb = (32 / g).min(8);
             launch!(self, &format!("ink_attn_prefill_sh_{hd}"), cfg((nt.div_ceil(tb) as u32, nkv as u32), (32 * tb * g) as u32, (2 * 32 * hd * 4) as u32),

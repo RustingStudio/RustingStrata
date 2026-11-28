@@ -3952,8 +3952,8 @@ __device__ void ink_attn_prefill_sh_t(const float* q, const float* r, const floa
             bool use_new = kc_new && kp >= pos;
             size_t row = use_new ? (size_t)(kp - pos) : (size_t)(r0 + key >= ring ? r0 + key - ring : r0 + key);
             size_t off = row * kw + (size_t)kh * HD + i % HD;
-            sk[i] = ldkv1<0>(use_new ? kc_new : kc, off, HD);
-            sv[i] = ldkv1<0>(use_new ? vc_new : vc, off, HD);
+            sk[i] = ldkv1<K_MODE, TQ_KBITS>(use_new ? kc_new : kc, off, HD);
+            sv[i] = ldkv1<V_MODE, TQ_VBITS>(use_new ? vc_new : vc, off, HD);
         }
         __syncthreads();
         if (live) for (int i = max(start - k0, 0); i < n && k0 + i <= q_pos; i++) {
