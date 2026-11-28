@@ -231,6 +231,65 @@ pub fn parse_call(body: &str) -> Option<(String, String)> {
     Some((v["name"].as_str()?.to_string(), v.get("args").map_or("{}".into(), |a| a.to_string())))
 }
 
+#[derive(Clone, Copy)]
+struct ChannelIds { text: Option<u32>, thinking: Option<u32>, invoke: Option<u32> }
+
+#[derive(Clone, Copy)]
+struct ChannelPolicy { allow_thinking: bool, allow_tools: bool }
+
+#[derive(Debug)]
+struct ChannelSelectionError { generated: usize }
+
+impl std::fmt::Display for ChannelSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no token satisfies the Inkling channel policy and sampling constraints")
+    }
+}
+
+impl std::error::Error for ChannelSelectionError {}
+
+fn write_channel_error(out: &mut impl Write, error: &ChannelSelectionError) -> std::io::Result<()> {
+    let body = serde_json::json!({"error": {"message": error.to_string(), "type": "invalid_request_error"}});
+    write!(out, "data: {body}\n\ndata: [DONE]\n\n")
+}
+
+impl ChannelPolicy {
+    fn for_request(effort: &str, q: &crate::serve::ChatRequest) -> Self {
+        Self { allow_thinking: effort != "0", allow_tools: q.tool_calls }
+    }
+    fn restricted(self) -> bool { !self.allow_thinking || !self.allow_tools }
+
+    fn greedy_spec_allowed(self, pure_greedy: bool, thinking_budget: usize) -> bool {
+        pure_greedy && !(thinking_budget > 0 && self.allow_thinking)
+    }
+
+    fn allows(self, token: u32, header: bool, ids: ChannelIds, eos: &[u32]) -> bool {
+        if !self.allow_thinking && ids.thinking == Some(token) { return false; }
+        if !self.allow_tools && ids.invoke == Some(token) { return false; }
+        if header && !self.allow_tools {
+            return ids.text == Some(token) || (self.allow_thinking && ids.thinking == Some(token)) || eos.contains(&token);
+        }
+        true
+    }
+
+    fn mask(self, logits: &[f32], header: bool, ids: ChannelIds, eos: &[u32]) -> Vec<f32> {
+        logits.iter().enumerate().map(|(i, &value)| {
+            if self.allows(i as u32, header, ids, eos) { value } else { f32::NEG_INFINITY }
+        }).collect()
+    }
+
+    fn greedy(self, logits: &[f32], header: bool, ids: ChannelIds, eos: &[u32]) -> Option<u32> {
+        if logits.is_empty() { return None; }
+        let best = crate::ops::argmax(logits);
+        if self.allows(best as u32, header, ids, eos) {
+            return logits[best].is_finite().then_some(best as u32);
+        }
+        let masked = self.mask(logits, header, ids, eos);
+        let best = crate::ops::argmax(&masked);
+        masked[best].is_finite().then_some(best as u32)
+    }
+}
+
 /// Decode up to `n` tokens with `Sampler`, optional `thinking_budget` (0 = unlimited), and `stops` (`Hold`).
 /// Returns `(tokens_generated, stopped_by_eos_or_stop_string)`.
 pub fn decode_with(
@@ -241,19 +300,44 @@ pub fn decode_with(
     smp: &mut Sampler,
     thinking_budget: usize,
     stops: &[String],
-    mut piece: impl FnMut(Part, bool, &str) -> bool,
+    piece: impl FnMut(Part, bool, &str) -> bool,
 ) -> (usize, bool) {
-    if n == 0 || logits.is_empty() { return (0, false); }
+    decode_with_policy(m, tok, logits, n, smp, thinking_budget, stops,
+        ChannelPolicy { allow_thinking: true, allow_tools: true }, piece)
+        .expect("unrestricted Inkling token selection")
+}
+
+fn decode_with_policy(
+    m: &mut Inkling2Model,
+    tok: &Tokenizer,
+    logits: Vec<f32>,
+    n: usize,
+    smp: &mut Sampler,
+    thinking_budget: usize,
+    stops: &[String],
+    policy: ChannelPolicy,
+    mut piece: impl FnMut(Part, bool, &str) -> bool,
+) -> anyhow::Result<(usize, bool)> {
+    if n == 0 || logits.is_empty() { return Ok((0, false)); }
     let eos = tok.eos_ids();
     let id = |t: &str| tok.token_id(t);
     let (model, end) = (id(MODEL), id(END));
     let kinds = [(id(TEXT), Part::Text), (id(THINKING), Part::Think), (id(INVOKE), Part::Call)];
+    let channel_ids = ChannelIds { text: id(TEXT), thinking: id(THINKING), invoke: id(INVOKE) };
     let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0 && smp.limit.is_none();
-    let pick_tok = |smp: &mut Sampler, l: &[f32]| -> u32 {
-        if pure_greedy {
-            crate::ops::argmax(l) as u32
+    let pick_tok = |smp: &mut Sampler, l: &[f32], header: bool| -> Option<u32> {
+        if policy.restricted() {
+            if l.is_empty() { return None; }
+            if pure_greedy {
+                policy.greedy(l, header, channel_ids, &eos)
+            } else {
+                let allowed = policy.mask(l, header, channel_ids, &eos);
+                smp.pick(&allowed).ok().map(|id| id as u32)
+            }
+        } else if pure_greedy {
+            Some(crate::ops::argmax(l) as u32)
         } else {
-            smp.pick(l).unwrap_or_else(|_| crate::ops::argmax(l)) as u32
+            Some(smp.pick(l).unwrap_or_else(|_| crate::ops::argmax(l)) as u32)
         }
     };
     let close_think_ids = (thinking_budget > 0)
@@ -263,15 +347,16 @@ pub fn decode_with(
     // Text outside a block is content. `None`: inside a block header (the tool name of a call).
     let (mut part, mut start, mut buf, mut shown) = (Some(Part::Text), true, vec![], 0);
     let mut think_tokens = 0usize;
-    let mut next = pick_tok(smp, &logits);
+    let mut next = pick_tok(smp, &logits, false).ok_or(ChannelSelectionError { generated: 0 })?;
     let mut pending = std::collections::VecDeque::<u32>::new();
+    let mut pending_error = false;
     let mut i = 0usize;
     while i < n {
         if eos.contains(&next) {
             if let Some(h) = &mut hold && !h.stopped && !h.rest().is_empty() {
                 let _ = piece(Part::Text, start, h.rest());
             }
-            return (i, true);
+            return Ok((i, true));
         }
         let mark = if Some(next) == model {
             Some(None)
@@ -284,7 +369,7 @@ pub fn decode_with(
             if part == Some(Part::Text) && let Some(h) = &mut hold {
                 if !h.stopped && !h.rest().is_empty() {
                     let r = h.rest().to_string();
-                    if !piece(Part::Text, start, &r) { return (i + 1, false); }
+                    if !piece(Part::Text, start, &r) { return Ok((i + 1, false)); }
                 }
                 *h = Hold::new(false, stops.to_vec());
             }
@@ -300,12 +385,12 @@ pub fn decode_with(
                 if p == Part::Text && let Some(h) = &mut hold {
                     let safe = h.push(delta);
                     if !safe.is_empty() {
-                        if !piece(p, start, safe) { return (i + 1, false); }
+                        if !piece(p, start, safe) { return Ok((i + 1, false)); }
                         start = false;
                     }
-                    if h.stopped { return (i + 1, true); }
+                    if h.stopped { return Ok((i + 1, true)); }
                 } else {
-                    if !piece(p, start, delta) { return (i + 1, false); }
+                    if !piece(p, start, delta) { return Ok((i + 1, false)); }
                     start = false;
                 }
             }
@@ -326,13 +411,38 @@ pub fn decode_with(
             let l = m.prefill(&seq);
             (part, start, shown) = (Some(Part::Text), true, 0);
             buf.clear();
-            next = pick_tok(smp, &l);
+            next = pick_tok(smp, &l, false).ok_or(ChannelSelectionError { generated: i })?;
             continue;
         }
         if i < n {
             if let Some(t) = pending.pop_front() {
                 next = t;
-            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
+            } else if pending_error {
+                return Err(ChannelSelectionError { generated: i }.into());
+            } else if m.has_spec() && stops.is_empty() && policy.restricted()
+                && policy.greedy_spec_allowed(pure_greedy, thinking_budget) {
+                let rem = (n - i).min(m.max_ctx.saturating_sub(m.toks.len() + 1));
+                let header = std::cell::Cell::new(part.is_none());
+                let choose = |logits: &[f32], in_header: bool| policy.greedy(logits, in_header, channel_ids, &eos);
+                let batch = m.spec_step_filtered_argmax(next, rem, &eos,
+                    |token| policy.allows(token, header.get(), channel_ids, &eos),
+                    |logits| choose(logits, header.get()),
+                    |logits, draft| {
+                        let selected = choose(logits, header.get())?;
+                        if draft == Some(selected) {
+                            if Some(selected) == model { header.set(true); }
+                            else if Some(selected) == end || kinds.iter().any(|k| k.0 == Some(selected)) {
+                                header.set(false);
+                            }
+                        }
+                        Some(selected)
+                    });
+                match batch {
+                    Ok(tokens) => pending.extend(tokens),
+                    Err(tokens) => { pending.extend(tokens); pending_error = true; }
+                }
+                next = pending.pop_front().ok_or(ChannelSelectionError { generated: i })?;
+            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() && !policy.restricted() {
                 let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
                     thinking_budget.saturating_sub(think_tokens)
                 } else {
@@ -343,19 +453,25 @@ pub fn decode_with(
                 pending.extend(batch);
                 next = pending.pop_front().unwrap();
             } else {
-                next = if pure_greedy {
-                    m.step_argmax(next)
+                let header = part.is_none();
+                let selected = if pure_greedy && policy.restricted() {
+                    m.step_filtered_argmax(next,
+                        |token| policy.allows(token, header, channel_ids, &eos),
+                        |logits| policy.greedy(logits, header, channel_ids, &eos))
+                } else if pure_greedy {
+                    Some(m.step_argmax(next))
                 } else {
                     let l = m.step(next);
-                    pick_tok(smp, &l)
+                    pick_tok(smp, &l, header)
                 };
+                next = selected.ok_or(ChannelSelectionError { generated: i })?;
             }
         }
     }
     if let Some(h) = &mut hold && !h.stopped && !h.rest().is_empty() {
         let _ = piece(Part::Text, start, h.rest());
     }
-    (n, false)
+    Ok((n, false))
 }
 
 /// `rustingstrata generate`: raw prompt (no template), prints the continuation with its block tokens.
@@ -565,7 +681,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
-        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
+        let policy = ChannelPolicy::for_request(&effort, q);
+        let decoded = decode_with_policy(&mut m, tok, logits, n, &mut smp, budget, &q.stop, policy, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
                     if start { bodies.push(String::new()); }
@@ -577,6 +694,18 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             };
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
         });
+        let (count, stopped) = match decoded {
+            Ok(result) => result,
+            Err(error) if q.stream => {
+                if let Some(selection) = error.downcast_ref::<ChannelSelectionError>() {
+                    let _ = write_channel_error(c, selection);
+                    return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: selection.generated,
+                        prefill_s, finish: "error" });
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
             let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
             if q.stream { c["index"] = k.into(); }
@@ -647,4 +776,78 @@ fn template_and_calls() {
         render_with_effort(&[Msg::new("user", "hi")], &[], "0.7"),
         "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
     );
+}
+
+#[test]
+fn channel_policy_uses_actual_api_choices_and_effort() {
+    let ids = ChannelIds { text: Some(1), thinking: Some(2), invoke: Some(3) };
+    for (choice, allow_tools) in [
+        ("", true), (r#","tool_choice":"none""#, false),
+        (r#","tool_choice":"auto""#, true), (r#","tool_choice":"required""#, true),
+        (r#","tool_choice":{"type":"function","function":{"name":"f"}}"#, true),
+    ] {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f"}}}}]{choice}}}"#);
+        let q = crate::serve::chat_request(body.as_bytes()).unwrap();
+        let none = ChannelPolicy::for_request(&parse_effort(Some("none"), None, true).unwrap(), &q);
+        assert!(!none.allows(2, false, ids, &[5]));
+        assert_eq!(none.allows(3, false, ids, &[5]), allow_tools);
+        assert_eq!(none.allows(4, true, ids, &[5]), allow_tools);
+        let low = ChannelPolicy::for_request(&parse_effort(Some("low"), None, true).unwrap(), &q);
+        assert!(low.allows(2, false, ids, &[5]));
+        let default = ChannelPolicy::for_request(&parse_effort(None, None, true).unwrap(), &q);
+        assert!(default.allow_thinking);
+    }
+    let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    assert!(ChannelPolicy::for_request("0", &q).allow_tools);
+}
+
+#[test]
+fn inkling_channel_restrictions_preserve_text_and_tool_headers() {
+    let ids = ChannelIds { text: Some(1), thinking: Some(2), invoke: Some(3) };
+    let logits = vec![1.0, 2.0, 10.0, 9.0, 8.0, 7.0];
+    let no_channels = ChannelPolicy { allow_thinking: false, allow_tools: false };
+    assert!(no_channels.greedy_spec_allowed(true, 5));
+    assert!(!no_channels.greedy_spec_allowed(false, 0)); // sampled or penalized
+    let body = no_channels.mask(&logits, false, ids, &[5]);
+    assert_eq!(crate::ops::argmax(&body), 4);
+    assert!(!body[2].is_finite() && !body[3].is_finite());
+    let header = no_channels.mask(&logits, true, ids, &[5]);
+    assert_eq!(crate::ops::argmax(&header), 5);
+    assert!(header[1].is_finite() && !header[4].is_finite());
+    let tools = ChannelPolicy { allow_thinking: false, allow_tools: true };
+    let named_header = tools.mask(&logits, true, ids, &[5]);
+    assert_eq!(crate::ops::argmax(&named_header), 3);
+    assert!(named_header[4].is_finite());
+    let thinking = ChannelPolicy { allow_thinking: true, allow_tools: false };
+    assert!(!thinking.greedy_spec_allowed(true, 5));
+    let thought_header = thinking.mask(&logits, true, ids, &[5]);
+    assert_eq!(crate::ops::argmax(&thought_header), 2);
+    assert!(!thought_header[3].is_finite() && !thought_header[4].is_finite());
+    let unrestricted = ChannelPolicy { allow_thinking: true, allow_tools: true };
+    assert_eq!(unrestricted.mask(&logits, true, ids, &[5]), logits);
+
+    let mut sampled = Sampler::greedy();
+    sampled.temp = 0.7;
+    for _ in 0..64 {
+        let selected = sampled.pick(&no_channels.mask(&logits, false, ids, &[5])).unwrap() as u32;
+        assert!(no_channels.allows(selected, false, ids, &[5]));
+    }
+
+    // A grammar requiring the disabled thinking token cannot bypass the channel policy.
+    let mut blocked = Sampler::greedy();
+    blocked.limit = Some(crate::grammar::test_constraint("root ::= \"x\"", &[b"a", b"b", b"x", b"c", b"d", b"e"], &[]));
+    let masked = no_channels.mask(&logits, false, ids, &[5]);
+    assert!(blocked.pick(&masked).is_err());
+    assert!(blocked.seen.is_empty() && blocked.hist.is_empty());
+    let mut stream = Vec::new();
+    write_channel_error(&mut stream, &ChannelSelectionError { generated: 3 }).unwrap();
+    let wire = String::from_utf8(stream).unwrap();
+    assert!(wire.starts_with("data: {\"error\":"));
+    assert!(wire.ends_with("data: [DONE]\n\n"));
+    assert!(!wire.contains("HTTP/1.1"));
+
+    // A structured response can begin with text directly, without a model-header token.
+    let mut structured = Sampler::greedy();
+    structured.limit = Some(crate::grammar::test_constraint("root ::= \"{\"", &[b"{", b"a", b"x", b"c", b"d", b"e"], &[]));
+    assert_eq!(structured.pick(&no_channels.mask(&logits, false, ids, &[5])).unwrap(), 0);
 }

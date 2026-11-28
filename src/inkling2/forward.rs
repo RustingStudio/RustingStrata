@@ -19,6 +19,51 @@ mod device;
 /// Epsilon of the norms without a weight (depth mix, loop controllers).
 const MIX_EPS: f32 = 1e-6;
 
+fn select_filtered_drafts(
+    draft: &[u32], logits: &[Vec<f32>], eos: &[u32],
+    mut choose: impl FnMut(&[f32], Option<u32>) -> Option<u32>,
+) -> (Vec<u32>, usize, bool) {
+    let mut out = Vec::with_capacity(1 + draft.len());
+    let mut accepted = 0;
+    for (j, &d) in draft.iter().enumerate() {
+        match choose(&logits[j], Some(d)) {
+            None => return (out, accepted, true),
+            Some(t) if t == d => {
+                accepted += 1;
+                out.push(t);
+                if eos.contains(&t) { return (out, accepted, false); }
+            }
+            Some(t) => { out.push(t); return (out, accepted, false); }
+        }
+    }
+    match choose(&logits[accepted], None) {
+        Some(t) => { out.push(t); (out, accepted, false) }
+        None => (out, accepted, true),
+    }
+}
+
+#[test]
+fn constrained_speculation_commits_only_verified_legal_drafts() {
+    // MODEL is accepted, then the forbidden THINKING winner is replaced by TEXT.
+    let rows = vec![vec![0., 9., 0., 0.], vec![0., 0., 9., 8.], vec![9., 0., 0., 0.]];
+    let mut header = false;
+    let result = select_filtered_drafts(&[1, 2], &rows, &[0], |row, draft| {
+        let mut legal = row.to_vec();
+        if header { legal[2] = f32::NEG_INFINITY; }
+        let winner = crate::ops::argmax(&legal) as u32;
+        if draft == Some(winner) && winner == 1 { header = true; }
+        Some(winner)
+    });
+    assert_eq!(result, (vec![1, 3], 1, false));
+    // A failed next row retains exactly the already accepted drafts.
+    let failed = select_filtered_drafts(&[1, 2], &rows, &[0], |_, draft| {
+        if draft == Some(1) { Some(1) } else { None }
+    });
+    assert_eq!(failed, (vec![1], 1, true));
+    let eos = select_filtered_drafts(&[0, 2], &rows, &[0], |_, _| Some(0));
+    assert_eq!(eos, (vec![0], 1, false));
+}
+
 struct Layer<'a> {
     swa: bool,
     /// Depth-mix queries of the attention inputs: one (sliding window) or three (Q, K, V). Layer 0 has none.
@@ -1062,6 +1107,21 @@ impl<'a> Inkling2Model<'a> {
         out
     }
 
+    /// Keep the device argmax fast path, reading its existing logits only for a disallowed winner.
+    pub(super) fn step_filtered_argmax(
+        &mut self, tok: u32, allowed: impl Fn(u32) -> bool, choose: impl Fn(&[f32]) -> Option<u32>,
+    ) -> Option<u32> {
+        if self.dspark.is_some() {
+            return choose(&self.verify_one(tok));
+        }
+        let out = self.step_with(tok, |d, m| {
+            let id = d.step_argmax(m, tok);
+            if allowed(id) { Some(id) } else { choose(&d.last_logits(m)) }
+        }, |logits| choose(&logits));
+        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        out
+    }
+
     fn verify_one(&mut self, tok: u32) -> Vec<f32> {
         let pos0 = self.toks.len();
         let (mut logits, feats) = self.verify_batch(&[tok], self.dspark.is_some());
@@ -1176,6 +1236,31 @@ impl<'a> Inkling2Model<'a> {
         self.drafts.1 += accepted;
         self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
         out
+    }
+
+    /// Verify constrained greedy drafts before committing them. On failure, return the
+    /// already accepted drafts so the caller can deliver them before reporting the error.
+    pub(super) fn spec_step_filtered_argmax(
+        &mut self, anchor: u32, max_draft: usize, eos: &[u32],
+        allowed: impl Fn(u32) -> bool, choose_one: impl Fn(&[f32]) -> Option<u32>,
+        choose_verified: impl FnMut(&[f32], Option<u32>) -> Option<u32>,
+    ) -> Result<Vec<u32>, Vec<u32>> {
+        let draft = self.propose_drafts(anchor, max_draft, eos);
+        if draft.is_empty() {
+            return self.step_filtered_argmax(anchor, allowed, choose_one).map(|t| vec![t]).ok_or_else(Vec::new);
+        }
+        let pos0 = self.toks.len();
+        let mut cand = Vec::with_capacity(1 + draft.len());
+        cand.push(anchor);
+        cand.extend_from_slice(&draft);
+        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
+        cand.truncate(logits.len());
+        let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
+        let (out, accepted, failed) = select_filtered_drafts(draft, &logits, eos, choose_verified);
+        self.drafts.0 += draft.len();
+        self.drafts.1 += accepted;
+        self.commit_batch(pos0, 1 + accepted, nt, &cand, feats.as_deref());
+        if failed { Err(out) } else { Ok(out) }
     }
 
     /// Speculative step with `Sampler` (supports both greedy/penalized and probabilistic `temp > 0` rejection sampling).

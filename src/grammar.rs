@@ -604,6 +604,14 @@ pub struct Constraint {
     pub eos: Vec<u32>,
 }
 
+#[cfg(test)]
+pub(crate) fn test_constraint(source: &str, pieces: &[&[u8]], eos: &[u32]) -> Constraint {
+    let g = Arc::new(Grammar::parse(source).unwrap());
+    let stacks = g.start();
+    let bytes = Arc::new(pieces.iter().map(|s| s.to_vec()).collect());
+    Constraint { bias: vec![], gram: Some(Matcher { g, stacks, part: vec![], bytes }), eos: eos.to_vec() }
+}
+
 impl std::fmt::Debug for Constraint {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Constraint({} biases, grammar: {})", self.bias.len(), self.gram.is_some()) }
 }

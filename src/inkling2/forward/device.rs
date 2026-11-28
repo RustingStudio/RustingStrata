@@ -808,6 +808,13 @@ impl Device {
         next
     }
 
+    /// Read the logits already produced by the preceding device argmax, without advancing the model.
+    pub(super) fn last_logits(&self, m: &Inkling2Model) -> Vec<f32> {
+        let d = dev::get().unwrap().lock().unwrap();
+        let offset = ((self.s.logits - self.scr.addr()) / 4) as usize;
+        d.parts[0].be.get(&self.scr, offset, m.cfg.n_vocab).expect("inkling2 device logits readback")
+    }
+
     fn ensure_pf(&mut self, be: &dyn Backend, c: &Inkling2Config, vocab_rows: usize, need_nt: usize) -> Result<()> {
         if self.pf.as_ref().is_some_and(|pf| pf.max_nt >= need_nt) { return Ok(()); }
         if self.pf.is_some() {
