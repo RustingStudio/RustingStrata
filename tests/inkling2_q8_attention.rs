@@ -108,12 +108,50 @@ fn q8_attention_cases() {
             let out = guarded(gpu, nt * nh * hd);
             gpu.ink_attn_prefill(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(),
                 if separate { new_k.addr() } else { 0 }, if separate { new_v.addr() } else { 0 }, bias.addr(),
-                out.addr() + (GUARD * 4) as u64, pos, nt, nh, nkv, hd, nr, ext, pos.max(1), win).unwrap();
+                out.addr() + (GUARD * 4) as u64, pos, nt, nh, nkv, hd, nr, ext, if separate { pos.max(1) } else { pos + nt }, win).unwrap();
             let name = format!("prefill_seed{seed}_pos{pos}_nt{nt}_gqa{nh}_hd{hd}_win{win}_new{separate}");
             record(&mut file, &name, &read_guarded(gpu, &out, &name));
             count += 1;
         }
     }
-    assert_eq!(count, 63, "all required planned cases must execute");
-    eprintln!("executed {count} Q8 attention cases, with split, output and guard checks");
+    assert_eq!(count, 63, "all required planned Q8 cases must execute");
+    for (k_mode, v_mode) in [
+        ("f16", "f16"), ("q4", "q4"), ("q2", "q2"),
+        ("turbo4", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2"),
+        ("q8", "f16"), ("f16", "q8"), ("q4", "q8"),
+    ] {
+        unsafe {
+            std::env::set_var("STRATA_KV_K", k_mode);
+            std::env::set_var("STRATA_KV_V", v_mode);
+        }
+        let fallback = Gpu::new(0).expect("required fallback CUDA backend must initialize");
+        let gpu = &fallback as &dyn Backend;
+        let (rows, nt, nh, nkv, hd, nr, ext) = (65, 17, 2, 1, 128, 28, 8);
+        let q = up(gpu, &values(nt * nh * hd, 11));
+        let r = up(gpu, &values(nt * nh * nr, 12));
+        let sink = up(gpu, &values(nt * nh, 13));
+        let gate = up(gpu, &values(nt * nh * hd, 14));
+        let k = up(gpu, &values(rows * nkv * hd, 15));
+        let v = up(gpu, &values(rows * nkv * hd, 16));
+        let kc = gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd)).unwrap();
+        let vc = gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd)).unwrap();
+        let step = up(gpu, &[0i32]);
+        gpu.kv_store(k.addr(), v.addr(), kc.addr(), vc.addr(), nkv * hd, rows, step.addr(), hd).unwrap();
+        let bias = up(gpu, &values(ext * nr, 17));
+        let out = guarded(gpu, nt * nh * hd);
+        gpu.ink_attn_prefill(q.addr(), r.addr(), sink.addr(), gate.addr(), kc.addr(), vc.addr(), 0, 0,
+            bias.addr(), out.addr() + (GUARD * 4) as u64, rows - nt, nt, nh, nkv, hd, nr, ext, rows, 0).unwrap();
+        let name = format!("fallback_k{k_mode}_v{v_mode}");
+        record(&mut file, &format!("{name}_prefill"), &read_guarded(gpu, &out, &name));
+        let score = guarded(gpu, nh * rows.div_ceil(64) * (hd + 2));
+        let decode = guarded(gpu, nh * hd);
+        gpu.ink_attn(q.addr(), r.addr(), sink.addr(), gate.addr(), kc.addr(), vc.addr(), bias.addr(),
+            score.addr() + (GUARD * 4) as u64, decode.addr() + (GUARD * 4) as u64,
+            rows, rows - 1, nh, nkv, hd, nr, ext).unwrap();
+        record(&mut file, &format!("{name}_split"), &read_guarded(gpu, &score, &name));
+        record(&mut file, &format!("{name}_decode"), &read_guarded(gpu, &decode, &name));
+        count += 1;
+    }
+    assert_eq!(count, 72, "all required planned cases must execute");
+    eprintln!("executed {count} attention cases, with split, output and guard checks");
 }
