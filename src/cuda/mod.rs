@@ -75,6 +75,40 @@ impl InkFlags {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InkPrefillKernel {
+    KeyParallel4,
+    KeyParallel16,
+    Old,
+    Shared,
+    Grouped,
+}
+
+impl InkFlags {
+    fn decode_kernel(self, kv_mode: u32, hd: usize, nr: usize) -> (&'static str, usize) {
+        if hd == 128 && kv_mode == 1 && self.attn_q8_hd128 && !self.attn_old {
+            ("ink_attn_q8_hd128", 64)
+        } else if hd == 128 && nr <= 32 && kv_mode == 0 && self.fast && !self.attn_old {
+            ("ink_attn_128", 128)
+        } else {
+            ("ink_attn", 64)
+        }
+    }
+
+    fn prefill_kernel(self, kv_mode: u32, hd: usize, nh: usize, nkv: usize, win: usize) -> InkPrefillKernel {
+        if hd == 128 && kv_mode == 0 && (self.fast || self.attn_kp4) && !self.attn_old {
+            if self.attn_kp4 { InkPrefillKernel::KeyParallel4 } else { InkPrefillKernel::KeyParallel16 }
+        } else if hd == 128 && self.attn_old {
+            InkPrefillKernel::Old
+        } else if (kv_mode == 0 || (kv_mode == 1 && hd == 128 && self.attn_q8_shared))
+            && win == 0 && nkv > 0 && nh % nkv == 0 && (1..=4).contains(&(nh / nkv)) {
+            InkPrefillKernel::Shared
+        } else {
+            InkPrefillKernel::Grouped
+        }
+    }
+}
+
 pub struct Gpu {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
@@ -1011,10 +1045,7 @@ impl Gpu {
     /// the flag is cached in `flags` at `Gpu` creation). The 128-key kernel keeps the relative-bias row in 32
     /// shared floats, so a wider `nr` uses the scalar kernel.
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
-        if hd == 128 && self.kv_mode == 1 && self.flags.attn_q8_hd128 && !self.flags.attn_old {
-            return ("ink_attn_q8_hd128", 64);
-        }
-        if hd == 128 && nr <= 32 && self.kv_mode == 0 && self.flags.fast && !self.flags.attn_old { ("ink_attn_128", 128) } else { ("ink_attn", 64) }
+        self.flags.decode_kernel(self.kv_mode, hd, nr)
     }
 }
 
@@ -1514,20 +1545,20 @@ impl Backend for Gpu {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(matches!(hd, 32 | 64 | 128), "ink_attn_prefill: unsupported hd={hd}");
         let g = nh / nkv.max(1);
-        if hd == 128 && self.kv_mode == 0 && (self.flags.fast || self.flags.attn_kp4) && !self.flags.attn_old {
+        let selected = self.flags.prefill_kernel(self.kv_mode, hd, nh, nkv, win);
+        if matches!(selected, InkPrefillKernel::KeyParallel4 | InkPrefillKernel::KeyParallel16) {
             // The key-parallel kernels: kp16 (16 queries a block) by default, kp (4) for the A/B. The wrapper
             // falls back to the four-query template for a relative-bias width it cannot read as float4.
-            let (kn, qb) = if self.flags.attn_kp4 { ("ink_attn_prefill_128_kp", 4) } else { ("ink_attn_prefill_128_kp16", 16) };
+            let (kn, qb) = if selected == InkPrefillKernel::KeyParallel4 { ("ink_attn_prefill_128_kp", 4) } else { ("ink_attn_prefill_128_kp16", 16) };
             launch!(self, kn, cfg((nt.div_ceil(qb) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
-        } else if hd == 128 && self.flags.attn_old {
+        } else if selected == InkPrefillKernel::Old {
             launch!(self, "ink_attn_prefill_128_old", cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
         // Shared-memory prefill supports full-context F16 and opt-in Q8.
-        } else if (self.kv_mode == 0 || (self.kv_mode == 1 && hd == 128 && self.flags.attn_q8_shared))
-            && win == 0 && nkv > 0 && nh % nkv == 0 && (1..=4).contains(&g) {
+        } else if selected == InkPrefillKernel::Shared {
             // Every key: a block is one K/V head and `tb` tokens, with 32 keys of K and V in shared memory.
             let tb = (32 / g).min(8);
             launch!(self, &format!("ink_attn_prefill_sh_{hd}"), cfg((nt.div_ceil(tb) as u32, nkv as u32), (32 * tb * g) as u32, (2 * 32 * hd * 4) as u32),
@@ -2136,4 +2167,46 @@ mod tests {
         let off = super::InkFlags::from_parts(None, true, Some("0"), Some("0"), Some("0"));
         assert!(!off.ctrl_tile && !off.attn_old && !off.attn_kp4);
     }
+    #[test]
+    fn ink_q8_dispatch_respects_formats_shapes_and_precedence() {
+        use super::{InkFlags, InkPrefillKernel as P};
+        let mut flags = InkFlags::from_parts(None, false, None, None, None);
+        assert!(!flags.attn_q8_shared && !flags.attn_q8_hd128);
+        assert_eq!(flags.decode_kernel(1, 128, 40), ("ink_attn", 64));
+        assert_eq!(flags.prefill_kernel(1, 128, 4, 1, 0), P::Grouped);
+        flags.attn_q8_shared = true;
+        flags.attn_q8_hd128 = true;
+        for nr in [28, 32, 40] {
+            assert_eq!(flags.decode_kernel(1, 128, nr), ("ink_attn_q8_hd128", 64));
+        }
+        for mode in [0, 2, 3, 4, 10] {
+            assert_eq!(flags.decode_kernel(mode, 128, 28), ("ink_attn", 64));
+        }
+        for hd in [32, 64] {
+            assert_eq!(flags.decode_kernel(1, hd, 28), ("ink_attn", 64));
+            assert_eq!(flags.prefill_kernel(1, hd, 4, 1, 0), P::Grouped);
+        }
+        for nh in [1, 2, 4] {
+            assert_eq!(flags.prefill_kernel(1, 128, nh, 1, 0), P::Shared);
+        }
+        for mode in [2, 3, 4, 10] {
+            assert_eq!(flags.prefill_kernel(mode, 128, 4, 1, 0), P::Grouped);
+        }
+        for (nh, nkv, win) in [(5, 1, 0), (3, 2, 0), (4, 0, 0), (4, 1, 1)] {
+            assert_eq!(flags.prefill_kernel(1, 128, nh, nkv, win), P::Grouped);
+        }
+        assert_eq!(flags.prefill_kernel(0, 64, 4, 1, 0), P::Shared);
+        flags.fast = true;
+        assert_eq!(flags.decode_kernel(0, 128, 32), ("ink_attn_128", 128));
+        assert_eq!(flags.decode_kernel(0, 128, 40), ("ink_attn", 64));
+        assert_eq!(flags.prefill_kernel(0, 128, 4, 1, 0), P::KeyParallel16);
+        assert_eq!(flags.prefill_kernel(1, 128, 4, 1, 0), P::Shared);
+        flags.attn_kp4 = true;
+        assert_eq!(flags.prefill_kernel(0, 128, 4, 1, 0), P::KeyParallel4);
+        flags.attn_old = true;
+        assert_eq!(flags.decode_kernel(1, 128, 28), ("ink_attn", 64));
+        assert_eq!(flags.prefill_kernel(1, 128, 4, 1, 0), P::Old);
+        assert_eq!(flags.prefill_kernel(0, 64, 4, 1, 0), P::Shared);
+    }
+
 }
