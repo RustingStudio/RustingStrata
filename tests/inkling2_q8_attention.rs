@@ -43,8 +43,70 @@ fn record(file: &mut std::fs::File, name: &str, values: &[f32]) {
     for value in values { writeln!(file, "{:08x}", value.to_bits()).unwrap(); }
 }
 
+fn compare_dump(reference: &str, actual: &str, arm: &str) {
+    let mut expected = reference.lines();
+    let mut got = actual.lines();
+    loop {
+        let header = expected.next();
+        let actual_header = got.next();
+        assert_eq!(header, actual_header, "{arm}: case header mismatch");
+        let Some(header) = header else { break };
+        let (name, count) = header.rsplit_once(' ').expect("case header includes value count");
+        let count: usize = count.parse().expect("case count is an integer");
+        assert!(count > 0, "{name}: no values compared");
+        for index in 0..count {
+            let a = expected.next().expect("reference dump is complete");
+            let b = got.next().expect("candidate dump is complete");
+            assert_eq!(a, b, "{arm}: case {name}, value {index}");
+        }
+    }
+}
+
+#[test]
+fn dump_comparator_rejects_bit_changes_and_missing_values() {
+    let baseline = "case 2\n3f800000\n40000000\n";
+    compare_dump(baseline, baseline, "self-check");
+    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "case 2\n3f800001\n40000000\n", "self-check")).is_err());
+    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "case 2\n3f800000\n", "self-check")).is_err());
+    assert!(std::panic::catch_unwind(|| compare_dump(baseline, "other 2\n3f800000\n40000000\n", "self-check")).is_err());
+}
+
+fn run_parity_subprocesses() {
+    let dir = std::env::temp_dir().join(format!("inkling-q8-parity-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    eprintln!("Q8 parity artifacts: {}", dir.display());
+    let exe = std::env::current_exe().unwrap();
+    let mut reference = String::new();
+    for (arm, shared, decode) in [("P00", "0", "0"), ("P10", "1", "0"), ("P01", "0", "1"), ("P11", "1", "1")] {
+        let path = dir.join(format!("{arm}.txt"));
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
+            .env("Q8_ATTENTION_DUMP", &path)
+            .env("STRATA_DS_FAST_KERNELS", "0")
+            .env("STRATA_DS_ATTN_OLD", "0")
+            .env("STRATA_DS_ATTN_KP4", "0")
+            .env("STRATA_DS_ATTN_Q8_SHARED", shared)
+            .env("STRATA_DS_ATTN_Q8_HD128", decode)
+            .output().expect("run isolated Q8 CUDA case process");
+        assert!(output.status.success(), "{arm} failed; artifacts at {}\n{}\n{}", dir.display(),
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("executed 72 attention cases"), "{arm}: required cases were not executed; artifacts at {}", dir.display());
+        eprintln!("{arm}: executed 72 attention cases");
+        let dump = std::fs::read_to_string(&path).expect("child writes dump");
+        assert!(!dump.is_empty(), "{arm}: empty dump");
+        if arm == "P00" { reference = dump; } else { compare_dump(&reference, &dump, arm); }
+    }
+    std::fs::remove_dir_all(&dir).expect("remove successful parity artifacts");
+}
+
 #[test]
 fn q8_attention_cases() {
+    if std::env::var_os("Q8_ATTENTION_DUMP").is_none() {
+        run_parity_subprocesses();
+        return;
+    }
     unsafe {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
