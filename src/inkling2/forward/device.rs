@@ -243,16 +243,15 @@ fn room(d: &mut dev::Dev, need: usize) {
 }
 
 /// Bytes GPU 0 still needs free after the expert pool: the K/V rows of the layers that grow, to `rows` (the configured
-/// context), plus as many again for the rows they hold during a growth (`prepare` allocates the new buffer before it
-/// frees the old, and after earlier prompts the old one can be up to `rows` long, not the rows of the load), the
-/// score buffer for them, the prefill scratch of `pf_tokens()` rows (allocated before the K/V growth) and the reserve
-/// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
-/// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
-/// being halved to 256 rows (`prefill_rows`).
+/// context), the score buffer for them, the prefill scratch of `pf_tokens()` rows (allocated before the K/V growth) and
+/// the reserve `prepare` keeps. The rows are counted once, not twice: a growth stages each layer's old rows in host RAM
+/// and frees them before it allocates the new ones, so only one K/V buffer is ever live per layer. The pool leaves this
+/// much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k prompt finds the room it needs instead
+/// of dropping the pool, and the prompt scratch is allocated once instead of being halved to 256 rows (`prefill_rows`).
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
-    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
+    kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
 }
 
@@ -481,9 +480,8 @@ impl Device {
                 let state = {
                     let g = dev::get().unwrap();
                     let d = g.lock().unwrap();
-                    // The K/V rows to the configured context (`m.max_ctx`), the rows it holds at load (`full`) and the
-                    // full prefill chunk: the pool must leave room for what a later 16k prompt allocates while the old
-                    // buffers are still live, or the growth drops it (see `state_bytes`).
+                    // The K/V rows to the configured context (`m.max_ctx`) and the full prefill chunk: the pool must
+                    // leave room for what a later 16k prompt allocates, or the growth drops it (see `state_bytes`).
                     state_bytes(&*d.parts[0].be, c, kw, m.max_ctx, pf_tokens(), m.output.rows, rank)
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
@@ -559,8 +557,12 @@ impl Device {
         if let Some(cap) = full_cap && need > cap {
             let new_cap = grown(need, m.max_ctx);
             let n = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-            // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
-            let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
+            // Only one buffer of a layer is ever live: the rows go to host RAM, the old buffer is freed, the new one
+            // takes its room. So the free VRAM the growth needs is just what the new rows add, `n` times the growth of
+            // one layer — not a second copy of every row. The margin is the one of `new`: the prompt scratch and the
+            // graphs of the reply come after this.
+            let per_row = 2 * (kwk + kwv);
+            let bytes = n * (new_cap - cap) * per_row + sc_bytes(c, new_cap) + (512 << 20);
             room(&mut d, bytes);
             // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
             // then run through the expert cache or on the CPU, which costs less than a model without its device state.
@@ -606,14 +608,35 @@ impl Device {
         for (il, s) in self.slots.iter_mut().enumerate() {
             if c.swa[layer_of(c, il)] || need <= s.cap { continue; }
             let new_cap = grown(need, m.max_ctx);
-            // K and V are separate buffers with their own word width; sizing both with their sum doubles f16.
-            for (b, words) in [(&mut s.k, kwk), (&mut s.v, kwv)] {
-                let new = be.alloc(2 * new_cap * words)?;
-                be.dtod(b, 0, &new, 0, b.len())?;
-                be.sync()?;  // the copy reads the buffer that `*b = new` frees
-                *b = new;
-            }
-            s.cap = new_cap;
+            // The rows go to host RAM first, and the old buffers are freed before the new ones are allocated, so only
+            // one K/V buffer of this layer is ever live: a growth needs its net rows, not a second copy of them. The
+            // staging is a plain host buffer, not `alloc_host` (which is device memory on backends without pinned
+            // host RAM).
+            let (nk, nv) = (s.k.len(), s.v.len());
+            let (mut hk, mut hv) = (vec![0u8; nk], vec![0u8; nv]);
+            be.dtoh(&s.k, 0, &mut hk)?;
+            be.dtoh(&s.v, 0, &mut hv)?;
+            drop([std::mem::replace(&mut s.k, Buf::new(0, 0, ())), std::mem::replace(&mut s.v, Buf::new(0, 0, ()))]);
+            let grow = || -> Result<[Buf; 2]> {
+                let (k, v) = (be.alloc(2 * new_cap * kwk)?, be.alloc(2 * new_cap * kwv)?);
+                be.htod(&hk, &k, 0)?;
+                be.htod(&hv, &v, 0)?;
+                Ok([k, v])
+            };
+            let [k, v] = grow().map_err(|e| {
+                // The old buffers were just freed, so their size fits again. Put the rows back or the forward
+                // cannot fall back to the host: `to_host` reads them, and with `--kv q8` the host slots cannot
+                // hold the rows at all. Best effort: if even that fails, the error says so.
+                let mut err = e;
+                for (b, h, n) in [(&mut s.k, &hk, nk), (&mut s.v, &hv, nv)] {
+                    match be.alloc(n) {
+                        Ok(old) if be.htod(h, &old, 0).is_ok() => *b = old,
+                        Ok(_) | Err(_) => err = anyhow::anyhow!("{err:#}; the rows of layer {il} are lost"),
+                    }
+                }
+                err
+            })?;
+            (s.k, s.v, s.cap) = (k, v, new_cap);
         }
         Ok(())
     }
@@ -688,7 +711,7 @@ impl Device {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::hash::DefaultHasher::new();
                 (argmax, pos / 64, self.sc_buf.addr(), self.s.cur).hash(&mut h);
-                for sl in &self.slots { sl.k.addr().hash(&mut h); }
+                for sl in &self.slots { sl.k.addr().hash(&mut h); sl.v.addr().hash(&mut h); }
                 0x494E_4B32_0000_0000u64 | (h.finish() & 0x0000_FFFF_FFFF_FFFF)
             };
             // The key changes every 64 positions: one graph per kind of step stays (on CUDA a graph holds about
@@ -822,7 +845,7 @@ impl Device {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
             (pos / 64, n_pre, self.sc_buf.addr(), self.s.cur).hash(&mut h);
-            for sl in &self.slots { sl.k.addr().hash(&mut h); }
+            for sl in &self.slots { sl.k.addr().hash(&mut h); sl.v.addr().hash(&mut h); }
             0x494E_4B43_0000_0000u64 | (h.finish() & 0x0000_FFFF_FFFF_FFFF)
         };
         let last = std::mem::replace(&mut self.graph_keys[2], key);
