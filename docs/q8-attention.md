@@ -61,3 +61,20 @@ long-context tool calls and eight recall turns. Both failed the registered
 changed-record response format after correctly reusing 123,626 cached tokens
 and processing 32 new tokens. Upstream returned a different JSON shape. With
 both switches enabled, generation reached 512 tokens without a visible answer.
+
+## Response channels
+
+The figures above were measured before commit `30b5925`. That commit enforces
+the resolved reasoning effort and tool choice during token selection. Previously
+Inkling encoded zero effort in the prompt but could still open a reasoning
+block and spend the entire completion budget there.
+
+On the same changed-record request with both attention switches enabled,
+the corrected server reused all 123,626 cached prompt tokens, processed 32
+new tokens and returned `{"middle":"DV-714-Q"}` in 16 of the allowed 512
+completion tokens. It stopped normally with an empty reasoning channel and
+zero tool calls. The original binary also returned the right JSON on a
+separate replay, but spent 303 tokens and emitted 1,140 reasoning characters.
+A fresh full AC-15 run produced the same request history and the same answer.
+All six short checks, three long-context tool calls and eight recall turns
+passed. The earlier throughput measurements apply to the earlier revision.
