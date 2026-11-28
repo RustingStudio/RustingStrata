@@ -36,7 +36,7 @@ Compare the original baseline, the patched binary with both switches off, and
 the enabled paths in fresh processes. A successful Rust build alone covers
 neither runtime kernel compilation nor numerical equivalence.
 
-## Measured on an RTX 4070 Ti
+## Historical measurement before the AC-15 fix
 
 On Windows 11 with NVRTC 13.1, Inkling 2 Mini UD-Q4_K_M, Q8 K/V, a 256-token
 prefill chunk and 14 CPU threads, each fresh server processed 130,944 prompt
@@ -78,3 +78,33 @@ separate replay, but spent 303 tokens and emitted 1,140 reasoning characters.
 A fresh full AC-15 run produced the same request history and the same answer.
 All six short checks, three long-context tool calls and eight recall turns
 passed. The earlier throughput measurements apply to the earlier revision.
+
+## 128K throughput after the AC-15 fix
+
+Tested fork revision `23cb33fcade7e84a4570b58ea10e265c74d8be50` against upstream `06b5ba0bf2d30d08175f44cf89a17d62b070d665` on Windows 11, RTX 4070 Ti 12 GB, Inkling 2 Mini UD-Q4_K_M, Q8 KV, 256-token prefill chunks and 14 CPU threads. Nine fresh server sessions rotated through three prompts. All 18 timed requests completed 130,944 input plus 128 output tokens. Cold reuse was zero and exact-cache reuse was 130,944. P00 and P11 used the same fixed executable, with both switches off and on respectively. Rates are median tokens/s.
+
+| Build | Cold prefill | Cold decode | Exact-cache decode |
+|---|---:|---:|---:|
+| U | 94.13 | 13.62 | 13.65 |
+| P00 | 93.58 | 12.72 | 14.24 |
+| P11 | 131.04 | 19.82 | 19.90 |
+
+| Paired median | Cold prefill | Cold decode | Exact-cache decode |
+|---|---:|---:|---:|
+| P00/U | -0.52% | -7.61% | +4.33% |
+| P11/U | +39.31% | +45.52% | +45.80% |
+| P11/P00 | +40.03% | +54.81% | +39.75% |
+
+The P11 benefit passed the registered threshold against both controls in all three blocks. The patched-off control failed its no-regression gate: in block 3 P00 fell 60.45% on cold prefill, 9.52% on cold decode and 9.57% on cached decode versus U. Its prefill resumed after a temporary stall and completed with the correct counts. All nine original sessions were retained. Block 1 P00 cold decode also fell 7.61%. The underlying cause of the stall is unresolved. Adaptive expert residency differed between arms. These are end-to-end gains on this workstation. The complete performance gate failed.
+
+| Block | Build | Cold prefill | Cold decode | Exact-cache decode |
+|---:|---|---:|---:|---:|
+| 1 | U | 94.06 | 13.61 | 13.63 |
+| 1 | P00 | 93.58 | 12.58 | 14.25 |
+| 1 | P11 | 131.04 | 19.85 | 19.80 |
+| 2 | U | 94.13 | 13.62 | 13.65 |
+| 2 | P00 | 98.23 | 13.64 | 14.24 |
+| 2 | P11 | 130.96 | 19.82 | 19.90 |
+| 3 | U | 99.02 | 14.06 | 14.08 |
+| 3 | P00 | 39.16 | 12.72 | 12.74 |
+| 3 | P11 | 138.74 | 19.69 | 21.04 |
