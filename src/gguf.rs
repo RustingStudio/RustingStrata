@@ -124,6 +124,12 @@ impl Gguf {
             g.sparse = g.bytes(t).len();
             crate::weights::sparse(g.sparse, true);
         }
+        // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
+        // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
+        // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
+        if std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") {
+            g.mlock_experts();
+        }
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow. The table's bytes are left out:
         // they are not what `fits_ram` keeps warm.
@@ -173,6 +179,45 @@ impl Gguf {
     pub fn file_of(&self, t: &TensorInfo) -> (&Path, u64) {
         let (m, o) = &self.files[t.file];
         (&m.1, (*o as u64) + t.offset)
+    }
+
+    /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
+    /// `STRATA_MLOCK_EXPERTS` locks these (they are what a prompt streams; the rest of the file — dense weights, the
+    /// n-gram table — reads through the page cache). Ranges are merged before they are returned, so overlapping or
+    /// adjacent expert tensors share one range and every byte is locked once.
+    pub fn expert_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut rs = Vec::new();
+        for t in self.tensors.values() {
+            if !is_expert(&t.name) { continue; }
+            let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+            let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+            if n == 0 { continue; }
+            let (m, data_offset) = &self.files[t.file];
+            let (start, end) = page_range(m.0.as_ptr() as usize + data_offset + t.offset as usize, n);
+            rs.push((t.file, start, end - start));
+        }
+        merge_ranges(rs)
+    }
+
+    /// Locks the expert tensors' mapped pages (`mlock`), so memory pressure cannot reclaim them while a prompt streams
+    /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed; the locks last until the
+    /// process exits. Best effort: a failure says a warning and returns, it does not abort the model load.
+    pub fn mlock_experts(&self) -> usize {
+        let ranges = self.expert_ranges();
+        let mut locked = 0usize;
+        for (i, &(file, start, len)) in ranges.iter().enumerate() {
+            if crate::weights::mlock(start, len) != 0 {
+                crate::say!("warning: expert pages: mlock of {} MB in file {file} (range {}/{}) failed: {}; {} MB locked before it (STRATA_MLOCK_EXPERTS)",
+                    len >> 20, i + 1, ranges.len(), std::io::Error::last_os_error(), locked >> 20);
+                return 0;
+            }
+            locked += len;
+        }
+        if locked > 0 {
+            crate::say!("expert pages: locked {} MB of {} ranges (STRATA_MLOCK_EXPERTS; mlocked pages are not evictable)",
+                locked >> 20, ranges.len());
+        }
+        locked
     }
 
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
@@ -243,6 +288,32 @@ impl Gguf {
         let o = data_offset + t.offset as usize;
         mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
     }
+}
+
+/// Whether a tensor name is one of the routed experts' matrices (`expert_cache::MATS`, which names the same three).
+fn is_expert(name: &str) -> bool {
+    ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().any(|s| name.ends_with(s))
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to 4096-byte pages (`mlock` rounds to pages
+/// itself, so this only makes the accounting in `mlock_experts` exact).
+fn page_range(at: usize, n: usize) -> (usize, usize) {
+    (at & !4095, (at + n + 4095) & !4095)
+}
+
+/// Merges the (file, start, len) ranges that touch or overlap, sorted by file and start. Two expert tensors can share
+/// a page (and so a range) and adjacent tensors leave no gap; locking overlapping ranges twice would count the shared
+/// pages twice.
+fn merge_ranges(mut rs: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    rs.sort_unstable();
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(rs.len());
+    for (f, s, l) in rs {
+        match out.last_mut() {
+            Some((of, os, ol)) if *of == f && s <= *os + *ol => *ol = (*os + *ol).max(s + l) - *os,
+            _ => out.push((f, s, l)),
+        }
+    }
+    out
 }
 
 const GGUF_ALIGNMENT: usize = 32;
@@ -683,4 +754,75 @@ pub fn convert_safetensors_dflash_to_gguf(
         std::fs::metadata(out_gguf).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF v3 file of F32 tensors of `bytes` bytes each, laid out in `order`, as `(name, bytes)`.
+    fn write_gguf(path: &Path, tensors: &[(&str, usize)]) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let mut off = 0usize;
+        for &(name, bytes) in tensors {
+            push_gguf_str(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend((bytes as u64 / 4).to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(GGML_TYPE_F32.to_le_bytes());
+            b.extend((off as u64).to_le_bytes());
+            off += bytes.next_multiple_of(GGUF_ALIGNMENT);
+        }
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + off, 0);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    /// Only the three `*_exps` kinds are expert tensors; dense weights, norms and the n-gram table are not.
+    #[test]
+    fn expert_filter_names_three_tensors() {
+        for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"] { assert!(is_expert(n), "{n}"); }
+        for n in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
+            "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] { assert!(!is_expert(n), "{n}"); }
+    }
+
+    /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
+    #[test]
+    fn page_ranges_merge_once() {
+        assert_eq!(page_range(0, 1), (0, 4096));
+        assert_eq!(page_range(4096, 4096), (4096, 8192));
+        assert_eq!(page_range(1, 8192), (0, 12288));
+        let m = merge_ranges(vec![(0, 8192, 4096), (0, 0, 8192), (1, 0, 4096), (1, 0, 4096), (0, 12288, 4096), (0, 20000, 32)]);
+        assert_eq!(m, vec![(0, 0, 16384), (0, 20000, 32), (1, 0, 4096)]);
+        let sum: usize = m.iter().map(|r| r.2).sum();
+        assert_eq!(sum, 16384 + 32 + 4096, "a shared page is in one range only");
+    }
+
+    /// `expert_ranges` covers exactly the expert tensors of a mapped file, page-aligned, and leaves a dense tensor
+    /// outside them alone; `mlock_experts` locks that many bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expert_ranges_cover_the_expert_tensors() {
+        let p = std::env::temp_dir().join(format!("strata-{}-experts.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.0.ffn_gate.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096), ("blk.0.ffn_up_exps.weight", 4096),
+            ("per_layer_token_embd.weight", 8192), ("blk.1.ffn_down_exps.weight", 4096)]);
+        let g = Gguf::open(&p).unwrap();
+        let r = g.expert_ranges();
+        assert_eq!(r.len(), 2, "{r:?}");
+        let (mmap, _) = &g.files[r[0].0];
+        let base = mmap.0.as_ptr() as usize;
+        // The first two experts are adjacent: one page-aligned range starting at the first expert's data.
+        let first = base + g.files[0].1 + g.tensors["blk.0.ffn_gate_exps.weight"].offset as usize;
+        assert_eq!(r[0], (0, first & !4095, (first + 8192 + 4095 & !4095) - (first & !4095)));
+        assert!(r[1].1 > base, "second range is in the mapped file");
+        assert!(r.iter().all(|&(_, s, _)| s % 4096 == 0));
+        let want: usize = r.iter().map(|x| x.2).sum();
+        assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
 }
