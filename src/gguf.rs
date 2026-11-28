@@ -38,6 +38,16 @@ pub struct Gguf {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
     files: Vec<(Map, usize)>,
+    /// Bytes of this model's row-lookup tables, counted in `weights::sparse` when its tensors resolved (`open`, after
+    /// `add_ple`, so a table from a `--ple` file is counted here as well as one in the main file) and uncounted by
+    /// `Drop` with the map. A `Gguf` that holds no table has 0 and its drop takes nothing off. The count belongs to the
+    /// map `bytes` returns a slice of: if `Gguf` ever becomes `Clone`, a clone shares that map but gets its own drop,
+    /// so a clone must not outlive the original or it uncounts bytes that are still mapped.
+    sparse: usize,
+}
+
+impl Drop for Gguf {
+    fn drop(&mut self) { crate::weights::sparse(self.sparse, false); }
 }
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
@@ -106,12 +116,21 @@ impl Gguf {
             }
         }
         g.add_ple(path)?;
+        // A per-layer token embedding table is read a few rows a token: it need not fit in RAM with the rest, so the
+        // model is not "larger than RAM" because of it (which would drop each prompt's streamed experts from the page
+        // cache, see `weights::cold`). Counted once, on the merged tensors: a shard's own `Gguf` has sparse 0, and a
+        // table `add_ple` added from a `--ple` file is in `tensors` by now and its bytes are in `files`.
+        if let Some(t) = g.tensors.get("per_layer_token_embd.weight") {
+            g.sparse = g.bytes(t).len();
+            crate::weights::sparse(g.sparse, true);
+        }
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
-        // pages are not mapped into the process, so its resident size does not grow.
+        // pages are not mapped into the process, so its resident size does not grow. The table's bytes are left out:
+        // they are not what `fits_ram` keeps warm.
         #[cfg(target_os = "linux")]
         if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
             crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
-                g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+                (g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() - g.sparse) >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
         }
         Ok(g)
     }
@@ -202,7 +221,7 @@ impl Gguf {
                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
             }
         }
-        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
+        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)], sparse: 0 })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
