@@ -388,6 +388,13 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name))
 }
 
+/// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
+/// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
+fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
+    let src = source(k_mode, v_mode, gemm_tc);
+    if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
+}
+
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
 /// and may be launched. Volta (sm_70) does not: the s8 `mma` shapes need sm_80, so the kernels are compiled out of
 /// the sm_70 build (see the `#if __CUDA_ARCH__ >= 800` guards in kernels.cu) and dropped from the loaded name list.
@@ -637,8 +644,7 @@ impl Gpu {
         let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
-        let src = source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5));
-        let src = if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src };
+        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let turing = !int8_mma && (maj, min) >= (7, 5);
@@ -1834,7 +1840,7 @@ mod tests {
         super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
-        let fma = format!("#define MMA_FMA 1\n{}", super::source(0, 0, false));
+        let fma = super::device_source(0, 0, false, true);
         super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
     }
 
@@ -1873,10 +1879,16 @@ mod tests {
 
     #[test]
     fn cubin_cache_key_changes_with_mma_fma() {
-        // A GTX 16 card must not load the tensor-core cubin from the cache: the define is in the source the key hashes.
-        let src = super::source(0, 0, false);
-        let fma = format!("#define MMA_FMA 1\n{src}");
-        assert_ne!(super::cache_key(&src, "sm_75", "12.4"), super::cache_key(&fma, "sm_75", "12.4"));
+        // The chain `Gpu::new` follows: a GTX 16 name picks the CUDA-core branch, the source it compiles carries the
+        // define (and differs only by it from an RTX 20 card's), and its cubin gets its own cache key, so a GTX 16 card
+        // can't load the tensor-core cubin.
+        let (fma, tc) = (super::turing_fma("NVIDIA GeForce GTX 1660 SUPER", (7, 5), false, false),
+            super::turing_fma("NVIDIA GeForce RTX 2070", (7, 5), false, false));
+        let (a, b) = (super::device_source(0, 0, false, fma), super::device_source(0, 0, false, tc));
+        assert!(a.starts_with("#define MMA_FMA 1\n"), "the GTX 16 source must carry the define");
+        assert!(!b.contains("#define MMA_FMA"), "an RTX 20 card's source must not");
+        assert_eq!(&a["#define MMA_FMA 1\n".len()..], b, "the define is the only difference");
+        assert_ne!(super::cache_key(&a, "sm_75", "12.4"), super::cache_key(&b, "sm_75", "12.4"));
     }
 
     #[test]
