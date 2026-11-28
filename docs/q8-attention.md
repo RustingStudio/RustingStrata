@@ -35,3 +35,29 @@ For a paired check, use the same packed inputs, device, compiler and driver.
 Compare the original baseline, the patched binary with both switches off, and
 the enabled paths in fresh processes. A successful Rust build alone covers
 neither runtime kernel compilation nor numerical equivalence.
+
+## Measured on an RTX 4070 Ti
+
+On Windows 11 with NVRTC 13.1, Inkling 2 Mini UD-Q4_K_M, Q8 K/V, a 256-token
+prefill chunk and 14 CPU threads, each fresh server processed 130,944 prompt
+tokens and generated 128 tokens. A second request reused the entire prompt.
+The table gives median tokens/s over three prompts with rotated run order.
+
+| Build | Cold prefill | Cold decode | Exact-cache decode |
+| --- | ---: | ---: | ---: |
+| Upstream `06b5ba0` | 104.30 | 14.75 | 14.79 |
+| Patched, both switches off | 104.28 | 14.73 | 14.78 |
+| Patched, both switches on | 144.15 | 21.81 | 21.97 |
+
+The ordinary server used adaptive expert placement. Its generated text varied,
+including between the two controls. With a fixed 5 GB expert budget, fixed CPU
+share and the same teacher-forced tokens, upstream and the patched build with both switches off or on
+produced identical bits for 128 × 200,058 raw logits.
+HIPRTC compiled the F16 and Q8 sources for gfx1100. Hardware execution was
+tested on the NVIDIA workstation.
+
+Both tested ordinary builds passed all six short functional checks, three
+long-context tool calls and eight recall turns. Both failed the registered
+changed-record response format after correctly reusing 123,626 cached tokens
+and processing 32 new tokens. Upstream returned a different JSON shape. With
+both switches enabled, generation reached 512 tokens without a visible answer.
