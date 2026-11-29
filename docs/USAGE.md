@@ -17,8 +17,8 @@ the prompt in colour and the reasoning dim. Output that goes to a pipe or a file
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
 Inference and calibration show a bottom-anchored status panel on stderr. With `--status-graph`, the panel adds
-single-line Braille speed graphs with at most 30 time samples each; each glyph is one sample. Prefill and decode
-share a row when they fit and stack otherwise. Their graph rows resize with the terminal. The refresh interval defaults to
+four-row Braille speed graphs with at most 30 samples. Each sample uses one vertical dot column across the rows.
+Prefill and decode share rows when they fit and stack otherwise. Graphs resize with the terminal. The refresh interval defaults to
 500ms; pass `--status-interval 100ms` through `--status-interval 5s` to change it, or set
 `STRATA_STATUS_INTERVAL` (a command-line value takes precedence). `--ugly` restores the timestamped speed logs,
 and `--status-graph` adds scaled Braille speed graphs. These options can also be set in engine config objects
