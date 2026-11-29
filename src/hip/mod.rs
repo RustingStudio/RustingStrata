@@ -25,10 +25,6 @@ static SYNC_EACH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP
 static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("STRATA_NO_GRAPH").is_some() || std::env::var("STRATA_HIP_GRAPH").map(|v| v == "0").unwrap_or(false)
 });
-/// Set when capturing or instantiating a graph fails (a 16 GB card can run out of driver memory for the exec, e.g.
-/// `hipGraphInstantiate: out of memory`): captures are then skipped for the rest of the process and every forward runs
-/// its ops directly. Latching it is what keeps an intermittent failure from aborting a run that would otherwise work.
-static GRAPH_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
 
@@ -61,6 +57,10 @@ pub struct Gpu {
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
     graphs: Mutex<HashMap<u64, Graph>>,
+    /// Set when a capture or instantiate on this device failed for want of memory: captures are then skipped here and
+    /// every forward runs its ops directly. Per device, so one card's out-of-memory does not cost the others their
+    /// graphs.
+    graph_failed: std::sync::atomic::AtomicBool,
     /// Rope frequency tables, `base` and `n_rot` to the device buffer that holds them.
     fr: Mutex<(HashMap<(u32, usize), Buf>, Vec<(f32, usize)>)>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
@@ -229,7 +229,7 @@ impl Gpu {
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_q8, flags: ink_flags(), pci, max_smem, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -663,7 +663,7 @@ impl Backend for Gpu {
     /// rope table defers itself, see `rope_fr`). `STRATA_HIP_GRAPH=0` turns capture off.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
-        if *NO_GRAPH || GRAPH_FAILED.load(Ordering::Relaxed) { return f() }
+        if *NO_GRAPH || self.graph_failed.load(Ordering::Relaxed) { return f() }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) {
             let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
             return self.hip.check(r, "hipGraphLaunch");
@@ -672,11 +672,12 @@ impl Backend for Gpu {
         // forward runs uncaptured (the CUDA backend caps for the same reason).
         if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f() }
         if self.capturing() { return f() }  // never nest captures
-        // A capture or instantiate failure is not fatal, and the ops of a failed capture never ran: latch GRAPH_FAILED
-        // (every later forward runs uncaptured) and run `f` here. Without this an out-of-memory instantiate — seen on a
-        // 16 GB card when the core graph holds the whole repeating core — ends the process, and only some runs hit it.
+        // A capture or instantiate failure is not fatal, and the ops of a failed capture never ran: latch the flag
+        // (later forwards here run uncaptured) and run `f`. An out-of-memory instantiate — seen on a 16 GB card when the
+        // core graph holds the whole repeating core — is exactly the case to survive. An empty graph is not: nothing
+        // was recorded, so a forward would compute nothing, and that is a bug that must fail loudly.
         let failed = |e: anyhow::Error, f: &mut dyn FnMut() -> anyhow::Result<()>| {
-            GRAPH_FAILED.store(true, Ordering::Relaxed);
+            self.graph_failed.store(true, Ordering::Relaxed);
             crate::say!("hip: graph capture failed ({e:#}); forwards run uncaptured from here");
             f()
         };
@@ -687,8 +688,8 @@ impl Backend for Gpu {
         let mut graph: ffi::Graph = std::ptr::null_mut();
         let end = unsafe { (self.hip.stream_end_capture)(self.stream, &mut graph) };
         r?;
-        if let Err(e) = self.hip.check(end, "hipStreamEndCapture") { return failed(e, f); }
-        if graph.is_null() { return failed(anyhow::anyhow!("empty HIP graph"), f); }
+        self.hip.check(end, "hipStreamEndCapture")?;
+        anyhow::ensure!(!graph.is_null(), "empty HIP graph");
         let mut exec: ffi::GraphExec = std::ptr::null_mut();
         if let Err(e) = self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate") {
             unsafe { (self.hip.graph_destroy)(graph) };
