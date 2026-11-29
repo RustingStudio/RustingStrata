@@ -59,7 +59,10 @@ not supported.
 - Prompts are processed token by token instead of in batched chunks, so prefill is slower with an adapter.
 - Recorded GPU graphs are off while an adapter is loaded, and the expert correction is computed on the host for each
   token, so decode is slower too. MTP drafts still work.
-- Each dequantized target is held as F32 in host RAM and counts toward `--max-ram`.
+- Each dequantized target is held as F32 in host RAM and counts toward `--max-ram`. The load prints how many tensors
+  and MB that is, and stops with an error when it does not fit in the available RAM (an adapter for every projection
+  of a dense 27B model takes about 100 GB); an adapter with fewer targets, such as only `attn_output` and `ffn_down`,
+  takes less.
 - Only models that run through the Qwen-family forward take adapters (`qwen3`, `qwen3moe`, `qwen3next`, `qwen35`,
   `qwen35moe`, `qwen4exp`). `deepseek41`, `glm5-next` and `gemma4` do not apply `--lora`.
 - Output is not compared against llama.cpp with the same adapter; the LoRA arithmetic itself is plain F32.

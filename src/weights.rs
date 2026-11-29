@@ -226,7 +226,8 @@ impl<'a> Weights<'a> {
         self.baked.clear();
     }
 
-    pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) {
+    pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
+        let mut todo = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }
@@ -239,28 +240,45 @@ impl<'a> Weights<'a> {
                     crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
                     continue;
                 }
-                let mut w = base.to_f32();
-                let (a, b) = (&entry.a[0], &entry.b[0]);
-                let (rank, in_dim, out_dim) = (entry.rank, entry.in_dim, entry.out_dim);
-                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
-                for o in 0..out_dim {
-                    for i in 0..in_dim {
-                        let mut d = 0f32;
-                        for r in 0..rank { d += b[o * rank + r] * a[r * in_dim + i]; }
-                        w[o * in_dim + i] += mult * d;
-                    }
-                }
-                self.built.remove(name);
-                self.baked.remove(name);
-                let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
-                // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
-                let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-                let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
-                self.baked.insert(name.clone(), bytes);
-                self.built.insert(name.clone(), t);
-                self.lora_baked.insert(name.clone());
+                todo.push((lora, name, entry));
             }
         }
+        // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
+        // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
+        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
+        names.sort();
+        names.dedup();
+        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
+        if let Some(avail) = crate::memory::available_ram() {
+            anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
+                applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
+                names.len(), need >> 20, avail >> 20);
+        }
+        if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
+        for (lora, name, entry) in todo {
+            let base = self.get(name)?;
+            let mut w = base.to_f32();
+            let (a, b) = (&entry.a[0], &entry.b[0]);
+            let (rank, in_dim) = (entry.rank, entry.in_dim);
+            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
+            // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
+            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
+                for r in 0..rank {
+                    let c = mult * b[o * rank + r];
+                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                }
+            });
+            self.built.remove(name);
+            self.baked.remove(name);
+            let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
+            // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            self.baked.insert(name.clone(), bytes);
+            self.built.insert(name.clone(), t);
+            self.lora_baked.insert(name.clone());
+        }
+        Ok(())
     }
     pub fn validate(&self, n_layer: usize) -> anyhow::Result<bool> {
         let mut nextn = true;

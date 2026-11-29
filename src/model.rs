@@ -322,8 +322,7 @@ impl<'a> Model<'a> {
         }
         self.w.clear_baked();
         self.loras = loras;
-        self.w.bake_lora(&self.loras);
-        Ok(())
+        self.w.bake_lora(&self.loras)
     }
 
     pub fn lora_delta(&self, name: &str, x: &[f32], y: &mut [f32], expert: Option<usize>) {
@@ -975,7 +974,12 @@ mod tests {
     fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
 
     fn tiny_adapter(tag: &str) -> std::path::PathBuf {
-        let (in_dim, rank, out_dim) = (4u64, 2u64, 3u64);
+        let a: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let w: Vec<f32> = (0..6).map(|i| 10.0 + i as f32).collect();
+        adapter_file(tag, "blk.0.ffn_down_exps.weight", 4, 2, 3, &a, &w)
+    }
+
+    fn adapter_file(tag: &str, target: &str, in_dim: u64, rank: u64, out_dim: u64, a: &[f32], w: &[f32]) -> std::path::PathBuf {
         let (mut b, mut off) = (Vec::new(), 0u64);
         b.extend(b"GGUF");
         b.extend(3u32.to_le_bytes());
@@ -984,8 +988,8 @@ mod tests {
         w_str(&mut b, "adapter.lora.alpha");
         b.extend(6u32.to_le_bytes());
         b.extend(2.0f32.to_le_bytes());
-        for (name, dims) in [("blk.0.ffn_down_exps.weight.lora_a", [in_dim, rank, 1]), ("blk.0.ffn_down_exps.weight.lora_b", [rank, out_dim, 1])] {
-            w_str(&mut b, name);
+        for (name, dims) in [(format!("{target}.lora_a"), [in_dim, rank, 1]), (format!("{target}.lora_b"), [rank, out_dim, 1])] {
+            w_str(&mut b, &name);
             b.extend(3u32.to_le_bytes());
             for d in dims { b.extend(d.to_le_bytes()); }
             b.extend(0u32.to_le_bytes());  // F32
@@ -993,13 +997,39 @@ mod tests {
             off += (dims[0] * dims[1] * dims[2] * 4).next_multiple_of(32);
         }
         while b.len() % 32 != 0 { b.push(0); }
-        let a: Vec<f32> = (0..8).map(|i| i as f32).collect();
-        let w: Vec<f32> = (0..6).map(|i| 10.0 + i as f32).collect();
-        b.extend(a.iter().flat_map(|f| f.to_le_bytes()));
-        b.extend(w.iter().flat_map(|f| f.to_le_bytes()));
+        for t in [a, w] {
+            b.extend(t.iter().flat_map(|f| f.to_le_bytes()));
+            while b.len() % 32 != 0 { b.push(0); }
+        }
         let p = std::env::temp_dir().join(format!("strata-lora-{}-{tag}.gguf", std::process::id()));
         std::fs::write(&p, &b).unwrap();
         p
+    }
+
+    /// A dense target is baked as W + m * B * A (needs `STRATA_MODEL`).
+    #[test]
+    fn dense_lora_is_baked() {
+        let Some(m) = std::env::var_os("STRATA_MODEL").filter(|m| Path::new(m).exists()) else { return };
+        let g = Gguf::open(Path::new(&m)).unwrap();
+        let name = "blk.0.attn_output.weight";
+        let (base, out_dim, in_dim) = { let m0 = Model::load(&g).unwrap(); let t = m0.w.get(name).unwrap(); (t.to_f32(), t.rows, t.cols) };
+        let rank = 3;
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 1e-3).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 1e-2).collect();
+        let p = adapter_file("dense", name, in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+        let lm = Model::load_with_lora(&g, &[(p.to_str().unwrap().to_string(), 0.5)]);
+        std::fs::remove_file(&p).ok();
+        let lm = lm.unwrap();
+        let got = lm.w.get(name).unwrap().to_f32();
+        // alpha 2, scale 0.5, rank 3
+        let mult = 0.5 * 2.0 / rank as f32;
+        for o in (0..out_dim).step_by(97) {
+            for i in (0..in_dim).step_by(31) {
+                let d: f32 = (0..rank).map(|r| b[o * rank + r] * a[r * in_dim + i]).sum();
+                let want = base[o * in_dim + i] + mult * d;
+                assert!((got[o * in_dim + i] - want).abs() <= 1e-5 * want.abs().max(1.0), "{o},{i}: {} vs {want}", got[o * in_dim + i]);
+            }
+        }
     }
 
     #[test]
