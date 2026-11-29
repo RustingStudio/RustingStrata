@@ -251,11 +251,12 @@ fn prefill_bar_style() -> ProgressStyle {
 
 /// Four rows high; each time sample uses only the left Braille dot column, so one sample is one terminal column.
 fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
-    let n = values.len().min(width).min(MAX_GRAPH_COLUMNS);
+    let width = width.min(MAX_GRAPH_COLUMNS);
+    let n = values.len().min(width);
     if n == 0 { return vec![String::new(); 4]; }
     let recent = &values[values.len() - n..];
     let max = recent.iter().copied().fold(0.0f64, f64::max);
-    let mut rows = vec![String::new(); 4];
+    let mut rows = vec!["⠀".repeat(width - n); 4];
     for &rate in recent {
         let filled = if max <= 0.0 { 0 } else { ((rate / max) * 16.0).round().clamp(0.0, 16.0) as usize };
         for (row, line) in rows.iter_mut().enumerate() {
@@ -527,7 +528,8 @@ fn status_worker() {
         let secs = now.duration_since(at).as_secs_f64().max(1e-9);
         p_rate = smooth_rate(p_rate, dp, secs);
         d_rate = smooth_rate(d_rate, dd, secs);
-        if dp > 0 || (r.expected_prefill > p_total && d_total == 0) { p_history.push_back(p_rate); }
+        // Prefill may still be in flight after another parallel slot starts decoding.
+        if dp > 0 || r.expected_prefill > p_total { p_history.push_back(p_rate); }
         if dd > 0 || (r.decode && d_total > 0) { d_history.push_back(d_rate); }
         while p_history.len() > MAX_GRAPH_COLUMNS { p_history.pop_front(); }
         while d_history.len() > MAX_GRAPH_COLUMNS { d_history.pop_front(); }
@@ -839,13 +841,14 @@ mod tests {
         assert!(ProgressStyle::with_template("{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}").is_ok());
         let graph = braille_graph(&[0.0, 1.0], 30);
         assert_eq!(graph.len(), 4);
-        assert!(graph.iter().all(|line| line.chars().count() == 2));
+        assert!(graph.iter().all(|line| line.chars().count() == 30));
+        assert!(graph.iter().all(|line| line.chars().take(28).all(|c| c == '⠀')));
         assert!(graph.iter().flat_map(|line| line.chars()).all(|c| ((c as u32 - 0x2800) & !0x47) == 0));
         let long = vec![1.0; 50];
         assert!(braille_graph(&long, 100).iter().all(|line| line.chars().count() == 30));
         assert!(braille_graph(&[1.0, 2.0, 3.0], 2).iter().all(|line| line.chars().count() == 2));
         let (pf, dc) = render_graphs(&[1.0, 4.0], &[2.0], true, false, 30);
-        assert!(pf.iter().all(|line| line.chars().count() == 2));
+        assert!(pf.iter().all(|line| line.chars().count() == 30));
         assert!(dc.iter().all(String::is_empty));
         let (pf, dc) = render_graphs(&[1.0], &[2.0, 8.0], true, true, 30);
         assert!(graph_side_by_side(&pf[0], &dc[0], 80));
