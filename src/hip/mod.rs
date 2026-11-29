@@ -25,6 +25,10 @@ static SYNC_EACH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP
 static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("STRATA_NO_GRAPH").is_some() || std::env::var("STRATA_HIP_GRAPH").map(|v| v == "0").unwrap_or(false)
 });
+/// Set when capturing or instantiating a graph fails (a 16 GB card can run out of driver memory for the exec, e.g.
+/// `hipGraphInstantiate: out of memory`): captures are then skipped for the rest of the process and every forward runs
+/// its ops directly. Latching it is what keeps an intermittent failure from aborting a run that would otherwise work.
+static GRAPH_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
 
@@ -658,7 +662,8 @@ impl Backend for Gpu {
     /// CUDA's stream-ordered allocator allows it, so anything a step allocates has to be made before the capture (the
     /// rope table defers itself, see `rope_fr`). `STRATA_HIP_GRAPH=0` turns capture off.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if *NO_GRAPH { return f() }
+        use std::sync::atomic::Ordering;
+        if *NO_GRAPH || GRAPH_FAILED.load(Ordering::Relaxed) { return f() }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) {
             let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
             return self.hip.check(r, "hipGraphLaunch");
@@ -667,15 +672,28 @@ impl Backend for Gpu {
         // forward runs uncaptured (the CUDA backend caps for the same reason).
         if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f() }
         if self.capturing() { return f() }  // never nest captures
-        self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture")?;
+        // A capture or instantiate failure is not fatal, and the ops of a failed capture never ran: latch GRAPH_FAILED
+        // (every later forward runs uncaptured) and run `f` here. Without this an out-of-memory instantiate — seen on a
+        // 16 GB card when the core graph holds the whole repeating core — ends the process, and only some runs hit it.
+        let failed = |e: anyhow::Error, f: &mut dyn FnMut() -> anyhow::Result<()>| {
+            GRAPH_FAILED.store(true, Ordering::Relaxed);
+            crate::say!("hip: graph capture failed ({e:#}); forwards run uncaptured from here");
+            f()
+        };
+        if let Err(e) = self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture") {
+            return failed(e, f);
+        }
         let r = f();
         let mut graph: ffi::Graph = std::ptr::null_mut();
         let end = unsafe { (self.hip.stream_end_capture)(self.stream, &mut graph) };
         r?;
-        self.hip.check(end, "hipStreamEndCapture")?;
-        anyhow::ensure!(!graph.is_null(), "empty HIP graph");
+        if let Err(e) = self.hip.check(end, "hipStreamEndCapture") { return failed(e, f); }
+        if graph.is_null() { return failed(anyhow::anyhow!("empty HIP graph"), f); }
         let mut exec: ffi::GraphExec = std::ptr::null_mut();
-        self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate")?;
+        if let Err(e) = self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate") {
+            unsafe { (self.hip.graph_destroy)(graph) };
+            return failed(e, f);
+        }
         self.hip.check(unsafe { (self.hip.graph_launch)(exec, self.stream) }, "hipGraphLaunch")?;
         // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
         let want = std::mem::take(&mut self.fr.lock().unwrap().1);

@@ -865,7 +865,7 @@ impl Device {
                 if swaps % 2 == 1 { (self.s.cur, self.s.x) = (s0.x, s0.cur); }
             }
             Ok(())
-        })().expect("inkling2 device core graph");
+        })().unwrap_or_else(|e| panic!("inkling2 device core graph: {e:#}"));
         *nb = nb_end;
         true
     }
