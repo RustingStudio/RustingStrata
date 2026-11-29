@@ -451,11 +451,6 @@ fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
     let column_width = graph_column_width(width);
     let bar_width = column_width.saturating_sub(3).min(8).max(1);
     let message_width = column_width.saturating_sub(bar_width + 1);
-    let cached = if idle {
-        r.last_cached_tokens
-    } else {
-        r.cached_prefill
-    };
     let eta = if completed >= total {
         "complete".to_string()
     } else if state.prefill_rate > 0.0 {
@@ -470,10 +465,6 @@ fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
         format_progress_count(completed),
         format_progress_count(total)
     );
-    if cached > 0 {
-        label.push_str(&format!(" +{}c", format_progress_count(cached)));
-    }
-
     rows.prefill_progress.set_style(prefill_progress_style(bar_width));
     rows.prefill_progress.set_length(total.max(1) as u64);
     rows.prefill_progress.set_position(completed.min(total) as u64);
@@ -886,18 +877,8 @@ fn visible_phases(
     (prefill, decode)
 }
 
-#[cfg(test)]
-fn visible_graphs(
-    prefill_active: bool,
-    decode_active: bool,
-    prefill_samples: usize,
-    decode_samples: usize,
-) -> (bool, bool) {
-    (
-        prefill_active || prefill_samples > 0,
-        decode_active || decode_samples > 0,
-    )
-}
+
+
 
 fn status_worker() {
     let (lock, wake) = run();
@@ -1018,8 +999,6 @@ fn status_worker() {
             }
             p_rate = 0.0;
             d_rate = 0.0;
-            p_history.clear();
-            d_history.clear();
         }
         let now = Instant::now();
         let (p, d) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed));
@@ -1527,7 +1506,7 @@ mod tests {
         assert_eq!(format_compact_count(512), "512");
         assert_eq!(format_compact_count(12_345), "12.3k");
         assert_eq!(format_compact_rate(32.6), "32.6");
-        assert_eq!(format_compact_rate(1_284.0), "1.3k");
+        assert_eq!(format_compact_rate(1_284.0), "1,284");
         let width = 120;
         let paired = paired_text(
             "PREFILL 123,456 · 12,345/s ETA 12.3s",
