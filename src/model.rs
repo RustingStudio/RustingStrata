@@ -358,6 +358,7 @@ impl<'a> Model<'a> {
         let mut x = vec![0f32; self.cfg.n_embd];
         let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
         self.w.get("token_embd.weight").unwrap().row(idx, &mut x);
+        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.unrotate(&mut x); }
         x
     }
 
@@ -635,7 +636,12 @@ impl<'a> Model<'a> {
         let mut h = vec![0f32; self.cfg.n_embd];
         ops::rms_norm(x, norm, self.cfg.eps, &mut h);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
-        self.mv(&head, &h)
+        self.mv(&head, &self.dense_rot(&h))
+    }
+
+    /// The input of a matrix of a rotated dense file (`config::Hadamard::dense`) as that matrix reads it.
+    fn dense_rot<'x>(&self, x: &'x [f32]) -> std::borrow::Cow<'x, [f32]> {
+        match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(x).into(), None => x.into() }
     }
 
     /// MTP draft (`nextn` block, stored as layer n_layer): logits for the token after `token`, from `hid`, the main
@@ -706,8 +712,9 @@ impl<'a> Model<'a> {
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kw = c.ssm_conv;
 
-        let qkv = self.mv(&self.t(il, "attn_qkv.weight"), h);
-        let z = self.mv(&self.t(il, "attn_gate.weight"), h);
+        let hr = self.dense_rot(h);
+        let qkv = self.mv(&self.t(il, "attn_qkv.weight"), &hr);
+        let z = self.mv(&self.t(il, "attn_gate.weight"), &hr);
         let beta: Vec<f32> = self.mv(&self.t(il, "ssm_beta.weight"), h).into_iter().map(ops::sigmoid).collect();
         let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
         let g: Vec<f32> = self.mv(&self.t(il, "ssm_alpha.weight"), h).iter().enumerate()
@@ -752,6 +759,7 @@ impl<'a> Model<'a> {
             let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
             for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
         }
+        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
         self.mv(&self.t(il, "ssm_out.weight"), &out)
     }
 
@@ -813,6 +821,7 @@ impl<'a> Model<'a> {
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Vec::new() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
+        let h = &*self.dense_rot(h);
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
         let (qn, kn) = (self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"));
         let mut q = vec![0f32; nh * hd];
@@ -852,13 +861,13 @@ impl<'a> Model<'a> {
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }
         }
-        self.mv(&self.t(il, "attn_output.weight"), &out)
+        self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
     }
 
     fn ffn(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, h: &[f32]) -> Vec<f32> {
         // A routed expert of a Gyro file reads rotated inputs (`config::Hadamard`); the LoRA delta reads the plain ones.
         // The shared expert (also called with an expert index) reads plain inputs.
-        let rot = self.cfg.hadamard.as_ref().filter(|_| down_name == "ffn_down_exps.weight");
+        let rot = self.cfg.hadamard.as_ref().filter(|r| r.dense || down_name == "ffn_down_exps.weight");
         let hr = rot.map(|r| r.rotated(h));
         let h = hr.as_deref().unwrap_or(h);
         let activation = OnceCell::new();

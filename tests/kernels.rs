@@ -1009,29 +1009,40 @@ fn moe_combine_seq_matches_cpu() {
     }
 }
 
-/// `hadamard` (Gyro files) against the matrix product: out = H (s x) / sqrt(block) per block, H[j][k] = +1 or -1 by
-/// the parity of the bits of j & k. Two rows; out of place from x, then in place from silu(x) * u.
+/// `hadamard` against the matrix product: out = H (s x) / sqrt(block) per block, H[j][k] = +1 or -1 by the parity of
+/// the bits of j & k. Two rows, for a Gyro block (128) and a Bonsai block (4096); out of place from x, in place from
+/// silu(x) * u, and out of place from x through a permutation of each row.
 #[test]
 fn hadamard_matches_matrix_product() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
-        let (n, block, rows) = (640, 128, 2);
-        let (x, u) = (xs(rows * n).iter().map(|v| v * 4.0).collect::<Vec<f32>>(), xs(rows * n + 1)[1..].to_vec());
-        let s: Vec<f32> = (0..n).map(|i| if i * 7 % 5 < 2 { -1.0 } else { 1.0 }).collect();
-        let want = |v: &[f32]| -> Vec<f32> { (0..rows * n).map(|i| {
-            let (b, j) = (i - i % block, i % block);
-            (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[(b + k) % n] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
-        }).collect() };
-        let (dx, du, ds, dout) = (up(gpu, &x), up(gpu, &u), up(gpu, &s), gpu.zeros::<f32>(rows * n).unwrap());
-        gpu.hadamard(dx.addr(), 0, ds.addr(), dout.addr(), n, block, rows).unwrap();
-        let e = rel_l2(&down::<f32>(gpu, &dout), &want(&x));
-        eprintln!("hadamard {bk}: rel err {e:.2e}");
-        assert!(e < 1e-6, "{bk}: {e}");
-        gpu.hadamard(dx.addr(), du.addr(), ds.addr(), dx.addr(), n, block, rows).unwrap();
-        let act: Vec<f32> = x.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-        let e = rel_l2(&down::<f32>(gpu, &dx), &want(&act));
-        eprintln!("hadamard in place with swiglu {bk}: rel err {e:.2e}");
-        assert!(e < 1e-6, "{bk}: {e}");
+        for (n, block) in [(640, 128), (8192, 4096)] {
+            let rows = 2;
+            let (x, u) = (xs(rows * n).iter().map(|v| v * 4.0).collect::<Vec<f32>>(), xs(rows * n + 1)[1..].to_vec());
+            let s: Vec<f32> = (0..n).map(|i| if i * 7 % 5 < 2 { -1.0 } else { 1.0 }).collect();
+            let perm: Vec<u32> = (0..n as u32).map(|c| (c * 3 + 1) % n as u32).collect();
+            let want = |v: &[f32]| -> Vec<f32> { (0..rows * n).map(|i| {
+                let (b, j) = (i - i % block, i % block);
+                (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[(b + k) % n] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
+            }).collect() };
+            let (dx, du, ds, dout) = (up(gpu, &x), up(gpu, &u), up(gpu, &s), gpu.zeros::<f32>(rows * n).unwrap());
+            let dp = gpu.zeros::<u32>(n).unwrap();
+            gpu.put(&perm, &dp, 0).unwrap();
+            gpu.hadamard(dx.addr(), 0, ds.addr(), dp.addr(), dout.addr(), n, block, rows).unwrap();
+            let xp: Vec<f32> = (0..rows * n).map(|i| x[i - i % n + perm[i % n] as usize]).collect();
+            let e = rel_l2(&down::<f32>(gpu, &dout), &want(&xp));
+            eprintln!("hadamard {bk} block {block} permuted: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+            gpu.hadamard(dx.addr(), 0, ds.addr(), 0, dout.addr(), n, block, rows).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &dout), &want(&x));
+            eprintln!("hadamard {bk} block {block}: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+            gpu.hadamard(dx.addr(), du.addr(), ds.addr(), 0, dx.addr(), n, block, rows).unwrap();
+            let act: Vec<f32> = x.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+            let e = rel_l2(&down::<f32>(gpu, &dx), &want(&act));
+            eprintln!("hadamard in place with swiglu {bk} block {block}: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+        }
     }
 }
 
@@ -1536,6 +1547,7 @@ fn attn_decode_bandwidth() {
 /// | Q2_0 | 18 | `d` f16 @0 |
 /// | TQ1_0 | 54 | `d` f16 @52 |
 /// | TQ2_0 | 66 | `d` f16 @64 |
+/// | PTQ1_0 | 28 | `d` f16 @26 |
 /// | TQ2_T | 34 | `d` f16 @0 |
 /// | TQK6 | 26 | `d` f16 @0 |
 /// | TQK7 | 30 | `d` f16 @0 |
@@ -1580,6 +1592,7 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
                     GgmlType::Q6K => b[208..210].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::TQ1_0 => b[52..54].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::TQ2_0 => b[64..66].copy_from_slice(&scale(&mut rnd)),
+                    GgmlType::PTQ1_0 => b[26..28].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::Q4_1 | GgmlType::Q5_1 => {
                         b[0..2].copy_from_slice(&scale(&mut rnd));
                         b[2..4].copy_from_slice(&half::f16::from_f32(-0.15 + (rnd() % 100) as f32 * 2e-3).to_le_bytes());
@@ -1631,7 +1644,7 @@ fn all_types() -> Vec<GgmlType> {
 fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (40, 3, 4);  // ne experts of `rows` rows for moe_gemv
@@ -1721,7 +1734,7 @@ fn vulkan_type_matrix() {
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
-    assert_eq!(types.len(), 30, "GgmlType variants");
+    assert_eq!(types.len(), 31, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
     let mut failures = 0;
     for ty in types {

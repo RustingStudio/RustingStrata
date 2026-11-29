@@ -1071,11 +1071,25 @@ impl<'a> GpuModel<'a> {
                 }
                 sizes.push(("hr", c.n_embd));
                 let up = |n: usize| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(n)?; gpu.put(r.signs(n), &b, 0)?; Ok(b) };
-                Some([up(c.n_embd)?, up(c.n_ff_exp)?])
+                if r.dense {
+                    // A dense file rotates the inputs of its mixer and FFN matrices; the rotation of the attention and
+                    // ssm_out inputs goes through "hr" with the n_embd signs.
+                    anyhow::ensure!(c.n_head * c.head_dim == c.n_embd && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
+                        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
+                    Some([up(c.n_embd)?, up(c.n_ff)?])
+                } else {
+                    Some([up(c.n_embd)?, up(c.n_ff_exp)?])
+                }
             }
             None => None,
         };
-        let bufs = sizes.into_iter().map(|(name, n)| Ok((name, gpu.zeros::<f32>(TMAX * n)?))).collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let mut bufs = sizes.into_iter().map(|(name, n)| Ok((name, gpu.zeros::<f32>(TMAX * n)?))).collect::<anyhow::Result<HashMap<_, _>>>()?;
+        // The value-head order the ssm_out of a dense rotated file reads (`config::Hadamard::ssm_out_perm`).
+        if let Some(perm) = c.hadamard.as_ref().filter(|r| r.dense).and_then(|r| r.ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank)) {
+            let b = gpu.zeros::<u32>(perm.len())?;
+            gpu.put(&perm, &b, 0)?;
+            bufs.insert("hperm", b);
+        }
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
@@ -2196,11 +2210,17 @@ impl<'a> GpuModel<'a> {
         }
         if self.next.is_some() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
         let out_w = self.output.as_ref().unwrap();
-        let out_gemm = vg && self.output_hc.is_none() && out_w.cols % 64 == 0;
+        // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        let out_gemm = vg && self.output_hc.is_none() && out_w.cols % 64 == 0 && dense.is_none();
         match (&self.output_norm, &self.output_hc) {
             (Some(on), _) => {
-                let hq = if out_gemm { 0 } else { p("hq") };
+                let hq = if out_gemm || dense.is_some() { 0 } else { p("hq") };
                 g.rms_norm_q(x, ne, on.ptr, p("h"), ne, ne, nt, eps, hq, res)?;
+                if let Some((s, r)) = dense {
+                    g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+                    g.quant_xq(p("hr"), ne, ne, nt, p("hq"))?;
+                }
             }
             (None, Some(hr)) => self.hc_read(hr, x, nt, &self.hc_at())?,
             _ => unreachable!(),
@@ -2220,7 +2240,7 @@ impl<'a> GpuModel<'a> {
         if out_gemm {
             g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
         } else {
-            g.gemvq(out_w, p("h"), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
         }
     }
 
@@ -3286,10 +3306,24 @@ impl<'a> GpuModel<'a> {
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
         let rope = self.rope_buf.addr();
+        // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
+        // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        let hx = if dense.is_some() { "hr" } else { "h" };
+        let rot_h = || -> anyhow::Result<()> {
+            let Some((s, r)) = dense else { return Ok(()) };
+            g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+            g.quant_xq(p("hr"), ne, ne, nt, p("hq"))
+        };
+        let rot = |src: &'static str, n: usize, perm: u64| -> anyhow::Result<&'static str> {
+            let Some((s, r)) = dense else { return Ok(src) };
+            g.hadamard(p(src), 0, s[0].addr(), perm, p("hr"), n, r.block, nt)?;
+            Ok("hr")
+        };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
         let mv = |w: &GpuTensor, x: &str, xs: usize, y: &str, ys: usize|
-            if x == "h" { g.gemvq(w, p(x), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
-        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p("h"), ne, p("hq"), p(ya), p(yb), nt);
+            if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
+        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt);
         // The SwiGLU for a down GEMV of type `ty` (float weights read g itself). Returns the xq for the GEMV.
         let sw = |ty: GgmlType, ga: &str, ua: &str, n: usize, rows: usize, q: &str| -> anyhow::Result<u64> {
             if ty.float_x() { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
@@ -3302,7 +3336,7 @@ impl<'a> GpuModel<'a> {
         let sink_addr = match &l.mixer { Mixer::Attn { sink: Some(s), .. } => s.ptr, _ => 0 };
         let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-        let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none();
+        let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none() && dense.is_none();
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
         if !resume {
             let ha = self.hc_at();
@@ -3322,11 +3356,12 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm_q(p("h"), ne, l.attn_norm.as_ref().unwrap().ptr, p("h"), ne, ne, nt, eps, if mixer_gemm { 0 } else { p("hq") }, 0)?;
             } else {
                 match (&l.attn_norm, &l.hc) {
-                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm { 0 } else { p("hq") }, res)?,
+                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
                     (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha)?,
                     _ => unreachable!(),
                 }
             }
+            rot_h()?;
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
@@ -3365,6 +3400,10 @@ impl<'a> GpuModel<'a> {
                                 g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
                             }
                             mv(gate, "h", ne, "z", c.ssm_d_inner)?;
+                            if dense.is_some() {
+                                self.mv(beta, p("h"), ne, b_dst, nv, nt)?;
+                                return self.mv(alpha, p("h"), ne, g_dst, nv, nt);
+                            }
                             g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
                         })?;
                     }
@@ -3384,6 +3423,11 @@ impl<'a> GpuModel<'a> {
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
                         g.gemm_dense(out, nt, p("o"), c.ssm_d_inner, p("mix"), ne, 0)?;
+                    } else if dense.is_some() {
+                        g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
+                        let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
+                        let ox = rot("o", c.ssm_d_inner, perm)?;
+                        mv(out, ox, c.ssm_d_inner, "mix", ne)?;
                     } else {
                         let oq = if l.hc.is_some() { g.norm_gate_sig(p("o"), norm.ptr, p("z"), dv, nt * nv, eps, p("oq"))? }
                                  else { g.norm_gate_q(p("o"), norm.ptr, p("z"), dv, nt * nv, eps, p("oq"))? };
@@ -3438,7 +3482,7 @@ impl<'a> GpuModel<'a> {
                                             p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0, 0, 0,
                                             sink_addr, win)?;
                         }
-                        mv(o, "att", nh * hd, "mix", ne)?;
+                        mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
                     if use_rope && self.rope_offset == 0 && !self.mrope {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
@@ -3483,18 +3527,19 @@ impl<'a> GpuModel<'a> {
                     let host = sel == 0 && sink_addr == 0 && win == 0 && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
                         g.gemvq(o, p("att"), nh * hd, aq, p("mix"), ne, nt)?;
                     } else {
-                        mv(o, "att", nh * hd, "mix", ne)?;
+                        mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     }
                     }
                 }
             }
             let post_hq = match &l.ffn {
+                _ if dense.is_some() => 0,
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
                 _ => p("hq"),
             };
@@ -3519,6 +3564,7 @@ impl<'a> GpuModel<'a> {
                     _ => unreachable!(),
                 }
             }
+            rot_h()?;
         }
         {
             match &l.ffn {
@@ -3530,8 +3576,13 @@ impl<'a> GpuModel<'a> {
                         g.gemm_dense(down, nt, p("ge"), down.cols, p("ye"), ne, 0)?;
                     } else {
                         g.batch(&mut || mv2(gate, up, "ge", "ue"))?;
-                        let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
-                        g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
+                        if let Some((s, r)) = dense {
+                            g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
+                            self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
+                        } else {
+                            let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
+                            g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
+                        }
                     }
                     if let Some((mk, _, mhc_f)) = &l.mhc {
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
@@ -3572,7 +3623,7 @@ impl<'a> GpuModel<'a> {
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let hx = if rot.is_some() { p("hr") } else { p("h") };
                     let swd = || match rot {
-                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
+                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
                         None => sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq"),
                     };
                     // Prefetch the next layer's predicted experts while this layer runs (knob off by default).
@@ -3597,7 +3648,7 @@ impl<'a> GpuModel<'a> {
                         })?;
                     }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
-                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), hx, ne, r.block, nt)?; }
+                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
                     g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid)?;
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
