@@ -134,10 +134,11 @@ struct Rows {
     multi: MultiProgress,
     header: ProgressBar,
     phase: ProgressBar,
+    prefill_progress: ProgressBar,
     summary: ProgressBar,
     details: ProgressBar,
     quality: ProgressBar,
-    graph: Option<Vec<ProgressBar>>,
+    graph: Option<ProgressBar>,
 }
 
 
@@ -225,13 +226,9 @@ pub fn decoded(n: usize) {
 fn make_rows(graph: bool) -> Rows {
     let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let header = multi.add(ProgressBar::no_length());
-    let graph_rows = graph.then(|| {
-        (0..4)
-            .map(|_| multi.add(ProgressBar::no_length()))
-            .collect::<Vec<_>>()
-    });
-    // One paired phase row and one paired average/last-request row follow the graphs.
+    let graph = graph.then(|| multi.add(ProgressBar::no_length()));
     let phase = multi.add(ProgressBar::no_length());
+    let prefill_progress = multi.add(ProgressBar::no_length());
     let summary = multi.add(ProgressBar::no_length());
     let details = multi.add(ProgressBar::no_length());
     let quality = multi.add(ProgressBar::no_length());
@@ -247,23 +244,23 @@ fn make_rows(graph: bool) -> Rows {
         .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
     );
     phase.set_style(plain.clone());
+    prefill_progress.set_style(ProgressStyle::with_template("{msg}").unwrap());
     summary.set_style(plain.clone());
     details.set_style(plain.clone());
     quality.set_style(plain.clone());
-    if let Some(graph_rows) = &graph_rows {
-        for row in graph_rows {
-            row.set_style(plain.clone());
-        }
+    if let Some(graph) = &graph {
+        graph.set_style(plain);
     }
 
     Rows {
         multi,
         header,
         phase,
+        prefill_progress,
         summary,
         details,
         quality,
-        graph: graph_rows,
+        graph,
     }
 }
 
@@ -271,16 +268,15 @@ fn clear_rows(rows: Rows) {
     for bar in [
         &rows.header,
         &rows.phase,
+        &rows.prefill_progress,
         &rows.summary,
         &rows.details,
         &rows.quality,
     ] {
         bar.finish_and_clear();
     }
-    if let Some(graph_rows) = rows.graph {
-        for row in graph_rows {
-            row.finish_and_clear();
-        }
+    if let Some(graph) = rows.graph {
+        graph.finish_and_clear();
     }
     let _ = rows.multi.clear();
 }
@@ -309,33 +305,7 @@ pub fn live(decode: bool, interval: Duration, ugly: bool, graph: bool) {
 }
 
 const MAX_GRAPH_COLUMNS: usize = 30;
-
-#[cfg(test)]
-fn render_graphs(
-    prefill: &[f64],
-    decode: &[f64],
-    show_prefill: bool,
-    show_decode: bool,
-    width: usize,
-) -> (Vec<String>, Vec<String>) {
-    (
-        if show_prefill {
-            braille_graph(prefill, width)
-        } else {
-            vec![String::new(); 4]
-        },
-        if show_decode {
-            braille_graph(decode, width)
-        } else {
-            vec![String::new(); 4]
-        },
-    )
-}
-
-#[cfg(test)]
-fn graph_side_by_side(prefill: &str, decode: &str, width: usize) -> bool {
-    prefill.chars().count() + decode.chars().count() + 3 <= width
-}
+const MAX_GRAPH_SAMPLES: usize = MAX_GRAPH_COLUMNS * 2;
 
 fn graph_column_width(width: usize) -> usize {
     ((width.saturating_sub(3)) / 2).clamp(1, MAX_GRAPH_COLUMNS)
@@ -362,6 +332,46 @@ fn paired_text(left: &str, right: &str, width: usize) -> String {
     )
 }
 
+fn braille_height(rate: f64, max_rate: f64) -> usize {
+    if !rate.is_finite() || rate <= 0.0 || max_rate <= 0.0 {
+        0
+    } else {
+        ((rate / max_rate) * 4.0).ceil().clamp(1.0, 4.0) as usize
+    }
+}
+
+/// One Braille character encodes two consecutive samples, one in each dot column.
+/// Both columns use all four vertical dots, so the full 2x4 Braille cell carries data.
+fn braille_graph(values: &[f64], width: usize) -> String {
+    let width = width.min(MAX_GRAPH_COLUMNS);
+    if width == 0 {
+        return String::new();
+    }
+
+    let sample_count = values.len().min(width * 2);
+    let recent = &values[values.len() - sample_count..];
+    let max_rate = recent.iter().copied().fold(0.0_f64, f64::max);
+    const LEFT_DOTS: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
+    const RIGHT_DOTS: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
+
+    let mut graph = String::with_capacity(width);
+    for pair in recent.chunks(2) {
+        let left_height = braille_height(pair[0], max_rate);
+        let right_height = pair.get(1).map_or(0, |rate| braille_height(*rate, max_rate));
+        let mut bits = 0_u32;
+        for dot in 0..left_height {
+            bits |= LEFT_DOTS[dot];
+        }
+        for dot in 0..right_height {
+            bits |= RIGHT_DOTS[dot];
+        }
+        graph.push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
+    }
+    let rendered = graph.chars().count();
+    graph.push_str(&"⠀".repeat(width.saturating_sub(rendered)));
+    graph
+}
+
 fn set_graph_rows(
     rows: &Rows,
     prefill: &[f64],
@@ -370,7 +380,7 @@ fn set_graph_rows(
     show_decode: bool,
     width: usize,
 ) {
-    let Some(graph_rows) = &rows.graph else {
+    let Some(graph) = &rows.graph else {
         return;
     };
     let column_width = graph_column_width(width);
@@ -378,16 +388,14 @@ fn set_graph_rows(
     let p = if show_prefill {
         braille_graph(prefill, column_width)
     } else {
-        vec![blank.clone(); 4]
+        blank.clone()
     };
     let d = if show_decode {
         braille_graph(decode, column_width)
     } else {
-        vec![blank; 4]
+        blank
     };
-    for i in 0..4 {
-        graph_rows[i].set_message(format!("{} │ {}", p[i], d[i]));
-    }
+    graph.set_message(format!("{p} │ {d}"));
 }
 
 
@@ -405,6 +413,75 @@ fn prefill_bar_style() -> ProgressStyle {
     })
     .unwrap()
     .progress_chars("─╸ ")
+}
+
+fn prefill_progress_style(bar_width: usize) -> ProgressStyle {
+    ProgressStyle::with_template(&format!("{{bar:{bar_width}.green/green}} {{msg}}"))
+        .unwrap()
+        .progress_chars("─╸ ")
+}
+
+fn format_progress_count(n: usize) -> String {
+    if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        format_count(n)
+    }
+}
+
+fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
+    let idle = r.persistent && r.active == 0;
+    let total = if idle {
+        r.last_prefill_tokens
+    } else {
+        r.expected_prefill
+    };
+    if total == 0 {
+        rows.prefill_progress
+            .set_style(ProgressStyle::with_template("{msg}").unwrap());
+        rows.prefill_progress.set_message(String::new());
+        return;
+    }
+
+    let completed = if idle {
+        total
+    } else {
+        state.prefill.min(total)
+    };
+    let column_width = graph_column_width(width);
+    let bar_width = column_width.saturating_sub(3).min(8).max(1);
+    let message_width = column_width.saturating_sub(bar_width + 1);
+    let cached = if idle {
+        r.last_cached_tokens
+    } else {
+        r.cached_prefill
+    };
+    let eta = if completed >= total {
+        "complete".to_string()
+    } else if state.prefill_rate > 0.0 {
+        let remaining = total.saturating_sub(completed);
+        let seconds = remaining as f64 / state.prefill_rate;
+        format!("ETA {}", format_eta(Duration::from_secs_f64(seconds.min(u64::MAX as f64))))
+    } else {
+        "ETA —".to_string()
+    };
+    let mut label = format!(
+        "{}/{} {eta}",
+        format_progress_count(completed),
+        format_progress_count(total)
+    );
+    if cached > 0 {
+        label.push_str(&format!(" +{}c", format_progress_count(cached)));
+    }
+
+    rows.prefill_progress.set_style(prefill_progress_style(bar_width));
+    rows.prefill_progress.set_length(total.max(1) as u64);
+    rows.prefill_progress.set_position(completed.min(total) as u64);
+    rows.prefill_progress.set_message(format!(
+        "{} │ {}",
+        fit_column(&label, message_width),
+        " ".repeat(column_width)
+    ));
 }
 
 /// Four rows high; each time sample uses only the left Braille dot column, so one sample is one terminal column.
@@ -440,9 +517,10 @@ fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
 }
 
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
-    if history.len() < MAX_GRAPH_COLUMNS {
-        history.push_back(rate);
+    if history.len() == MAX_GRAPH_SAMPLES {
+        history.pop_front();
     }
+    history.push_back(rate);
 }
 
 fn calibration_progress(completed: usize, total: usize, elapsed: Duration) -> String {
@@ -557,29 +635,30 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             "SAMPLE {}/{} · {}",
             r.calibration.completed, r.calibration.total, r.calibration.sample
         ));
-        rows.summary.set_style(prefill_bar_style());
-        rows.summary
+        rows.prefill_progress
+            .set_style(prefill_bar_style());
+        rows.prefill_progress
             .set_length(r.calibration.total.max(1) as u64);
-        rows.summary
+        rows.prefill_progress
             .set_position(r.calibration.completed.min(r.calibration.total) as u64);
-        rows.summary.set_prefix("CAL");
+        rows.prefill_progress.set_prefix("CAL");
         let calibration_elapsed = r
             .calibration
             .started
             .map_or(Duration::ZERO, |t| t.elapsed());
-        rows.summary.set_message(calibration_progress(
+        rows.prefill_progress.set_message(calibration_progress(
             r.calibration.completed,
             r.calibration.total,
             calibration_elapsed,
         ));
-        rows.details.set_message(r.calibration.result.clone());
+        rows.summary.set_message(r.calibration.result.clone());
+        rows.details.set_message(String::new());
         rows.quality.set_message(String::new());
         clear_graph(rows);
         return;
     }
 
     let width = terminal_width();
-
     if r.persistent && r.active == 0 {
         rows.header.set_message(if r.requests == 0 {
             "SERVER · waiting for requests".into()
@@ -591,21 +670,27 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
         let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
             .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
-
+        let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
+            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+        let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
+            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
             let cached = if r.last_cached_tokens > 0 {
-                format!("+{}c", format_compact_count(r.last_cached_tokens))
+                format!(" +{}c", format_progress_count(r.last_cached_tokens))
             } else {
                 String::new()
             };
-            format!("LAST {}{}", format_compact_count(r.last_prefill_tokens), cached)
+            format!(
+                "LAST {} new{cached}{p_last_rate}",
+                format_compact_count(r.last_prefill_tokens)
+            )
         };
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {} tok", format_compact_count(r.last_decode_tokens))
+            format!("LAST {}{d_last_rate}", format_compact_count(r.last_decode_tokens))
         };
 
         rows.phase.set_message(paired_text(
@@ -613,6 +698,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             &format!("DECODE AVG {d_avg}"),
             width,
         ));
+        draw_prefill_progress(rows, r, state, width);
         rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
         rows.summary.set_message(paired_text(&p_last, &d_last, width));
@@ -644,24 +730,15 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     let p_rate = if state.prefill_rate > 0.0 {
         format!("{} tok/s", format_compact_rate(state.prefill_rate))
     } else {
-        "—/s".to_string()
+        "— tok/s".to_string()
     };
     let d_rate = if state.decode_rate > 0.0 {
         format!("{} tok/s", format_compact_rate(state.decode_rate))
     } else {
-        "—/s".to_string()
+        "— tok/s".to_string()
     };
-
     let p_phase = if prefill_visible {
-        let mut text = format!("PREFILL {} · {p_rate}", format_compact_count(state.prefill));
-        if prefill_pending && state.prefill_rate > 0.0 {
-            let eta = Duration::from_secs_f64(
-                ((r.expected_prefill - state.prefill) as f64 / state.prefill_rate)
-                    .min(u64::MAX as f64),
-            );
-            text.push_str(&format!(" ETA {}", format_eta(eta)));
-        }
-        text
+        format!("PREFILL {} · {p_rate}", format_compact_count(state.prefill))
     } else {
         "PREFILL —".to_string()
     };
@@ -670,38 +747,43 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     } else {
         "DECODE —".to_string()
     };
-
-    rows.phase
-        .set_message(paired_text(&p_phase, &d_phase, width));
+    rows.phase.set_message(paired_text(&p_phase, &d_phase, width));
+    draw_prefill_progress(rows, r, state, width);
 
     if r.persistent {
         let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
             .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
         let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
             .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
+        let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
+            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+        let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
+            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
             let cached = if r.last_cached_tokens > 0 {
-                format!("+{}c", format_compact_count(r.last_cached_tokens))
+                format!(" +{}c", format_progress_count(r.last_cached_tokens))
             } else {
                 String::new()
             };
-            format!("LAST {}{}", format_compact_count(r.last_prefill_tokens), cached)
+            format!(
+                "LAST {} new{cached}{p_last_rate}",
+                format_compact_count(r.last_prefill_tokens)
+            )
         };
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {} tok", format_compact_count(r.last_decode_tokens))
+            format!("LAST {}{d_last_rate}", format_compact_count(r.last_decode_tokens))
         };
         rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
-        rows.summary
-            .set_message(paired_text(
-                &format!("AVG {p_avg} · {p_last}"),
-                &format!("AVG {d_avg} · {d_last}"),
-                width,
-            ));
+        rows.summary.set_message(paired_text(
+            &format!("AVG {p_avg} · {p_last}"),
+            &format!("AVG {d_avg} · {d_last}"),
+            width,
+        ));
     } else {
         rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
@@ -725,11 +807,10 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     rows.quality.set_message(styled_quality_status(&r.quality));
 }
 
+
 fn clear_graph(rows: &Rows) {
-    if let Some(graph_rows) = &rows.graph {
-        for row in graph_rows {
-            row.set_message(String::new());
-        }
+    if let Some(graph) = &rows.graph {
+        graph.set_message(String::new());
     }
 }
 
@@ -885,11 +966,11 @@ fn status_worker() {
                 let (dp, dd) = (p.saturating_sub(last_p), d.saturating_sub(last_d));
                 let secs = now.duration_since(at).as_secs_f64().max(1e-9);
                 if dp > 0 {
-                    p_rate = smooth_rate(p_rate, dp, secs);
+                    p_rate = sample_rate(dp, secs);
                     push_graph_sample(&mut p_history, p_rate);
                 }
                 if dd > 0 {
-                    d_rate = smooth_rate(d_rate, dd, secs);
+                    d_rate = sample_rate(dd, secs);
                     push_graph_sample(&mut d_history, d_rate);
                 }
                 (last_p, last_d, at) = (p, d, now);
@@ -916,12 +997,16 @@ fn status_worker() {
                 drawn_width = terminal_width();
                 last_draw = Instant::now();
             }
-            session = None;
+            session = Some(r.started);
             continue;
         }
         drop(guard);
         if session != Some(r.started) {
             session = Some(r.started);
+            if !r.persistent {
+                p_history.clear();
+                d_history.clear();
+            }
             if r.persistent {
                 last_p = r.p0;
                 last_d = r.d0;
@@ -941,8 +1026,12 @@ fn status_worker() {
         let (p_total, d_total) = (p.saturating_sub(r.p0), d.saturating_sub(r.d0));
         let (dp, dd) = (p.saturating_sub(last_p), d.saturating_sub(last_d));
         let secs = now.duration_since(at).as_secs_f64().max(1e-9);
-        p_rate = smooth_rate(p_rate, dp, secs);
-        d_rate = smooth_rate(d_rate, dd, secs);
+        if dp > 0 {
+            p_rate = sample_rate(dp, secs);
+        }
+        if dd > 0 {
+            d_rate = sample_rate(dd, secs);
+        }
         // Prefill may still be in flight after another parallel slot starts decoding.
         if dp > 0 {
             push_graph_sample(&mut p_history, p_rate);
@@ -1007,13 +1096,12 @@ struct Sample {
     decode_history: Vec<f64>,
 }
 
-fn smooth_rate(previous: f64, delta: usize, elapsed_s: f64) -> f64 {
+fn sample_rate(delta: usize, elapsed_s: f64) -> f64 {
     if delta == 0 || !elapsed_s.is_finite() || elapsed_s <= 0.0 {
-        return previous;
+        0.0
+    } else {
+        delta as f64 / elapsed_s
     }
-    let alpha = 1.0 - (-elapsed_s).exp();
-    let sample = delta as f64 / elapsed_s;
-    previous + alpha * (sample - previous)
 }
 
 fn format_compact_count(n: usize) -> String {
@@ -1027,11 +1115,7 @@ fn format_compact_count(n: usize) -> String {
 }
 
 fn format_compact_rate(n: f64) -> String {
-    if n >= 1_000_000.0 {
-        format!("{:.1}M", n / 1_000_000.0)
-    } else if n >= 1_000.0 {
-        format!("{:.1}k", n / 1_000.0)
-    } else if n >= 100.0 {
+    if n >= 100.0 {
         format_count(n.round() as usize)
     } else {
         format!("{n:.1}")
@@ -1490,21 +1574,50 @@ mod tests {
         assert_eq!(visible_phases(10, 4, true, true, 100, 4), (true, true));
         assert_eq!(visible_phases(0, 0, false, true, 4096, 128), (true, true));
         assert_eq!(visible_phases(0, 0, false, true, 0, 0), (false, false));
-        assert_eq!(visible_graphs(false, true, 8, 1), (true, true));
-        assert_eq!(visible_graphs(false, false, 8, 3), (true, true));
-        assert_eq!(visible_graphs(false, true, 0, 2), (false, true));
+        assert_eq!(format_count(4096), "4,096");
+        assert_eq!(format_compact_count(15_000), "15.0k");
+        assert_eq!(format_compact_rate(500.0), "500");
+        assert_eq!(format_compact_rate(5_000.0), "5,000");
+        assert_eq!(format_compact_rate(32.6), "32.6");
+        assert_eq!(sample_rate(500, 1.0), 500.0);
+        assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
+        assert_eq!(sample_rate(0, 1.0), 0.0);
+
+        let one_cell = braille_graph(&[1.0, 1.0], 1);
+        assert_eq!(one_cell.chars().count(), 1);
+        assert_eq!(one_cell.chars().next().unwrap() as u32 - 0x2800, 0xFF);
+        let right_only = braille_graph(&[0.0, 1.0], 1);
+        assert_eq!(right_only.chars().next().unwrap() as u32 - 0x2800, 0xB8);
+        let left_only = braille_graph(&[1.0, 0.0], 1);
+        assert_eq!(left_only.chars().next().unwrap() as u32 - 0x2800, 0x47);
+        let graph = braille_graph(&[1.0, 2.0, 3.0], 2);
+        assert_eq!(graph.chars().count(), 2);
+        assert!((graph.chars().next().unwrap() as u32 - 0x2800) <= 0xFF);
+
+        let mut history = std::collections::VecDeque::new();
+        for n in 1..=MAX_GRAPH_SAMPLES {
+            push_graph_sample(&mut history, n as f64);
+        }
+        assert_eq!(history.len(), MAX_GRAPH_SAMPLES);
+        assert_eq!(history.front(), Some(&1.0));
+        assert_eq!(history.back(), Some(&(MAX_GRAPH_SAMPLES as f64)));
+        push_graph_sample(&mut history, (MAX_GRAPH_SAMPLES + 1) as f64);
+        assert_eq!(history.len(), MAX_GRAPH_SAMPLES);
+        assert_eq!(history.front(), Some(&2.0));
+        assert_eq!(history.back(), Some(&((MAX_GRAPH_SAMPLES + 1) as f64)));
+
         let p = format!(
             "PREFILL {}/{} uncached · {} cached · {} tok/s · ETA {}",
             format_count(4096),
             format_count(8192),
             format_count(512),
-            format_rate(1284.0),
+            format_compact_rate(1284.0),
             format_duration(Duration::from_millis(3190))
         );
         let d = format!(
             "DECODE {} generated · {} tok/s",
             format_count(128),
-            format_rate(32.6)
+            format_compact_rate(32.6)
         );
         assert!(
             p.contains("4,096/8,192 uncached")
@@ -1512,65 +1625,9 @@ mod tests {
                 && p.contains("ETA 3.19s")
         );
         assert!(d.contains("128 generated") && d.contains("32.6 tok/s") && !d.contains("ETA"));
-        assert!(
-            !p.chars()
-                .chain(d.chars())
-                .any(|c| matches!(c, '█' | '▓' | '▒' | '░'))
-        );
-        assert_eq!(format_rate(1284.0), "1,284");
-        assert_eq!(format_rate(32.6), "32.6");
-        assert_eq!(format_count(4096), "4,096");
-        assert!("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().count() == 10);
-        assert!(
-            ProgressStyle::with_template("{spinner:.green} {prefix:.green.bold} {msg:!}").is_ok()
-        );
-        assert!(
-            ProgressStyle::with_template("{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}")
-                .is_ok()
-        );
-        let graph = braille_graph(&[0.0, 1.0], 30);
-        assert_eq!(graph.len(), 4);
-        assert!(graph.iter().all(|line| line.chars().count() == 30));
-        assert!(
-            graph
-                .iter()
-                .all(|line| line.chars().skip(2).all(|c| c == '⠀'))
-        );
-        assert!(
-            graph
-                .iter()
-                .flat_map(|line| line.chars())
-                .all(|c| ((c as u32 - 0x2800) & !0x47) == 0)
-        );
-        let long = vec![1.0; 50];
-        assert!(
-            braille_graph(&long, 100)
-                .iter()
-                .all(|line| line.chars().count() == 30)
-        );
-        let fixed = braille_graph(&[1.0, 2.0], 30);
-        assert!(
-            fixed
-                .iter()
-                .all(|line| line.chars().skip(2).all(|c| c == '⠀'))
-        );
-        let mut history = std::collections::VecDeque::from(vec![1.0; 30]);
-        push_graph_sample(&mut history, 2.0);
-        assert_eq!(history.len(), 30);
-        assert_eq!(history[0], 1.0);
-        assert_eq!(history[29], 1.0);
-        assert!(
-            braille_graph(&[1.0, 2.0, 3.0], 2)
-                .iter()
-                .all(|line| line.chars().count() == 2)
-        );
-        let (pf, dc) = render_graphs(&[1.0, 4.0], &[2.0], true, false, 30);
-        assert!(pf.iter().all(|line| line.chars().count() == 30));
-        assert!(dc.iter().all(String::is_empty));
-        let (pf, dc) = render_graphs(&[1.0], &[2.0, 8.0], true, true, 30);
-        assert!(graph_side_by_side(&pf[0], &dc[0], 80));
-        assert!(!graph_side_by_side(&pf[0], &dc[0], 5));
-        assert!(graph_side_by_side("PREFILL", "DECODE", 120));
+        assert_eq!(format_eta(Duration::from_millis(3190)), "3.2s");
+        assert_eq!(format_progress_count(15_000), "15k");
+        assert!(ProgressStyle::with_template("{bar:8.green/green} {msg}").is_ok());
         assert!(draft_status(Some((100, 75))).contains("75.0% · 75/100"));
         assert!(expert_status(Some((80, 20))).contains("80.0% · 80 hits / 20 misses"));
         assert_eq!(draft_status(Some((0, 0))), "DRAFT acceptance —");
@@ -1597,15 +1654,17 @@ mod tests {
         assert_eq!(average_status("DECODE", 0, 0.0), "");
     }
 
+
     #[test]
-    fn smoothing_uses_actual_elapsed_and_handles_empty_windows() {
-        assert_eq!(smooth_rate(0.0, 0, 0.5), 0.0);
-        assert_eq!(smooth_rate(12.0, 0, 0.5), 12.0);
-        assert_eq!(smooth_rate(12.0, 0, 4.0), 12.0);
-        let one_second = smooth_rate(0.0, 100, 1.0);
-        let quarter_second = smooth_rate(0.0, 25, 0.25);
-        assert!((one_second - 63.2).abs() < 0.2);
-        assert!((quarter_second - 22.1).abs() < 0.2);
-        assert!(smooth_rate(one_second, 0, 1.0) < one_second);
+    fn measured_rate_uses_the_actual_elapsed_window() {
+        assert_eq!(sample_rate(500, 1.0), 500.0);
+        assert_eq!(sample_rate(250, 0.5), 500.0);
+        assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
+        assert_eq!(sample_rate(0, 0.5), 0.0);
+        assert_eq!(sample_rate(100, 0.0), 0.0);
+        assert_eq!(format_compact_rate(500.0), "500");
+        assert_eq!(format_compact_rate(5_000.0), "5,000");
     }
+
+
 }
