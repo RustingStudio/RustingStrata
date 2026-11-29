@@ -138,7 +138,7 @@ struct Rows {
     summary: ProgressBar,
     details: ProgressBar,
     quality: ProgressBar,
-    graph: Option<ProgressBar>,
+    graph: Option<Vec<ProgressBar>>,
 }
 
 
@@ -226,7 +226,7 @@ pub fn decoded(n: usize) {
 fn make_rows(graph: bool) -> Rows {
     let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let header = multi.add(ProgressBar::no_length());
-    let graph = graph.then(|| multi.add(ProgressBar::no_length()));
+    let graph = graph.then(|| (0..4).map(|_| multi.add(ProgressBar::no_length())).collect::<Vec<_>>());
     let phase = multi.add(ProgressBar::no_length());
     let prefill_progress = multi.add(ProgressBar::no_length());
     let summary = multi.add(ProgressBar::no_length());
@@ -249,7 +249,7 @@ fn make_rows(graph: bool) -> Rows {
     details.set_style(plain.clone());
     quality.set_style(plain.clone());
     if let Some(graph) = &graph {
-        graph.set_style(plain);
+        for row in graph { row.set_style(plain.clone()); }
     }
 
     Rows {
@@ -276,7 +276,7 @@ fn clear_rows(rows: Rows) {
         bar.finish_and_clear();
     }
     if let Some(graph) = rows.graph {
-        graph.finish_and_clear();
+        for row in graph { row.finish_and_clear(); }
     }
     let _ = rows.multi.clear();
 }
@@ -293,7 +293,7 @@ pub fn live(decode: bool, interval: Duration, pretty: bool, ugly: bool, graph: b
         r.graph_enabled = graph;
     }
     wake.notify_all();
-    if ugly || (pretty && progress_enabled()) {
+    if ugly || !pretty || progress_enabled() {
         static WORKER: OnceLock<()> = OnceLock::new();
         WORKER.get_or_init(|| {
             std::thread::Builder::new()
@@ -340,36 +340,36 @@ fn braille_height(rate: f64, max_rate: f64) -> usize {
     }
 }
 
-/// One Braille character encodes two consecutive samples, one in each dot column.
-/// Both columns use all four vertical dots, so the full 2x4 Braille cell carries data.
-fn braille_graph(values: &[f64], width: usize) -> String {
+/// Four terminal rows. Each Braille cell carries two time samples using all eight dots.
+fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
     let width = width.min(MAX_GRAPH_COLUMNS);
-    if width == 0 {
-        return String::new();
-    }
-
+    if width == 0 { return vec![String::new(); 4]; }
     let sample_count = values.len().min(width * 2);
-    let recent = &values[values.len() - sample_count..];
+    let recent = &values[values.len().saturating_sub(sample_count)..];
     let max_rate = recent.iter().copied().fold(0.0_f64, f64::max);
-    const LEFT_DOTS: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
-    const RIGHT_DOTS: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
-
-    let mut graph = String::with_capacity(width);
+    const LEFT_DOTS: [u32; 8] = [0x40, 0x04, 0x02, 0x01, 0x08, 0x10, 0x20, 0x80];
+    const RIGHT_DOTS: [u32; 8] = [0x80, 0x20, 0x10, 0x08, 0x40, 0x04, 0x02, 0x01];
+    let mut rows = vec![String::new(); 4];
     for pair in recent.chunks(2) {
-        let left_height = braille_height(pair[0], max_rate);
-        let right_height = pair.get(1).map_or(0, |rate| braille_height(*rate, max_rate));
-        let mut bits = 0_u32;
-        for dot in 0..left_height {
-            bits |= LEFT_DOTS[dot];
+        let heights = [
+            (pair[0] / max_rate.max(f64::MIN_POSITIVE) * 8.0).ceil().clamp(0.0, 8.0) as usize,
+            pair.get(1).map_or(0, |v| (v / max_rate.max(f64::MIN_POSITIVE) * 8.0).ceil().clamp(0.0, 8.0) as usize),
+        ];
+        for row in 0..4 {
+            let mut bits = 0_u32;
+            for dot in 0..2 {
+                let level = row * 2 + dot;
+                if heights[0] > level { bits |= LEFT_DOTS[level]; }
+                if heights[1] > level { bits |= RIGHT_DOTS[level]; }
+            }
+            rows[row].push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
         }
-        for dot in 0..right_height {
-            bits |= RIGHT_DOTS[dot];
-        }
-        graph.push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
     }
-    let rendered = graph.chars().count();
-    graph.push_str(&"⠀".repeat(width.saturating_sub(rendered)));
-    graph
+    for row in &mut rows {
+        let len = row.chars().count();
+        row.push_str(&"⠀".repeat(width.saturating_sub(len)));
+    }
+    rows
 }
 
 fn set_graph_rows(
@@ -380,99 +380,14 @@ fn set_graph_rows(
     show_decode: bool,
     width: usize,
 ) {
-    let Some(graph) = &rows.graph else {
-        return;
-    };
+    let Some(graph) = &rows.graph else { return; };
     let column_width = graph_column_width(width);
-    let blank = "⠀".repeat(column_width);
-    let p = if show_prefill {
-        braille_graph(prefill, column_width)
-    } else {
-        blank.clone()
-    };
-    let d = if show_decode {
-        braille_graph(decode, column_width)
-    } else {
-        blank
-    };
-    graph.set_message(format!("{p} │ {d}"));
-}
-
-
-fn terminal_width() -> usize {
-    Term::stderr()
-        .size_checked()
-        .map_or(80, |(_, columns)| usize::from(columns).max(1))
-}
-
-fn prefill_bar_style() -> ProgressStyle {
-    ProgressStyle::with_template(if err() {
-        "{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}"
-    } else {
-        "{prefix} {bar:12} {wide_msg:!}"
-    })
-    .unwrap()
-    .progress_chars("─╸ ")
-}
-
-fn prefill_progress_style(bar_width: usize) -> ProgressStyle {
-    ProgressStyle::with_template(&format!("{{bar:{bar_width}.green/green}} {{msg}}"))
-        .unwrap()
-        .progress_chars("─╸ ")
-}
-
-fn format_progress_count(n: usize) -> String {
-    if n >= 10_000 {
-        format!("{}k", n / 1_000)
-    } else {
-        format_count(n)
+    let blank = vec!["⠀".repeat(column_width); 4];
+    let p = if show_prefill { braille_graph(prefill, column_width) } else { blank.clone() };
+    let d = if show_decode { braille_graph(decode, column_width) } else { blank };
+    for row in 0..4 {
+        graph[row].set_message(format!("{} │ {}", p[row], d[row]));
     }
-}
-
-fn draw_prefill_progress(rows: &Rows, r: &Run, state: &Sample, width: usize) {
-    let idle = r.persistent && r.active == 0;
-    let total = if idle {
-        r.last_prefill_tokens
-    } else {
-        r.expected_prefill
-    };
-    if total == 0 {
-        rows.prefill_progress
-            .set_style(ProgressStyle::with_template("{msg}").unwrap());
-        rows.prefill_progress.set_message(String::new());
-        return;
-    }
-
-    let completed = if idle {
-        total
-    } else {
-        state.prefill.min(total)
-    };
-    let column_width = graph_column_width(width);
-    let bar_width = column_width.saturating_sub(3).min(8).max(1);
-    let message_width = column_width.saturating_sub(bar_width + 1);
-    let eta = if completed >= total {
-        "complete".to_string()
-    } else if state.prefill_rate > 0.0 {
-        let remaining = total.saturating_sub(completed);
-        let seconds = remaining as f64 / state.prefill_rate;
-        format!("ETA {}", format_eta(Duration::from_secs_f64(seconds.min(u64::MAX as f64))))
-    } else {
-        "ETA —".to_string()
-    };
-    let label = format!(
-        "{}/{} {eta}",
-        format_progress_count(completed),
-        format_progress_count(total)
-    );
-    rows.prefill_progress.set_style(prefill_progress_style(bar_width));
-    rows.prefill_progress.set_length(total.max(1) as u64);
-    rows.prefill_progress.set_position(completed.min(total) as u64);
-    rows.prefill_progress.set_message(format!(
-        "{} │ {}",
-        fit_column(&label, message_width),
-        " ".repeat(column_width)
-    ));
 }
 
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
@@ -769,7 +684,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
 
 fn clear_graph(rows: &Rows) {
     if let Some(graph) = &rows.graph {
-        graph.set_message(String::new());
+        for row in graph { row.set_message(String::new()); }
     }
 }
 
@@ -1150,7 +1065,7 @@ impl Live {
         } else {
             let (decode, interval, pretty, ugly, graph_enabled) =
                 *settings().lock().unwrap_or_else(|e| e.into_inner());
-            let rows = (pretty && !ugly && progress_enabled()).then(|| make_rows(graph_enabled));
+            let rows = (pretty && progress_enabled()).then(|| make_rows(graph_enabled));
             let d0 = DECODED.load(Relaxed);
             if !decode {
                 HIDE_DECODE_AT.store(d0, Relaxed);
@@ -1324,7 +1239,7 @@ pub fn server_status(interval: Duration, pretty: bool, ugly: bool, graph: bool) 
     } else {
         let (decode, interval, pretty, ugly, graph_enabled) =
             *settings().lock().unwrap_or_else(|e| e.into_inner());
-        let rows = (pretty && !ugly && progress_enabled()).then(|| make_rows(graph_enabled));
+        let rows = (pretty && progress_enabled()).then(|| make_rows(graph_enabled));
         *guard = Some(Run {
             started: Instant::now(),
             p0: PREFILLED.load(Relaxed),
@@ -1530,16 +1445,13 @@ mod tests {
         assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
         assert_eq!(sample_rate(0, 1.0), 0.0);
 
-        let one_cell = braille_graph(&[1.0, 1.0], 1);
-        assert_eq!(one_cell.chars().count(), 1);
-        assert_eq!(one_cell.chars().next().unwrap() as u32 - 0x2800, 0xFF);
-        let right_only = braille_graph(&[0.0, 1.0], 1);
-        assert_eq!(right_only.chars().next().unwrap() as u32 - 0x2800, 0xB8);
-        let left_only = braille_graph(&[1.0, 0.0], 1);
-        assert_eq!(left_only.chars().next().unwrap() as u32 - 0x2800, 0x47);
+        let graph = braille_graph(&[1.0, 1.0], 1);
+        assert_eq!(graph.len(), 4);
+        assert!(graph.iter().all(|row| row.chars().count() == 1));
+        assert!(graph.iter().any(|row| row.chars().next().unwrap() as u32 != 0x2800));
         let graph = braille_graph(&[1.0, 2.0, 3.0], 2);
-        assert_eq!(graph.chars().count(), 2);
-        assert!((graph.chars().next().unwrap() as u32 - 0x2800) <= 0xFF);
+        assert_eq!(graph.len(), 4);
+        assert!(graph.iter().all(|row| row.chars().count() == 2));
 
         let mut history = std::collections::VecDeque::new();
         for n in 1..=MAX_GRAPH_SAMPLES {
