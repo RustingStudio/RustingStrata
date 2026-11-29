@@ -1020,7 +1020,7 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
     v["results"] = json!(results);
     if let Some(e) = expert {
         v["expert"] = json!({
-            "hit_rate_pct": round1(100.0 * e.hits as f64 / (e.hits + e.misses).max(1) as f64),
+            "hit_rate_pct": if e.hits + e.misses == 0 { 100.0 } else { round1(100.0 * e.hits as f64 / (e.hits + e.misses) as f64) },
             "misses": e.misses,
             "swaps": e.swaps,
             "resident": e.resident,
@@ -2620,7 +2620,12 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     if m.drafts.0 > 0 {
         say!("speculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    // A layer whose experts are one slab on a card makes no expert-cache lookups, so its tensors count as resident here;
+    // the hit rate is that of the cache alone (with every layer in slabs there is no lookup, and it says 100%).
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert).map(|mut e| {
+        e.resident = (e.resident + 3 * m.slab_layers() * m.cfg.n_expert).min(e.total);
+        e
+    });
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,

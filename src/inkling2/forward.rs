@@ -572,6 +572,11 @@ impl<'a> Inkling2Model<'a> {
         if let Some(ds) = &mut self.dspark { ds.reset(); }
     }
 
+    /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
+    pub fn slab_layers(&self) -> usize {
+        self.device.as_ref().map_or(0, |d| d.slab_layers())
+    }
+
     pub fn has_spec(&self) -> bool {
         self.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled()) || self.dspark.is_some()
     }
