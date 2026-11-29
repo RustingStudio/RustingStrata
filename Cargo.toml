@@ -11,6 +11,10 @@ categories = ["science", "command-line-utilities"]
 # CI files and the local-CPU build flag stay out of the crate (cargo install from crates.io ignores the latter anyway).
 exclude = [".github/", ".cargo/", ".dockerignore"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ os-name }-{ target-arch }{ binary-ext }"
+pkg-fmt = "bin"
+
 [[bin]]
 name = "rustingstrata"
 path = "src/main.rs"
