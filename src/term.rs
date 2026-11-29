@@ -583,24 +583,24 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         });
 
         let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_rate(rate)));
         let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_rate(rate)));
 
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
             let cached = if r.last_cached_tokens > 0 {
-                format!("+{}c", format_rate(r.last_cached_tokens as f64))
+                format!("+{}c", format_count(r.last_cached_tokens))
             } else {
                 String::new()
             };
-            format!("LAST {}{}", format_rate(r.last_prefill_tokens as f64), cached)
+            format!("LAST {}{}", format_count(r.last_prefill_tokens), cached)
         };
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {} tok", format_rate(r.last_decode_tokens as f64))
+            format!("LAST {} tok", format_count(r.last_decode_tokens))
         };
 
         rows.phase.set_message(paired_text(
@@ -637,18 +637,18 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     decode_visible |= r.decode && !state.decode_history.is_empty();
 
     let p_rate = if state.prefill_rate > 0.0 {
-        format!("{}/s", format_rate(state.prefill_rate))
+        format!("{} tok/s", format_rate(state.prefill_rate))
     } else {
         "—/s".to_string()
     };
     let d_rate = if state.decode_rate > 0.0 {
-        format!("{}/s", format_rate(state.decode_rate))
+        format!("{} tok/s", format_rate(state.decode_rate))
     } else {
         "—/s".to_string()
     };
 
     let p_phase = if prefill_visible {
-        let mut text = format!("PREFILL {} · {p_rate}", format_rate(state.prefill as f64));
+        let mut text = format!("PREFILL {} · {p_rate}", format_count(state.prefill));
         if prefill_pending && state.prefill_rate > 0.0 {
             let eta = Duration::from_secs_f64(
                 ((r.expected_prefill - state.prefill) as f64 / state.prefill_rate)
@@ -661,7 +661,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         "PREFILL —".to_string()
     };
     let d_phase = if decode_visible {
-        format!("DECODE {} · {d_rate}", format_rate(state.decode as f64))
+        format!("DECODE {} · {d_rate}", format_count(state.decode))
     } else {
         "DECODE —".to_string()
     };
@@ -671,23 +671,23 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
 
     if r.persistent {
         let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_rate(rate)));
         let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_rate(rate)));
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
             let cached = if r.last_cached_tokens > 0 {
-                format!("+{}c", format_rate(r.last_cached_tokens as f64))
+                format!("+{}c", format_count(r.last_cached_tokens))
             } else {
                 String::new()
             };
-            format!("LAST {}{}", format_rate(r.last_prefill_tokens as f64), cached)
+            format!("LAST {}{}", format_count(r.last_prefill_tokens), cached)
         };
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {} tok", format_rate(r.last_decode_tokens as f64))
+            format!("LAST {} tok", format_count(r.last_decode_tokens))
         };
         rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
