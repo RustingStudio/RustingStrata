@@ -412,7 +412,9 @@ When the model files fit in RAM with 4 GiB to spare, they are read into the page
 start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
-toward the limit.
+toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
+container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
+`STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 
