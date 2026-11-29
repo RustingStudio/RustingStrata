@@ -16,23 +16,15 @@ On a terminal the engine's notes on stderr are dim, `warning` and `error` are co
 the prompt in colour and the reasoning dim. Output that goes to a pipe or a file has no escape codes; `NO_COLOR=1`
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
-Inference and calibration show a bottom-anchored status panel on stderr. With `--status-graph`, the panel adds
-four-row Braille speed graphs with at most 30 samples. Each sample uses one vertical dot column across the rows.
-Prefill and decode share rows when they fit and stack otherwise. Graphs resize with the terminal. The refresh interval defaults to
-500ms; pass `--status-interval 100ms` through `--status-interval 5s` to change it, or set
-`STRATA_STATUS_INTERVAL` (a command-line value takes precedence). `--ugly` restores the timestamped speed logs,
-and `--status-graph` adds scaled Braille speed graphs. These options can also be set in engine config objects
-with `status_interval`, `ugly`, and `status_graph` keys. Prefill shows only tokens sent through the model (with
-cached prompt tokens listed separately) and estimates time remaining only when the uncached token count is known.
-Decode shows generated-token throughput without an ETA. Calibration uses a calibration completion bar with percent,
-remaining sample count and ETA, then shows measured prefill/decode rates and draft acceptance for each sample.
+Inference and calibration keep timestamped speed logs by default. Pass `--pretty` to opt into the inline status and progress panel on a terminal; `--ugly` explicitly selects timestamped logs and conflicts with `--pretty`. The panel is written to stderr, so generated model text on stdout is unchanged.
 
-Interactive chat and `generate` keep live status off while generated text streams to stdout; their completed speed
-and expert/draft summaries remain ordinary stderr logs. `serve` can show live prefill and decode together because
-responses are sent to clients. With `serve --parallel`, the single panel reports aggregate rates and the number of
-active requests. When the server is idle, it stays visible with weighted average prefill/decode rates and available
-draft-acceptance and expert-hit summaries. When stderr is piped, no spinner, carriage-return updates, or terminal
-escapes are written.
+For inference, `--graph` (requires `--pretty`) adds side-by-side, four-row Braille graphs for prefill and decode speed. Each Braille character encodes two adjacent time samples. The history keeps up to 100 recent rates, with each graph capped at 50 characters wide and reduced to fit narrower terminals. Average and last-request text uses the full available terminal width independently of the graph width, and is shortened only when the terminal is too narrow to fit it.
+
+The panel reports prefill and decode progress, sampled throughput and elapsed time. Prefill excludes cached prompt tokens and shows an ETA only when the amount of remaining work is known. Decode reports generated-token throughput without an ETA. Calibration uses a completion bar with percent, remaining sample count and ETA, then shows measured prefill/decode rates and draft acceptance for each sample.
+
+Set `--status-interval` from `100ms` through `5s` (default `500ms`), or set `STRATA_STATUS_INTERVAL`; a command-line value takes precedence. Engine config objects accept `status_interval`, `pretty`, `ugly`, and `graph` keys.
+
+Interactive chat and `generate` show live prefill while generated text streams to stdout; their completed decode rate is printed after the response. `serve` shows both phases live. With `serve --parallel`, the single panel reports aggregate rates and the number of active requests. When the server is idle, it stays visible with weighted average and last-request prefill/decode rates and available draft-acceptance and expert-hit summaries. The inline panel is disabled when stderr is not a terminal or `TERM=dumb`; the default timestamped logs remain available unless `--pretty` was selected.
 
 `rustingstrata update` downloads the newest release from GitHub for Linux or Windows x86_64 and puts it in place of
 the running binary; the old binary stays next to it as `rustingstrata.old` until the next update. `update --check`
@@ -328,21 +320,7 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   "with_pieces": false}` gives `{"tokens": [...]}` (with pieces each entry is `{"id", "piece"}`, and a piece that is
   not whole UTF-8 is its list of bytes), and `{"tokens": [...]}` gives `{"content": "text"}`. `add_special` puts the
   BOS token in front when the model asks for one.
-- The terminal shows a compact inline progress panel on stderr during inference. It reports tokens actually processed
-  during prefill (cached prompt tokens are excluded), generated token counts, sampled throughput and elapsed time.
-  It shows an ETA only when the command knows the amount of remaining work.
-  Interactive chat and `generate` show live prefill while text is streamed to stdout; their completed decode rate is
-  printed after the response. `serve` shows both phases live. With `serve --parallel`, rates are aggregate across
-  active requests and the row marks the active request count. When the server is idle, it stays visible with average
-  rates and available draft/expert summaries.
-- The default refresh interval is `500ms`. Set `--status-interval` from `100ms` through `5s`, for example:
-  `rustingstrata chat --model model.gguf --status-interval 250ms` or
-  `rustingstrata serve --model model.gguf --status-interval 1s`. `STRATA_STATUS_INTERVAL=500ms` supplies the default
-  when the flag is absent; `--preset` can also set `status_interval = "250ms"`. Pass `--status-graph` to show
-  Braille graphs for the active prefill/decode phases, or `--ugly` to use the original
-  timestamped status logs. When stderr is piped or redirected, or `TERM=dumb`, the inline
-  animation is disabled. `NO_COLOR` disables ANSI color while keeping the plain indicator; model output on stdout is
-  unchanged.
+- The inline status panel is opt-in with `--pretty`; timestamped status logs are the default. The panel uses stderr, so model text remains on stdout. Chat and `generate` show live prefill while streaming and print the completed decode rate after each response. `serve` shows prefill and decode live; `serve --parallel` reports aggregate rates and active request count. The idle server panel retains average/last-request rates and available draft/expert summaries. See [Terminal](#terminal) for the graph, width and refresh-interval options.
 
 `POST /v1/messages` speaks the Anthropic Messages API (text, `tool_use` and `tool_result` blocks, streamed or not, the
 key in `x-api-key`, and `POST /v1/messages/count_tokens`), so Claude Code can use the server:

@@ -20,6 +20,9 @@ rustingstrata calibrate --model $M --dry-run
 # A normal calibration: 24 samples, prompt depths 128/512/2048:
 rustingstrata calibrate --model $M
 
+# Optional inline calibration progress panel:
+rustingstrata calibrate --model $M --pretty --status-interval 250ms
+
 # A smaller, explicit search with two real corpora:
 rustingstrata calibrate --model $M --chunk-values 512,1024,2048,4096 \
     --task prose --task coding --pp 128,512,2048 --tg 128 --samples 32 \
@@ -92,7 +95,7 @@ against the budget. Every stage, including the final polish, draws from `--sampl
 budget. `--reps N` repetitions happen inside one sample and do not consume extra samples. `--timeout SECS` caps each
 sample. `--minutes M` (default 30, 0 = none) caps the whole search: no sample starts after it, and the best point so
 far is written with stop reason `time`. After the baseline, calibrate prints how long it took and the time the whole
-budget would take; each sample prints a progress line. `--warmup N` adds an extra discarded run per sample; it is off by default because it loads the model a second
+budget would take; each sample reports its score and measurements in stderr logs. Pass `--pretty` to also show a live calibration panel with completion percentage, remaining-sample count and ETA; it updates with the current sample's prefill/decode rates and draft acceptance. `--warmup N` adds an extra discarded run per sample; it is off by default because it loads the model a second
 time.
 
 ### Knobs
