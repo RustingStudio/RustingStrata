@@ -26,15 +26,15 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct Engine {
-    /// Render the inline progress panel and live metrics in the terminal (off by default).
+    /// Render the inline progress panel and live metrics instead of timestamped speed logs.
     #[arg(long, conflicts_with = "ugly")]
     pretty: bool,
-    /// Inline status refresh interval (100ms..=5s; default 500ms). Used with --pretty or --ugly.
-    #[arg(long, value_parser = parse_status_interval)]
-    status_interval: Option<Duration>,
-    /// Print timestamped speed logs instead of an inline panel (legacy plain-text mode).
+    /// Keep timestamped speed logs (the default output mode).
     #[arg(long, conflicts_with = "pretty")]
     ugly: bool,
+    /// Inline status refresh interval (100ms..=5s; default 500ms).
+    #[arg(long, value_parser = parse_status_interval)]
+    status_interval: Option<Duration>,
     /// Show a Braille graph of recent prefill and decode speed. Requires --pretty.
     #[arg(long, requires = "pretty")]
     graph: bool,
@@ -436,12 +436,8 @@ fn restore_calib_env() {
 
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool, bool)> {
-        let interval = if self.pretty || self.ugly {
-            configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?
-        } else {
-            Duration::from_millis(500)
-        };
-        Ok((interval, self.pretty, self.ugly, self.graph))
+        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+        Ok((interval, self.pretty, self.ugly || !self.pretty, self.graph))
     }
     /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
@@ -1187,15 +1183,15 @@ enum Cmd {
     /// Benchmark a budgeted search over prefill chunk, MTP drafts and the short-prompt threshold on this machine,
     /// and write the best point to the model's calibration file, which later runs read unless flags override.
     Calibrate {
-        /// Render the inline calibration progress and metrics (off by default).
+        /// Render the inline calibration progress and metrics instead of timestamped speed logs.
         #[arg(long, conflicts_with = "ugly")]
         pretty: bool,
-        /// Inline status refresh interval (100ms..=5s; default 500ms). Used with --pretty or --ugly.
-        #[arg(long, value_parser = parse_status_interval)]
-        status_interval: Option<Duration>,
-        /// Print timestamped speed logs instead of an inline panel (legacy plain-text mode).
+        /// Keep timestamped speed logs (the default output mode).
         #[arg(long, conflicts_with = "pretty")]
         ugly: bool,
+        /// Inline status refresh interval (100ms..=5s; default 500ms).
+        #[arg(long, value_parser = parse_status_interval)]
+        status_interval: Option<Duration>,
         /// Show a Braille graph of recent calibration speeds. Requires --pretty.
         #[arg(long, requires = "pretty")]
         graph: bool,
@@ -1894,12 +1890,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Calibrate { status_interval, pretty, ugly, graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
-            let interval = if pretty || ugly {
-                configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?
-            } else {
-                Duration::from_millis(500)
-            };
-            term::live(false, interval, pretty, ugly, graph);
+            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+            term::live(false, interval, pretty, ugly || !pretty, graph);
             set_kv_env_for(&kv, None, None)?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
@@ -5384,7 +5376,7 @@ mod pretty_cli_tests {
     use clap::Parser;
 
     #[test]
-    fn serve_pretty_output_is_opt_in_and_graph_requires_it() {
+    fn serve_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
         let cli = Cli::try_parse_from(["rustingstrata", "serve"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert!(!engine.pretty);
@@ -5400,7 +5392,7 @@ mod pretty_cli_tests {
     }
 
     #[test]
-    fn calibrate_pretty_output_is_opt_in_and_graph_requires_it() {
+    fn calibrate_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
         let cli = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap();
         let Some(Cmd::Calibrate { pretty, graph, .. }) = cli.cmd else { panic!("expected calibrate") };
         assert!(!pretty);
