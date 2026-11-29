@@ -79,7 +79,8 @@ A GPU run needs one of:
   The library is found by name (`libnvrtc.so`; on Windows `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll`, on `PATH` or
   under `%CUDA_PATH%\bin`); `STRATA_NVRTC` names another file. Without it the run falls back to Vulkan.
 - a Vulkan 1.3 driver with shaderFloat64, int8/16/64 and subgroup size 32 or a fixed 64 (tested on RTX 3060, Radeon VII
-  and V100; Intel Arc lacks shaderFloat64).
+  and V100; a user runs Inkling 2 Mini on an Intel Arc B580; a driver without one of these features is refused at
+  start with the list of what it lacks).
 - for `--backend hip`: a ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`), also loaded at run time; the
   kernels are compiled for the card's `gfx` target on first use. Experimental — status, numbers and limits are in
   [docs/HIP.md](docs/HIP.md).
