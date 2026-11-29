@@ -332,28 +332,27 @@ fn paired_text(left: &str, right: &str, width: usize) -> String {
     )
 }
 
-/// Four terminal rows. Each Braille cell carries two time samples using all eight dots.
+/// Four terminal rows, with each Braille cell encoding two adjacent time samples.
 fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
     let width = width.min(MAX_GRAPH_COLUMNS);
     if width == 0 { return vec![String::new(); 4]; }
     let sample_count = values.len().min(width * 2);
     let recent = &values[values.len().saturating_sub(sample_count)..];
     let max_rate = recent.iter().copied().fold(0.0_f64, f64::max);
-    const LEFT_DOTS: [u32; 8] = [0x40, 0x04, 0x02, 0x01, 0x08, 0x10, 0x20, 0x80];
-    const RIGHT_DOTS: [u32; 8] = [0x80, 0x20, 0x10, 0x08, 0x40, 0x04, 0x02, 0x01];
+    const LEFT_DOTS: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
+    const RIGHT_DOTS: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
     let mut rows = vec![String::new(); 4];
     for pair in recent.chunks(2) {
-        let heights = [
-            (pair[0] / max_rate.max(f64::MIN_POSITIVE) * 8.0).ceil().clamp(0.0, 8.0) as usize,
-            pair.get(1).map_or(0, |v| (v / max_rate.max(f64::MIN_POSITIVE) * 8.0).ceil().clamp(0.0, 8.0) as usize),
-        ];
+        let left = if max_rate > 0.0 {
+            (pair[0] / max_rate * 4.0).ceil().clamp(0.0, 4.0) as usize
+        } else { 0 };
+        let right = pair.get(1).map_or(0, |rate| {
+            if max_rate > 0.0 { (rate / max_rate * 4.0).ceil().clamp(0.0, 4.0) as usize } else { 0 }
+        });
         for row in 0..4 {
             let mut bits = 0_u32;
-            for dot in 0..2 {
-                let level = row * 2 + dot;
-                if heights[0] > level { bits |= LEFT_DOTS[level]; }
-                if heights[1] > level { bits |= RIGHT_DOTS[level]; }
-            }
+            if left > row { bits |= LEFT_DOTS[row]; }
+            if right > row { bits |= RIGHT_DOTS[row]; }
             rows[row].push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
         }
     }
