@@ -308,13 +308,19 @@ pub fn live(decode: bool, interval: Duration, pretty: bool, ugly: bool, graph: b
     }
 }
 
-const MAX_GRAPH_COLUMNS: usize = 30;
+const MAX_GRAPH_COLUMNS: usize = 50;
 const MAX_GRAPH_SAMPLES: usize = MAX_GRAPH_COLUMNS * 2;
+const MAX_PREFILL_COLUMN_WIDTH: usize = 30;
+
+/// Width available to each side of a paired status line.
+fn paired_column_width(width: usize) -> usize {
+    width.saturating_sub(3) / 2
+}
 
 fn graph_column_width(width: usize) -> usize {
-    // Two equally sized graph columns plus the three-character separator must
-    // fit the terminal. Avoid forcing a one-character graph on narrow terminals.
-    (width.saturating_sub(3) / 2).min(MAX_GRAPH_COLUMNS)
+    // Each graph gets up to 50 columns, while narrow terminals scale down to
+    // half the available width so both graphs and their separator still fit.
+    paired_column_width(width).min(MAX_GRAPH_COLUMNS)
 }
 
 fn fit_column(value: &str, width: usize) -> String {
@@ -330,7 +336,8 @@ fn fit_column(value: &str, width: usize) -> String {
 }
 
 fn paired_text(left: &str, right: &str, width: usize) -> String {
-    let column_width = graph_column_width(width);
+    // Status text should use all available terminal width, not the graph's cap.
+    let column_width = paired_column_width(width);
     format!(
         "{} │ {}",
         fit_column(left, column_width),
@@ -476,7 +483,9 @@ fn draw_prefill_progress(rows: &Rows, r: &Run, state: &Sample, width: usize) {
     } else {
         state.prefill.min(total)
     };
-    let column_width = graph_column_width(width);
+    // Keep the prefill progress layout unchanged; only the graph and paired
+    // status text use the wider terminal-aware columns.
+    let column_width = graph_column_width(width).min(MAX_PREFILL_COLUMN_WIDTH);
     let bar_width = column_width.saturating_sub(3).min(8).max(1);
     let message_width = column_width.saturating_sub(bar_width + 1);
     let eta = if completed >= total {
@@ -1506,24 +1515,36 @@ mod tests {
     }
 
     #[test]
-    fn paired_metrics_stay_within_their_graph_columns() {
+    fn paired_metrics_use_available_terminal_width_without_changing_graph_caps() {
         assert_eq!(format_compact_count(512), "512");
         assert_eq!(format_compact_count(12_345), "12.3k");
         assert_eq!(format_compact_rate(32.6), "32.6");
         assert_eq!(format_compact_rate(1_284.0), "1,284");
+
+        assert_eq!(paired_column_width(2), 0);
+        assert_eq!(paired_column_width(120), 58);
+        assert_eq!(graph_column_width(2), 0);
+        assert_eq!(graph_column_width(3), 0);
+        assert_eq!(graph_column_width(80), 38);
+        assert_eq!(graph_column_width(120), 50);
+        assert_eq!(graph_column_width(300), 50);
+        assert_eq!(MAX_GRAPH_SAMPLES, 100);
+
         let width = 120;
-        let paired = paired_text(
-            "PREFILL 123,456 · 12,345/s ETA 12.3s",
-            "DECODE 7,914 · 26.4/s",
-            width,
-        );
-        assert_eq!(paired.chars().count(), graph_column_width(width) * 2 + 3);
+        let left = "AVG 90.2 tok/s · LAST 57 new";
+        let right = "AVG 25.8 tok/s · LAST 511 · 3.0s";
+        let paired = paired_text(left, right, width);
+        assert_eq!(paired.chars().count(), paired_column_width(width) * 2 + 3);
         let divider = paired.find('│').unwrap();
-        assert!(divider > 0);
-        assert!(divider < paired.len());
-        assert!(paired[..divider].contains("PREFILL"));
-        assert!(paired[divider..].contains("DECODE"));
+        assert!(paired[..divider].trim_end().ends_with(left));
+        assert!(paired[divider + '│'.len_utf8()..].trim_start().starts_with(right));
+        assert!(!paired.contains('…'));
         assert!(!paired.contains('\n'));
+
+        // Narrow terminals still trim safely rather than wrapping the row.
+        let narrow = paired_text(left, right, 24);
+        assert_eq!(narrow.chars().count(), 24);
+        assert!(narrow.contains('…'));
     }
 
     #[test]
@@ -1614,7 +1635,9 @@ mod tests {
         let narrow = graph_column_width(2);
         assert_eq!(narrow, 0);
         assert_eq!(graph_column_width(3), 0);
-        assert_eq!(graph_column_width(80), 30);
+        assert_eq!(graph_column_width(80), 38);
+        assert_eq!(graph_column_width(120), 50);
+        assert_eq!(graph_column_width(300), 50);
 
         let mut history = std::collections::VecDeque::new();
         for n in 1..=MAX_GRAPH_SAMPLES {
