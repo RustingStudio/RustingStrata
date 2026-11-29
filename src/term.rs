@@ -174,7 +174,7 @@ struct Run {
     decode: bool,
     graph_enabled: bool,
     interval: Duration,
-    ugly: bool,
+    pretty: bool,
     hidden_decode: bool,
     expected_prefill: usize,
     cached_prefill: usize,
@@ -197,9 +197,9 @@ static RUN: OnceLock<(Mutex<Option<Run>>, Condvar)> = OnceLock::new();
 fn run() -> &'static (Mutex<Option<Run>>, Condvar) {
     RUN.get_or_init(|| (Mutex::new(None), Condvar::new()))
 }
-static SETTINGS: OnceLock<Mutex<(bool, Duration, bool, bool, bool)>> = OnceLock::new();
-fn settings() -> &'static Mutex<(bool, Duration, bool, bool, bool)> {
-    SETTINGS.get_or_init(|| Mutex::new((false, Duration::from_millis(500), false, false, false)))
+static SETTINGS: OnceLock<Mutex<(bool, Duration, bool, bool)>> = OnceLock::new();
+fn settings() -> &'static Mutex<(bool, Duration, bool, bool)> {
+    SETTINGS.get_or_init(|| Mutex::new((false, Duration::from_millis(500), false, false)))
 }
 
 /// Counts `n` prompt tokens that ran through the model.
@@ -289,17 +289,17 @@ fn clear_rows(rows: Rows) {
 }
 
 /// Configure the shared terminal renderer. Chat and generate suppress decode updates while text streams to stdout.
-pub fn live(decode: bool, interval: Duration, pretty: bool, ugly: bool, graph: bool) {
-    *settings().lock().unwrap_or_else(|e| e.into_inner()) = (decode, interval, pretty, ugly, graph);
+pub fn live(decode: bool, interval: Duration, pretty: bool, graph: bool) {
+    *settings().lock().unwrap_or_else(|e| e.into_inner()) = (decode, interval, pretty, graph);
     let (lock, wake) = run();
     if let Some(r) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         r.decode = decode;
         r.interval = interval;
-        r.ugly = ugly;
+        r.pretty = pretty;
         r.graph_enabled = graph;
     }
     wake.notify_all();
-    if ugly || !pretty || progress_enabled() {
+    if !pretty || progress_enabled() {
         static WORKER: OnceLock<()> = OnceLock::new();
         WORKER.get_or_init(|| {
             std::thread::Builder::new()
@@ -1067,7 +1067,7 @@ fn status_worker() {
         if dd > 0 {
             push_graph_sample(&mut d_history, d_rate);
         }
-        if r.ugly {
+        if !r.pretty {
             if r.mode == Mode::Inference {
                 if let Some(line) = speed_line(
                     p_total,
@@ -1229,7 +1229,7 @@ impl Live {
             }
             r.active += 1;
         } else {
-            let (decode, interval, pretty, ugly, graph_enabled) =
+            let (decode, interval, pretty, graph_enabled) =
                 *settings().lock().unwrap_or_else(|e| e.into_inner());
             let rows = (pretty && progress_enabled()).then(|| make_rows(graph_enabled));
             let d0 = DECODED.load(Relaxed);
@@ -1246,7 +1246,7 @@ impl Live {
                 decode,
                 graph_enabled,
                 interval,
-                ugly,
+                pretty,
                 hidden_decode: false,
                 expected_prefill: 0,
                 cached_prefill: 0,
@@ -1395,15 +1395,15 @@ pub fn server_quality(experts: Option<(usize, usize)>, drafts: Option<(usize, us
 /// Keep one aggregate server panel mounted between requests and until the server exits.
 pub struct ServerStatus;
 
-pub fn server_status(interval: Duration, pretty: bool, ugly: bool, graph: bool) -> ServerStatus {
-    live(true, interval, pretty, ugly, graph);
+pub fn server_status(interval: Duration, pretty: bool, graph: bool) -> ServerStatus {
+    live(true, interval, pretty, graph);
     let (lock, wake) = run();
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = guard.as_mut() {
         r.persistent = true;
         r.dirty = true;
     } else {
-        let (decode, interval, pretty, ugly, graph_enabled) =
+        let (decode, interval, pretty, graph_enabled) =
             *settings().lock().unwrap_or_else(|e| e.into_inner());
         let rows = (pretty && progress_enabled()).then(|| make_rows(graph_enabled));
         *guard = Some(Run {
@@ -1416,7 +1416,7 @@ pub fn server_status(interval: Duration, pretty: bool, ugly: bool, graph: bool) 
             decode,
             graph_enabled,
             interval,
-            ugly,
+            pretty,
             hidden_decode: false,
             expected_prefill: 0,
             cached_prefill: 0,
