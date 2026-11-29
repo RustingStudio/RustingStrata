@@ -381,6 +381,93 @@ fn set_graph_rows(
     }
 }
 
+fn terminal_width() -> usize {
+    Term::stderr()
+        .size_checked()
+        .map_or(80, |(_, columns)| usize::from(columns).max(1))
+}
+
+fn prefill_bar_style() -> ProgressStyle {
+    ProgressStyle::with_template(if err() {
+        "{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}"
+    } else {
+        "{prefix} {bar:12} {wide_msg:!}"
+    })
+    .unwrap()
+    .progress_chars("─╸ ")
+}
+
+fn prefill_progress_style(bar_width: usize) -> ProgressStyle {
+    ProgressStyle::with_template(&format!("{{bar:{bar_width}.green/green}} {{msg}}"))
+        .unwrap()
+        .progress_chars("─╸ ")
+}
+
+fn format_progress_count(n: usize) -> String {
+    if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        format_count(n)
+    }
+}
+
+/// Draw the prompt progress bar in the left column and reserve the right column
+/// for the decode graph. Keeping both columns the same width prevents wrapping.
+fn draw_prefill_progress(rows: &Rows, r: &Run, state: &Sample, width: usize) {
+    let idle = r.persistent && r.active == 0;
+    let total = if idle {
+        r.last_prefill_tokens
+    } else {
+        r.expected_prefill
+    };
+
+    if total == 0 {
+        rows.prefill_progress
+            .set_style(ProgressStyle::with_template("{msg}").unwrap());
+        rows.prefill_progress.set_message(String::new());
+        return;
+    }
+
+    let completed = if idle {
+        total
+    } else {
+        state.prefill.min(total)
+    };
+    let column_width = graph_column_width(width);
+    let bar_width = column_width.saturating_sub(3).min(8).max(1);
+    let message_width = column_width.saturating_sub(bar_width + 1);
+    let eta = if completed >= total {
+        "complete".to_string()
+    } else if state.prefill_rate.is_finite() && state.prefill_rate > 0.0 {
+        let remaining = total.saturating_sub(completed);
+        let seconds = remaining as f64 / state.prefill_rate;
+        let eta_duration = if !seconds.is_finite() || seconds >= u64::MAX as f64 {
+            Duration::MAX
+        } else {
+            Duration::from_secs_f64(seconds.max(0.0))
+        };
+        format!("ETA {}", format_eta(eta_duration))
+    } else {
+        "ETA —".to_string()
+    };
+    let label = format!(
+        "{}/{} {eta}",
+        format_progress_count(completed),
+        format_progress_count(total)
+    );
+
+    rows.prefill_progress
+        .set_style(prefill_progress_style(bar_width));
+    rows.prefill_progress.set_length(total.max(1) as u64);
+    rows.prefill_progress
+        .set_position(completed.min(total) as u64);
+    rows.prefill_progress.set_message(format!(
+        "{} │ {}",
+        fit_column(&label, message_width),
+        " ".repeat(column_width)
+    ));
+}
+
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
     if history.len() == MAX_GRAPH_SAMPLES {
         let _ = history.pop_front();
@@ -1394,6 +1481,20 @@ mod tests {
         assert!(paired[..divider].contains("PREFILL"));
         assert!(paired[divider..].contains("DECODE"));
         assert!(!paired.contains('\n'));
+    }
+
+    #[test]
+    fn prefill_progress_helpers_are_present_and_handle_large_counts() {
+        assert_eq!(format_progress_count(0), "0");
+        assert_eq!(format_progress_count(9_999), "9,999");
+        assert_eq!(format_progress_count(10_000), "10k");
+        assert_eq!(format_progress_count(15_999), "15k");
+
+        // Constructing these styles validates their indicatif templates.
+        let _ = prefill_bar_style();
+        let _ = prefill_progress_style(1);
+        let _ = prefill_progress_style(8);
+        assert!(terminal_width() >= 1);
     }
 
     #[test]
