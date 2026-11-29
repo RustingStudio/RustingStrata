@@ -36,81 +36,31 @@ Compare the original baseline, the patched binary with both switches off, and
 the enabled paths in fresh processes. A successful Rust build alone covers
 neither runtime kernel compilation nor numerical equivalence.
 
-## Historical measurement before the AC-15 fix
+## Scope and overlap with upstream work
 
-On Windows 11 with NVRTC 13.1, Inkling 2 Mini UD-Q4_K_M, Q8 K/V, a 256-token
-prefill chunk and 14 CPU threads, each fresh server processed 130,944 prompt
-tokens and generated 128 tokens. A second request reused the entire prompt.
-The table gives median tokens/s over three prompts with rotated run order.
+Both switches default to off. To enable both in PowerShell before starting the server:
 
-| Build | Cold prefill | Cold decode | Exact-cache decode |
-| --- | ---: | ---: | ---: |
-| Upstream `06b5ba0` | 104.30 | 14.75 | 14.79 |
-| Patched, both switches off | 104.28 | 14.73 | 14.78 |
-| Patched, both switches on | 144.15 | 21.81 | 21.97 |
+```powershell
+$env:STRATA_DS_ATTN_Q8_SHARED = '1'
+$env:STRATA_DS_ATTN_Q8_HD128 = '1'
+```
 
-The ordinary server used adaptive expert placement. Its generated text varied,
-including between the two controls. With a fixed 5 GB expert budget, fixed CPU
-share and the same teacher-forced tokens, upstream and the patched build with both switches off or on
-produced identical bits for 128 × 200,058 raw logits.
-HIPRTC compiled the F16 and Q8 sources for gfx1100. Hardware execution was
-tested on the NVIDIA workstation.
+[Upstream PR #137](https://github.com/RustingStudio/RustingStrata/pull/137) changes quantized addressing in decode. We tested the additional HD128 specialization on a temporary merge of that PR with upstream main. Across five alternating pairs at 131072 positions, the median throughput gain for attention plus merge was 53.92%. All 48 shape/seed comparisons were bitwise exact. This measures an isolated CUDA operation. The performance branch contains neither the unmerged commits from #137 nor changes to response-channel policy.
 
-Both tested ordinary builds passed all six short functional checks, three
-long-context tool calls and eight recall turns. Both failed the registered
-changed-record response format after correctly reusing 123,626 cached tokens
-and processing 32 new tokens. Upstream returned a different JSON shape. With
-both switches enabled, generation reached 512 tokens without a visible answer.
+The earlier combined branch failed its adaptive 128K OFF gate. Historical P11 gains and the AC-15 channel fix used a different runtime. [Historical benchmark](https://github.com/rislanov/strata-for-inkling-mini/blob/ad5a6ea/optimization-lab/experiments/20261128-ac15-fixed-128k/DECISION.md) · [Profiler and expert-placement controls](https://github.com/rislanov/strata-for-inkling-mini/blob/ad5a6ea/optimization-lab/experiments/20261128-p00-causal-128k/DECISION.md) · [Separate channel fix](https://github.com/rislanov/RustingStrata/tree/fix/inkling-response-channels)
 
-## Response channels
+## Filled 128K benchmark
 
-The figures above were measured before commit `30b5925`. That commit enforces
-the resolved reasoning effort and tool choice during token selection. Previously
-Inkling encoded zero effort in the prompt but could still open a reasoning
-block and spend the entire completion budget there.
+On Windows with one RTX 4070 Ti, Inkling-2-Mini-UD-Q4_K_M.gguf, Q8 K/V, ctx 131072, one slot, 14 CPU threads and chunk 256, nine unprofiled processes completed three balanced blocks. All 18 requests qualified (130944 input + 128 generated, cold then exact-cache repeat). Expert capacity was fixed at 5 GB, CPU share zero, physical full expert layers 6–11 in every arm. Model SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae`.
 
-On the same changed-record request with both attention switches enabled,
-the corrected server reused all 123,626 cached prompt tokens, processed 32
-new tokens and returned `{"middle":"DV-714-Q"}` in 16 of the allowed 512
-completion tokens. It stopped normally with an empty reasoning channel and
-zero tool calls. The original binary also returned the right JSON on a
-separate replay, but spent 303 tokens and emitted 1,140 reasoning characters.
-A fresh full AC-15 run produced the same request history and the same answer.
-All six short checks, three long-context tool calls and eight recall turns
-passed. The earlier throughput measurements apply to the earlier revision.
-
-## 128K throughput after the AC-15 fix
-
-Tested fork revision `23cb33fcade7e84a4570b58ea10e265c74d8be50` against upstream `06b5ba0bf2d30d08175f44cf89a17d62b070d665` on Windows 11, RTX 4070 Ti 12 GB, Inkling 2 Mini UD-Q4_K_M, Q8 KV, 256-token prefill chunks and 14 CPU threads. Nine fresh server sessions rotated through three prompts. All 18 timed requests completed 130,944 input plus 128 output tokens. Cold reuse was zero and exact-cache reuse was 130,944. P00 and P11 used the same fixed executable, with both switches off and on respectively. Rates are median tokens/s.
-
-| Build | Cold prefill | Cold decode | Exact-cache decode |
+| Paired median throughput change | Cold prefill | Cold decode | Cached decode |
 |---|---:|---:|---:|
-| U | 94.13 | 13.62 | 13.65 |
-| P00 | 93.58 | 12.72 | 14.24 |
-| P11 | 131.04 | 19.82 | 19.90 |
+| Both flags on / upstream | +28.32% | +14.92% | +15.62% |
+| Both flags on / both off | +31.76% | +18.27% | +16.36% |
+| Both off / upstream | −0.07% | −0.10% | −0.56% |
 
-| Paired median | Cold prefill | Cold decode | Exact-cache decode |
-|---|---:|---:|---:|
-| P00/U | -0.52% | -7.61% | +4.33% |
-| P11/U | +39.31% | +45.52% | +45.80% |
-| P11/P00 | +40.03% | +54.81% | +39.75% |
+[Absolute throughput by process, placement and acceptance thresholds](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/BENCHMARK.md) · [Build, driver, hashes and fixtures](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/manifest.json)
 
-The P11 benefit passed the registered threshold against both controls in all three blocks. The patched-off control failed its no-regression gate: in block 3 P00 fell 60.45% on cold prefill, 9.52% on cold decode and 9.57% on cached decode versus U. Its prefill resumed after a temporary stall and completed with the correct counts. All nine original sessions were retained. Block 1 P00 cold decode also fell 7.61%. The last P00 Nsight capture contained about 50.7 million CUDA synchronization records and no kernel events. Its final physical layer mask could not be verified. Profiler overhead and the cause of the stall remain unquantified. Adaptive expert residency differed between arms. These are end-to-end gains on this workstation. The complete performance gate failed.
+The short Qwen3 8B decode control exceeded its 5% single-pair slowdown limit in one block (5.60% with both flags off and on). Its full-vocabulary logits and generic CUDA trace matched. See the linked benchmark for all three blocks.
 
-| Block | Build | Cold prefill | Cold decode | Exact-cache decode |
-|---:|---|---:|---:|---:|
-| 1 | U | 94.06 | 13.61 | 13.63 |
-| 1 | P00 | 93.58 | 12.58 | 14.25 |
-| 1 | P11 | 131.04 | 19.85 | 19.80 |
-| 2 | U | 94.13 | 13.62 | 13.65 |
-| 2 | P00 | 98.23 | 13.64 | 14.24 |
-| 2 | P11 | 130.96 | 19.82 | 19.90 |
-| 3 | U | 99.02 | 14.06 | 14.08 |
-| 3 | P00 | 39.16 | 12.72 | 12.74 |
-| 3 | P11 | 138.74 | 19.69 | 21.04 |
-
-### P00 follow-up at 128K
-
-Twelve release-binary sessions used the original block 3 fixture (130944 input tokens and 128 generated), with two reversed-order comparisons and checks of actual expert placement after KV growth. P00 versus U with ten resident expert layers and no profiler measured +0.35% prefill, +1.67% cold decode and +1.37% exact-cache decode. With nine layers under Nsight the differences were +0.07%, +0.43% and +1.39%. The original adaptive OFF gate remains failed.
-
-A separate P00 diagnostic reserved the full KV cache before placing the experts. With eleven layers, Nsight reduced prefill, cold decode and cached decode by 28.92%, 10.00% and 6.05% in the completed pair. The second attached process timed out after 1202 seconds without progress at input token 102656. Its bare counterpart finished prefill in 1547 seconds. Across two bare pairs, eleven versus ten layers improved cached decode by 10.14% and decode on the same 127 forced input IDs by 7.91% (paired medians). Prefill and cold decode changed sign between repeats. In the original slowest session the final physical mask is unknown. Its trace contained 50.2 million consecutive synchronization records for one CUDA event and lacked kernel records needed to identify the delay. These controls did not establish a fork-specific defect. The lab evidence is in `optimization-lab/experiments/20261128-p00-causal-128k/DECISION.md`.
+At final upstream verification, #137 had merged and upstream main had advanced to `faaf260e607e9def052d17c5c189d3ac46e77e27`. A trial merge found conflicts in both CUDA files. This qualification applies to the pinned base only. [Target delta and required retests](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/TARGET-DELTA.md)
