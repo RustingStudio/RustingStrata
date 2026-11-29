@@ -141,7 +141,6 @@ struct Rows {
     graph: Option<Vec<ProgressBar>>,
 }
 
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Inference,
@@ -253,7 +252,9 @@ fn make_rows(graph: bool) -> Rows {
     details.set_style(plain.clone());
     quality.set_style(plain.clone());
     if let Some(graph) = &graph {
-        for row in graph { row.set_style(plain.clone()); }
+        for row in graph {
+            row.set_style(plain.clone());
+        }
     }
 
     Rows {
@@ -280,11 +281,12 @@ fn clear_rows(rows: Rows) {
         bar.finish_and_clear();
     }
     if let Some(graph) = rows.graph {
-        for row in graph { row.finish_and_clear(); }
+        for row in graph {
+            row.finish_and_clear();
+        }
     }
     let _ = rows.multi.clear();
 }
-
 
 /// Configure the shared terminal renderer. Chat and generate suppress decode updates while text streams to stdout.
 pub fn live(decode: bool, interval: Duration, pretty: bool, ugly: bool, graph: bool) {
@@ -417,15 +419,25 @@ fn set_graph_rows(
     show_decode: bool,
     width: usize,
 ) {
-    let Some(graph) = &rows.graph else { return; };
+    let Some(graph) = &rows.graph else {
+        return;
+    };
     if width < 3 {
         clear_graph(rows);
         return;
     }
     let column_width = graph_column_width(width);
     let blank = vec!["⠀".repeat(column_width); GRAPH_ROWS];
-    let p = if show_prefill { braille_graph(prefill, column_width) } else { blank.clone() };
-    let d = if show_decode { braille_graph(decode, column_width) } else { blank };
+    let p = if show_prefill {
+        braille_graph(prefill, column_width)
+    } else {
+        blank.clone()
+    };
+    let d = if show_decode {
+        braille_graph(decode, column_width)
+    } else {
+        blank
+    };
     for row in 0..GRAPH_ROWS {
         graph[row].set_message(format!("{} │ {}", p[row], d[row]));
     }
@@ -632,15 +644,15 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     } else {
         "INFERENCE"
     };
-    rows.header.set_message(format!("{title} · {elapsed}{active}"));
+    rows.header
+        .set_message(format!("{title} · {elapsed}{active}"));
 
     if r.mode == Mode::Calibration {
         rows.phase.set_message(format!(
-            "SAMPLE {}/{} · {}",
-            r.calibration.completed, r.calibration.total, r.calibration.sample
+            "SAMPLE {}/{}",
+            r.calibration.completed, r.calibration.total
         ));
-        rows.prefill_progress
-            .set_style(prefill_bar_style());
+        rows.prefill_progress.set_style(prefill_bar_style());
         rows.prefill_progress
             .set_length(r.calibration.total.max(1) as u64);
         rows.prefill_progress
@@ -670,14 +682,22 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             format!("SERVER · idle · {} requests", r.requests)
         });
 
-        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
-        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
+        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds).map_or_else(
+            || "—".to_string(),
+            |rate| format!("{} tok/s", format_compact_rate(rate)),
+        );
+        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds).map_or_else(
+            || "—".to_string(),
+            |rate| format!("{} tok/s", format_compact_rate(rate)),
+        );
         let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
-            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+            .map_or_else(String::new, |rate| {
+                format!(" · {} tok/s", format_compact_rate(rate))
+            });
         let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
-            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+            .map_or_else(String::new, |rate| {
+                format!(" · {} tok/s", format_compact_rate(rate))
+            });
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
@@ -694,7 +714,10 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {}{d_last_rate}", format_compact_count(r.last_decode_tokens))
+            format!(
+                "LAST {}{d_last_rate}",
+                format_compact_count(r.last_decode_tokens)
+            )
         };
 
         rows.phase.set_message(paired_text(
@@ -703,9 +726,11 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             width,
         ));
         draw_prefill_progress(rows, r, &state, width);
-        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary
+            .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
-        rows.summary.set_message(paired_text(&p_last, &d_last, width));
+        rows.summary
+            .set_message(paired_text(&p_last, &d_last, width));
         rows.details.set_message(String::new());
         rows.quality.set_message(styled_quality_status(&r.quality));
         set_graph_rows(
@@ -751,18 +776,27 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     } else {
         "DECODE —".to_string()
     };
-    rows.phase.set_message(paired_text(&p_phase, &d_phase, width));
+    rows.phase
+        .set_message(paired_text(&p_phase, &d_phase, width));
     draw_prefill_progress(rows, r, &state, width);
 
     if r.persistent {
-        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
-        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
-            .map_or_else(|| "—".to_string(), |rate| format!("{} tok/s", format_compact_rate(rate)));
+        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds).map_or_else(
+            || "—".to_string(),
+            |rate| format!("{} tok/s", format_compact_rate(rate)),
+        );
+        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds).map_or_else(
+            || "—".to_string(),
+            |rate| format!("{} tok/s", format_compact_rate(rate)),
+        );
         let p_last_rate = weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds)
-            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+            .map_or_else(String::new, |rate| {
+                format!(" · {} tok/s", format_compact_rate(rate))
+            });
         let d_last_rate = weighted_rate(r.last_decode_tokens, r.last_decode_seconds)
-            .map_or_else(String::new, |rate| format!(" · {} tok/s", format_compact_rate(rate)));
+            .map_or_else(String::new, |rate| {
+                format!(" · {} tok/s", format_compact_rate(rate))
+            });
         let p_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
@@ -779,9 +813,13 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         let d_last = if r.requests == 0 {
             "LAST —".to_string()
         } else {
-            format!("LAST {}{d_last_rate}", format_compact_count(r.last_decode_tokens))
+            format!(
+                "LAST {}{d_last_rate}",
+                format_compact_count(r.last_decode_tokens)
+            )
         };
-        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary
+            .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
         rows.summary.set_message(paired_text(
             &format!("AVG {p_avg} · {p_last}"),
@@ -789,7 +827,8 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             width,
         ));
     } else {
-        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary
+            .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
         rows.summary.set_message(String::new());
     }
@@ -811,13 +850,13 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     rows.quality.set_message(styled_quality_status(&r.quality));
 }
 
-
 fn clear_graph(rows: &Rows) {
     if let Some(graph) = &rows.graph {
-        for row in graph { row.set_message(String::new()); }
+        for row in graph {
+            row.set_message(String::new());
+        }
     }
 }
-
 
 fn draft_status(value: Option<(usize, usize)>) -> String {
     value.map_or_else(
@@ -889,9 +928,6 @@ fn visible_phases(
     let decode = decode_enabled && (decode_delta > 0 || decoded > 0);
     (prefill, decode)
 }
-
-
-
 
 fn status_worker() {
     let (lock, wake) = run();
@@ -1537,7 +1573,11 @@ mod tests {
         assert_eq!(paired.chars().count(), paired_column_width(width) * 2 + 3);
         let divider = paired.find('│').unwrap();
         assert!(paired[..divider].trim_end().ends_with(left));
-        assert!(paired[divider + '│'.len_utf8()..].trim_start().starts_with(right));
+        assert!(
+            paired[divider + '│'.len_utf8()..]
+                .trim_start()
+                .starts_with(right)
+        );
         assert!(!paired.contains('…'));
         assert!(!paired.contains('\n'));
 
@@ -1699,7 +1739,6 @@ mod tests {
         assert_eq!(average_status("DECODE", 0, 0.0), "");
     }
 
-
     #[test]
     fn measured_rate_uses_the_actual_elapsed_window() {
         assert_eq!(sample_rate(500, 1.0), 500.0);
@@ -1710,6 +1749,4 @@ mod tests {
         assert_eq!(format_compact_rate(500.0), "500");
         assert_eq!(format_compact_rate(5_000.0), "5,000");
     }
-
-
 }
