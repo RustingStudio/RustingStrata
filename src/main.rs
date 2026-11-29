@@ -5381,6 +5381,7 @@ mod kv_type_tests {
 #[cfg(test)]
 mod pretty_cli_tests {
     use super::{Cli, Cmd};
+    use clap::Parser;
 
     #[test]
     fn serve_pretty_output_is_opt_in_and_graph_requires_it() {
