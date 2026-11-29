@@ -798,12 +798,20 @@ impl<'a> Inkling2Model<'a> {
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
         if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
-        // A single token (and a draft check) gives every miss to the CPU: staging an expert costs an allocation,
-        // copies and a wait a layer run, which the balance does not see as a fixed cost. On an RTX 2060 under Windows
-        // the staged share cost 230-290 ms a token (decode 2.4 tok/s, 6.1 with none); on an RTX 3060 under Linux
-        // staging none was also the fastest (17.0 tok/s against 16.1).
+        // A single token (and a draft check) gives every miss to the CPU by default: staging an expert costs an
+        // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. That is also the
+        // placement that made the output repeatable on main: the share never moves, so a hit and a miss compute the
+        // same way on every run. `STRATA_DS_STAGE=1` opts into the timed split (one token's misses split between the
+        // CPU and staged copies, `stage_count`), which is faster on some cards but lets the route depend on timings.
         let fixed = fixed.or(std::ptr::eq(share, &self.cpu_share).then_some(1.0));
         (fixed.unwrap_or(share.get()).clamp(0.0, 1.0), fixed.is_some())
+    }
+
+    /// Whether a token's misses split between the CPU and staged copies by measured times (`STRATA_DS_STAGE=1`).
+    /// Off by default: the split then follows `share()`, so the output is the same on every run.
+    fn stage_split(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_DS_STAGE").is_some())
     }
 
     /// The routed experts of one token in layer `ip`: those of the GPU as `(gate_up, expert, weight)`, those of the
@@ -847,7 +855,10 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         let n_miss = gus.iter().filter(|m| m.gpu.is_none()).count();
-        let n_stage = if fixed { n_miss - (share * n_miss as f32).round() as usize } else { self.stage_count(n_miss) };
+        // No staged copies unless `share()` said so (`--fixed-experts`' 0.0) or `STRATA_DS_STAGE=1` asked for the timed
+        // split: with the share fixed at 1.0 every miss goes to the CPU, as on main, and the output repeats run to run.
+        let n_stage = if fixed { n_miss - (share * n_miss as f32).round() as usize }
+            else if self.stage_split() { self.stage_count(n_miss) } else { 0 };
         let mut left = n_miss - n_stage;
         self.split.set((left, n_stage));
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
