@@ -26,6 +26,15 @@ struct Cli {
 
 #[derive(Args, Clone)]
 struct Engine {
+    /// Inline terminal status refresh interval (100ms..=5s; default 500ms).
+    #[arg(long, value_parser = parse_status_interval)]
+    status_interval: Option<Duration>,
+    /// Print the original timestamped speed logs instead of the inline indicator.
+    #[arg(long)]
+    ugly: bool,
+    /// Show a compact Braille graph of recent prefill and decode speed.
+    #[arg(long)]
+    status_graph: bool,
     /// Run on the GPU (experts that do not fit in VRAM run on the CPU) instead of the CPU reference.
     #[arg(long)]
     gpu: bool,
@@ -297,21 +306,25 @@ impl Runner<'_> {
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
     /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
-    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str, live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let ids = tok.encode(prompt)?;
         let h = tok.encode(history)?;
         let keep = if ids.starts_with(&h) { h.len() } else { 0 };
         let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
         let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
+        live.prefill_total(ids.len().saturating_sub(keep));
+        live.prefill_cached(keep);
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
+        live.prefill_cached(reused);
         Ok((ids, logits, reused))
     }
     /// Feed a prompt that contains image embeddings as a fresh sequence.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], live: &mut term::Live) -> anyhow::Result<Vec<f32>> {
+        live.prefill_total(p.ids.len());
         match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); vision::feed_prompt(m, st, p, embs) }
             Runner::Gpu(g) => g.prefill_image(p, embs),
@@ -371,6 +384,7 @@ impl Runner<'_> {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
             let st = self.expert_stats().expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
+                term::quality(None, Some(g.drafts));
                 let kind = if g.has_dflash() && g.ngram.is_some() {
                     "FlashCascade (DFlash + suffix/ngram)"
                 } else if g.has_dflash() {
@@ -386,6 +400,7 @@ impl Runner<'_> {
                 };
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
+            term::quality(Some((st.hits, st.misses)), None);
             say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps);
             // Issue #34 R1: printed on every run, so a fully resident run reads as a measured 0 in the log instead of
             // an absent line. `tokens` counts the token forwards the worker could have been asked about.
@@ -417,6 +432,10 @@ fn restore_calib_env() {
 }
 
 impl Engine {
+    fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
+        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+        Ok((interval, self.ugly, self.status_graph))
+    }
     /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
         match &self.mmproj {
@@ -487,6 +506,11 @@ impl Engine {
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
         if !v["kv"].is_null() { e.kv = v["kv"].as_str().filter(|k| ["f16", "q8", "q4", "q2"].contains(k)).context("kv must be f16, q8, q4 or q2")?.into(); }
+        if !v["status_interval"].is_null() {
+            e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
+        }
+        if !v["ugly"].is_null() { e.ugly = v["ugly"].as_bool().context("ugly must be true or false")?; }
+        if !v["status_graph"].is_null() { e.status_graph = v["status_graph"].as_bool().context("status_graph must be true or false")?; }
         Ok(e)
     }
 
@@ -667,6 +691,44 @@ impl Engine {
         } else if mtp || self.draft_model.is_some() || self.spec_type != "none" {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
         }
+    }
+}
+
+fn configured_status_interval(cli: Option<Duration>, env: Option<&str>) -> anyhow::Result<Duration> {
+    if let Some(interval) = cli { return Ok(interval); }
+    env.map(parse_status_interval).transpose().map(|v| v.unwrap_or(Duration::from_millis(500))).map_err(anyhow::Error::msg)
+}
+
+fn parse_status_interval(s: &str) -> Result<Duration, String> {
+    let (number, unit) = if let Some(v) = s.strip_suffix("ms") { (v, "ms") }
+        else if let Some(v) = s.strip_suffix('s') { (v, "s") }
+        else { return Err(format!("invalid status interval {s:?}: use milliseconds (e.g. 250ms) or seconds (e.g. 1s)")); };
+    let n: u64 = number.parse().map_err(|_| format!("invalid status interval {s:?}: expected a positive duration"))?;
+    let ms = if unit == "s" { n.checked_mul(1000).ok_or_else(|| "status interval is too large".to_string())? } else { n };
+    if !(100..=5000).contains(&ms) { return Err(format!("status interval must be from 100ms to 5s; got {s:?}")); }
+    Ok(Duration::from_millis(ms))
+}
+
+#[cfg(test)]
+mod status_interval_tests {
+    use super::{configured_status_interval, parse_status_interval};
+    use std::time::Duration;
+
+    #[test]
+    fn parses_supported_intervals_and_rejects_out_of_range_values() {
+        for (input, ms) in [("100ms", 100), ("250ms", 250), ("500ms", 500), ("1s", 1000), ("5s", 5000)] {
+            assert_eq!(parse_status_interval(input).unwrap(), Duration::from_millis(ms));
+        }
+        for input in ["99ms", "5001ms", "", "1m", "250", "0s", "1.5s"] {
+            assert!(parse_status_interval(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn defaults_to_500ms_and_cli_overrides_the_environment() {
+        assert_eq!(configured_status_interval(None, None).unwrap(), Duration::from_millis(500));
+        assert_eq!(configured_status_interval(None, Some("1s")).unwrap(), Duration::from_secs(1));
+        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad")).unwrap(), Duration::from_millis(250));
     }
 }
 
@@ -1111,6 +1173,15 @@ enum Cmd {
     /// Benchmark a budgeted search over prefill chunk, MTP drafts and the short-prompt threshold on this machine,
     /// and write the best point to the model's calibration file, which later runs read unless flags override.
     Calibrate {
+        /// Inline status refresh interval (100ms..=5s; default 500ms).
+        #[arg(long, value_parser = parse_status_interval)]
+        status_interval: Option<Duration>,
+        /// Print the original timestamped speed logs instead of the inline indicator.
+        #[arg(long)]
+        ugly: bool,
+        /// Show a compact Braille graph of recent speeds.
+        #[arg(long)]
+        status_graph: bool,
         /// The GGUF to calibrate, or a folder: every model in it (and its subfolders, as the chat page lists them)
         /// is calibrated in turn. With the `spec` subcommand this may be omitted in favour of its own --model.
         #[arg(long)]
@@ -1545,6 +1616,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
         Cmd::Generate { model, prompt, n, image, mut engine } => {
+            let (interval, ugly, graph) = engine.status_options()?;
+            term::live(false, interval, ugly, graph);
             engine.own_calib(&model);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
@@ -1552,6 +1625,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
@@ -1561,35 +1635,42 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::glm::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::deepseek::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::hy4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let _live = term::Live::start();
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -1627,10 +1708,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
             let mut r = engine.runner(&m, &model)?;
+            let mut _live = term::Live::start();
+            _live.prefill_total(vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len()));
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings)?, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &mut _live)?, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
@@ -1791,9 +1874,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
             }
         }
-        Cmd::Calibrate { model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
+        Cmd::Calibrate { status_interval, ugly, status_graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
+            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+            term::live(false, interval, ugly, status_graph);
             set_kv_env_for(&kv, None, None)?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
@@ -1929,7 +2014,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Chat { model, system, n, image, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
-            term::live(false);
+            let (interval, ugly, graph) = engine.status_options()?;
+            term::live(false, interval, ugly, graph);
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = Gguf::open(&model)?;
@@ -1940,6 +2026,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let _live = term::Live::start();
                 return match &input {
                     Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
                     None => rusting_strata::gemma4::chat(&g, system, n, think, None),
@@ -1947,26 +2034,32 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                let _live = term::Live::start();
                 return rusting_strata::glm::chat(&g, system, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                let _live = term::Live::start();
                 return rusting_strata::deepseek::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                let _live = term::Live::start();
                 return rusting_strata::hy4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                let _live = term::Live::start();
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
@@ -1987,6 +2080,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                     Some(load_images(mmproj, &image)?)
                 };
+                let _live = term::Live::start();
                 return match &input {
                     Some(i) => rusting_strata::inkling2::chat::chat_image_opts(&g, system, n, Some((&i.grids, &i.embeddings)), opts),
                     None => rusting_strata::inkling2::chat::chat_opts(&g, system, n, opts),
@@ -2012,17 +2106,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
-                let _live = term::Live::start();
+                let mut _live = term::Live::start();
                 let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings)?;
+                        let logits = r.chat_image(&p, &input.embeddings, &mut _live)?;
                         (ids, logits)
                     }
                     None => {
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), "")?;
+                        let (ids, logits, _) = r.chat(&tok, &prompt, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), "", &mut _live)?;
                         (ids, logits)
                     }
                 };
@@ -2032,7 +2126,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, room(&engine, ids.len(), n), think_cap, &mut |t| {
+                let cap = room(&engine, ids.len(), n);
+                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
@@ -2051,7 +2146,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
-            term::live(true);
+            let (interval, ugly, graph) = engine.status_options()?;
+            let _server_status = term::server_status(interval, ugly, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
@@ -3116,6 +3212,16 @@ fn write_spec_calibration(s: &CalibSettings, result: &calibrate::SearchResult, a
 
 /// The universal calibration workflow. Every supported architecture goes through here; the measurement is delegated
 /// to `bench`, so there is no arch-specific timing code to keep in sync.
+fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Option<(usize, usize)>) {
+    let valid: Vec<_> = samples.iter().filter(|m| m.valid()).collect();
+    if valid.is_empty() { return (None, None, None); }
+    let count = valid.len() as f64;
+    let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
+        (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
+    });
+    (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
+}
+
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
@@ -3133,12 +3239,21 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
+    let _calibration_live = term::calibration_start(s.samples + 1);
+    term::calibration_sample_start("baseline");
+
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
     let (baseline, ok) = baseline_samples(measure(&base_knobs, &workloads));
+    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
+    if let Some((p, d)) = prefill_rate.zip(decode_rate) {
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+    }
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
@@ -3215,10 +3330,18 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let workloads: Vec<Workload> = s.tasks.iter().map(|t| Workload::new(s.pp[0], s.tg, t)).collect();
     say!("spec sweep {arch}: {} tasks x {} types x {} drafts x {} n-grams x {} mtp", workloads.len(), s.spec_types.len(), s.draft_max.len(), s.ngram_n.len(), s.mtp_values.len());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
+    let _calibration_live = term::calibration_start(s.samples + 1);
+    term::calibration_sample_start("baseline");
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
     let (baseline, ok) = baseline_samples(measure(&base, &workloads));
+    let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
+    term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
+    if let Some((p, d)) = prefill_rate.zip(decode_rate) {
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+    }
     if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
     say!("baseline (current defaults): {}", base.label());
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
@@ -4287,7 +4410,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let anth = p == "/v1/messages";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            let _live = term::Live::start();
+            let mut _live = term::Live::start();
             let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
@@ -4295,16 +4418,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
+            let draft_start = match r { Runner::Gpu(g) => g.drafts, _ => (0, 0) };
             // The `done:` line of a chat request, and its line in the usage log.
-            let log = |last: &serve::Last, experts: &str| {
+            let log = |last: &serve::Last, experts: &str, drafts: &str| {
                 let decode_s = last.decode_ms / 1e3;
                 let prefill_s = last.prefill_ms / 1e3;
                 // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
                 let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
+                term::server_sample(new_prompt, prefill_s, last.completion_tokens, decode_s);
                 let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
                 let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
                 say!("done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
-                    decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}, finish={}",
+                    decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}{drafts}, finish={}",
                     last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish);
                 if let Some(f) = &s.usage {
                     let mut v = json!(last);
@@ -4330,7 +4455,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(d) => {
                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
                             completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
-                        log(&last, "");
+                        log(&last, "", "");
                         st.record(last);
                         Ok(())
                     }
@@ -4423,10 +4548,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings)?, 0),
-                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system)?,
+                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings, &mut _live)?, 0),
+                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
+                _live.prefill_cached(cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
@@ -4466,6 +4592,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(hold.stopped)
                 })
             })();
+            let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
+            term::server_quality(hits(r), draft_counts);
+            let drafts = draft_counts.map_or_else(String::new, |(made, accepted)| {
+                let (made, accepted) = (made.saturating_sub(draft_start.0), accepted.saturating_sub(draft_start.1));
+                if made > 0 { format!(", draft acceptance {:.1}% ({accepted}/{made})", 100.0 * accepted as f64 / made as f64) } else { String::new() }
+            });
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }
@@ -4488,7 +4620,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     last.finish = if gone { "cut" } else { "error" }.into();
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
-                    if prefilled || !gone { log(&last, &experts); }
+                    if prefilled || !gone { log(&last, &experts, &drafts); }
                     if !req.stream && !gone {
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
@@ -4502,7 +4634,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             last.completion_tokens = out.len();
             last.finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
-            log(&last, &experts);
+            log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
