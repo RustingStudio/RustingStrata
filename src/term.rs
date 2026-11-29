@@ -278,7 +278,6 @@ fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
 
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
     if history.len() < MAX_GRAPH_COLUMNS { history.push_back(rate); }
-    else if let Some(last) = history.back_mut() { *last = rate; }
 }
 
 fn calibration_progress(completed: usize, total: usize, elapsed: Duration) -> String {
@@ -377,7 +376,14 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     }
 
     let prefill_pending = r.expected_prefill > state.prefill;
-    let (prefill_active, decode_active) = visible_phases(state.prefill_delta, state.decode_delta, prefill_pending, r.decode, state.decode);
+    let (prefill_active, decode_active) = visible_phases(
+        state.prefill_delta,
+        state.decode_delta,
+        prefill_pending,
+        r.decode,
+        state.prefill,
+        state.decode,
+    );
     let p_info = if prefill_active {
         let tokens = if r.expected_prefill > 0 {
             format!("{}/{} uncached · {} cached", format_count(state.prefill), format_count(r.expected_prefill), format_count(r.cached_prefill))
@@ -454,8 +460,15 @@ fn styled_quality_status(quality: &Quality) -> String {
         .replace("EXPERT hit rate", &paint(err(), "1;36", "EXPERT hit rate"))
 }
 
-fn visible_phases(prefill_delta: usize, decode_delta: usize, prefill_pending: bool, decode_enabled: bool, decoded: usize) -> (bool, bool) {
-    let prefill = prefill_delta > 0 || (prefill_pending && decoded == 0);
+fn visible_phases(
+    prefill_delta: usize,
+    decode_delta: usize,
+    prefill_pending: bool,
+    decode_enabled: bool,
+    prefilled: usize,
+    decoded: usize,
+) -> (bool, bool) {
+    let prefill = prefill_delta > 0 || prefill_pending || prefilled > 0;
     let decode = decode_enabled && (decode_delta > 0 || decoded > 0);
     (prefill, decode)
 }
@@ -471,6 +484,7 @@ fn status_worker() {
     let (mut p_history, mut d_history) = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
     let mut session = None;
     let mut drawn_width = terminal_width();
+    let mut last_draw = Instant::now();
     loop {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (r, idle) = loop {
@@ -495,9 +509,15 @@ fn status_worker() {
                 continue;
             }
             let interval = current.interval;
-            let (next, timed) = wake.wait_timeout(guard, interval).unwrap_or_else(|e| e.into_inner());
+            let probe = interval.min(Duration::from_millis(100));
+            let (next, timed) = wake.wait_timeout(guard, probe).unwrap_or_else(|e| e.into_inner());
             guard = next;
-            if timed.timed_out() && let Some(snapshot) = guard.as_ref().cloned() { break (snapshot, false); }
+            if timed.timed_out()
+                && (last_draw.elapsed() >= interval || terminal_width() != drawn_width)
+                && let Some(snapshot) = guard.as_ref().cloned()
+            {
+                break (snapshot, false);
+            }
         };
         if idle {
             if r.persistent {
@@ -523,6 +543,7 @@ fn status_worker() {
                 draw_rows(rows, &r, Sample { elapsed: r.started.elapsed(), prefill: 0, decode: 0, prefill_delta: 0, decode_delta: 0,
                     prefill_rate: p_rate, decode_rate: d_rate, prefill_history, decode_history });
                 drawn_width = terminal_width();
+                last_draw = Instant::now();
             }
             session = None;
             continue;
@@ -552,8 +573,8 @@ fn status_worker() {
         p_rate = smooth_rate(p_rate, dp, secs);
         d_rate = smooth_rate(d_rate, dd, secs);
         // Prefill may still be in flight after another parallel slot starts decoding.
-        if dp > 0 || r.expected_prefill > p_total { push_graph_sample(&mut p_history, p_rate); }
-        if dd > 0 || (r.decode && d_total > 0) { push_graph_sample(&mut d_history, d_rate); }
+        if dp > 0 { push_graph_sample(&mut p_history, p_rate); }
+        if dd > 0 { push_graph_sample(&mut d_history, d_rate); }
         if r.ugly && r.mode == Mode::Inference {
             if let Some(line) = speed_line(p_total, d_total, dp, dd, now.duration_since(r.started).as_secs_f64(), secs, r.decode) { crate::say!("{line}"); }
         } else if let Some(rows) = &r.rows {
@@ -565,6 +586,10 @@ fn status_worker() {
                     prefill_history: p_history.iter().copied().collect(), decode_history: d_history.iter().copied().collect(),
                 });
                 rows.header.tick();
+                drawn_width = terminal_width();
+                last_draw = Instant::now();
+            } else if r.ugly {
+                last_draw = Instant::now();
                 drawn_width = terminal_width();
             }
         }
@@ -585,9 +610,9 @@ struct Sample {
 }
 
 fn smooth_rate(previous: f64, delta: usize, elapsed_s: f64) -> f64 {
-    if !elapsed_s.is_finite() || elapsed_s <= 0.0 { return previous; }
+    if delta == 0 || !elapsed_s.is_finite() || elapsed_s <= 0.0 { return previous; }
     let alpha = 1.0 - (-elapsed_s).exp();
-    let sample = if delta == 0 { 0.0 } else { delta as f64 / elapsed_s };
+    let sample = delta as f64 / elapsed_s;
     previous + alpha * (sample - previous)
 }
 
@@ -627,6 +652,12 @@ impl Live {
                 r.started = Instant::now();
                 r.p0 = PREFILLED.load(Relaxed);
                 r.d0 = DECODED.load(Relaxed);
+                r.expected_prefill = 0;
+                r.cached_prefill = 0;
+                r.quality = Quality::default();
+                r.hidden_decode = false;
+                r.mode = Mode::Inference;
+                r.calibration = CalibrationStatus::default();
             }
             r.active += 1;
         }
@@ -851,9 +882,11 @@ mod tests {
 
     #[test]
     fn phase_switching_only_shows_active_work_and_eta_is_prefill_only() {
-        assert_eq!(visible_phases(0, 10, true, true, 10), (false, true));
-        assert_eq!(visible_phases(10, 0, true, true, 0), (true, false));
-        assert_eq!(visible_phases(10, 4, true, true, 4), (true, true));
+        assert_eq!(visible_phases(0, 10, false, true, 4096, 10), (true, true));
+        assert_eq!(visible_phases(10, 0, true, true, 100, 0), (true, false));
+        assert_eq!(visible_phases(10, 4, true, true, 100, 4), (true, true));
+        assert_eq!(visible_phases(0, 0, false, true, 4096, 128), (true, true));
+        assert_eq!(visible_phases(0, 0, false, true, 0, 0), (false, false));
         assert_eq!(visible_graphs(false, true, 8, 1), (true, true));
         assert_eq!(visible_graphs(false, false, 8, 3), (true, true));
         assert_eq!(visible_graphs(false, true, 0, 2), (false, true));
@@ -881,7 +914,7 @@ mod tests {
         push_graph_sample(&mut history, 2.0);
         assert_eq!(history.len(), 30);
         assert_eq!(history[0], 1.0);
-        assert_eq!(history[29], 2.0);
+        assert_eq!(history[29], 1.0);
         assert!(braille_graph(&[1.0, 2.0, 3.0], 2).iter().all(|line| line.chars().count() == 2));
         let (pf, dc) = render_graphs(&[1.0, 4.0], &[2.0], true, false, 30);
         assert!(pf.iter().all(|line| line.chars().count() == 30));
@@ -910,7 +943,8 @@ mod tests {
     #[test]
     fn smoothing_uses_actual_elapsed_and_handles_empty_windows() {
         assert_eq!(smooth_rate(0.0, 0, 0.5), 0.0);
-        assert_eq!(smooth_rate(12.0, 0, 0.0), 12.0);
+        assert_eq!(smooth_rate(12.0, 0, 0.5), 12.0);
+        assert_eq!(smooth_rate(12.0, 0, 4.0), 12.0);
         let one_second = smooth_rate(0.0, 100, 1.0);
         let quarter_second = smooth_rate(0.0, 25, 0.25);
         assert!((one_second - 63.2).abs() < 0.2);
