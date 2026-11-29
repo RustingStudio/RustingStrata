@@ -21,6 +21,8 @@ pub(super) struct Scratch {
     pub chunk: usize,
     lay: Lay,
     slab: Buf,
+    /// `Some(len)` when the slab is a view of `len` lent bytes (not this scratch's own allocation).
+    lent: Option<usize>,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
     feat: Option<Buf>,
     /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
@@ -34,20 +36,10 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+    /// The layout of the slab for `chunk` tokens: the offsets and the slab length in floats. Shared by `new` and
+    /// `new_lent` so the two cannot disagree; `Lay` is identical either way.
+    fn layout(m: &Model, chunk: usize) -> (Lay, usize) {
         let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
-            }
-            stage_bytes = stage_bytes.max(b);
-        }
         let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
         let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
         let q = c.n_head * c.head_dim;
@@ -82,19 +74,89 @@ impl Scratch {
             (hg, mix, mo) = (take(md), take(ne), take(ne));
             total = at;
         }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
-        Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
-        })
+        (Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb }, total)
     }
 
-    /// Bytes of VRAM this scratch takes.
+    /// Bytes of the slab (the one big buffer) this model needs for `chunk`: the amount `lend` asks for.
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * Self::layout(m, chunk).1 }
+
+    /// Bytes of the small buffers beside the slab (the slab itself excluded): what `new`/`new_lent` allocate
+    /// besides it. Pure, so the load can subtract it from the cache's budget before allocating anything.
+    pub fn small_bytes(m: &Model, chunk: usize) -> usize {
+        let c = &m.cfg;
+        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (if c.eagle3.is_some() { 3 * ne * chunk * 4 } else { 0 })
+            + c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk) * 4
+            + if c.dflash.is_some() && c.hc_n > 0 { ne * chunk * 4 } else { 0 }
+            + 3 * chunk * k * 4
+            + 2 * n_tiles * 8
+            + if c.is_moe() { 3 * STAGE * Self::stage_bytes(m) } else { 0 }
+    }
+
+    /// The largest expert slot of the model's MoE layers: one staged group holds `STAGE` of them.
+    fn stage_bytes(m: &Model) -> usize {
+        let c = &m.cfg;
+        let mut stage_bytes = 0;
+        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+        for il in 0..max_il {
+            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+            let mut b = 0;
+            for name in MATS {
+                if let Ok(t) = m.w.layer(il, name) {
+                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+                }
+            }
+            stage_bytes = stage_bytes.max(b);
+        }
+        stage_bytes
+    }
+
+    /// The small buffers beside the slab (the slab itself excluded).
+    fn small(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<(Option<Buf>, Option<Buf>, Option<Buf>, Buf, Buf, Buf)> {
+        let c = &m.cfg;
+        let mut stage_bytes = 0;
+        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+        for il in 0..max_il {
+            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+            let mut b = 0;
+            for name in MATS {
+                if let Ok(t) = m.w.layer(il, name) {
+                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+                }
+            }
+            stage_bytes = stage_bytes.max(b);
+        }
+        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        Ok((
+            if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
+            c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
+            if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
+            gpu.zeros::<i32>(3 * chunk * k)?, gpu.zeros::<u64>(2 * n_tiles)?,
+            gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+        ))
+    }
+
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let (lay, total) = Self::layout(m, chunk);
+        let (feat, dflash_feat, dflash_mean, ints, tiles, staging) = Self::small(m, gpu, chunk)?;
+        Ok(Scratch { chunk, lay, slab: gpu.zeros::<f32>(total)?, lent: None, feat, dflash_feat, dflash_mean, ints, tiles, staging })
+    }
+
+    /// A scratch whose slab (the big region, `slab_bytes`) is a non-owning view of `bytes` of device memory at
+    /// `addr` — expert-cache bytes lent by `ExpertCache::lend`. The view must never be freed as owned: `Buf::new`
+    /// with an `()` owner holds no allocation (backend.rs:26-30), so dropping this `Scratch` frees nothing. The
+    /// small buffers (staging and the per-chunk lists) are allocated normally: they are not part of a pool's tail
+    /// and are small next to the slab.
+    pub fn new_lent(m: &Model, gpu: &dyn Backend, chunk: usize, addr: u64, bytes: usize) -> anyhow::Result<Scratch> {
+        let (lay, total) = Self::layout(m, chunk);
+        anyhow::ensure!(bytes >= 4 * total, "prefill scratch: {bytes} bytes lent, {total} floats needed");
+        let (feat, dflash_feat, dflash_mean, ints, tiles, staging) = Self::small(m, gpu, chunk)?;
+        Ok(Scratch { chunk, lay, slab: Buf::new(addr, 4 * total, ()), lent: Some(bytes), feat, dflash_feat, dflash_mean, ints, tiles, staging })
+    }
+
+    /// Bytes of VRAM this scratch takes, the slab included (a lent slab is the cache's, not the scratch's own).
     pub fn bytes(&self) -> usize {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
@@ -102,6 +164,12 @@ impl Scratch {
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
+    }
+
+    /// The bytes this scratch allocated itself: `bytes` less the slab when it is a lent view (an `()` owner holds
+    /// no allocation — backend.rs:26-30). What the load line's scratch term counts when the pool holds the slab.
+    pub fn own_bytes(&self) -> usize {
+        self.bytes() - self.lent.map_or(0, |_| self.slab.len())
     }
 }
 

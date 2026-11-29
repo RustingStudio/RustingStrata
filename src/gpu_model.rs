@@ -1084,11 +1084,13 @@ impl<'a> GpuModel<'a> {
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
-        let pf = if chunk > 0 && m.loras.is_empty() { Some(prefill::Scratch::new(m, &*gpu, chunk.min(ctx))?) } else { None };
+        // The scratch's slab is not allocated here: it is laid out inside the expert cache (see the `lend` below), so
+        // `qsa` and `bt` only need its chunk and are built after the cache too.
+        let pf_chunk = (chunk > 0 && m.loras.is_empty()).then(|| chunk.min(ctx));
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
-            let rows = pf.as_ref().map_or(0, |p| p.chunk.next_multiple_of(64));
+            let rows = pf_chunk.map_or(0, |n| n.next_multiple_of(64));
             Some(QsaBufs { saved: gpu.zeros::<f32>(ring.len() / 4)?, ring, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
@@ -1105,11 +1107,11 @@ impl<'a> GpuModel<'a> {
         let plain = (one || !dense) && (!last || output_norm.is_some() && output.is_some()) && !mtp && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
-        let bt = match &pf {
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
+        let bt = match pf_chunk {
+            Some(chunk) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
-                let cap = ns.min(p.chunk).min(128);
-                let rows = p.chunk;
+                let cap = ns.min(chunk).min(128);
+                let rows = chunk;
                 Some(Batch { dense, cap, rows, step: gpu.zeros::<i32>(2 * rows)?, kvt: gpu.zeros::<u64>(layers.len() * 2 * rows)?, logits: gpu.zeros::<f32>(if last { cap * c.n_vocab } else { 1 })?,
                              amax: gpu.zeros::<i32>(cap)?, attp: gpu.zeros::<f32>(cap * c.n_head * ATT_SPLITS * (c.head_dim + 2))? })
             }
@@ -1138,13 +1140,20 @@ impl<'a> GpuModel<'a> {
             _ => None,
         };
         let (free1, _) = gpu.mem_info()?;
-        // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
-        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
-        let floor = vram_margin.min(512 << 20);
-        ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
-            margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
-
-        let cache = if c.is_moe() {
+        // The layers of the expert cache (the MTP layer too, with a draft head) and the slab of the prefill scratch,
+        // which the cache's pools lend when one has room for it at its tail.
+        let root = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
+        let slab = pf_chunk.filter(|_| c.is_moe()).map(|n| prefill::Scratch::slab_bytes(m, n));
+        let mb = |b: usize| b as f64 / 1048576.0;
+        // A scratch built beside the cache takes its own small buffers; with a loan the cache's pool holds only the
+        // slab, and the scratch's small buffers come out of the free VRAM the cache leaves.
+        let small = pf_chunk.map_or(0, |n| prefill::Scratch::small_bytes(m, n));
+        let base = free1.saturating_sub(vram_margin);
+        // The slab is lent only when a pool will have room for it at its tail; sizing the cache with the slab's bytes
+        // on top is then free — the loan IS the scratch. Otherwise the scratch allocates its slab as before and the
+        // cache keeps it out of its budget (and its small buffers too).
+        let lend = slab.filter(|&b| base >= b && ExpertCache::can_lend(m, root.clone(), base + b, b));
+        let mut cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
             let budget = match std::env::var("STRATA_EXPERT_MB")
@@ -1155,10 +1164,33 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                None => base + lend.unwrap_or(0),
             };
-            Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            // Without a lend the scratch is built beside the cache (its slab before the pools' budget, as it always
+            // was); leave room for its small buffers. With a lend the pool holds the slab and the small buffers come
+            // out of the free VRAM around it.
+            let budget = budget.saturating_sub(if lend.is_some() { 0 } else { small });
+            Some(ExpertCache::new(m, &*gpu, budget, root.clone())?)
         } else { None };
+        // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
+        // non-MoE model or STRATA_EXPERT_MB — its own slab as before.
+        let pf = match cache.as_mut().and_then(|c| lend.and_then(|b| c.lend(&*gpu, b))) {
+            Some((addr, len, slots)) => {
+                crate::say!("prefill scratch: lent {} MB of the expert pools ({} slots; the pool refills them when the loan returns)",
+                    mb(len), slots);
+                Some(prefill::Scratch::new_lent(m, &*gpu, pf_chunk.unwrap(), addr, len)?)
+            }
+            None => pf_chunk.map(|n| prefill::Scratch::new(m, &*gpu, n)).transpose()?,
+        };
+        let cache = cache;
+        // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
+        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots. Checked
+        // after the pools and the scratch: when the slab is lent, its bytes are the cache's and are already counted
+        // in the pool budget, so a load that fits today still fits.
+        let (free2, _) = gpu.mem_info()?;
+        let floor = vram_margin.min(512 << 20);
+        ensure!(free2 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
+            margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free2 >> 20, floor >> 20);
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
@@ -1174,7 +1206,7 @@ impl<'a> GpuModel<'a> {
             "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
-            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
+            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.own_bytes())),
             mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
         );
