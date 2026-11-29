@@ -732,7 +732,8 @@ impl<'a> GpuModel<'a> {
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
         // ponytail: an MoE keeps `ctx` a slot, as its expert slots take the VRAM the KV would grow into.
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
-        let grow = ns > 1 && !c.is_moe() && ctx > KV_START && !(0..c.n_layer).any(crate::host_attn::on_host);
+        let grow = (ns > 1 && !c.is_moe() || std::env::var_os("STRATA_KV_GROW_MOE").is_some()) && ctx > KV_START
+            && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
@@ -1401,25 +1402,62 @@ impl<'a> GpuModel<'a> {
 
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows). Either all
     /// of them change or, out of VRAM, none. The recorded graphs, which hold the old caches' addresses, go.
+    ///
+    /// Each layer goes one at a time: its rows to host RAM, the old buffer freed, the new one allocated and filled
+    /// back. Only one K/V buffer of a layer is ever live, so a growth needs its net rows and not a second copy of
+    /// every row (the same as Inkling's grow, `inkling2::forward::device`). A failed allocation releases expert
+    /// slots for the shortfall and retries once; only a second failure restores the layers already grown from their
+    /// host copies and errors, so the slot ends where it started.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
-        let mut fresh = vec![];
-        for l in &self.layers {
-            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                for b in [&kc[s], &vc[s]] {
-                    fresh.push(g.alloc(b.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                        "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}"))?);
-                }
-            }
-        }
         g.sync()?;
-        let mut fresh = fresh.into_iter();
-        for l in &mut self.layers {
-            if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
-                for b in [&mut kc[s], &mut vc[s]] {
-                    let nb = fresh.next().unwrap();
-                    if keep { g.dtod(b, 0, &nb, 0, b.len().min(nb.len()))?; }
-                    *b = nb;
+        // The rows of every buffer replaced so far, for the restore: (layer, v, old rows, old length).
+        let mut grown: Vec<(usize, bool, Vec<u8>, usize)> = Vec::new();
+        for il in 0..self.layers.len() {
+            if !matches!(self.layers[il].mixer, Mixer::Attn { .. }) { continue; }
+            for v in [false, true] {
+                let old_len = { let Mixer::Attn { kc, vc, .. } = &self.layers[il].mixer else { unreachable!() }; (if v { &vc[s] } else { &kc[s] }).len() };
+                // The rows go to host RAM first and the old buffer is freed before the new one is allocated: at the
+                // moment this runs the card is too full for the old and the new cache of a layer to coexist.
+                let mut rows = Vec::new();
+                if keep {
+                    rows.resize(old_len, 0);
+                    let Mixer::Attn { kc, vc, .. } = &self.layers[il].mixer else { unreachable!() };
+                    g.dtoh(if v { &vc[s] } else { &kc[s] }, 0, &mut rows)?;
+                }
+                let len = old_len / cap * new;
+                let old = { let Mixer::Attn { kc, vc, .. } = &mut self.layers[il].mixer else { unreachable!() };
+                            std::mem::replace(if v { &mut vc[s] } else { &mut kc[s] }, Buf::new(0, 0, ())) };
+                // The driver frees a buffer asynchronously: wait for it before the new one asks for the room.
+                drop(old);
+                g.sync()?;
+                grown.push((il, v, rows, old_len));
+                let mut attempt = g.alloc(len);
+                if attempt.is_err() {
+                    // The margin did not cover this growth: the expert slots are the only VRAM that can go without
+                    // losing a model's state, so release what is missing and try once more.
+                    // The driver also refuses an allocation of exactly the free bytes (`mem_info` is a min of the
+                    // runtime's and the kernel's count, and the allocator needs room of its own), so leave headroom.
+                    let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
+                    if let Some(c) = self.cache.as_mut() { c.release(g, short); }
+                    attempt = g.alloc(len);
+                }
+                match attempt {
+                    Ok(nb) => {
+                        let Mixer::Attn { kc, vc, .. } = &mut self.layers[il].mixer else { unreachable!() };
+                        *(if v { &mut vc[s] } else { &mut kc[s] }) = nb;
+                        // A copy that fails is restored below like a failed alloc: the slot keeps the cap it had.
+                        let nb = (if v { &vc[s] } else { &kc[s] }).clone();
+                        let rows = &grown.last().unwrap().2;
+                        if let Err(e) = g.htod(&rows[..rows.len().min(nb.len())], &nb, 0) {
+                            let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                            return Err(self.kv_restore_impl(s, &grown, msg));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                        return Err(self.kv_restore_impl(s, &grown, msg));
+                    }
                 }
             }
         }
@@ -1430,6 +1468,26 @@ impl<'a> GpuModel<'a> {
 
     /// Positions the current slot's attention KV holds.
     fn kv_rows(&self) -> usize { self.kv_cap.get(self.cur).copied().unwrap_or(self.ctx) }
+
+    /// The restore of a failed [`GpuModel::kv_resize`]: every buffer it replaced (and the one it was replacing) gets
+    /// its old-cap rows back, so the slot ends where it started. A buffer that cannot be restored costs its rows,
+    /// which the error names; the growth is being abandoned, so no fallback reads them.
+    fn kv_restore_impl(&mut self, s: usize, grown: &[(usize, bool, Vec<u8>, usize)], mut msg: String) -> anyhow::Error {
+        let g = &*self.gpu;
+        for (il, v, rows, old_len) in grown {
+            let Mixer::Attn { kc, vc, .. } = &mut self.layers[*il].mixer else { unreachable!() };
+            let b = if *v { &mut vc[s] } else { &mut kc[s] };
+            // A shrink stages no rows (their content is not wanted); the new buffer is zeroed, like the one it
+            // replaced's rows were about to be by the caller. A failed alloc of that size is what `msg` reports.
+            let put = |old: Buf| if rows.is_empty() { Ok(old) } else { g.htod(rows, &old, 0).map(|_| old) };
+            match g.alloc(*old_len).and_then(&put) {
+                Ok(old) => *b = old,
+                Err(e) => msg = format!("{msg}; the K/V rows of layer {il} are lost: {e:#}"),
+            }
+        }
+        let _ = g.graph_clear();
+        anyhow::anyhow!(msg)
+    }
 
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and

@@ -317,6 +317,77 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// Shrink the pools until `bytes` of VRAM are free, dropping each pool's coldest slots (the KV of a growing
+    /// slot may take them; `swap`/`settle` refill what remains from the routing counts, hottest first). Best
+    /// effort: returns what was freed, no error when less than `bytes` could be.
+    pub fn release(&mut self, gpu: &dyn Backend, bytes: usize) -> usize {
+        if gpu.sync().is_err() { return 0; }
+        let n = self.n_expert;
+        let (mut freed, mut dropped, mut left) = (0, 0, bytes);
+        for p in 0..self.pools.len() {
+            if left == 0 { break; }
+            let slot_bytes = self.pools[p].slot_bytes;
+            let len = self.pools[p].owner.len();
+            let drop = left.div_ceil(slot_bytes.max(1)).min(len);
+            if drop == 0 { continue; }
+            // The slots to keep: the hottest by the decayed routing counts, ties to the lower slot. A pool is one
+            // buffer with slots carved out of it, so detaching a slot frees nothing: the buffer itself shrinks.
+            let mut keep: Vec<usize> = (0..len).collect();
+            let cnt = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.counts[il * n + e] };
+            smallest(&mut keep, len - drop, |&a, &b| cnt(b).total_cmp(&cnt(a)));
+            keep.sort_unstable();
+            // Staged in host RAM first: the card is too full here for the old and the new pool to coexist.
+            let old_len = self.pools[p].buf.len();
+            let mut host = vec![0u8; old_len];
+            let staged = gpu.dtoh(&self.pools[p].buf, 0, &mut host).is_ok()
+                && keep.iter().enumerate().all(|(j, &s)| {
+                    host.copy_within(s * slot_bytes..(s + 1) * slot_bytes, j * slot_bytes);
+                    true
+                });
+            if !staged { continue; }
+            host.truncate(keep.len() * slot_bytes);
+            let old_owner = std::mem::take(&mut self.pools[p].owner);
+            self.pools[p].buf = Buf::new(0, 0, ());
+            let nb = if host.is_empty() { Ok(Buf::new(0, 0, ())) } else {
+                gpu.alloc(host.len()).and_then(|b| gpu.htod(&host, &b, 0).map(|_| b))
+            };
+            // Best effort: if the smaller pool cannot be made, put a full-size pool back with the kept slots in their
+            // compacted places (its bytes were just freed, so that size fits again); if even that fails, the pool is
+            // gone and every expert of it runs on the CPU until a `swap` refills it.
+            let (buf, kept, got) = match nb {
+                Ok(b) => { let got = old_len - b.len(); (b, keep.len(), got) }
+                Err(_) => match gpu.alloc(old_len).and_then(|b| gpu.htod(&host, &b, 0).map(|_| b)) {
+                    Ok(b) => (b, keep.len(), 0),
+                    Err(_) => (Buf::new(0, 0, ()), 0, old_len),
+                },
+            };
+            self.pools[p].buf = buf;
+            // Slot indices change: the kept experts get 0..k, the dropped ones -1, and each held layer's table is
+            // rewritten from the same map and synced.
+            let mut map = vec![usize::MAX; len];
+            for (j, &s) in keep.iter().enumerate().take(kept) { map[s] = j; }
+            let touched: Vec<usize> = (0..self.layers.len()).filter(|&il| self.layers[il].as_ref().is_some_and(|l| l.pool == p)).collect();
+            for il in touched {
+                let lx = self.layers[il].as_mut().unwrap();
+                for t in lx.table.iter_mut() {
+                    *t = if *t >= 0 { map.get(*t as usize).copied().filter(|&j| j != usize::MAX).map_or(-1, |j| j as i32) } else { -1 };
+                }
+                let _ = self.sync_table(gpu, il);
+            }
+            self.pools[p].owner = keep.iter().take(kept).map(|&s| old_owner[s]).collect();
+            freed += got;
+            dropped += len - kept;
+            left = left.saturating_sub(got);
+        }
+        // The captured forwards hold the pools' addresses (`moe_gemv` is given `base + off` at record time): old
+        // graphs would replay against a freed buffer.
+        let _ = gpu.graph_clear();
+        if freed > 0 {
+            crate::say!("expert slots: released {} MB ({dropped} slots) for a KV growth", freed >> 20);
+        }
+        freed
+    }
+
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
@@ -357,27 +428,171 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::GpuTensor;
+
+    /// A backend whose device memory is a map of host buffers, so `release`'s copies run for real: the pool's bytes
+    /// are checked where the shrunk buffer holds them. Every kernel is unimplemented; `release` calls none.
+    struct Mem {
+        data: std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+        next: std::sync::atomic::AtomicU64,
+        /// When set, `dtoh` fails, as it does on a card that has lost the device.
+        fail_dtoh: bool,
+    }
+
+    impl Mem {
+        fn new() -> Mem { Mem { data: Default::default(), next: 0x1000.into(), fail_dtoh: false } }
+        fn store(&self, b: &Buf, f: impl FnOnce(&mut Vec<u8>)) {
+            let mut g = self.data.lock().unwrap();
+            f(g.entry(b.addr()).or_insert_with(|| vec![0; b.len()]));
+        }
+        fn bytes(&self, b: &Buf) -> Vec<u8> { self.data.lock().unwrap()[&b.addr()].clone() }
+    }
+
+    impl Backend for Mem {
+        fn name(&self) -> &'static str { "mem" }
+        fn device(&self) -> String { "mem".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let addr = self.next.fetch_add(0x10_0000, std::sync::atomic::Ordering::Relaxed);
+            let b = Buf::new(addr, bytes.max(1), ());
+            self.data.lock().unwrap().insert(addr, vec![0; bytes.max(1)]);
+            Ok(b)
+        }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(off + src.len() <= dst.len(), "htod out of range");
+            self.store(dst, |v| v[off..off + src.len()].copy_from_slice(src));
+            Ok(())
+        }
+        fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_dtoh, "dtoh failed");
+            anyhow::ensure!(off + dst.len() <= src.len(), "dtoh out of range");
+            let mut got = None;
+            self.store(src, |v| got = Some(v[off..off + dst.len()].to_vec()));
+            dst.copy_from_slice(&got.unwrap());
+            Ok(())
+        }
+        fn dtod(&self, _: &Buf, _: usize, _: &Buf, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn memset(&self, dst: &Buf) -> anyhow::Result<()> { self.store(dst, |v| v.fill(0)); Ok(()) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { unimplemented!() }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn graph(&self, _: u64, _: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { unimplemented!() }
+        fn host_mailbox(&self, _: usize) -> anyhow::Result<(Buf, *mut u32)> { unimplemented!() }
+        fn kv_words(&self, n: usize) -> usize { n }
+        fn gemm(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: u64, _: usize, _: i32) -> anyhow::Result<()> { unimplemented!() }
+        fn int8_gemm(&self, _: GgmlType) -> bool { false }
+        fn gemm_dense(&self, _: &GpuTensor, _: usize, _: u64, _: usize, _: u64, _: usize, _: i32) -> anyhow::Result<()> { unimplemented!() }
+        fn gemv(&self, _: &GpuTensor, _: u64, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn gemvn(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn gemvq(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn moe_gemv(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: Option<(i64, i64)>, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn dequant(&self, _: &GpuTensor, _: usize, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn quant_xq(&self, _: u64, _: usize, _: usize, _: usize, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn rms_norm(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { unimplemented!() }
+        fn rms_norm_q(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: u64, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn argmax_rows(&self, _: u64, _: usize, _: usize, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn l2_norm(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { unimplemented!() }
+        fn rope_pairs(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64, _: f32, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn rms_norm_rope_kv(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: f32, _: u64, _: u64, _: u64) -> anyhow::Result<()> { unimplemented!() }
+        fn add(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn swiglu(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn ssm_gates(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn conv_silu(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { unimplemented!() }
+        fn deltanet(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: bool, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn conv_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn dflash2_conv(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn attn_prefill_m(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32, _: u64, _: usize, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn moe_combine_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn norm_gate(&self, _: u64, _: u64, _: u64, _: usize, _: usize, _: f32) -> anyhow::Result<()> { unimplemented!() }
+        fn kv_store(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn attn_decode_gq(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: i32, _: usize, _: u64, _: usize) -> anyhow::Result<()> { unimplemented!() }
+        fn router_topk(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: usize, _: bool) -> anyhow::Result<()> { unimplemented!() }
+        fn moe_route(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize, _: u64, _: bool) -> anyhow::Result<()> { unimplemented!() }
+        fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { unimplemented!() }
+    }
 
     /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
         let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
-        let ls = (0..layers).map(|_| Some(LayerExperts {
+        let ls = (0..layers).map(|il| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
             table: vec![-1; n],
-            table_dev: Buf::new(0, 4 * n, ()),
+            // A buffer of its own, so a sync does not overwrite the pool's bytes in `Mem`'s store.
+            table_dev: Buf::new(0x4000_0000 + il as u64 * 0x1000, 4 * n, ()),
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {
+                let slot = c.pools[0].owner.len();
                 c.pools[0].owner.push((il, e));
-                c.layers[il].as_mut().unwrap().table[e] = e as i32;
+                c.layers[il].as_mut().unwrap().table[e] = slot as i32;
             }
         }
         c
+    }
+
+    /// `release` shrinks the pool by the slot bytes it drops, drops the coldest experts (first in `owner` order on a
+    /// tie), and rewrites every table to the compacted slot indices, `-1` for the dropped ones.
+    #[test]
+    fn release_drops_the_coldest_and_reindexes_the_tables() {
+        let d = Mem::new();
+        let mut c = fake(2, 4, 4, None);
+        // The same cache with routing counts: expert 1 of layer 0 is the coldest, expert 3 of layer 1 the hottest, so
+        // the drop follows the counts and not the slot order. Slots 0..8 hold (0,0)..(0,3), (1,0)..(1,3).
+        c.counts = [10.0, 1.0, 2.0, 10.0, 10.0, 10.0, 10.0, 20.0].to_vec();
+        // Give each slot's start a byte that names its owner, so the copy can be checked.
+        let pool = c.pools[0].buf.clone();
+        d.store(&pool, |v| for s in 0..8 { v[s * 128] = s as u8 + 1 });
+        let freed = c.release(&d, 2 * 128);
+        assert_eq!(freed, 2 * 128);
+        assert_eq!(c.resident_count(), 6);
+        assert_eq!(c.slot_bytes_total(), 6 * 128);
+        assert_eq!(c.slot(0, 1), -1, "the coldest expert went");
+        assert_eq!(c.slot(0, 2), -1, "and the next coldest");
+        // Kept experts, compacted in slot order: (0,0) (0,3) (1,0) (1,1) (1,2) (1,3).
+        let kept = [(0usize, 0usize), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)];
+        for (j, &(il, e)) in kept.iter().enumerate() {
+            assert_eq!(c.slot(il, e), j as i32, "layer {il} expert {e}");
+        }
+        // The pool's bytes came across: the kept slot that was slot 3 of the old buffer now starts the 6-slot one with
+        // its old marker, compacted in the keep order ((0,0), (0,3), (1,0), (1,1), 1,2, 1,3 = old slots 0,3,4,5,6,7).
+        let bytes = d.bytes(&c.pools[0].buf);
+        assert_eq!(bytes.len(), 6 * 128);
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[128], 4);
+        assert_eq!(bytes[5 * 128], 8);
+    }
+
+    /// `release` takes only what `bytes` needs, and nothing when the cache is already small enough: the common case
+    /// (an alloc that fits) never reaches it, and a growth that needs less than a slot takes a whole slot.
+    #[test]
+    fn release_frees_enough_and_no_more() {
+        let d = Mem::new();
+        let mut c = fake(2, 4, 4, None);
+        assert_eq!(c.release(&d, 0), 0);
+        assert_eq!(c.resident_count(), 8);
+        let freed = c.release(&d, 129);
+        assert_eq!(freed, 2 * 128, "129 bytes take two 128-byte slots");
+        assert_eq!(c.resident_count(), 6);
+        // More than the pool holds: everything goes, and the pool is empty rather than gone.
+        let freed = c.release(&d, 1 << 40);
+        assert_eq!(freed, 6 * 128);
+        assert_eq!(c.resident_count(), 0);
+        assert_eq!(c.slot_bytes_total(), 0);
+        assert!((0..2).all(|il| (0..4).all(|e| c.slot(il, e) == -1)));
+    }
+
+    /// A failed host stage leaves the pool as it was: `release` is best effort, not a partial teardown.
+    #[test]
+    fn a_failed_stage_leaves_the_pool_alone() {
+        let mut d = Mem::new();
+        d.fail_dtoh = true;
+        let mut c = fake(2, 4, 4, None);
+        let before = (c.resident_count(), c.slot_bytes_total(), c.slot(0, 0));
+        assert_eq!(c.release(&d, 4 * 128), 0);
+        assert_eq!((c.resident_count(), c.slot_bytes_total(), c.slot(0, 0)), before);
     }
 
     /// R2: the fast path needs *every* slot used; one expert left on the CPU keeps the mailbox path on.
