@@ -36,6 +36,12 @@ pub fn total_ram() -> Option<u64> {
     None
 }
 
+/// RAM that programs can still take (Linux MemAvailable: free memory and page cache the kernel can drop), or `None`.
+pub fn available_ram() -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k << 10)
+}
+
 /// The memory limit of this process's cgroup: v2 `memory.max` of its own cgroup or one above it (a container sees
 /// its own as the root), else v1 `memory.limit_in_bytes`. `None` without a limit.
 #[cfg(target_os = "linux")]

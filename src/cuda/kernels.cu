@@ -2107,6 +2107,12 @@ extern "C" __global__ void swiglu(float* g, const float* u, int n) {
     if (i < n) g[i] = silu(g[i]) * u[i];
 }
 
+// g = silu(min(g, lim)) * clamp(u, -lim, lim) (ggml swiglu with limit).
+extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float lim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = silu(fminf(g[i], lim)) * fminf(fmaxf(u[i], -lim), lim);
+}
+
 // Inkling's SITU on rows of 2n floats, n gates then n ups: gate = beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb)
 // (lb not above 0: times the up as it is). Gate and up are first multiplied by sc[row] (sc null: by 1).
 extern "C" __global__ void situ(float* y, int n, int rows, const float* sc, float beta, float lb) {
@@ -2417,6 +2423,228 @@ extern "C" __global__ void ink_ffn_sum(float* acc, const float* d, const float* 
     size_t db = (size_t)tok * ne * n + c, wb = (size_t)tok * ne;
     for (int e = 0; e < ne; e++) o += wts[wb + e] * d[db + (size_t)e * n];
     acc[(size_t)tok * n + c] = o;
+}
+
+// Absorbed MLA attention (GigaChat 4): one latent K/V row of hd f16 a position, read by every head; V is its first
+// vd values. Block = (query t, blockDim.x / 32 heads, key split z), one warp a head. A tile of 32 rows sits in shared memory as
+// words of two f16 with rows of hd / 2 + 1 words (an odd stride, so the 32 lanes that each read one row hit 32
+// banks) and serves as K and as V. Query t sees cnt[t] keys: positions idx[t * ns + j], or j when idx is null; split z
+// of nsp takes a run of them. q is pre-scaled f32 [t][head][hd]. With nsp 1, out f32 [t][head][vd] gets the result;
+// else part [t][head][z] gets (max, sum, unnormalized V sum) for `mla_combine`. Lane c keeps V values 2c, 2c + 1 of
+// each 64. Needs hd % 2 == 0, vd % 64 == 0, vd <= 512, nh a multiple of the heads a block.
+extern "C" __global__ void mla_attn(const float* q, const u16* kc, const unsigned* idx, const int* cnt, float* out,
+                                    float* part, int nh, int hd, int vd, int ns, int nsp) {
+    extern __shared__ float sm[];
+    int nw = blockDim.x >> 5, t = blockIdx.x, h0 = blockIdx.y * nw, z = blockIdx.z, w = threadIdx.x >> 5, c = threadIdx.x & 31, n = cnt[t];
+    int hw = hd / 2, st = hw + 1, nv = vd / 64;
+    float* qs = sm;
+    unsigned* kt = (unsigned*)(qs + nw * hd);
+    for (int i = threadIdx.x; i < nw * hd; i += blockDim.x) qs[i] = q[((size_t)t * nh + h0) * hd + i];
+    const unsigned* sel = idx ? idx + (size_t)t * ns : nullptr;
+    int per = ((n + nsp - 1) / nsp + 31) & ~31, jb = z * per, je = min(n, jb + per);
+    float2 acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = make_float2(0.0f, 0.0f);
+    float m = __int_as_float(0xff800000), l = 0.0f;
+    for (int j0 = jb; j0 < je; j0 += 32) {
+        __syncthreads();
+        for (int r = w; r < 32; r += nw) {
+            int j = j0 + r;
+            const unsigned* src = j < je ? (const unsigned*)(kc + (size_t)(sel ? sel[j] : j) * hd) : nullptr;
+            for (int i = c; i < hw; i += 32) kt[r * st + i] = src ? src[i] : 0u;
+        }
+        __syncthreads();
+        float s = __int_as_float(0xff800000);
+        if (j0 + c < je) {
+            const float2* qh = (const float2*)(qs + w * hd);
+            const unsigned* kr = kt + c * st;
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int i = 0; i < hw; i++) {
+                float2 k = ink_h2f2(kr[i]), qq = qh[i];
+                d0 = fmaf(qq.x, k.x, d0);
+                d1 = fmaf(qq.y, k.y, d1);
+            }
+            s = d0 + d1;
+        }
+        float mx = s;
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+        float mn = fmaxf(m, mx), a = expf(m - mn), p = j0 + c < je ? expf(s - mn) : 0.0f, ps = p;
+        for (int o = 16; o > 0; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
+        l = l * a + ps;
+        m = mn;
+        for (int k = 0; k < nv; k++) { acc[k].x *= a; acc[k].y *= a; }
+        int nj = min(32, je - j0);
+        for (int j = 0; j < nj; j++) {
+            float pj = __shfl_sync(0xffffffff, p, j);
+            const unsigned* vr = kt + j * st;
+            for (int k = 0; k < nv; k++) {
+                float2 v = ink_h2f2(vr[c + 32 * k]);
+                acc[k].x = fmaf(pj, v.x, acc[k].x);
+                acc[k].y = fmaf(pj, v.y, acc[k].y);
+            }
+        }
+    }
+    size_t th = (size_t)t * nh + h0 + w;
+    if (nsp == 1) {
+        float* o = out + th * vd;
+        for (int k = 0; k < nv; k++) { o[64 * k + 2 * c] = acc[k].x / l; o[64 * k + 2 * c + 1] = acc[k].y / l; }
+        return;
+    }
+    float* o = part + (th * nsp + z) * (vd + 2);
+    if (c == 0) { o[0] = m; o[1] = l; }
+    for (int k = 0; k < nv; k++) { o[2 + 64 * k + 2 * c] = acc[k].x; o[2 + 64 * k + 2 * c + 1] = acc[k].y; }
+}
+
+// `mla_attn` for prompts on the tensor cores (mma m16n8k16, f16 in, f32 sums): block = (query t, 32 heads, key
+// split z), 8 warps. Q (f16) and a tile of 32 key rows sit in shared memory with rows of hd + 8 halves; warp w takes
+// heads 16 (w & 1) .. +16 and, for S = Q K^T, keys 8 (w >> 1) .. +8 of the tile, for O += P V, a quarter of vd.
+// The online softmax goes through shared memory (S f32, P f16), warp w keeping max and sum of heads 4w .. 4w + 3.
+// Same inputs and outputs as `mla_attn`, Q scaled by qsc; with qp the dims from vd on come from qp (rows qps apart,
+// one a (query, head)). Needs hd % 16 == 0, vd % 32 == 0, vd <= 512, nh % 32 == 0.
+extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, const u16* kc, const unsigned* idx, const int* cnt, float* out,
+                                                              float* part, int nh, int hd, int vd, int ns, int nsp, const float* qp, int qps, float qsc) {
+    extern __shared__ float sm[];
+    const float ninf = __int_as_float(0xff800000);
+    int t = blockIdx.x, h0 = blockIdx.y * 32, z = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, tq = l & 3, n = cnt[t];
+    int hs = hd + 8, mt = w & 1, nq = vd / 32;
+    u16* qs = (u16*)sm;
+    u16* ks = qs + 32 * hs;
+    float* ss = (float*)(ks + 32 * hs);  // [32][33]
+    u16* ps = (u16*)(ss + 32 * 33);      // [32][40]
+    float* al = (float*)(ps + 32 * 40);  // [32] rescale of the step, at the end the sums
+    float* mm = al + 32;                 // [32] the maxima at the end
+    for (int i = threadIdx.x; i < 32 * hd; i += 256) {
+        int r = i / hd, d = i % hd;
+        size_t th = (size_t)t * nh + h0 + r;
+        qs[r * hs + d] = f2h((qp && d >= vd ? qp[th * qps + d - vd] : q[th * hd + d]) * qsc);
+    }
+    const unsigned* sel = idx ? idx + (size_t)t * ns : nullptr;
+    int per = ((n + nsp - 1) / nsp + 31) & ~31, jb = z * per, je = min(n, jb + per), hw = hd / 8;
+    float acc[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+    float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j0 = jb; j0 < je; j0 += 32) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 32 * hw; i += 256) {
+            int r = i / hw, c = i % hw, j = j0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (j < je) v = ((const uint4*)(kc + (size_t)(sel ? sel[j] : j) * hd))[c];
+            *(uint4*)(ks + r * hs + 8 * c) = v;
+        }
+        __syncthreads();
+        {
+            float c4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const u16* qa = qs + (mt * 16 + g) * hs + 2 * tq;
+            const u16* kb = ks + ((w >> 1) * 8 + g) * hs + 2 * tq;
+            for (int k0 = 0; k0 < hd; k0 += 16)
+                mma16816(c4, *(const u32*)(qa + k0), *(const u32*)(qa + 8 * hs + k0), *(const u32*)(qa + k0 + 8), *(const u32*)(qa + 8 * hs + k0 + 8),
+                         *(const u32*)(kb + k0), *(const u32*)(kb + k0 + 8));
+            int r0 = mt * 16 + g, cc = (w >> 1) * 8 + 2 * tq;
+            ss[r0 * 33 + cc] = c4[0]; ss[r0 * 33 + cc + 1] = c4[1]; ss[(r0 + 8) * 33 + cc] = c4[2]; ss[(r0 + 8) * 33 + cc + 1] = c4[3];
+        }
+        __syncthreads();
+        bool ok = j0 + l < je;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * w + i;
+            float s = ok ? ss[r * 33 + l] : ninf, mx = s;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            float mn = fmaxf(rm[i], mx), a = expf(rm[i] - mn), p = ok ? expf(s - mn) : 0.0f, sum = p;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            rl[i] = rl[i] * a + sum;
+            rm[i] = mn;
+            ps[r * 40 + l] = f2h(p);
+            if (l == 0) al[r] = a;
+        }
+        __syncthreads();
+        float alo = al[mt * 16 + g], ahi = al[mt * 16 + g + 8];
+#pragma unroll
+        for (int j = 0; j < 16; j++) if (j < nq) { acc[j][0] *= alo; acc[j][1] *= alo; acc[j][2] *= ahi; acc[j][3] *= ahi; }
+        const u16* pa = ps + (mt * 16 + g) * 40 + 2 * tq;
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            u32 a0 = *(const u32*)(pa + k0), a1 = *(const u32*)(pa + 8 * 40 + k0), a2 = *(const u32*)(pa + k0 + 8), a3 = *(const u32*)(pa + 8 * 40 + k0 + 8);
+            const u16* v0 = ks + (k0 + 2 * tq) * hs + (w >> 1) * (vd / 4) + g;
+#pragma unroll
+            for (int j = 0; j < 16; j++) if (j < nq) {
+                const u16* v = v0 + 8 * j;
+                mma16816(acc[j], a0, a1, a2, a3, (u32)v[0] | ((u32)v[hs] << 16), (u32)v[8 * hs] | ((u32)v[9 * hs] << 16));
+            }
+        }
+    }
+    __syncthreads();
+    if (l == 0) for (int i = 0; i < 4; i++) { mm[4 * w + i] = rm[i]; al[4 * w + i] = rl[i]; }
+    __syncthreads();
+    int r0 = mt * 16 + g, cb = (w >> 1) * (vd / 4) + 2 * tq;
+    size_t lo = (size_t)t * nh + h0 + r0, hi = lo + 8;
+    if (nsp == 1) {
+        float il = 1.0f / al[r0], ih = 1.0f / al[r0 + 8];
+#pragma unroll
+        for (int j = 0; j < 16; j++) if (j < nq) {
+            int c = cb + 8 * j;
+            out[lo * vd + c] = acc[j][0] * il; out[lo * vd + c + 1] = acc[j][1] * il;
+            out[hi * vd + c] = acc[j][2] * ih; out[hi * vd + c + 1] = acc[j][3] * ih;
+        }
+        return;
+    }
+    float* plo = part + (lo * nsp + z) * (vd + 2) + 2;
+    float* phi = part + (hi * nsp + z) * (vd + 2) + 2;
+#pragma unroll
+    for (int j = 0; j < 16; j++) if (j < nq) {
+        int c = cb + 8 * j;
+        plo[c] = acc[j][0]; plo[c + 1] = acc[j][1]; phi[c] = acc[j][2]; phi[c + 1] = acc[j][3];
+    }
+    if (threadIdx.x < 32) {
+        float* o = part + (((size_t)t * nh + h0 + threadIdx.x) * nsp + z) * (vd + 2);
+        o[0] = mm[threadIdx.x]; o[1] = al[threadIdx.x];
+    }
+}
+
+// Lightning-indexer scores (GigaChat 4): out[t][j] = sum_h max(q[t][h] . k[j], 0) * w[t][h], head dim 128. Block =
+// (64 keys, 4 queries), thread = one (query, key); the key tile sits in shared memory with rows of 129 floats.
+extern "C" __global__ void idx_score(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh) {
+    __shared__ float ks[64 * 129];
+    __shared__ float qs[4 * 128];
+    int j0 = blockIdx.x * 64, t0 = blockIdx.y * 4, tid = threadIdx.x, jl = tid & 63, tl = tid >> 6;
+    for (int i = tid; i < 64 * 128; i += 256) {
+        int r = i >> 7, d = i & 127;
+        ks[r * 129 + d] = j0 + r < nk ? k[(size_t)(j0 + r) * 128 + d] : 0.0f;
+    }
+    int t = t0 + tl;
+    float s = 0.0f;
+    for (int h = 0; h < nh; h++) {
+        __syncthreads();
+        for (int i = tid; i < 4 * 128; i += 256) {
+            int qt = t0 + (i >> 7);
+            qs[i] = qt < nt ? q[((size_t)qt * nh + h) * 128 + (i & 127)] : 0.0f;
+        }
+        __syncthreads();
+        const float* kr = ks + jl * 129;
+        const float* qr = qs + tl * 128;
+        float d = 0.0f;
+        for (int i = 0; i < 128; i++) d = fmaf(qr[i], kr[i], d);
+        if (t < nt) s = fmaf(fmaxf(d, 0.0f), w[(size_t)t * nh + h], s);
+    }
+    if (t < nt && j0 + jl < nk) out[(size_t)t * nk + j0 + jl] = s;
+}
+
+// The key splits of `mla_attn` merged: block = one (query, head), thread = one value of vd.
+extern "C" __global__ void mla_combine(const float* part, float* out, int vd, int nsp) {
+    size_t th = blockIdx.x;
+    const float* p = part + th * nsp * (vd + 2);
+    float mx = __int_as_float(0xff800000);
+    for (int z = 0; z < nsp; z++) if (p[z * (vd + 2) + 1] > 0.0f) mx = fmaxf(mx, p[z * (vd + 2)]);
+    for (int v = threadIdx.x; v < vd; v += blockDim.x) {
+        float l = 0.0f, s = 0.0f;
+        for (int z = 0; z < nsp; z++) {
+            const float* q = p + z * (vd + 2);
+            if (q[1] <= 0.0f) continue;
+            float e = expf(q[0] - mx);
+            l += e * q[1];
+            s += e * q[2 + v];
+        }
+        out[th * vd + v] = s / l;
+    }
 }
 
 // Attention of each query over its own list of keys (Kolibri sparse layers). Block = (query t, K/V head g); the

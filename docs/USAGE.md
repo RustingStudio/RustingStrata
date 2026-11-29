@@ -83,6 +83,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
+  GigaChat 4 (`gigachat4`) drafts one token a step with the MTP block of its own file (`--mtp 1`, greedy decode on
+  a GPU, not with a grammar). It is off by default; at a near tie the greedy output can differ from a run without it.
   Drafts only pay when most experts are in VRAM: on the 12 GB reference machine with the IQ2_XS file (CPU experts
   on most tokens) `--mtp 1` decodes slower than no drafts. With a `--device 0,1` split the head runs on the
   last device (EAGLE3 heads excepted: those decode without drafts on a split).

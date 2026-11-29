@@ -38,22 +38,45 @@ pub fn render(msgs: &[Msg], think: bool) -> String {
 
 /// Greedy decode of up to `n` tokens after `logits`; `piece` gets each new piece of text and returns false to stop.
 /// Returns the tokens and whether the model ended the reply itself.
-fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(&str) -> bool) -> (Vec<u32>, bool) {
-    let eos = tok.eos_ids();
+fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Constraint>, logits: Vec<f32>, n: usize, mut piece: impl FnMut(&str) -> bool) -> (Vec<u32>, bool) {
     let (mut out, mut shown) = (vec![], 0);
-    for i in 0..n {
-        let next = crate::grammar::greedy(lim, &mut logits);
-        if eos.contains(&next) { return (out, true); }
+    let stopped = greedy_run(m, lim, logits, &tok.eos_ids(), n, |next| {
         out.push(next);
         crate::term::decoded(1);
         let s = tok.decode(&out).unwrap_or_default();
         if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { break; }
+            if !piece(&s[shown..]) { return false; }
             shown = s.len();
+        }
+        true
+    });
+    (out, stopped)
+}
+
+/// Greedy tokens after `logits`, up to `n` or an end token; `emit` gets each and returns false to stop. Returns
+/// whether the model ended the reply itself. With MTP and no grammar, each step drafts the token after its own and
+/// checks both in one trunk pass, so an accepted draft is a token for free.
+pub fn greedy_run(m: &mut GigaChat4Model, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, eos: &[u32], n: usize, mut emit: impl FnMut(u32) -> bool) -> bool {
+    // An accepted draft: already in the caches, and `logits` are those after it.
+    let mut ahead = None;
+    for i in 0..n {
+        let (next, cached) = match ahead.take() { Some(d) => (d, true), None => (crate::grammar::greedy(lim, &mut logits), false) };
+        if eos.contains(&next) { return true; }
+        if !emit(next) { break; }
+        if cached { continue; }
+        // Only when the draft has room to be emitted (the step after this one).
+        if lim.is_none() && i + 2 < n && m.mtp_ready() {
+            let d = m.draft(next);
+            if !eos.contains(&d) {
+                let (ok, l) = m.verify(next, d);
+                logits = l;
+                if ok { ahead = Some(d); }
+                continue;
+            }
         }
         if i + 1 < n { logits = m.step(next); }
     }
-    (out, false)
+    false
 }
 
 fn show(s: &str) -> bool {
@@ -72,6 +95,9 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let logits = m.prefill(&ids);
     let (out, _) = decode(&mut m, &tok, &mut None, logits, n.min(max_ctx - ids.len()), show);
+    if m.drafts.0 > 0 {
+        crate::say!("\nMTP drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
+    }
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())

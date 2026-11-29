@@ -661,6 +661,15 @@ impl Engine {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        // GigaChat 4 drafts one token a step with the MTP block of its own file.
+        if arch == rusting_strata::gigachat4::ARCH {
+            rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+                say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
+            }
+            return;
+        }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rusting_strata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -2454,9 +2463,13 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
-/// `strata bench` for a token-by-token forward (GPU matvecs when enabled).
+/// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
+/// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+    };
+    ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -2472,7 +2485,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -2489,7 +2502,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: 1,
         kv: &engine.kv,
-        mtp: 0,
+        mtp: $mtp,
         tg,
         reps,
     };
@@ -2499,7 +2512,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model);
+bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut k = 0;
+    m.drafts = (0, 0);
+    rusting_strata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
+    if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{}", m.drafts.1, m.drafts.0); }
+    k
+}, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.

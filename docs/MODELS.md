@@ -20,7 +20,7 @@ The engine picks the code path from `general.architecture` in the file.
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | own forward, matvecs and expert cache on the CUDA card, greedy only |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | own forward, matvecs and expert cache on CUDA or Vulkan, greedy only |
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | own forward, matvecs, expert cache and attention on CUDA or Vulkan, greedy only |
-| [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | own forward, matvecs and expert cache on the card, attention on the CPU, greedy only |
+| [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | own forward, matvecs, attention and expert cache on the card, MTP drafts, greedy only |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | own forward, matvecs and expert cache on CUDA or Vulkan |
 | Raon-1 mini | `raon1` | own forward (4-stream Raon-mHC, 18 RDA + 7 gated NoPE MLA, SiTU-GLU MoE, effort steering), matvecs on CUDA or Vulkan |
 
@@ -122,8 +122,8 @@ Decoding is greedy, there are no stop strings, and the model's thinking arrives 
 ([ai-sage/GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)) and run its own forward: 32 layers,
 three Gated DeltaNet layers then one MLA layer (one latent K/V head) whose lightning indexer picks 2048 keys once the
 context is longer than that; every norm is a gated RMS norm; a dense FFN in the first layer, then 192 experts a layer
-with 8 routed by a sigmoid and one shared, all with clamped SwiGLU; soft-capped logits. The MTP layer of the file is
-not run.
+with 8 routed by a sigmoid and one shared, all with clamped SwiGLU; soft-capped logits. The MTP layer of the file drafts one
+token a step with `--mtp 1` (off by default).
 
 ```bash
 rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
@@ -131,18 +131,23 @@ rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
 ```
 
 The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
-time. The DeltaNet recurrence, the MLA attention and the indexer run on the CPU. A prompt goes through the layers in
-chunks of 1024 tokens (`STRATA_DS_CHUNK`). The chat template is the GGUF's (`<|role_sep|>` / `<|message_sep|>`
+time. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
+the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
+attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens
+(`STRATA_DS_CHUNK`). The chat template is the GGUF's (`<|role_sep|>` / `<|message_sep|>`
 turns); thinking is on by default, `--think false` (or `"think": false` / `"reasoning_effort": "none"` in a request)
 gives an empty think block.
 
-Quality: llama.cpp's greedy tokens fed through RustingStrata's forward (`tools/parity.py`, 8 prompts, 32 tokens each)
-give the same top token at 255 of 256 steps; the miss is a near tie (top-2 gap 0.14). After a 3104-token prompt, where
-the indexer picks the keys, 38 of 40 steps agree, both misses near ties (gap 0.14).
+Quality: llama.cpp's greedy tokens fed through RustingStrata's forward (`tools/parity.py`, 20 prompts of 36 to 1381
+tokens, 32 tokens each, `STRATA_FIXED_EXPERTS=1`) give the same top token at 625 of 640 steps (97.7%); with the
+attention on the CPU it is 627 of 640, with the misses on other prompts. Most misses are at steps where llama.cpp's
+two best tokens are close. Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#gigachat-4-37b-a4b-q4_k_m).
 
 Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, there are no stop strings and
-no tool calls, and the model's thinking arrives inside `content`. The indexer scores every earlier key on the CPU, so
-its cost grows with the context.
+no tool calls, and the model's thinking arrives inside `content`. MTP drafts need the GPU and no grammar; at a near
+tie the greedy output with `--mtp 1` can differ from a run without it. The indexer scores every earlier key, so its
+cost grows with the context.
 
 ## DeepSeek-V4.1-Flash (IQ2_XXS, 249 GB)
 

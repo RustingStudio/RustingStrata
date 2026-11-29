@@ -2,7 +2,7 @@
 //! head) with a lightning indexer that picks the keys of a long context; every norm is a gated RMS norm; a dense FFN
 //! in the leading layer, then a sigmoid-routed MoE with a shared expert and clamped SwiGLU; soft-capped logits.
 //! CPU forward that mirrors llama.cpp `src/models/gigachat4.cpp`; matvecs and routed experts reuse `deepseek::mat`.
-//! The MTP block (the last layer of the file) is not run.
+//! The MTP block (the last layer of the file) drafts a token a step when `MTP` is on (`--mtp`).
 pub mod chat;
 pub mod forward;
 
@@ -10,6 +10,9 @@ use crate::gguf::Gguf;
 use anyhow::{Context, ensure};
 
 pub const ARCH: &str = "gigachat4";
+
+/// Greedy decode with the file's MTP block as a one-token draft (`--mtp 1` or more; set before the model loads).
+pub static MTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct GigaChat4Config {

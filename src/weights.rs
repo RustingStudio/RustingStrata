@@ -315,13 +315,18 @@ pub fn will_need(p: usize, n: usize) {
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
-/// a no-op) and `preload` reads them. `STRATA_PRELOAD=0`/`1` overrides.
-// ponytail: MemTotal, not what other programs left free; use MemAvailable if that decides wrongly.
+/// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
+/// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
+/// `STRATA_PRELOAD=0`/`1` overrides.
 pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => { static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new(); *RAM.get_or_init(crate::memory::total_ram) }.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t),
+        None => {
+            static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let ram = *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))));
+            ram.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t)
+        }
     }
 }
 
