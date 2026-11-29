@@ -133,13 +133,13 @@ static HIDE_DECODE_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
 struct Rows {
     multi: MultiProgress,
     header: ProgressBar,
-    prefill: ProgressBar,
-    prefill_bar: ProgressBar,
-    decode: ProgressBar,
+    phase: ProgressBar,
+    summary: ProgressBar,
     details: ProgressBar,
     quality: ProgressBar,
     graph: Option<Vec<ProgressBar>>,
 }
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -225,26 +225,18 @@ pub fn decoded(n: usize) {
 fn make_rows(graph: bool) -> Rows {
     let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let header = multi.add(ProgressBar::no_length());
-    let graph_prefill = graph.then(|| {
+    let graph_rows = graph.then(|| {
         (0..4)
             .map(|_| multi.add(ProgressBar::no_length()))
             .collect::<Vec<_>>()
     });
-    let prefill = multi.add(ProgressBar::no_length());
-    let graph_decode = graph.then(|| {
-        (0..4)
-            .map(|_| multi.add(ProgressBar::no_length()))
-            .collect::<Vec<_>>()
-    });
-    let decode = multi.add(ProgressBar::no_length());
-    let graph_rows: Option<Vec<ProgressBar>> = graph_prefill
-        .zip(graph_decode)
-        .map(|(p, d)| p.into_iter().chain(d).collect());
-    // Each phase caption follows its own graph. Side-by-side captions are aligned beneath their graph columns.
-    let prefill_bar = multi.add(ProgressBar::no_length());
+    // One paired phase row and one paired average/last-request row follow the graphs.
+    let phase = multi.add(ProgressBar::no_length());
+    let summary = multi.add(ProgressBar::no_length());
     let details = multi.add(ProgressBar::no_length());
     let quality = multi.add(ProgressBar::no_length());
     let plain = ProgressStyle::with_template("{wide_msg:!}").unwrap();
+
     header.set_style(
         ProgressStyle::with_template(if err() {
             "{spinner:.cyan.bold} {wide_msg:!}"
@@ -254,22 +246,21 @@ fn make_rows(graph: bool) -> Rows {
         .unwrap()
         .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
     );
-    prefill.set_style(plain.clone());
-    prefill_bar.set_style(plain.clone());
-    decode.set_style(plain.clone());
-    quality.set_style(plain.clone());
+    phase.set_style(plain.clone());
+    summary.set_style(plain.clone());
     details.set_style(plain.clone());
+    quality.set_style(plain.clone());
     if let Some(graph_rows) = &graph_rows {
         for row in graph_rows {
             row.set_style(plain.clone());
         }
     }
+
     Rows {
         multi,
         header,
-        prefill,
-        prefill_bar,
-        decode,
+        phase,
+        summary,
         details,
         quality,
         graph: graph_rows,
@@ -279,9 +270,8 @@ fn make_rows(graph: bool) -> Rows {
 fn clear_rows(rows: Rows) {
     for bar in [
         &rows.header,
-        &rows.prefill,
-        &rows.prefill_bar,
-        &rows.decode,
+        &rows.phase,
+        &rows.summary,
         &rows.details,
         &rows.quality,
     ] {
@@ -294,6 +284,7 @@ fn clear_rows(rows: Rows) {
     }
     let _ = rows.multi.clear();
 }
+
 
 /// Configure the shared terminal renderer. Chat and generate suppress decode updates while text streams to stdout.
 pub fn live(decode: bool, interval: Duration, ugly: bool, graph: bool) {
@@ -344,6 +335,31 @@ fn graph_side_by_side(prefill: &str, decode: &str, width: usize) -> bool {
     prefill.chars().count() + decode.chars().count() + 3 <= width
 }
 
+fn graph_column_width(width: usize) -> usize {
+    ((width.saturating_sub(3)) / 2).clamp(1, MAX_GRAPH_COLUMNS)
+}
+
+fn fit_column(value: &str, width: usize) -> String {
+    let mut chars = value.chars();
+    let mut out: String = chars.by_ref().take(width).collect();
+    if chars.next().is_some() && width > 0 {
+        out.pop();
+        out.push('…');
+    }
+    let used = out.chars().count();
+    out.push_str(&" ".repeat(width.saturating_sub(used)));
+    out
+}
+
+fn paired_text(left: &str, right: &str, width: usize) -> String {
+    let column_width = graph_column_width(width);
+    format!(
+        "{} │ {}",
+        fit_column(left, column_width),
+        fit_column(right, column_width)
+    )
+}
+
 fn set_graph_rows(
     rows: &Rows,
     prefill: &[f64],
@@ -351,33 +367,27 @@ fn set_graph_rows(
     show_prefill: bool,
     show_decode: bool,
     width: usize,
-    side_by_side: bool,
 ) {
     let Some(graph_rows) = &rows.graph else {
         return;
     };
-    let (p, d) = render_graphs(
-        prefill,
-        decode,
-        show_prefill,
-        show_decode,
-        width.min(MAX_GRAPH_COLUMNS),
-    );
+    let column_width = graph_column_width(width);
+    let blank = "⠀".repeat(column_width);
+    let p = if show_prefill {
+        braille_graph(prefill, column_width)
+    } else {
+        vec![blank.clone(); 4]
+    };
+    let d = if show_decode {
+        braille_graph(decode, column_width)
+    } else {
+        vec![blank; 4]
+    };
     for i in 0..4 {
-        graph_rows[i].set_message(if side_by_side && show_prefill && show_decode {
-            format!("{} │ {}", p[i], d[i])
-        } else if show_prefill {
-            p[i].clone()
-        } else {
-            String::new()
-        });
-        graph_rows[i + 4].set_message(if !side_by_side && show_decode {
-            d[i].clone()
-        } else {
-            String::new()
-        });
+        graph_rows[i].set_message(format!("{} │ {}", p[i], d[i]));
     }
 }
+
 
 fn terminal_width() -> usize {
     Term::stderr()
@@ -535,35 +545,35 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     } else {
         "INFERENCE"
     };
-    rows.header
-        .set_message(format!("{title} · {elapsed}{active}"));
+    rows.header.set_message(format!("{title} · {elapsed}{active}"));
 
     if r.mode == Mode::Calibration {
-        rows.prefill_bar.set_style(prefill_bar_style());
-        rows.prefill.set_message(format!(
+        rows.phase.set_message(format!(
             "SAMPLE {}/{} · {}",
             r.calibration.completed, r.calibration.total, r.calibration.sample
         ));
-        rows.prefill_bar
+        rows.summary.set_style(prefill_bar_style());
+        rows.summary
             .set_length(r.calibration.total.max(1) as u64);
-        rows.prefill_bar
+        rows.summary
             .set_position(r.calibration.completed.min(r.calibration.total) as u64);
-        rows.prefill_bar.set_prefix("CAL");
-        let elapsed = r
+        rows.summary.set_prefix("CAL");
+        let calibration_elapsed = r
             .calibration
             .started
             .map_or(Duration::ZERO, |t| t.elapsed());
-        rows.prefill_bar.set_message(calibration_progress(
+        rows.summary.set_message(calibration_progress(
             r.calibration.completed,
             r.calibration.total,
-            elapsed,
+            calibration_elapsed,
         ));
-        rows.decode.set_message(r.calibration.result.clone());
-        rows.details.set_message(String::new());
+        rows.details.set_message(r.calibration.result.clone());
         rows.quality.set_message(String::new());
         clear_graph(rows);
         return;
     }
+
+    let width = terminal_width();
 
     if r.persistent && r.active == 0 {
         rows.header.set_message(if r.requests == 0 {
@@ -571,82 +581,51 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         } else {
             format!("SERVER · idle · {} requests", r.requests)
         });
-        let p_avg = server_average_status(
-            r.requests,
-            "AVG PREFILL",
-            r.prefill_tokens,
-            r.prefill_seconds,
-        );
-        let d_avg =
-            server_average_status(r.requests, "AVG DECODE", r.decode_tokens, r.decode_seconds);
+
+        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
+            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
+            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+
         let p_last = if r.requests == 0 {
-            String::new()
+            "LAST —".to_string()
         } else {
-            format!(
-                "PREFILL LAST {} new · {} cached{}",
-                format_count(r.last_prefill_tokens),
-                format_count(r.last_cached_tokens),
-                weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds).map_or_else(
-                    String::new,
-                    |rate| format!(" · {} tok/s", format_rate(rate))
-                )
-            )
+            let cached = if r.last_cached_tokens > 0 {
+                format!("+{}c", format_rate(r.last_cached_tokens as f64))
+            } else {
+                String::new()
+            };
+            format!("LAST {}{}", format_rate(r.last_prefill_tokens as f64), cached)
         };
         let d_last = if r.requests == 0 {
-            String::new()
+            "LAST —".to_string()
         } else {
-            server_last_status("DECODE", r.last_decode_tokens, r.last_decode_seconds)
+            format!("LAST {} tok", format_rate(r.last_decode_tokens as f64))
         };
-        let p = [p_avg, p_last]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let d = [d_avg, d_last]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let width = terminal_width();
-        let show_p = !state.prefill_history.is_empty();
-        let show_d = !state.decode_history.is_empty();
-        let (pg, dg) = render_graphs(
-            &state.prefill_history,
-            &state.decode_history,
-            show_p,
-            show_d,
-            width.min(MAX_GRAPH_COLUMNS),
-        );
-        let side = show_p
-            && show_d
-            && p.chars().count() + d.chars().count() + 3 <= width
-            && graph_side_by_side(&pg[0], &dg[0], width);
-        rows.prefill.set_message(p);
-        rows.decode
-            .set_message(if side { String::new() } else { d.clone() });
-        rows.prefill_bar.set_message(String::new());
-        rows.prefill_bar.set_prefix("");
-        rows.prefill_bar
-            .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+
+        rows.phase.set_message(paired_text(
+            &format!("PREFILL AVG {p_avg}"),
+            &format!("DECODE AVG {d_avg}"),
+            width,
+        ));
+        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary.set_prefix("");
+        rows.summary.set_message(paired_text(&p_last, &d_last, width));
         rows.details.set_message(String::new());
         rows.quality.set_message(styled_quality_status(&r.quality));
         set_graph_rows(
             rows,
             &state.prefill_history,
             &state.decode_history,
-            show_p,
-            show_d,
+            !state.prefill_history.is_empty(),
+            !state.decode_history.is_empty(),
             width,
-            side,
         );
-        if side && !d.is_empty() {
-            set_side_decode_caption(rows, &d);
-        }
         return;
     }
 
     let prefill_pending = r.expected_prefill > state.prefill;
-    let (prefill_active, decode_active) = visible_phases(
+    let (mut prefill_visible, mut decode_visible) = visible_phases(
         state.prefill_delta,
         state.decode_delta,
         prefill_pending,
@@ -654,116 +633,84 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         state.prefill,
         state.decode,
     );
-    let prefill_active = prefill_active || !state.prefill_history.is_empty();
-    let decode_active = decode_active || (r.decode && !state.decode_history.is_empty());
-    let p_info = if prefill_active {
-        let tokens = if r.expected_prefill > 0 {
-            format!(
-                "{}/{} uncached · {} cached",
-                format_count(state.prefill),
-                format_count(r.expected_prefill),
-                format_count(r.cached_prefill)
-            )
-        } else {
-            format!(
-                "{} processed · {} cached · completion unknown",
-                format_count(state.prefill),
-                format_count(r.cached_prefill)
-            )
-        };
-        let rate = if state.prefill_rate > 0.0 {
-            format!(" · {} tok/s", format_rate(state.prefill_rate))
-        } else {
-            String::new()
-        };
-        let eta = if prefill_pending && state.prefill_rate > 0.0 {
-            format!(
-                " · ETA {}",
-                format_duration(Duration::from_secs_f64(
-                    ((r.expected_prefill - state.prefill) as f64 / state.prefill_rate)
-                        .min(u64::MAX as f64)
-                ))
-            )
-        } else {
-            String::new()
-        };
-        Some(format!("PREFILL {tokens}{rate}{eta}"))
+    prefill_visible |= !state.prefill_history.is_empty();
+    decode_visible |= r.decode && !state.decode_history.is_empty();
+
+    let p_rate = if state.prefill_rate > 0.0 {
+        format!("{}/s", format_rate(state.prefill_rate))
     } else {
-        None
+        "—/s".to_string()
     };
-    let d_info = decode_active.then(|| {
-        format!(
-            "DECODE {} generated · {} tok/s",
-            format_count(state.decode),
-            format_rate(state.decode_rate)
-        )
-    });
-    let width = terminal_width();
-    let (show_prefill_graph, show_decode_graph) = visible_graphs(
-        prefill_active,
-        decode_active,
-        state.prefill_history.len(),
-        state.decode_history.len(),
-    );
-    let graph = r.graph_enabled.then(|| {
-        render_graphs(
-            &state.prefill_history,
-            &state.decode_history,
-            show_prefill_graph,
-            show_decode_graph,
-            width.min(MAX_GRAPH_COLUMNS),
-        )
-    });
-    let side_graphs = graph.as_ref().is_some_and(|(p, d)| {
-        show_prefill_graph && show_decode_graph && graph_side_by_side(&p[0], &d[0], width)
-    });
-    rows.prefill
-        .set_message(p_info.as_ref().map_or_else(String::new, |s| {
-            format!("{}{}", paint(err(), "1;32", "PREFILL"), &s[7..])
-        }));
-    if p_info.is_some() {
-        rows.prefill_bar.set_style(prefill_bar_style());
-        rows.prefill_bar.set_prefix("PREFILL");
-        rows.prefill_bar
-            .set_length(r.expected_prefill.max(1) as u64);
-        rows.prefill_bar
-            .set_position(state.prefill.min(r.expected_prefill) as u64);
-        rows.prefill_bar.set_message(if r.expected_prefill == 0 {
-            "completion unknown".into()
+    let d_rate = if state.decode_rate > 0.0 {
+        format!("{}/s", format_rate(state.decode_rate))
+    } else {
+        "—/s".to_string()
+    };
+
+    let p_phase = if prefill_visible {
+        let mut text = format!("PREFILL {} · {p_rate}", format_rate(state.prefill as f64));
+        if prefill_pending && state.prefill_rate > 0.0 {
+            let eta = Duration::from_secs_f64(
+                ((r.expected_prefill - state.prefill) as f64 / state.prefill_rate)
+                    .min(u64::MAX as f64),
+            );
+            text.push_str(&format!(" ETA {}", format_eta(eta)));
+        }
+        text
+    } else {
+        "PREFILL —".to_string()
+    };
+    let d_phase = if decode_visible {
+        format!("DECODE {} · {d_rate}", format_rate(state.decode as f64))
+    } else {
+        "DECODE —".to_string()
+    };
+
+    rows.phase
+        .set_message(paired_text(&p_phase, &d_phase, width));
+
+    if r.persistent {
+        let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
+            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+        let d_avg = weighted_rate(r.decode_tokens, r.decode_seconds)
+            .map_or_else(|| "—".to_string(), |rate| format!("{}/s", format_rate(rate)));
+        let p_last = if r.requests == 0 {
+            "LAST —".to_string()
         } else {
-            format!(
-                "{} / {} new tokens",
-                format_count(state.prefill),
-                format_count(r.expected_prefill)
-            )
-        });
+            let cached = if r.last_cached_tokens > 0 {
+                format!("+{}c", format_rate(r.last_cached_tokens as f64))
+            } else {
+                String::new()
+            };
+            format!("LAST {}{}", format_rate(r.last_prefill_tokens as f64), cached)
+        };
+        let d_last = if r.requests == 0 {
+            "LAST —".to_string()
+        } else {
+            format!("LAST {} tok", format_rate(r.last_decode_tokens as f64))
+        };
+        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary.set_prefix("");
+        rows.summary
+            .set_message(paired_text(
+                &format!("AVG {p_avg} · {p_last}"),
+                &format!("AVG {d_avg} · {d_last}"),
+                width,
+            ));
     } else {
-        rows.prefill.set_message(String::new());
-        rows.prefill_bar.set_message(String::new());
-        rows.prefill_bar.set_prefix("");
-        rows.prefill_bar
-            .set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
+        rows.summary.set_prefix("");
+        rows.summary.set_message(String::new());
     }
-    let decode_caption = d_info.as_ref().map_or_else(String::new, |s| {
-        format!("{}{}", paint(err(), "1;33", "DECODE"), &s[6..])
-    });
-    rows.decode.set_message(if side_graphs {
-        String::new()
-    } else {
-        decode_caption.clone()
-    });
+
     set_graph_rows(
         rows,
         &state.prefill_history,
         &state.decode_history,
-        show_prefill_graph,
-        show_decode_graph,
+        prefill_visible,
+        decode_visible,
         width,
-        side_graphs,
     );
-    if side_graphs && !decode_caption.is_empty() {
-        set_side_decode_caption(rows, &decode_caption);
-    }
     rows.details.set_message(format!(
         "ELAPSED {} · {} active request{}",
         elapsed,
@@ -773,14 +720,6 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     rows.quality.set_message(styled_quality_status(&r.quality));
 }
 
-fn set_side_decode_caption(rows: &Rows, caption: &str) {
-    if let Some(graph_rows) = &rows.graph {
-        if let Some(row) = graph_rows.get(4) {
-            row.set_message(format!("{}{}", " ".repeat(MAX_GRAPH_COLUMNS + 3), caption));
-        }
-    }
-}
-
 fn clear_graph(rows: &Rows) {
     if let Some(graph_rows) = &rows.graph {
         for row in graph_rows {
@@ -788,6 +727,7 @@ fn clear_graph(rows: &Rows) {
         }
     }
 }
+
 
 fn draft_status(value: Option<(usize, usize)>) -> String {
     value.map_or_else(
@@ -1414,10 +1354,7 @@ fn status_on(on: bool, s: &str) -> String {
     }
     let s = s
         .replace("expert hit rate", "\x1b[1;36mexpert hit rate\x1b[0m")
-        .replace("draft acceptance", "\x1b[1;33mdraft acceptance\x1b[0m")
-        .replace("prefill", "\x1b[1;32mprefill\x1b[0m")
-        .replace("decode", "\x1b[1;33mdecode\x1b[0m")
-        .replace("tok/s", "\x1b[1mtok/s\x1b[0m");
+        .replace("draft acceptance", "\x1b[1;33mdraft acceptance\x1b[0m");
     format!("\x1b[2m{s}\x1b[0m")
 }
 
@@ -1467,9 +1404,26 @@ mod tests {
         assert_eq!(status_on(true, "warning: x"), "\x1b[1;33mwarning\x1b[0m: x");
         assert_eq!(status_on(true, "error: x"), "\x1b[1;31merror\x1b[0m: x");
         assert_eq!(status_on(true, "loaded m"), "\x1b[2mloaded m\x1b[0m");
-        assert!(status_on(true, "attn_decode_gqa*").contains("\x1b[1;33mdecode\x1b[0m"));
-        assert!(status_on(true, "attn_prefill_*").contains("\x1b[1;32mprefill\x1b[0m"));
+        assert!(!status_on(true, "attn_decode_gqa*").contains("\x1b[1;33mdecode\x1b[0m"));
+        assert!(!status_on(true, "attn_prefill_*").contains("\x1b[1;32mprefill\x1b[0m"));
         assert_eq!(paint(false, "1", "a"), "a");
+    }
+
+    #[test]
+    fn paired_metrics_stay_within_their_graph_columns() {
+        let width = 120;
+        let paired = paired_text(
+            "PREFILL 123,456 · 12,345/s ETA 12.3s",
+            "DECODE 7,914 · 26.4/s",
+            width,
+        );
+        assert_eq!(paired.chars().count(), graph_column_width(width) * 2 + 3);
+        let divider = paired.find('│').unwrap();
+        assert!(divider > 0);
+        assert!(divider < paired.len());
+        assert!(paired[..divider].contains("PREFILL"));
+        assert!(paired[divider..].contains("DECODE"));
+        assert!(!paired.contains('\n'));
     }
 
     #[test]
