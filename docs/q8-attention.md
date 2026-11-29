@@ -108,3 +108,9 @@ The P11 benefit passed the registered threshold against both controls in all thr
 | 3 | U | 99.02 | 14.06 | 14.08 |
 | 3 | P00 | 39.16 | 12.72 | 12.74 |
 | 3 | P11 | 138.74 | 19.69 | 21.04 |
+
+### P00 follow-up at 128K
+
+Twelve release-binary sessions used the original block 3 fixture (130944 input tokens and 128 generated), with two reversed-order comparisons and checks of actual expert placement after KV growth. P00 versus U with ten resident expert layers and no profiler measured +0.35% prefill, +1.67% cold decode and +1.37% exact-cache decode. With nine layers under Nsight the differences were +0.07%, +0.43% and +1.39%. The original adaptive OFF gate remains failed.
+
+A separate P00 diagnostic reserved the full KV cache before placing the experts. With eleven layers, Nsight reduced prefill, cold decode and cached decode by 28.92%, 10.00% and 6.05% in the completed pair. The second attached process timed out after 1202 seconds without progress at input token 102656. Its bare counterpart finished prefill in 1547 seconds. Across two bare pairs, eleven versus ten layers improved cached decode by 10.14% and decode on the same 127 forced input IDs by 7.91% (paired medians). Prefill and cold decode changed sign between repeats. In the original slowest session the final physical mask is unknown. Its trace contained 50.2 million consecutive synchronization records for one CUDA event and lacked kernel records needed to identify the delay. These controls did not establish a fork-specific defect. The lab evidence is in `optimization-lab/experiments/20261128-p00-causal-128k/DECISION.md`.
