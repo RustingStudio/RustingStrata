@@ -308,7 +308,9 @@ const MAX_GRAPH_COLUMNS: usize = 30;
 const MAX_GRAPH_SAMPLES: usize = MAX_GRAPH_COLUMNS * 2;
 
 fn graph_column_width(width: usize) -> usize {
-    ((width.saturating_sub(3)) / 2).clamp(1, MAX_GRAPH_COLUMNS)
+    // Two equally sized graph columns plus the three-character separator must
+    // fit the terminal. Avoid forcing a one-character graph on narrow terminals.
+    (width.saturating_sub(3) / 2).min(MAX_GRAPH_COLUMNS)
 }
 
 fn fit_column(value: &str, width: usize) -> String {
@@ -333,32 +335,62 @@ fn paired_text(left: &str, right: &str, width: usize) -> String {
 }
 
 /// Four terminal rows, with each Braille cell encoding two adjacent time samples.
+const GRAPH_ROWS: usize = 4;
+const BRAILLE_DOTS_PER_COLUMN: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
+const BRAILLE_DOTS_PER_RIGHT_COLUMN: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
+
+/// Convert a rate into a 0..=16 vertical height. A terminal row contains four
+/// Braille dot rows, so the four stacked terminal rows form one 16-dot bar.
+fn graph_height(rate: f64, max_rate: f64) -> usize {
+    if !rate.is_finite() || rate <= 0.0 || !max_rate.is_finite() || max_rate <= 0.0 {
+        0
+    } else {
+        (rate / max_rate * (GRAPH_ROWS * 4) as f64)
+            .ceil()
+            .clamp(1.0, (GRAPH_ROWS * 4) as f64) as usize
+    }
+}
+
+/// Return the dots for one quarter of a vertically stacked bar. Rows are
+/// ordered top-to-bottom, while Braille dot indices are filled bottom-to-top.
+fn braille_row_bits(height: usize, dots: &[u32; 4], row: usize) -> u32 {
+    let levels_below = (GRAPH_ROWS - 1 - row) * 4;
+    let filled_here = height.saturating_sub(levels_below).min(4);
+    dots.iter().take(filled_here).copied().fold(0, |bits, dot| bits | dot)
+}
+
+/// Four terminal rows form a vertical graph. Each Braille cell carries two
+/// adjacent time samples: the left dot column is the older sample and the
+/// right dot column is the newer sample. The stacked rows extend bar height,
+/// not the time axis.
 fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
     let width = width.min(MAX_GRAPH_COLUMNS);
-    if width == 0 { return vec![String::new(); 4]; }
+    if width == 0 {
+        return vec![String::new(); GRAPH_ROWS];
+    }
+
     let sample_count = values.len().min(width * 2);
     let recent = &values[values.len().saturating_sub(sample_count)..];
-    let max_rate = recent.iter().copied().fold(0.0_f64, f64::max);
-    const LEFT_DOTS: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
-    const RIGHT_DOTS: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
-    let mut rows = vec![String::new(); 4];
+    let max_rate = recent
+        .iter()
+        .copied()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .fold(0.0_f64, f64::max);
+    let mut rows = vec![String::new(); GRAPH_ROWS];
+
     for pair in recent.chunks(2) {
-        let left = if max_rate > 0.0 {
-            (pair[0] / max_rate * 4.0).ceil().clamp(0.0, 4.0) as usize
-        } else { 0 };
-        let right = pair.get(1).map_or(0, |rate| {
-            if max_rate > 0.0 { (rate / max_rate * 4.0).ceil().clamp(0.0, 4.0) as usize } else { 0 }
-        });
-        for row in 0..4 {
-            let mut bits = 0_u32;
-            if left > row { bits |= LEFT_DOTS[row]; }
-            if right > row { bits |= RIGHT_DOTS[row]; }
-            rows[row].push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
+        let left = graph_height(pair[0], max_rate);
+        let right = pair.get(1).map_or(0, |rate| graph_height(*rate, max_rate));
+        for (row, output) in rows.iter_mut().enumerate() {
+            let bits = braille_row_bits(left, &BRAILLE_DOTS_PER_COLUMN, row)
+                | braille_row_bits(right, &BRAILLE_DOTS_PER_RIGHT_COLUMN, row);
+            output.push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
         }
     }
+
     for row in &mut rows {
-        let len = row.chars().count();
-        row.push_str(&"⠀".repeat(width.saturating_sub(len)));
+        let rendered = row.chars().count();
+        row.push_str(&"⠀".repeat(width.saturating_sub(rendered)));
     }
     rows
 }
@@ -372,11 +404,15 @@ fn set_graph_rows(
     width: usize,
 ) {
     let Some(graph) = &rows.graph else { return; };
+    if width < 3 {
+        clear_graph(rows);
+        return;
+    }
     let column_width = graph_column_width(width);
-    let blank = vec!["⠀".repeat(column_width); 4];
+    let blank = vec!["⠀".repeat(column_width); GRAPH_ROWS];
     let p = if show_prefill { braille_graph(prefill, column_width) } else { blank.clone() };
     let d = if show_decode { braille_graph(decode, column_width) } else { blank };
-    for row in 0..4 {
+    for row in 0..GRAPH_ROWS {
         graph[row].set_message(format!("{} │ {}", p[row], d[row]));
     }
 }
@@ -1537,13 +1573,32 @@ mod tests {
         assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
         assert_eq!(sample_rate(0, 1.0), 0.0);
 
-        let graph = braille_graph(&[1.0, 1.0], 1);
-        assert_eq!(graph.len(), 4);
+        // One cell has two temporal samples, left-to-right. Four terminal
+        // rows extend each bar vertically to 16 Braille dot levels.
+        let graph = braille_graph(&[16.0, 1.0], 1);
+        assert_eq!(graph.len(), GRAPH_ROWS);
         assert!(graph.iter().all(|row| row.chars().count() == 1));
-        assert!(graph.iter().any(|row| row.chars().next().unwrap() as u32 != 0x2800));
+        let codes: Vec<u32> = graph.iter()
+            .map(|row| row.chars().next().unwrap() as u32 - 0x2800)
+            .collect();
+        assert_eq!(codes, vec![0x47, 0x47, 0x47, 0xC7]);
+
+        // A newer/right-hand sample alone fills only the right Braille column.
+        let right_only = braille_graph(&[0.0, 16.0], 1);
+        let right_codes: Vec<u32> = right_only.iter()
+            .map(|row| row.chars().next().unwrap() as u32 - 0x2800)
+            .collect();
+        assert_eq!(right_codes, vec![0xB8; GRAPH_ROWS]);
+
+        // Each pair occupies one glyph; samples beyond the visible window are
+        // cropped from the left, preserving the most recent rates.
         let graph = braille_graph(&[1.0, 2.0, 3.0], 2);
-        assert_eq!(graph.len(), 4);
+        assert_eq!(graph.len(), GRAPH_ROWS);
         assert!(graph.iter().all(|row| row.chars().count() == 2));
+        let narrow = graph_column_width(2);
+        assert_eq!(narrow, 0);
+        assert_eq!(graph_column_width(3), 0);
+        assert_eq!(graph_column_width(80), 30);
 
         let mut history = std::collections::VecDeque::new();
         for n in 1..=MAX_GRAPH_SAMPLES {
