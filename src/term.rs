@@ -365,12 +365,13 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     } else { None };
     let d_info = decode_active.then(|| format!("DECODE {} generated · {} tok/s", format_count(state.decode), format_rate(state.decode_rate)));
     let width = terminal_width();
-    let graph = r.graph_enabled.then(|| render_graphs(&state.prefill_history, &state.decode_history, prefill_active, decode_active, width.min(MAX_GRAPH_COLUMNS)));
+    let (show_prefill_graph, show_decode_graph) = visible_graphs(prefill_active, decode_active, state.prefill_history.len(), state.decode_history.len());
+    let graph = r.graph_enabled.then(|| render_graphs(&state.prefill_history, &state.decode_history, show_prefill_graph, show_decode_graph, width.min(MAX_GRAPH_COLUMNS)));
     let info_pair_width = p_info.as_ref().map_or(0, |s| s.chars().count())
         + d_info.as_ref().map_or(0, |s| s.chars().count()) + 3;
-    let side_by_side = prefill_active && decode_active && info_pair_width <= width
-        && graph.as_ref().is_none_or(|(p, d)| graph_side_by_side(&p[0], &d[0], width));
-    if side_by_side {
+    let side_info = prefill_active && decode_active && info_pair_width <= width;
+    let side_graphs = graph.as_ref().is_some_and(|(p, d)| show_prefill_graph && show_decode_graph && graph_side_by_side(&p[0], &d[0], width));
+    if side_info {
         let p = p_info.as_deref().unwrap_or("");
         let d = d_info.as_deref().unwrap_or("");
         rows.prefill.set_message(format!("{}{}   {}{}", paint(err(), "1;32", "PREFILL"), paint(err(), "2", &p[7..]), paint(err(), "1;33", "DECODE"), paint(err(), "2", &d[6..])));
@@ -391,9 +392,9 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         rows.prefill_bar.set_prefix("");
         rows.prefill_bar.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
     }
-    if side_by_side { rows.decode.set_message(String::new()); }
+    if side_info { rows.decode.set_message(String::new()); }
     else { rows.decode.set_message(d_info.as_ref().map_or_else(String::new, |s| format!("{}{}", paint(err(), "1;33", "DECODE"), &s[6..]))); }
-    set_graph_rows(rows, &state.prefill_history, &state.decode_history, prefill_active, decode_active, width, side_by_side);
+    set_graph_rows(rows, &state.prefill_history, &state.decode_history, show_prefill_graph, show_decode_graph, width, side_graphs);
     rows.details.set_message(format!("ELAPSED {} · {} active request{}", elapsed, r.active, if r.active == 1 { "" } else { "s" }));
     rows.quality.set_message(styled_quality_status(&r.quality));
 }
@@ -432,6 +433,10 @@ fn visible_phases(prefill_delta: usize, decode_delta: usize, prefill_pending: bo
     let prefill = prefill_delta > 0 || (prefill_pending && decoded == 0);
     let decode = decode_enabled && (decode_delta > 0 || decoded > 0);
     (prefill, decode)
+}
+
+fn visible_graphs(prefill_active: bool, decode_active: bool, prefill_samples: usize, decode_samples: usize) -> (bool, bool) {
+    (prefill_active || prefill_samples > 0, decode_active || decode_samples > 0)
 }
 
 fn status_worker() {
@@ -818,6 +823,9 @@ mod tests {
         assert_eq!(visible_phases(0, 10, true, true, 10), (false, true));
         assert_eq!(visible_phases(10, 0, true, true, 0), (true, false));
         assert_eq!(visible_phases(10, 4, true, true, 4), (true, true));
+        assert_eq!(visible_graphs(false, true, 8, 1), (true, true));
+        assert_eq!(visible_graphs(false, false, 8, 3), (true, true));
+        assert_eq!(visible_graphs(false, true, 0, 2), (false, true));
         let p = format!("PREFILL {}/{} uncached · {} cached · {} tok/s · ETA {}", format_count(4096), format_count(8192), format_count(512), format_rate(1284.0), format_duration(Duration::from_millis(3190)));
         let d = format!("DECODE {} generated · {} tok/s", format_count(128), format_rate(32.6));
         assert!(p.contains("4,096/8,192 uncached") && p.contains("512 cached") && p.contains("ETA 3.19s"));
