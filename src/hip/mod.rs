@@ -35,6 +35,20 @@ pub struct Gpu {
     hip: Arc<ffi::Hip>,
     device: usize,
     stream: ffi::Stream,
+    /// The copy queue for `beside`: inside it, `htod` copies go here beside the kernels on `stream`.
+    side: ffi::Stream,
+    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
+    beside: std::sync::atomic::AtomicBool,
+    /// Beside-mark events, created once and reused round robin: a `hipStreamWaitEvent` already queued keeps the
+    /// record it saw, so a mark must stay alive while the main queue can still be waiting on it.
+    beside_marks: Vec<Event>,
+    next_beside_mark: std::sync::atomic::AtomicUsize,
+    /// Reusable: records where the main queue stood when a `beside` began, so the side queue can wait for it.
+    /// Sized like `beside_marks`: a re-record while a wait on the old record is still queued is undefined, so the
+    /// two rings advance together and an index is not reused until every event of that index has completed.
+    beside_starts: Vec<Event>,
+    /// The mark index of the last `beside`'s side record; the next `beside` makes the main queue wait on it.
+    lag: Mutex<Option<usize>>,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -178,6 +192,10 @@ impl Gpu {
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
+        let mut side: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
+        let beside_marks = (0..BESIDE_MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
+        let beside_starts = (0..BESIDE_MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let mut module: ffi::Module = std::ptr::null_mut();
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
         let mut fns = HashMap::new();
@@ -209,7 +227,8 @@ impl Gpu {
         let mut dev: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
-        Ok(Gpu { hip, device, stream, fns, arch, kv_q8, max_smem, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, beside: Default::default(), beside_starts,
+                 beside_marks, next_beside_mark: Default::default(), lag: Default::default(), fns, arch, kv_q8, max_smem, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -234,7 +253,53 @@ impl Gpu {
     }
 
     fn wait(&self) -> anyhow::Result<()> {
+        // The side queue holds copies `beside` left for the main queue to see before the next launch, and `sync`
+        // means all device work: wait it too.
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
+    }
+
+    /// Make `dst` wait for `i`'s record on the mark ring.
+    fn mark_wait(&self, dst: ffi::Stream, i: usize) -> anyhow::Result<()> {
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(dst, self.beside_marks[i % BESIDE_MARKS].ev, 0) }, "hipStreamWaitEvent")
+    }
+
+    /// `i`'s start event recorded on `dst`, for the side queue to wait on. The start ring advances with the mark
+    /// ring, so a start is not re-recorded while the wait on its previous record can still be queued.
+    fn start(&self, dst: ffi::Stream, i: usize) -> anyhow::Result<()> {
+        Ok(self.beside_starts[i % BESIDE_MARKS].record(dst)?)
+    }
+
+    /// Queue a host-to-device copy on `stream` and return once `src` may be reused: from pageable memory the
+    /// runtime stages the buffer inside the call, and large copies go through the pinned ring so the DMA does not
+    /// stop the host (expert streaming during prefill).
+    fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        if src.len() < RING_MIN {
+            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
+                                                     ffi::MEMCPY_H2D, stream) };
+            return self.hip.check(r, "hipMemcpyAsync(htod)");
+        }
+        let mut g = self.staging.lock().unwrap();
+        for (i, c) in src.chunks(RING).enumerate() {
+            if g.head + c.len() > RING { g.head = 0; }
+            let (a, b) = (g.head, g.head + c.len());
+            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
+            // event is recorded on the stream its copy went to, so this waits on the right queue.
+            while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
+                let (_, _, ev) = g.busy.pop_front().unwrap();
+                self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), g.host.add(a), c.len()) };
+            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
+                                                     g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, stream) };
+            self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
+            let ev = Event::new(&self.hip)?;
+            ev.record(stream)?;
+            g.busy.push_back((a, b, ev));
+            g.head = b;
+        }
+        Ok(())
     }
 
     fn ptr(&self, b: &Buf) -> u64 { b.addr() }
@@ -421,6 +486,9 @@ const GRAPHS_MAX: usize = 32;
 
 const RING: usize = 64 << 20;
 const RING_MIN: usize = 256 << 10;
+/// The beside-mark ring: one event per `beside` records the side queue; the main queue waits on the previous one.
+/// Deeper than the lag by enough that a mark is not overwritten while a wait on it is still queued.
+const BESIDE_MARKS: usize = 8;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
     let mut p: *mut c_void = std::ptr::null_mut();
@@ -462,35 +530,12 @@ impl Backend for Gpu {
         Ok(b)
     }
 
-    /// Queue a host-to-device copy on the stream and return once `src` may be reused: from pageable memory the
-    /// runtime stages the buffer inside the call, and large copies go through the pinned ring so the DMA does not
-    /// stop the host (expert streaming during prefill).
+    /// Queue a host-to-device copy on the stream, or on the copy queue inside `beside`, and return once `src` may
+    /// be reused: from pageable memory the runtime stages the buffer inside the call, and large copies go through
+    /// the pinned ring so the DMA does not stop the host (expert streaming during prefill).
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
-        if src.len() < RING_MIN {
-            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
-                                                     ffi::MEMCPY_H2D, self.stream) };
-            return self.hip.check(r, "hipMemcpyAsync(htod)");
-        }
-        let mut g = self.staging.lock().unwrap();
-        for (i, c) in src.chunks(RING).enumerate() {
-            if g.head + c.len() > RING { g.head = 0; }
-            let (a, b) = (g.head, g.head + c.len());
-            // Regions still being read by an earlier copy have to complete before the host overwrites them.
-            while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
-                let (_, _, ev) = g.busy.pop_front().unwrap();
-                self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
-            }
-            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), g.host.add(a), c.len()) };
-            let r = unsafe { (self.hip.memcpy_async)((dst.addr() + (off + i * RING) as u64) as *mut c_void,
-                                                     g.host.add(a) as *const c_void, c.len(), ffi::MEMCPY_H2D, self.stream) };
-            self.hip.check(r, "hipMemcpyAsync(htod ring)")?;
-            let ev = Event::new(&self.hip)?;
-            ev.record(self.stream)?;
-            g.busy.push_back((a, b, ev));
-            g.head = b;
-        }
-        Ok(())
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        self.htod_on(st, src, dst, off)
     }
 
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
@@ -521,6 +566,37 @@ impl Backend for Gpu {
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+
+    fn beside_overlaps(&self) -> bool { true }
+
+    /// CUDA's shape: the copy queue catches up with the kernels before `f`, `f`'s copies queue there beside its
+    /// launches, and the main queue waits on the PREVIOUS `beside`'s mark only, so this step's copies hide behind the
+    /// next step's kernels. A mark is reused round robin; a wait already queued keeps the record it saw.
+    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // The copies see the ops queued before `f`: the side queue waits for the main one as it stands now. Take
+        // the index first, so this beside's start and its mark share one slot of the two rings.
+        let i = self.next_beside_mark.fetch_add(1, Relaxed) % BESIDE_MARKS;
+        if *TRACE { crate::say!("hip beside {i}: copies on side, kernels on main"); }
+        self.start(self.stream, i)?;
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.side, self.beside_starts[i].ev, 0) }, "hipStreamWaitEvent")?;
+        self.beside.store(true, Relaxed);
+        let r = f();
+        self.beside.store(false, Relaxed);
+        self.beside_marks[i].record(self.side)?;
+        // Only the previous beside's copies: waiting on this one would put the kernels behind the copies.
+        if let Some(p) = self.lag.lock().unwrap().replace(i) { self.mark_wait(self.stream, p)?; }
+        r
+    }
+
+    /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
+    fn beside_join(&self) -> anyhow::Result<()> {
+        self.lag.lock().unwrap().take();
+        let i = self.next_beside_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % BESIDE_MARKS;
+        if *TRACE { crate::say!("hip beside_join {i}: main waits for the side queue"); }
+        self.beside_marks[i].record(self.side)?;
+        self.mark_wait(self.stream, i)
+    }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
