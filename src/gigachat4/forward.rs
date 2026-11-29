@@ -423,9 +423,10 @@ impl<'a> GigaChat4Model<'a> {
                 let sc = 1.0 / ((hd * c.idx_n_head) as f32).sqrt();
                 let nq = c.idx_n_head * hd;
                 let mut iq = iq;
-                for (i, &t) in long.iter().enumerate() {
-                    for h in iq[i * nq..(i + 1) * nq].chunks_exact_mut(hd) { rope_neox(&self.rope, h, p0 + t); }
-                }
+                let rope = &self.rope;
+                iq.par_chunks_exact_mut(nq).zip(&long).for_each(|(q, &t)| {
+                    for h in q.chunks_exact_mut(hd) { rope_neox(rope, h, p0 + t); }
+                });
                 let iw: Vec<f32> = long.iter().flat_map(|&t| &p[4][t * c.idx_n_head..(t + 1) * c.idx_n_head]).map(|v| v * sc).collect();
                 // On the GPU: the scores of every query over all the keys, then each query's top keys among its own.
                 let ik = &self.state[il].ik;

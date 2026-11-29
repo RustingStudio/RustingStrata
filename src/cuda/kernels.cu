@@ -2649,31 +2649,34 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
 }
 
 // Lightning-indexer scores (GigaChat 4): out[t][j] = sum_h max(q[t][h] . k[j], 0) * w[t][h], head dim 128. Block =
-// (64 keys, 4 queries), thread = one (query, key); the key tile sits in shared memory with rows of 129 floats.
+// (64 keys, 16 queries), thread = one key and 4 queries; the key tile sits in shared memory with rows of 129 floats,
+// the query tile as [dim][16] so a thread reads its 4 queries as one float4 (a broadcast in the warp).
 extern "C" __global__ void idx_score(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh) {
     __shared__ float ks[64 * 129];
-    __shared__ float qs[4 * 128];
-    int j0 = blockIdx.x * 64, t0 = blockIdx.y * 4, tid = threadIdx.x, jl = tid & 63, tl = tid >> 6;
+    __shared__ __align__(16) float qs[128 * 16];
+    int j0 = blockIdx.x * 64, t0 = blockIdx.y * 16, tid = threadIdx.x, jl = tid & 63, tg = (tid >> 6) * 4;
     for (int i = tid; i < 64 * 128; i += 256) {
         int r = i >> 7, d = i & 127;
         ks[r * 129 + d] = j0 + r < nk ? k[(size_t)(j0 + r) * 128 + d] : 0.0f;
     }
-    int t = t0 + tl;
-    float s = 0.0f;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int h = 0; h < nh; h++) {
         __syncthreads();
-        for (int i = tid; i < 4 * 128; i += 256) {
-            int qt = t0 + (i >> 7);
-            qs[i] = qt < nt ? q[((size_t)qt * nh + h) * 128 + (i & 127)] : 0.0f;
+        for (int i = tid; i < 16 * 128; i += 256) {
+            int qt = t0 + (i >> 7), d = i & 127;
+            qs[d * 16 + (i >> 7)] = qt < nt ? q[((size_t)qt * nh + h) * 128 + d] : 0.0f;
         }
         __syncthreads();
         const float* kr = ks + jl * 129;
-        const float* qr = qs + tl * 128;
-        float d = 0.0f;
-        for (int i = 0; i < 128; i++) d = fmaf(qr[i], kr[i], d);
-        if (t < nt) s = fmaf(fmaxf(d, 0.0f), w[(size_t)t * nh + h], s);
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 128; i++) {
+            float4 qv = *(const float4*)(qs + i * 16 + tg);
+            float kv = kr[i];
+            d[0] = fmaf(qv.x, kv, d[0]); d[1] = fmaf(qv.y, kv, d[1]); d[2] = fmaf(qv.z, kv, d[2]); d[3] = fmaf(qv.w, kv, d[3]);
+        }
+        for (int r = 0; r < 4; r++) if (t0 + tg + r < nt) s[r] = fmaf(fmaxf(d[r], 0.0f), w[(size_t)(t0 + tg + r) * nh + h], s[r]);
     }
-    if (t < nt && j0 + jl < nk) out[(size_t)t * nk + j0 + jl] = s;
+    if (j0 + jl < nk) for (int r = 0; r < 4; r++) if (t0 + tg + r < nt) out[(size_t)(t0 + tg + r) * nk + j0 + jl] = s[r];
 }
 
 // The key splits of `mla_attn` merged: block = one (query, head), thread = one value of vd.

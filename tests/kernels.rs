@@ -2153,6 +2153,31 @@ fn router_topk_sigmoid_matches_cpu() {
     }
 }
 
+/// `idx_score` (GigaChat 4 indexer) bit for bit against the host sum in the same order, on a shape with partial tiles.
+#[test]
+fn idx_score_matches_cpu() {
+    let (nt, nk, nh, hd) = (19usize, 70usize, 3usize, 128usize);
+    let (q, k, w) = (xs(nt * nh * hd), xs(nk * hd), xs(nt * nh));
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        let (dq, dk, dw, out) = (up(g, &q), up(g, &k), up(g, &w), g.zeros::<f32>(nt * nk).unwrap());
+        if g.idx_score(dq.addr(), dw.addr(), dk.addr(), out.addr(), nt, nk, nh, hd).is_err() { continue; }
+        eprintln!("backend {bk}");
+        let got = down::<f32>(g, &out);
+        for t in 0..nt {
+            for j in 0..nk {
+                let mut s = 0f32;
+                for h in 0..nh {
+                    let qr = &q[(t * nh + h) * hd..][..hd];
+                    let d = qr.iter().zip(&k[j * hd..][..hd]).fold(0f32, |d, (a, b)| a.mul_add(*b, d));
+                    s = d.max(0.0).mul_add(w[t * nh + h], s);
+                }
+                assert_eq!(got[t * nk + j].to_bits(), s.to_bits(), "t {t} key {j}");
+            }
+        }
+    }
+}
+
 /// The Inkling 2 decode kernels against the host formulas of `inkling2::forward` (`mix`, `control`, `convolve`,
 /// `clip`, `attention`), written out here on small shapes.
 #[test]
