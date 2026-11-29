@@ -332,14 +332,6 @@ fn paired_text(left: &str, right: &str, width: usize) -> String {
     )
 }
 
-fn braille_height(rate: f64, max_rate: f64) -> usize {
-    if !rate.is_finite() || rate <= 0.0 || max_rate <= 0.0 {
-        0
-    } else {
-        ((rate / max_rate) * 4.0).ceil().clamp(1.0, 4.0) as usize
-    }
-}
-
 /// Four terminal rows. Each Braille cell carries two time samples using all eight dots.
 fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
     let width = width.min(MAX_GRAPH_COLUMNS);
