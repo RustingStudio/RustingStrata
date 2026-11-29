@@ -343,7 +343,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         rows.prefill_bar.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.decode.set_message(server_average_status(r.requests, "DECODE", r.decode_tokens, r.decode_seconds));
         rows.details.set_message(String::new());
-        rows.quality.set_message(quality_status(&r.quality));
+        rows.quality.set_message(styled_quality_status(&r.quality));
         clear_graph(rows);
         return;
     }
@@ -374,10 +374,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         rows.decode.set_message(format!("{} {} generated · {} tok/s", paint(err(), "1;33", "DECODE"), format_count(state.decode), paint(err(), "1;33", &format_rate(state.decode_rate))));
     } else { rows.decode.set_message(String::new()); }
     rows.details.set_message(format!("ELAPSED {} · {} active request{}", elapsed, r.active, if r.active == 1 { "" } else { "s" }));
-    let quality = quality_status(&r.quality)
-        .replace("DRAFT acceptance", &paint(err(), "1;33", "DRAFT acceptance"))
-        .replace("EXPERT hit rate", &paint(err(), "1;36", "EXPERT hit rate"));
-    rows.quality.set_message(quality);
+    rows.quality.set_message(styled_quality_status(&r.quality));
     if let Some(graph_rows) = &rows.graph {
         let graph = render_graphs(&state.prefill_history, &state.decode_history, prefill_active, decode_active, terminal_width().saturating_sub(1));
         for (row, message) in graph_rows.iter().zip(graph) { row.set_message(message); }
@@ -406,6 +403,12 @@ fn quality_status(quality: &Quality) -> String {
         quality.drafts.map(|v| draft_status(Some(v))),
         quality.experts.map(|v| expert_status(Some(v))),
     ].into_iter().flatten().filter(|s| !s.ends_with('—')).collect::<Vec<_>>().join("   ·   ")
+}
+
+fn styled_quality_status(quality: &Quality) -> String {
+    quality_status(quality)
+        .replace("DRAFT acceptance", &paint(err(), "1;33", "DRAFT acceptance"))
+        .replace("EXPERT hit rate", &paint(err(), "1;36", "EXPERT hit rate"))
 }
 
 fn visible_phases(prefill_delta: usize, decode_delta: usize, prefill_pending: bool, decode_enabled: bool, decoded: usize) -> (bool, bool) {
@@ -801,6 +804,9 @@ mod tests {
         assert_eq!(draft_status(Some((0, 0))), "DRAFT acceptance —");
         assert_eq!(expert_status(None), "EXPERT hit rate —");
         assert_eq!(quality_status(&Quality::default()), "");
+        let quality = styled_quality_status(&Quality { drafts: Some((100, 75)), experts: Some((80, 20)) });
+        assert!(quality.contains("DRAFT acceptance") && quality.contains("75.0%"));
+        assert!(quality.contains("EXPERT hit rate") && quality.contains("80.0%"));
         assert_eq!(calibration_progress(1, 4, Duration::from_secs(8)), "25% · ETA 24s · 3 left");
         assert_eq!(calibration_result(Some(1284.0), Some(32.6), Some((100, 75))), "PREFILL 1284 tok/s · DECODE 32.6 tok/s · DRAFT 75.0%");
         assert_eq!(weighted_rate(120, 2.0), Some(60.0));
