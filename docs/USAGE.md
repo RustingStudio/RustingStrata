@@ -16,7 +16,7 @@ On a terminal the engine's notes on stderr are dim, `warning` and `error` are co
 the prompt in colour and the reasoning dim. Output that goes to a pipe or a file has no escape codes; `NO_COLOR=1`
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
-Inference and calibration keep timestamped speed logs by default. Pass `--pretty` to opt into the inline status and progress panel on a terminal; The panel is written to stderr, so generated model text on stdout is unchanged.
+Inference and calibration keep timestamped speed logs by default. Pass `--pretty` to opt into the inline status and progress panel on a terminal. The panel is written to stderr, so generated model text on stdout is unchanged.
 
 For inference, `--graph` (requires `--pretty`) adds side-by-side, four-row Braille graphs for prefill and decode speed. Each Braille character encodes two adjacent time samples. The history keeps up to 100 recent rates, with each graph capped at 50 characters wide and reduced to fit narrower terminals. Average and last-request text uses the full available terminal width independently of the graph width, and is shortened only when the terminal is too narrow to fit it.
 
