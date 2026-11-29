@@ -859,6 +859,7 @@ dependencies = [
  "ash",
  "base64 0.22.1",
  "clap",
+ "console",
  "cudarc",
  "half",
  "image",

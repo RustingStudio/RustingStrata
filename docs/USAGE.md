@@ -16,9 +16,9 @@ On a terminal the engine's notes on stderr are dim, `warning` and `error` are co
 the prompt in colour and the reasoning dim. Output that goes to a pipe or a file has no escape codes; `NO_COLOR=1`
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
-Inference and calibration show a bottom-anchored status panel on stderr. With `--status-graph`, the eight-row panel
-draws a scaled, two-row Braille graph for each active phase; narrow terminals truncate lower-priority graph detail.
-Its refresh interval defaults to
+Inference and calibration show a bottom-anchored status panel on stderr. With `--status-graph`, the panel adds a
+four-row Braille graph whose columns resize and stay aligned when the terminal width changes. When both phases are
+active, their graphs share the available width. Its refresh interval defaults to
 500ms; pass `--status-interval 100ms` through `--status-interval 5s` to change it, or set
 `STRATA_STATUS_INTERVAL` (a command-line value takes precedence). `--ugly` restores the timestamped speed logs,
 and `--status-graph` adds scaled Braille speed graphs. These options can also be set in engine config objects
@@ -338,8 +338,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - The default refresh interval is `500ms`. Set `--status-interval` from `100ms` through `5s`, for example:
   `rustingstrata chat --model model.gguf --status-interval 250ms` or
   `rustingstrata serve --model model.gguf --status-interval 1s`. `STRATA_STATUS_INTERVAL=500ms` supplies the default
-  when the flag is absent; `--preset` can also set `status_interval = "250ms"`. Pass `--status-graph` for a compact
-  scaled two-row Braille graphs that show the active prefill/decode phases, or `--ugly` to use the original
+  when the flag is absent; `--preset` can also set `status_interval = "250ms"`. Pass `--status-graph` to show
+  four-row Braille graphs for the active prefill/decode phases, or `--ugly` to use the original
   timestamped status logs. When stderr is piped or redirected, or `TERM=dumb`, the inline
   animation is disabled. `NO_COLOR` disables ANSI color while keeping the plain indicator; model output on stdout is
   unchanged.
