@@ -147,6 +147,11 @@ struct Run {
     decode_tokens: usize,
     decode_seconds: f64,
     requests: usize,
+    last_prefill_tokens: usize,
+    last_cached_tokens: usize,
+    last_prefill_seconds: f64,
+    last_decode_tokens: usize,
+    last_decode_seconds: f64,
     mode: Mode,
     calibration: CalibrationStatus,
     rows: Option<Rows>,
@@ -256,7 +261,7 @@ fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
     if n == 0 { return vec![String::new(); 4]; }
     let recent = &values[values.len() - n..];
     let max = recent.iter().copied().fold(0.0f64, f64::max);
-    let mut rows = vec!["⠀".repeat(width - n); 4];
+    let mut rows = vec![String::new(); 4];
     for &rate in recent {
         let filled = if max <= 0.0 { 0 } else { ((rate / max) * 16.0).round().clamp(0.0, 16.0) as usize };
         for (row, line) in rows.iter_mut().enumerate() {
@@ -267,7 +272,13 @@ fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
             line.push(char::from_u32(0x2800 + bits).unwrap_or(' '));
         }
     }
+    for row in &mut rows { row.push_str(&"⠀".repeat(width - n)); }
     rows
+}
+
+fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
+    if history.len() < MAX_GRAPH_COLUMNS { history.push_back(rate); }
+    else if let Some(last) = history.back_mut() { *last = rate; }
 }
 
 fn calibration_progress(completed: usize, total: usize, elapsed: Duration) -> String {
@@ -299,6 +310,12 @@ fn average_status(phase: &str, tokens: usize, seconds: f64) -> String {
 
 fn server_average_status(requests: usize, phase: &str, tokens: usize, seconds: f64) -> String {
     if requests == 0 { String::new() } else { average_status(phase, tokens, seconds) }
+}
+
+fn server_last_status(phase: &str, tokens: usize, seconds: f64) -> String {
+    let mut s = format!("LAST {} tokens", format_count(tokens));
+    if let Some(rate) = weighted_rate(tokens, seconds) { s.push_str(&format!(" · {} tok/s · {}", format_rate(rate), format_duration(Duration::from_secs_f64(seconds)))); }
+    format!("{phase} {s}")
 }
 
 fn calibration_result(prefill: Option<f64>, decode: Option<f64>, drafts: Option<(usize, usize)>) -> String {
@@ -334,8 +351,15 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
 
     if r.persistent && r.active == 0 {
         rows.header.set_message(if r.requests == 0 { "SERVER · waiting for requests".into() } else { format!("SERVER · idle · {} requests", r.requests) });
-        let p = server_average_status(r.requests, "PREFILL", r.prefill_tokens, r.prefill_seconds);
-        let d = server_average_status(r.requests, "DECODE", r.decode_tokens, r.decode_seconds);
+        let p_avg = server_average_status(r.requests, "AVG PREFILL", r.prefill_tokens, r.prefill_seconds);
+        let d_avg = server_average_status(r.requests, "AVG DECODE", r.decode_tokens, r.decode_seconds);
+        let p_last = if r.requests == 0 { String::new() } else {
+            format!("PREFILL LAST {} new · {} cached{}", format_count(r.last_prefill_tokens), format_count(r.last_cached_tokens),
+                weighted_rate(r.last_prefill_tokens, r.last_prefill_seconds).map_or_else(String::new, |rate| format!(" · {} tok/s", format_rate(rate))))
+        };
+        let d_last = if r.requests == 0 { String::new() } else { server_last_status("DECODE", r.last_decode_tokens, r.last_decode_seconds) };
+        let p = [p_avg, p_last].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let d = [d_avg, d_last].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let width = terminal_width();
         let show_p = !state.prefill_history.is_empty();
         let show_d = !state.decode_history.is_empty();
@@ -488,10 +512,8 @@ fn status_worker() {
                 let (p, d) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed));
                 let (dp, dd) = (p.saturating_sub(last_p), d.saturating_sub(last_d));
                 let secs = now.duration_since(at).as_secs_f64().max(1e-9);
-                if dp > 0 { p_rate = smooth_rate(p_rate, dp, secs); p_history.push_back(p_rate); }
-                if dd > 0 { d_rate = smooth_rate(d_rate, dd, secs); d_history.push_back(d_rate); }
-                while p_history.len() > MAX_GRAPH_COLUMNS { p_history.pop_front(); }
-                while d_history.len() > MAX_GRAPH_COLUMNS { d_history.pop_front(); }
+                if dp > 0 { p_rate = smooth_rate(p_rate, dp, secs); push_graph_sample(&mut p_history, p_rate); }
+                if dd > 0 { d_rate = smooth_rate(d_rate, dd, secs); push_graph_sample(&mut d_history, d_rate); }
                 (last_p, last_d, at) = (p, d, now);
             }
             let prefill_history = p_history.iter().copied().collect();
@@ -519,7 +541,8 @@ fn status_worker() {
             }
             p_rate = 0.0;
             d_rate = 0.0;
-            if !r.persistent { p_history.clear(); d_history.clear(); }
+            p_history.clear();
+            d_history.clear();
         }
         let now = Instant::now();
         let (p, d) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed));
@@ -529,10 +552,8 @@ fn status_worker() {
         p_rate = smooth_rate(p_rate, dp, secs);
         d_rate = smooth_rate(d_rate, dd, secs);
         // Prefill may still be in flight after another parallel slot starts decoding.
-        if dp > 0 || r.expected_prefill > p_total { p_history.push_back(p_rate); }
-        if dd > 0 || (r.decode && d_total > 0) { d_history.push_back(d_rate); }
-        while p_history.len() > MAX_GRAPH_COLUMNS { p_history.pop_front(); }
-        while d_history.len() > MAX_GRAPH_COLUMNS { d_history.pop_front(); }
+        if dp > 0 || r.expected_prefill > p_total { push_graph_sample(&mut p_history, p_rate); }
+        if dd > 0 || (r.decode && d_total > 0) { push_graph_sample(&mut d_history, d_rate); }
         if r.ugly && r.mode == Mode::Inference {
             if let Some(line) = speed_line(p_total, d_total, dp, dd, now.duration_since(r.started).as_secs_f64(), secs, r.decode) { crate::say!("{line}"); }
         } else if let Some(rows) = &r.rows {
@@ -616,6 +637,7 @@ impl Live {
             if !decode { HIDE_DECODE_AT.store(d0, Relaxed); }
             *guard = Some(Run { started: Instant::now(), p0: PREFILLED.load(Relaxed), d0, active: 1, persistent: false, dirty: false, decode, graph_enabled, interval, ugly, hidden_decode: false,
                 expected_prefill: 0, cached_prefill: 0, quality: Quality::default(), prefill_tokens: 0, prefill_seconds: 0.0, decode_tokens: 0, decode_seconds: 0.0, requests: 0,
+                last_prefill_tokens: 0, last_cached_tokens: 0, last_prefill_seconds: 0.0, last_decode_tokens: 0, last_decode_seconds: 0.0,
                 mode: Mode::Inference, calibration: CalibrationStatus::default(), rows });
         }
         wake.notify_all();
@@ -724,7 +746,8 @@ pub fn server_status(interval: Duration, ugly: bool, graph: bool) -> ServerStatu
         let rows = (!ugly && progress_enabled()).then(|| make_rows(graph_enabled));
         *guard = Some(Run { started: Instant::now(), p0: PREFILLED.load(Relaxed), d0: DECODED.load(Relaxed), active: 0, persistent: true, dirty: true,
             decode, graph_enabled, interval, ugly, hidden_decode: false, expected_prefill: 0, cached_prefill: 0, quality: Quality::default(),
-            prefill_tokens: 0, prefill_seconds: 0.0, decode_tokens: 0, decode_seconds: 0.0, requests: 0, mode: Mode::Inference,
+            prefill_tokens: 0, prefill_seconds: 0.0, decode_tokens: 0, decode_seconds: 0.0, requests: 0,
+            last_prefill_tokens: 0, last_cached_tokens: 0, last_prefill_seconds: 0.0, last_decode_tokens: 0, last_decode_seconds: 0.0, mode: Mode::Inference,
             calibration: CalibrationStatus::default(), rows });
     }
     wake.notify_all();
@@ -732,13 +755,18 @@ pub fn server_status(interval: Duration, ugly: bool, graph: bool) -> ServerStatu
 }
 
 /// Update the weighted server averages from one completed (or partially completed) request.
-pub fn server_sample(prefill_tokens: usize, prefill_seconds: f64, decode_tokens: usize, decode_seconds: f64) {
+pub fn server_sample(prefill_tokens: usize, cached_tokens: usize, prefill_seconds: f64, decode_tokens: usize, decode_seconds: f64) {
     let (lock, wake) = run();
     if let Some(r) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|r| r.persistent) {
         r.prefill_tokens = r.prefill_tokens.saturating_add(prefill_tokens);
         r.prefill_seconds += prefill_seconds.max(0.0);
         r.decode_tokens = r.decode_tokens.saturating_add(decode_tokens);
         r.decode_seconds += decode_seconds.max(0.0);
+        r.last_prefill_tokens = prefill_tokens;
+        r.last_cached_tokens = cached_tokens;
+        r.last_prefill_seconds = prefill_seconds.max(0.0);
+        r.last_decode_tokens = decode_tokens;
+        r.last_decode_seconds = decode_seconds.max(0.0);
         r.requests = r.requests.saturating_add(1);
         r.dirty = true;
         wake.notify_all();
@@ -818,6 +846,7 @@ mod tests {
         assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false), None);
         assert_eq!(server_average_status(0, "PREFILL", 0, 0.0), "");
         assert!(server_average_status(1, "PREFILL", 24, 2.0).contains("AVG PREFILL · 12.0 tok/s"));
+        assert!(server_last_status("DECODE", 8, 2.0).contains("LAST 8 tokens · 4.0 tok/s · 2.00s"));
     }
 
     #[test]
@@ -842,10 +871,17 @@ mod tests {
         let graph = braille_graph(&[0.0, 1.0], 30);
         assert_eq!(graph.len(), 4);
         assert!(graph.iter().all(|line| line.chars().count() == 30));
-        assert!(graph.iter().all(|line| line.chars().take(28).all(|c| c == '⠀')));
+        assert!(graph.iter().all(|line| line.chars().skip(2).all(|c| c == '⠀')));
         assert!(graph.iter().flat_map(|line| line.chars()).all(|c| ((c as u32 - 0x2800) & !0x47) == 0));
         let long = vec![1.0; 50];
         assert!(braille_graph(&long, 100).iter().all(|line| line.chars().count() == 30));
+        let fixed = braille_graph(&[1.0, 2.0], 30);
+        assert!(fixed.iter().all(|line| line.chars().skip(2).all(|c| c == '⠀')));
+        let mut history = std::collections::VecDeque::from(vec![1.0; 30]);
+        push_graph_sample(&mut history, 2.0);
+        assert_eq!(history.len(), 30);
+        assert_eq!(history[0], 1.0);
+        assert_eq!(history[29], 2.0);
         assert!(braille_graph(&[1.0, 2.0, 3.0], 2).iter().all(|line| line.chars().count() == 2));
         let (pf, dc) = render_graphs(&[1.0, 4.0], &[2.0], true, false, 30);
         assert!(pf.iter().all(|line| line.chars().count() == 30));

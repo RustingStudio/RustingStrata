@@ -4425,7 +4425,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let prefill_s = last.prefill_ms / 1e3;
                 // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
                 let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
-                term::server_sample(new_prompt, prefill_s, last.completion_tokens, decode_s);
+                term::server_sample(new_prompt, last.cached_tokens, prefill_s, last.completion_tokens, decode_s);
                 let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
                 let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
                 say!("done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
