@@ -310,6 +310,7 @@ pub fn live(decode: bool, interval: Duration, ugly: bool, graph: bool) {
 
 const MAX_GRAPH_COLUMNS: usize = 30;
 
+#[cfg(test)]
 fn render_graphs(
     prefill: &[f64],
     decode: &[f64],
@@ -331,6 +332,7 @@ fn render_graphs(
     )
 }
 
+#[cfg(test)]
 fn graph_side_by_side(prefill: &str, decode: &str, width: usize) -> bool {
     prefill.chars().count() + decode.chars().count() + 3 <= width
 }
@@ -480,6 +482,7 @@ fn weighted_rate(tokens: usize, seconds: f64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then(|| tokens as f64 / seconds)
 }
 
+#[cfg(test)]
 fn average_status(phase: &str, tokens: usize, seconds: f64) -> String {
     weighted_rate(tokens, seconds).map_or_else(String::new, |rate| {
         format!(
@@ -490,6 +493,7 @@ fn average_status(phase: &str, tokens: usize, seconds: f64) -> String {
     })
 }
 
+#[cfg(test)]
 fn server_average_status(requests: usize, phase: &str, tokens: usize, seconds: f64) -> String {
     if requests == 0 {
         String::new()
@@ -498,6 +502,7 @@ fn server_average_status(requests: usize, phase: &str, tokens: usize, seconds: f
     }
 }
 
+#[cfg(test)]
 fn server_last_status(phase: &str, tokens: usize, seconds: f64) -> String {
     let mut s = format!("LAST {} tokens", format_count(tokens));
     if let Some(rate) = weighted_rate(tokens, seconds) {
@@ -800,6 +805,7 @@ fn visible_phases(
     (prefill, decode)
 }
 
+#[cfg(test)]
 fn visible_graphs(
     prefill_active: bool,
     decode_active: bool,
@@ -1032,6 +1038,7 @@ fn format_compact_rate(n: f64) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_rate(n: f64) -> String {
     if n >= 1_000_000.0 {
         format!("{:.1}M", n / 1_000_000.0)
@@ -1433,6 +1440,10 @@ mod tests {
 
     #[test]
     fn paired_metrics_stay_within_their_graph_columns() {
+        assert_eq!(format_compact_count(512), "512");
+        assert_eq!(format_compact_count(12_345), "12.3k");
+        assert_eq!(format_compact_rate(32.6), "32.6");
+        assert_eq!(format_compact_rate(1_284.0), "1.3k");
         let width = 120;
         let paired = paired_text(
             "PREFILL 123,456 · 12,345/s ETA 12.3s",
