@@ -226,7 +226,11 @@ pub fn decoded(n: usize) {
 fn make_rows(graph: bool) -> Rows {
     let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let header = multi.add(ProgressBar::no_length());
-    let graph = graph.then(|| (0..4).map(|_| multi.add(ProgressBar::no_length())).collect::<Vec<_>>());
+    let graph = graph.then(|| {
+        (0..GRAPH_ROWS)
+            .map(|_| multi.add(ProgressBar::no_length()))
+            .collect::<Vec<_>>()
+    });
     let phase = multi.add(ProgressBar::no_length());
     let prefill_progress = multi.add(ProgressBar::no_length());
     let summary = multi.add(ProgressBar::no_length());
@@ -356,7 +360,10 @@ fn graph_height(rate: f64, max_rate: f64) -> usize {
 fn braille_row_bits(height: usize, dots: &[u32; 4], row: usize) -> u32 {
     let levels_below = (GRAPH_ROWS - 1 - row) * 4;
     let filled_here = height.saturating_sub(levels_below).min(4);
-    dots.iter().take(filled_here).copied().fold(0, |bits, dot| bits | dot)
+    dots.iter()
+        .take(filled_here)
+        .copied()
+        .fold(0, |bits, dot| bits | dot)
 }
 
 /// Four terminal rows form a vertical graph. Each Braille cell carries two
@@ -1573,19 +1580,28 @@ mod tests {
         assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
         assert_eq!(sample_rate(0, 1.0), 0.0);
 
+        assert_eq!(graph_height(1.0, 16.0), 1);
+        assert_eq!(graph_height(4.0, 16.0), 4);
+        assert_eq!(graph_height(8.0, 16.0), 8);
+        assert_eq!(graph_height(16.0, 16.0), 16);
+        assert_eq!(graph_height(f64::NAN, 16.0), 0);
+        assert_eq!(graph_height(f64::INFINITY, 16.0), 0);
+
         // One cell has two temporal samples, left-to-right. Four terminal
         // rows extend each bar vertically to 16 Braille dot levels.
         let graph = braille_graph(&[16.0, 1.0], 1);
         assert_eq!(graph.len(), GRAPH_ROWS);
         assert!(graph.iter().all(|row| row.chars().count() == 1));
-        let codes: Vec<u32> = graph.iter()
+        let codes: Vec<u32> = graph
+            .iter()
             .map(|row| row.chars().next().unwrap() as u32 - 0x2800)
             .collect();
         assert_eq!(codes, vec![0x47, 0x47, 0x47, 0xC7]);
 
         // A newer/right-hand sample alone fills only the right Braille column.
         let right_only = braille_graph(&[0.0, 16.0], 1);
-        let right_codes: Vec<u32> = right_only.iter()
+        let right_codes: Vec<u32> = right_only
+            .iter()
             .map(|row| row.chars().next().unwrap() as u32 - 0x2800)
             .collect();
         assert_eq!(right_codes, vec![0xB8; GRAPH_ROWS]);
