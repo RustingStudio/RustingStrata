@@ -429,7 +429,7 @@ fn format_progress_count(n: usize) -> String {
     }
 }
 
-fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
+fn draw_prefill_progress(rows: &Rows, r: &Run, state: &Sample, width: usize) {
     let idle = r.persistent && r.active == 0;
     let total = if idle {
         r.last_prefill_tokens
@@ -460,7 +460,7 @@ fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
     } else {
         "ETA —".to_string()
     };
-    let mut label = format!(
+    let label = format!(
         "{}/{} {eta}",
         format_progress_count(completed),
         format_progress_count(total)
@@ -473,38 +473,6 @@ fn draw_prefill_progress(rows: &Rows, r: &Run, state: Sample, width: usize) {
         fit_column(&label, message_width),
         " ".repeat(column_width)
     ));
-}
-
-/// Four rows high; each time sample uses only the left Braille dot column, so one sample is one terminal column.
-fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
-    let width = width.min(MAX_GRAPH_COLUMNS);
-    let n = values.len().min(width);
-    if n == 0 {
-        return vec![String::new(); 4];
-    }
-    let recent = &values[values.len() - n..];
-    let max = recent.iter().copied().fold(0.0f64, f64::max);
-    let mut rows = vec![String::new(); 4];
-    for &rate in recent {
-        let filled = if max <= 0.0 {
-            0
-        } else {
-            ((rate / max) * 16.0).round().clamp(0.0, 16.0) as usize
-        };
-        for (row, line) in rows.iter_mut().enumerate() {
-            let mut bits = 0u32;
-            for y in 0..4 {
-                if 15 - (row * 4 + y) < filled {
-                    bits |= [0x01, 0x02, 0x04, 0x40][y];
-                }
-            }
-            line.push(char::from_u32(0x2800 + bits).unwrap_or(' '));
-        }
-    }
-    for row in &mut rows {
-        row.push_str(&"⠀".repeat(width - n));
-    }
-    rows
 }
 
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
@@ -689,7 +657,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
             &format!("DECODE AVG {d_avg}"),
             width,
         ));
-        draw_prefill_progress(rows, r, state, width);
+        draw_prefill_progress(rows, r, &state, width);
         rows.summary.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
         rows.summary.set_prefix("");
         rows.summary.set_message(paired_text(&p_last, &d_last, width));
@@ -739,7 +707,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         "DECODE —".to_string()
     };
     rows.phase.set_message(paired_text(&p_phase, &d_phase, width));
-    draw_prefill_progress(rows, r, state, width);
+    draw_prefill_progress(rows, r, &state, width);
 
     if r.persistent {
         let p_avg = weighted_rate(r.prefill_tokens, r.prefill_seconds)
