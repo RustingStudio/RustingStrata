@@ -575,8 +575,12 @@ fn status_worker() {
         // Prefill may still be in flight after another parallel slot starts decoding.
         if dp > 0 { push_graph_sample(&mut p_history, p_rate); }
         if dd > 0 { push_graph_sample(&mut d_history, d_rate); }
-        if r.ugly && r.mode == Mode::Inference {
-            if let Some(line) = speed_line(p_total, d_total, dp, dd, now.duration_since(r.started).as_secs_f64(), secs, r.decode) { crate::say!("{line}"); }
+        if r.ugly {
+            if r.mode == Mode::Inference {
+                if let Some(line) = speed_line(p_total, d_total, dp, dd, now.duration_since(r.started).as_secs_f64(), secs, r.decode) { crate::say!("{line}"); }
+            }
+            last_draw = Instant::now();
+            drawn_width = terminal_width();
         } else if let Some(rows) = &r.rows {
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|current| current.started == r.started && current.active > 0 && !current.hidden_decode) {
@@ -588,9 +592,6 @@ fn status_worker() {
                 rows.header.tick();
                 drawn_width = terminal_width();
                 last_draw = Instant::now();
-            } else if r.ugly {
-                last_draw = Instant::now();
-                drawn_width = terminal_width();
             }
         }
         (last_p, last_d, at) = (p, d, now);
