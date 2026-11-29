@@ -182,12 +182,13 @@ pub fn decoded(n: usize) {
 fn make_rows(graph: bool) -> Rows {
     let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
     let header = multi.add(ProgressBar::no_length());
-    let prefill = multi.add(ProgressBar::no_length());
-    let prefill_bar = multi.add(ProgressBar::no_length());
     let graph_prefill = graph.then(|| (0..4).map(|_| multi.add(ProgressBar::no_length())).collect::<Vec<_>>());
-    let decode = multi.add(ProgressBar::no_length());
     let graph_decode = graph.then(|| (0..4).map(|_| multi.add(ProgressBar::no_length())).collect::<Vec<_>>());
     let graph_rows: Option<Vec<ProgressBar>> = graph_prefill.zip(graph_decode).map(|(p, d)| p.into_iter().chain(d).collect());
+    // Metric captions follow the graph rows so each phase's text sits below its graph.
+    let prefill = multi.add(ProgressBar::no_length());
+    let decode = multi.add(ProgressBar::no_length());
+    let prefill_bar = multi.add(ProgressBar::no_length());
     let details = multi.add(ProgressBar::no_length());
     let quality = multi.add(ProgressBar::no_length());
     let plain = ProgressStyle::with_template("{wide_msg:!}").unwrap();
@@ -239,7 +240,7 @@ fn set_graph_rows(rows: &Rows, prefill: &[f64], decode: &[f64], show_prefill: bo
     let Some(graph_rows) = &rows.graph else { return };
     let (p, d) = render_graphs(prefill, decode, show_prefill, show_decode, width.min(MAX_GRAPH_COLUMNS));
     for i in 0..4 {
-        graph_rows[i].set_message(if side_by_side && show_prefill && show_decode { format!("{}   {}", p[i], d[i]) }
+        graph_rows[i].set_message(if side_by_side && show_prefill && show_decode { format!("{} │ {}", p[i], d[i]) }
             else if show_prefill { p[i].clone() } else { String::new() });
         graph_rows[i + 4].set_message(if !side_by_side && show_decode { d[i].clone() } else { String::new() });
     }
@@ -364,7 +365,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         let show_d = !state.decode_history.is_empty();
         let (pg, dg) = render_graphs(&state.prefill_history, &state.decode_history, show_p, show_d, width.min(MAX_GRAPH_COLUMNS));
         let side = show_p && show_d && p.chars().count() + d.chars().count() + 3 <= width && graph_side_by_side(&pg[0], &dg[0], width);
-        rows.prefill.set_message(if side { format!("{p}   {d}") } else { p });
+        rows.prefill.set_message(if side { format!("{p} │ {d}") } else { p });
         rows.prefill_bar.set_message(String::new());
         rows.prefill_bar.set_prefix("");
         rows.prefill_bar.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
@@ -384,6 +385,8 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         state.prefill,
         state.decode,
     );
+    let prefill_active = prefill_active || !state.prefill_history.is_empty();
+    let decode_active = decode_active || (r.decode && !state.decode_history.is_empty());
     let p_info = if prefill_active {
         let tokens = if r.expected_prefill > 0 {
             format!("{}/{} uncached · {} cached", format_count(state.prefill), format_count(r.expected_prefill), format_count(r.cached_prefill))
@@ -405,7 +408,7 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
     if side_info {
         let p = p_info.as_deref().unwrap_or("");
         let d = d_info.as_deref().unwrap_or("");
-        rows.prefill.set_message(format!("{}{}   {}{}", paint(err(), "1;32", "PREFILL"), paint(err(), "2", &p[7..]), paint(err(), "1;33", "DECODE"), paint(err(), "2", &d[6..])));
+        rows.prefill.set_message(format!("{}{} │ {}{}", paint(err(), "1;32", "PREFILL"), paint(err(), "2", &p[7..]), paint(err(), "1;33", "DECODE"), paint(err(), "2", &d[6..])));
     } else {
         rows.prefill.set_message(p_info.as_ref().map_or_else(String::new, |s| {
             format!("{}{}", paint(err(), "1;32", "PREFILL"), &s[7..])
