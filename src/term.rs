@@ -107,7 +107,7 @@ struct Rows {
     decode: ProgressBar,
     details: ProgressBar,
     quality: ProgressBar,
-    graph: Option<Vec<ProgressBar>>,
+    graph: Option<[ProgressBar; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,8 +179,10 @@ fn make_rows(graph: bool) -> Rows {
     let header = multi.add(ProgressBar::no_length());
     let prefill = multi.add(ProgressBar::no_length());
     let prefill_bar = multi.add(ProgressBar::no_length());
+    let graph_prefill = graph.then(|| multi.add(ProgressBar::no_length()));
     let decode = multi.add(ProgressBar::no_length());
-    let graph_rows = graph.then(|| (0..4).map(|_| multi.add(ProgressBar::no_length())).collect::<Vec<_>>());
+    let graph_decode = graph.then(|| multi.add(ProgressBar::no_length()));
+    let graph_rows = graph_prefill.zip(graph_decode).map(|(p, d)| [p, d]);
     let details = multi.add(ProgressBar::no_length());
     let quality = multi.add(ProgressBar::no_length());
     let plain = ProgressStyle::with_template("{wide_msg:!}").unwrap();
@@ -217,22 +219,15 @@ pub fn live(decode: bool, interval: Duration, ugly: bool, graph: bool) {
     }
 }
 
-fn render_graphs(prefill: &[f64], decode: &[f64], show_prefill: bool, show_decode: bool, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    if show_prefill && show_decode && width < 4 { return vec![String::new(); 4]; }
-    match (show_prefill, show_decode) {
-        (true, true) => {
-            // Two independent charts share the terminal width without per-chart labels offsetting the columns.
-            let left_width = width.saturating_sub(2).div_ceil(2).max(1);
-            let right_width = width.saturating_sub(left_width + 2).max(1);
-            let a = braille_graph(prefill, left_width);
-            let b = braille_graph(decode, right_width);
-            (0..4).map(|i| format!("{}  {}", a[i], b[i])).collect()
-        }
-        (true, false) => braille_graph(prefill, width),
-        (false, true) => braille_graph(decode, width),
-        (false, false) => vec![String::new(); 4],
-    }
+const MAX_GRAPH_COLUMNS: usize = 30;
+
+fn render_graphs(prefill: &[f64], decode: &[f64], show_prefill: bool, show_decode: bool) -> [String; 2] {
+    [if show_prefill { braille_graph(prefill, MAX_GRAPH_COLUMNS) } else { String::new() },
+     if show_decode { braille_graph(decode, MAX_GRAPH_COLUMNS) } else { String::new() }]
+}
+
+fn graph_side_by_side(prefill: &str, decode: &str, width: usize) -> bool {
+    9 + prefill.chars().count() + decode.chars().count() <= width
 }
 
 fn terminal_width() -> usize {
@@ -244,33 +239,17 @@ fn prefill_bar_style() -> ProgressStyle {
         .unwrap().progress_chars("─╸ ")
 }
 
-/// Four terminal rows of a Braille chart, carrying sixteen vertical samples per time column.
-fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
-    let max = values.iter().copied().fold(0.0f64, f64::max);
-    let mut rows = vec![String::new(); 4];
-    for x in 0..width {
-        let value = if values.is_empty() || max <= 0.0 { 0.0 } else {
-            let idx = x.saturating_mul(values.len()) / width.max(1);
-            values[idx.min(values.len() - 1)] / max
-        };
-        let filled = (value * 16.0).round() as usize;
-        for (line, output) in rows.iter_mut().enumerate() {
-            let mut bits = 0u8;
-            for y in 0..4 {
-                let pixel = 15 - (line * 4 + y);
-                if pixel < filled {
-                    bits |= match y {
-                        0 => 0x09, // Braille dots 1 and 4
-                        1 => 0x12, // dots 2 and 5
-                        2 => 0x24, // dots 3 and 6
-                        _ => 0xC0, // dots 7 and 8
-                    };
-                }
-            }
-            output.push(char::from_u32(0x2800 + bits as u32).unwrap_or(' '));
-        }
-    }
-    rows
+/// One glyph per sampled time frame, preserving history instead of stretching it across empty columns.
+fn braille_graph(values: &[f64], width: usize) -> String {
+    let n = values.len().min(width).min(MAX_GRAPH_COLUMNS);
+    if n == 0 { return String::new(); }
+    let recent = &values[values.len() - n..];
+    let max = recent.iter().copied().fold(0.0f64, f64::max);
+    recent.iter().map(|&rate| {
+        let level = if max <= 0.0 { 0 } else { ((rate / max) * 4.0).round().clamp(0.0, 4.0) as u32 };
+        let bits = match level { 0 => 0x00, 1 => 0x40, 2 => 0x44, 3 => 0x46, _ => 0x47 };
+        char::from_u32(0x2800 + bits).unwrap_or(' ')
+    }).collect()
 }
 
 fn calibration_progress(completed: usize, total: usize, elapsed: Duration) -> String {
@@ -350,15 +329,33 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
 
     let prefill_pending = r.expected_prefill > state.prefill;
     let (prefill_active, decode_active) = visible_phases(state.prefill_delta, state.decode_delta, prefill_pending, r.decode, state.decode);
-    if prefill_active {
-        let p = if r.expected_prefill > 0 {
+    let p_info = if prefill_active {
+        let tokens = if r.expected_prefill > 0 {
             format!("{}/{} uncached · {} cached", format_count(state.prefill), format_count(r.expected_prefill), format_count(r.cached_prefill))
         } else {
             format!("{} processed · {} cached · completion unknown", format_count(state.prefill), format_count(r.cached_prefill))
         };
-        let rate = if state.prefill_rate > 0.0 { format!(" · {} tok/s", paint(err(), "1", &format_rate(state.prefill_rate))) } else { String::new() };
+        let rate = if state.prefill_rate > 0.0 { format!(" · {} tok/s", format_rate(state.prefill_rate)) } else { String::new() };
         let eta = if prefill_pending && state.prefill_rate > 0.0 { format!(" · ETA {}", format_duration(Duration::from_secs_f64(((r.expected_prefill - state.prefill) as f64 / state.prefill_rate).min(u64::MAX as f64)))) } else { String::new() };
-        rows.prefill.set_message(format!("{} {p}{rate}{eta}", paint(err(), "1;32", "PREFILL")));
+        Some(format!("PREFILL {tokens}{rate}{eta}"))
+    } else { None };
+    let d_info = decode_active.then(|| format!("DECODE {} generated · {} tok/s", format_count(state.decode), format_rate(state.decode_rate)));
+    let graph = r.graph_enabled.then(|| render_graphs(&state.prefill_history, &state.decode_history, prefill_active, decode_active));
+    let width = terminal_width();
+    let info_pair_width = p_info.as_ref().map_or(0, |s| s.chars().count())
+        + d_info.as_ref().map_or(0, |s| s.chars().count()) + 3;
+    let side_by_side = prefill_active && decode_active && info_pair_width <= width
+        && graph.as_ref().is_none_or(|g| graph_side_by_side(&g[0], &g[1], width));
+    if side_by_side {
+        let p = p_info.as_deref().unwrap_or("");
+        let d = d_info.as_deref().unwrap_or("");
+        rows.prefill.set_message(format!("{}{}   {}{}", paint(err(), "1;32", "PREFILL"), paint(err(), "2", &p[7..]), paint(err(), "1;33", "DECODE"), paint(err(), "2", &d[6..])));
+    } else {
+        rows.prefill.set_message(p_info.as_ref().map_or_else(String::new, |s| {
+            format!("{}{}", paint(err(), "1;32", "PREFILL"), &s[7..])
+        }));
+    }
+    if p_info.is_some() {
         rows.prefill_bar.set_style(prefill_bar_style());
         rows.prefill_bar.set_prefix("PREFILL");
         rows.prefill_bar.set_length(r.expected_prefill.max(1) as u64);
@@ -370,15 +367,25 @@ fn draw_rows(rows: &Rows, r: &Run, state: Sample) {
         rows.prefill_bar.set_prefix("");
         rows.prefill_bar.set_style(ProgressStyle::with_template("{wide_msg:!}").unwrap());
     }
-    if decode_active {
-        rows.decode.set_message(format!("{} {} generated · {} tok/s", paint(err(), "1;33", "DECODE"), format_count(state.decode), paint(err(), "1;33", &format_rate(state.decode_rate))));
-    } else { rows.decode.set_message(String::new()); }
+    if side_by_side { rows.decode.set_message(String::new()); }
+    else { rows.decode.set_message(d_info.as_ref().map_or_else(String::new, |s| format!("{}{}", paint(err(), "1;33", "DECODE"), &s[6..]))); }
+    if let (Some(graph_rows), Some(graph)) = (&rows.graph, graph) {
+        if side_by_side {
+            graph_rows[0].set_message(format!("PF {}   DC {}", graph[0], graph[1]));
+            graph_rows[1].set_message(String::new());
+        } else {
+            let p_label = if width >= 20 { "PREFILL GRAPH " } else { "PF " };
+            let d_label = if width >= 20 { "DECODE GRAPH " } else { "DC " };
+            let p_width = width.saturating_sub(p_label.chars().count()).min(MAX_GRAPH_COLUMNS);
+            let d_width = width.saturating_sub(d_label.chars().count()).min(MAX_GRAPH_COLUMNS);
+            graph_rows[0].set_message(if prefill_active { format!("{p_label}{}", braille_graph(&state.prefill_history, p_width)) } else { String::new() });
+            graph_rows[1].set_message(if decode_active { format!("{d_label}{}", braille_graph(&state.decode_history, d_width)) } else { String::new() });
+        }
+    } else if let Some(graph_rows) = &rows.graph {
+        for row in graph_rows { row.set_message(String::new()); }
+    }
     rows.details.set_message(format!("ELAPSED {} · {} active request{}", elapsed, r.active, if r.active == 1 { "" } else { "s" }));
     rows.quality.set_message(styled_quality_status(&r.quality));
-    if let Some(graph_rows) = &rows.graph {
-        let graph = render_graphs(&state.prefill_history, &state.decode_history, prefill_active, decode_active, terminal_width().saturating_sub(1));
-        for (row, message) in graph_rows.iter().zip(graph) { row.set_message(message); }
-    }
 }
 
 fn clear_graph(rows: &Rows) {
@@ -487,8 +494,8 @@ fn status_worker() {
         d_rate = smooth_rate(d_rate, dd, secs);
         p_history.push_back(p_rate);
         d_history.push_back(d_rate);
-        while p_history.len() > 12 { p_history.pop_front(); }
-        while d_history.len() > 12 { d_history.pop_front(); }
+        while p_history.len() > MAX_GRAPH_COLUMNS { p_history.pop_front(); }
+        while d_history.len() > MAX_GRAPH_COLUMNS { d_history.pop_front(); }
         if r.ugly && r.mode == Mode::Inference {
             if let Some(line) = speed_line(p_total, d_total, dp, dd, now.duration_since(r.started).as_secs_f64(), secs, r.decode) { crate::say!("{line}"); }
         } else if let Some(rows) = &r.rows {
@@ -750,6 +757,8 @@ mod tests {
         assert_eq!(status_on(true, "warning: x"), "\x1b[1;33mwarning\x1b[0m: x");
         assert_eq!(status_on(true, "error: x"), "\x1b[1;31merror\x1b[0m: x");
         assert_eq!(status_on(true, "loaded m"), "\x1b[2mloaded m\x1b[0m");
+        assert!(status_on(true, "attn_decode_gqa*").contains("\x1b[1;33mdecode\x1b[0m"));
+        assert!(status_on(true, "attn_prefill_*").contains("\x1b[1;32mprefill\x1b[0m"));
         assert_eq!(paint(false, "1", "a"), "a");
     }
 
@@ -783,22 +792,21 @@ mod tests {
         assert!("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().count() == 10);
         assert!(ProgressStyle::with_template("{spinner:.green} {prefix:.green.bold} {msg:!}").is_ok());
         assert!(ProgressStyle::with_template("{prefix:.green.bold} {bar:12.green/green} {wide_msg:!}").is_ok());
-        let graph = braille_graph(&[0.0, 1.0], 2);
-        assert_eq!(graph.len(), 4);
-        assert!(graph.iter().all(|line| line.chars().count() == 2));
-        assert!(graph.iter().flat_map(|line| line.chars()).all(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
-        let pf = render_graphs(&[1.0, 4.0], &[2.0], true, false, 12);
-        assert!(pf.iter().all(|line| line.chars().count() == 12));
-        assert!(pf.iter().flat_map(|line| line.chars()).all(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
-        let dc = render_graphs(&[], &[2.0, 8.0], false, true, 12);
-        assert!(dc.iter().all(|line| line.chars().count() == 12));
-        for width in [12, 40, 80] {
-            let both = render_graphs(&[1.0, 4.0], &[2.0, 8.0], true, true, width);
-            assert_eq!(both.len(), 4);
-            assert!(both.iter().all(|line| line.chars().count() <= width));
-            assert!(both.iter().all(|line| line.chars().count() == both[0].chars().count()));
-        }
-        assert!(render_graphs(&[1.0], &[2.0], true, true, 3).iter().all(String::is_empty));
+        let graph = braille_graph(&[0.0, 1.0], 30);
+        assert_eq!(graph.chars().count(), 2);
+        assert!(graph.chars().all(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
+        let long = vec![1.0; 50];
+        assert_eq!(braille_graph(&long, 100).chars().count(), 30);
+        assert_eq!(braille_graph(&[1.0, 2.0, 3.0], 2).chars().count(), 2);
+        assert_eq!(braille_graph(&[1.0, 2.0, 3.0], 2).chars().last(), braille_graph(&[1.0, 2.0, 3.0], 30).chars().last());
+        let [pf, dc] = render_graphs(&[1.0, 4.0], &[2.0], true, false);
+        assert_eq!(pf.chars().count(), 2);
+        assert!(dc.is_empty());
+        let [pf, dc] = render_graphs(&[1.0], &[2.0, 8.0], true, true);
+        assert_eq!((pf.chars().count(), dc.chars().count()), (1, 2));
+        assert!(graph_side_by_side(&pf, &dc, 80));
+        assert!(!graph_side_by_side(&pf, &dc, 10));
+        assert_eq!(graph_side_by_side("PREFILL", "DECODE", 120), true);
         assert!(draft_status(Some((100, 75))).contains("75.0% · 75/100"));
         assert!(expert_status(Some((80, 20))).contains("80.0% · 80 hits / 20 misses"));
         assert_eq!(draft_status(Some((0, 0))), "DRAFT acceptance —");
