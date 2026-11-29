@@ -64,3 +64,7 @@ On Windows with one RTX 4070 Ti, Inkling-2-Mini-UD-Q4_K_M.gguf, Q8 K/V, ctx 1310
 The short Qwen3 8B decode control exceeded its 5% single-pair slowdown limit in one block (5.60% with both flags off and on). Its full-vocabulary logits and generic CUDA trace matched. See the linked benchmark for all three blocks.
 
 At final upstream verification, #137 had merged and upstream main had advanced to `faaf260e607e9def052d17c5c189d3ac46e77e27`. A trial merge found conflicts in both CUDA files. This qualification applies to the pinned base only. [Target delta and required retests](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/TARGET-DELTA.md)
+
+## Ordinary API and review status
+
+On the historical changed-record request, both releases consumed the same history (123626 cached + 32 new input tokens) with the original 512-token limit. Upstream returned the exact visible JSON `{"middle":"DV-714-Q"}` and stopped at 394 tokens. The enabled candidate exhausted all 512, returned empty visible content and emitted no tool call. Both had full expert layers 6–15 and two partial entries. Ordinary qualification failed. This result and the Qwen decode floor block submission. The reproducible 128K throughput and raw-logit results above use the separately controlled placement profile.
