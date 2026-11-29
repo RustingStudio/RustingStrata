@@ -82,6 +82,9 @@ pub(super) struct Pool {
     /// Since the last PROF line: expert uses found in a slot, uses on the CPU, experts copied in.
     pub stats: [usize; 3],
     pub tokens: usize,
+    /// No saved profile was found: this pool adapts its slots as it runs and saves the profile when it goes. A pool
+    /// that loaded one keeps the placement it made at load, so a hit and a miss compute the same way on every run.
+    learn: bool,
 }
 
 impl Pool {
@@ -178,7 +181,8 @@ impl Pool {
         let profile = crate::expert_cache::cache_dir().join(format!("inkling2-profile-{}x{}-{}-{:?}.f32", c.n_layer, ne, c.n_embd, m.layers[0].gate_up.ty));
         let long: Vec<f32> = std::fs::read(&profile).ok().filter(|b| b.len() == 4 * c.n_layer * ne)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect()).unwrap_or_default();
-        let mut pool = Pool { slots, layers, counts: vec![0.0; c.n_layer * ne], long, profile, ne, worker, runs, stats: [0; 3], tokens: 0 };
+        let learn = long.is_empty();
+        let mut pool = Pool { slots, layers, counts: vec![0.0; c.n_layer * ne], long, profile, ne, worker, runs, stats: [0; 3], tokens: 0, learn };
         pool.fill(d).inspect_err(|e| eprintln!("inkling2: expert pool fill: {e:#}")).ok()?;
         Some(pool)
     }
@@ -252,10 +256,18 @@ impl Pool {
     pub fn base(&self, pl: &PoolLayer) -> (u64, usize) { let s = &self.slots[pl.pool]; (s.buf.as_ref().map_or(0, |b| b.addr()), s.bytes) }
 
     /// After a token, with the queue idle: count its routing, copy the most used missed experts into free slots, and
-    /// give a full pool's least used slot to a missed expert used more often (by more than one).
+    /// give a full pool's least used slot to a missed expert used more often (by more than one). Only while learning
+    /// (no saved profile): a pool placed from the profile only counts, because a slot that changes during a run
+    /// changes which experts the CPU computes, and with it the output of the next run on the same text.
     pub fn adapt(&mut self, d: &mut dev::Dev) -> Result<()> {
         let ne = self.ne;
         self.tokens += 1;
+        if !self.learn {
+            for &(il, _) in &self.runs {
+                for (_, s) in self.worker.routing(il) { self.stats[if s < 0 { 1 } else { 0 }] += 1; }
+            }
+            return Ok(());
+        }
         for v in &mut self.counts { *v *= KEEP; }
         for v in &mut self.long { *v *= LONG_KEEP; }
         let mut missed = vec![];
@@ -324,7 +336,7 @@ impl Pool {
 }
 
 impl Drop for Pool {
-    /// Unpin the slots (unless `unpin_all` ran) and save the long counts: the next load places from them.
+    /// Unpin the slots (unless `unpin_all` ran) and, when it learned one, save the profile: the next load places from it.
     ///
     /// Every path that drops a pool while the device is held calls `unpin_all` first. This is for the paths where the
     /// device is open but free to take: `Pool` is owned by `Device`, so its `Drop` runs as the `Device` field is
@@ -341,7 +353,9 @@ impl Drop for Pool {
                 None => {}
             }
         }
-        if self.tokens < 16 { return; }
+        // ponytail: the profile is written once, by the first run long enough to learn one; a later change of
+        // workload keeps the old placement. Delete the file (`inkling2-profile-*.f32` in the cache dir) to learn again.
+        if !self.learn || self.tokens < 16 { return; }
         let bytes: Vec<u8> = self.long.iter().flat_map(|v| v.to_le_bytes()).collect();
         if let Some(dir) = self.profile.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Err(e) = std::fs::write(&self.profile, bytes) { eprintln!("inkling2: expert profile {}: {e}", self.profile.display()); }
