@@ -54,7 +54,7 @@ impl Json {
     }
     /// A tool-call parameter value as the Qwen3.6 template prints it: lists and objects as JSON, other values
     /// through Jinja's `string` filter (Python spelling for booleans and null).
-    fn param(&self) -> String {
+    pub(crate) fn param(&self) -> String {
         match self {
             Json::Str(s) => s.clone(),
             Json::Bool(b) => (if *b { "True" } else { "False" }).into(),
@@ -585,29 +585,34 @@ impl Template {
     }
 }
 
-/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`. A
-/// parameter is a string when the model says so, else JSON (a string if it does not parse). The reply's thinking part
-/// is skipped, so a tag inside it is not taken for a call.
+/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`.
 // ponytail: not run against the real model (the weights are deleted); the format is the template's own.
-fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
+fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { markup_calls(text, "｜DSML｜ ", "calls") }
+
+/// A `<{p}{block}>` block of `<{p}invoke name="..">` items with `<{p}parameter name=".." string="true|false">`
+/// (DeepSeek DSML, GigaChat 4 GCML). A parameter is a string when the model says so, else JSON (a string if it does
+/// not parse). The reply's thinking part is skipped, so a tag inside it is not taken for a call.
+pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (open, close) = (format!("<{p}{block}>"), format!("</{p}{block}>"));
+    let (inv, inv_end, par, par_end) = (format!("<{p}invoke name=\""), format!("</{p}invoke>"), format!("<{p}parameter name=\""), format!("</{p}parameter>"));
     let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find(DS_CALLS)?;
-    let mut rest = text[start..].strip_prefix(DS_CALLS)?;
+    let start = from + text[from..].find(&open)?;
+    let mut rest = &text[start + open.len()..];
     let mut calls = Vec::new();
     loop {
         rest = rest.trim_start();
-        if let Some(x) = rest.strip_prefix("</｜DSML｜ calls>") {
+        if let Some(x) = rest.strip_prefix(close.as_str()) {
             if !x.trim().is_empty() || calls.is_empty() { return None; }
             break;
         }
-        let (name, mut r) = rest.strip_prefix("<｜DSML｜ invoke name=\"")?.split_once("\">")?;
+        let (name, mut r) = rest.strip_prefix(inv.as_str())?.split_once("\">")?;
         let mut args = Vec::new();
         loop {
             r = r.trim_start();
-            if let Some(x) = r.strip_prefix("</｜DSML｜ invoke>") { rest = x; break; }
-            let (head, x) = r.strip_prefix("<｜DSML｜ parameter name=\"")?.split_once("\">")?;
+            if let Some(x) = r.strip_prefix(inv_end.as_str()) { rest = x; break; }
+            let (head, x) = r.strip_prefix(par.as_str())?.split_once("\">")?;
             let (k, string) = head.split_once("\" string=\"")?;
-            let (v, x) = x.split_once("</｜DSML｜ parameter>")?;
+            let (v, x) = x.split_once(par_end.as_str())?;
             r = x;
             args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
         }
