@@ -509,7 +509,7 @@ fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
 
 fn push_graph_sample(history: &mut std::collections::VecDeque<f64>, rate: f64) {
     if history.len() == MAX_GRAPH_SAMPLES {
-        history.pop_front();
+        let _ = history.pop_front();
     }
     history.push_back(rate);
 }
