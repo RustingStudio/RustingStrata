@@ -6,6 +6,7 @@ use crate::gguf::Gguf;
 use crate::ops;
 use crate::cpu_moe::{self, Q8K};
 use std::cell::OnceCell;
+use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
 use anyhow::Context;
 use std::collections::HashMap;
@@ -118,6 +119,85 @@ impl<'a> Model<'a> {
             t.matvec(x, &mut y);
         }
         y
+    }
+
+    /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
+    fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
+        let Some(dot) = self.integer_kernel(t) else { return xs.iter().map(|x| self.mv(t, x)).collect() };
+        cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+    }
+
+    /// Whether `prefill` can run its tokens a chunk at a time: the plain residual (no hyper-connections) and no
+    /// QSA layer, whose cells depend on an indexer read per token.
+    fn batched_prefill(&self) -> bool {
+        let c = &self.cfg;
+        c.hc_n == 0 && c.mhc_streams == 0
+            && (c.idx_top_k == 0 || (0..c.n_layer).all(|il| self.w.layer(il, "indexer.k_proj.weight").is_err()))
+    }
+
+    /// Feed `tokens` as `step` would one at a time and return the logits after the last one, with the same bits and
+    /// the same state. Where `batched_prefill` holds, each layer runs a chunk of tokens at once: every matrix reads
+    /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
+    /// `done(n)` after every n tokens fed.
+    pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
+        if !self.batched_prefill() || tokens.len() < 2 {
+            return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
+        }
+        let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
+        let mut last = Vec::new();
+        for ts in tokens.chunks(chunk) {
+            let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
+            let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
+            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
+            st.pos += ts.len();
+            st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
+            last = xs.pop().unwrap();
+            done(ts.len());
+        }
+        self.head(&last, &self.w.get("output_norm.weight").unwrap().to_f32())
+    }
+
+    /// `block` of the tokens `xs` at positions `pos`, `pos + 1`, ... (RoPE positions `rope`).
+    fn block_batch(&self, il: usize, xs: &mut [Vec<f32>], ls: &mut LayerState, pos: usize, rope: &[[i32; 4]]) {
+        let c = &self.cfg;
+        let norm = |w: &str, xs: &[Vec<f32>]| {
+            let w = self.f(il, w);
+            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
+        };
+        let rot = |xs: &[Vec<f32>]| xs.iter().map(|x| self.dense_rot(x).into_owned()).collect::<Vec<_>>();
+        let hs = norm("attn_norm.weight", xs);
+        let hr = rot(&hs);
+        let (qh, qr) = (OnceCell::new(), OnceCell::new());
+        let mix = match ls {
+            LayerState::Recurrent { conv, s } => {
+                let qkv = self.mm(&self.t(il, "attn_qkv.weight"), &hr, &qr);
+                let z = self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr);
+                let beta = self.mm(&self.t(il, "ssm_beta.weight"), &hs, &qh);
+                let alpha = self.mm(&self.t(il, "ssm_alpha.weight"), &hs, &qh);
+                let out: Vec<_> = (0..xs.len()).map(|t| self.deltanet_mix(il, &qkv[t], &z[t], &beta[t], &alpha[t], conv, s)).collect();
+                self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
+            }
+            LayerState::Attn { k, v, .. } => {
+                let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
+                let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
+                let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
+                let out: Vec<_> = (0..xs.len()).map(|t| self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &self.cells(il, pos + t), pos + t, rope[t])).collect();
+                self.mm(&self.t(il, "attn_output.weight"), &rot(&out), &OnceCell::new())
+            }
+        };
+        for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
+        let hs = norm("post_attention_norm.weight", xs);
+        let ffn = if c.is_moe_layer(il) { hs.iter().map(|h| self.moe(il, h)).collect() } else {
+            // `dense_ffn`: gate and up on the (rotated) input, then down on the (rotated) SwiGLU.
+            let hr = rot(&hs);
+            let q = OnceCell::new();
+            let mut a = self.mm(&self.t(il, "ffn_gate.weight"), &hr, &q);
+            for (at, ut) in a.iter_mut().zip(self.mm(&self.t(il, "ffn_up.weight"), &hr, &q)) {
+                for (x, u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+            }
+            self.mm(&self.t(il, "ffn_down.weight"), &rot(&a), &OnceCell::new())
+        };
+        for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
     }
 
     pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
@@ -352,7 +432,17 @@ impl<'a> Model<'a> {
     fn t(&self, il: usize, suffix: &str) -> Tensor<'a> {
         self.w.layer(il, suffix).unwrap_or_else(|e| panic!("{e:#}"))
     }
-    fn f(&self, il: usize, suffix: &str) -> Vec<f32> { self.t(il, suffix).to_f32() }
+    /// The tensor as floats: an F32 tensor in place (the mapped file aligns tensor data), others dequantized. Called
+    /// per token and layer, so the in-place read matters (a copy of `ssm_conv1d` per token was 10% of a CPU prefill).
+    fn f(&self, il: usize, suffix: &str) -> std::borrow::Cow<'a, [f32]> {
+        let t = self.t(il, suffix);
+        if t.ty == crate::quant::GgmlType::F32 && t.scale == 1.0 && cfg!(target_endian = "little") {
+            // Safety: every bit pattern is an f32, and `align_to` only hands out the aligned middle.
+            let (pre, mid, _) = unsafe { t.data.align_to::<f32>() };
+            if pre.is_empty() && mid.len() >= t.rows * t.cols { return mid[..t.rows * t.cols].into(); }
+        }
+        t.to_f32().into()
+    }
 
     pub fn embed(&self, token: u32) -> Vec<f32> {
         let mut x = vec![0f32; self.cfg.n_embd];
@@ -438,7 +528,7 @@ impl<'a> Model<'a> {
         let w = self.t(il, &format!("{prefix}.weight"));
         let b = self.f(il, &format!("{prefix}.bias"));
         let mut logits = self.mv(&w, &norm);
-        for (l, &bi) in logits.iter_mut().zip(&b) { *l += bi; }
+        for (l, &bi) in logits.iter_mut().zip(b.iter()) { *l += bi; }
         let pre: Vec<f32> = logits[..streams].iter().map(|&v| ops::sigmoid(v)).collect();
         let post: Vec<f32> = logits[streams..2 * streams].iter().map(|&v| 2.0 * ops::sigmoid(v)).collect();
         let mix = if logits.len() <= 2 * streams {
@@ -706,18 +796,27 @@ impl<'a> Model<'a> {
     }
 
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
+        let hr = self.dense_rot(h);
+        let qkv = self.mv(&self.t(il, "attn_qkv.weight"), &hr);
+        let z = self.mv(&self.t(il, "attn_gate.weight"), &hr);
+        let beta = self.mv(&self.t(il, "ssm_beta.weight"), h);
+        let alpha = self.mv(&self.t(il, "ssm_alpha.weight"), h);
+        let out = self.deltanet_mix(il, &qkv, &z, &beta, &alpha, conv, s);
+        self.mv(&self.t(il, "ssm_out.weight"), &out)
+    }
+
+    /// The token's part of `deltanet` between its projections (`beta` and `alpha` raw) and `ssm_out`: the conv, the
+    /// recurrence, the norm and the gate, advancing `conv` and `s`. Returns the input of `ssm_out`.
+    fn deltanet_mix(&self, il: usize, qkv: &[f32], z: &[f32], beta: &[f32], alpha: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         let c = &self.cfg;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let dv = c.ssm_dv();
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kw = c.ssm_conv;
 
-        let hr = self.dense_rot(h);
-        let qkv = self.mv(&self.t(il, "attn_qkv.weight"), &hr);
-        let z = self.mv(&self.t(il, "attn_gate.weight"), &hr);
-        let beta: Vec<f32> = self.mv(&self.t(il, "ssm_beta.weight"), h).into_iter().map(ops::sigmoid).collect();
+        let beta: Vec<f32> = beta.iter().map(|&b| ops::sigmoid(b)).collect();
         let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
-        let g: Vec<f32> = self.mv(&self.t(il, "ssm_alpha.weight"), h).iter().enumerate()
+        let g: Vec<f32> = alpha.iter().enumerate()
             .map(|(i, &al)| ops::softplus(al + dt_bias[i]) * a[i]).collect();
 
         // Causal depthwise conv over [state..., current], then SiLU.
@@ -730,7 +829,7 @@ impl<'a> Model<'a> {
             y[ch] = ops::silu(acc);
         }
         conv.copy_within(channels.., 0);
-        conv[(kw - 2) * channels..].copy_from_slice(&qkv);
+        conv[(kw - 2) * channels..].copy_from_slice(qkv);
 
         let (q, rest) = y.split_at_mut(nk * dk);
         let (k, v) = rest.split_at_mut(nk * dk);
@@ -739,13 +838,17 @@ impl<'a> Model<'a> {
         let norm_w = self.f(il, "ssm_norm.weight");
         let scale = 1.0 / (dk as f32).sqrt();
         let mut out = vec![0f32; nv * dv];
-        let mut o = vec![0f32; dv];
-        for vh in 0..nv {
+        // qwen4exp gates with sigmoid(z), the others with silu(z)
+        let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
+        let (q, k, v) = (&*q, &*k, &*v);
+        // The heads are independent (each its own state rows and output), so they run in parallel with the same bits.
+        out.par_chunks_mut(dv).zip(s.par_chunks_mut(dv * dk)).enumerate().for_each(|(vh, (oh, sm))| {
             let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
             let (qh, khv, vv) = (&q[kh * dk..(kh + 1) * dk], &k[kh * dk..(kh + 1) * dk], &v[vh * dv..(vh + 1) * dv]);
-            let sm = &mut s[vh * dv * dk..(vh + 1) * dv * dk]; // row j (value dim) x col i (key dim)
+            // sm: row j (value dim) x col i (key dim)
             let decay = g[vh].exp();
             for x in sm.iter_mut() { *x *= decay; }
+            let mut o = vec![0f32; dv];
             for j in 0..dv {
                 let row = &mut sm[j * dk..(j + 1) * dk];
                 let sk: f32 = row.iter().zip(khv).map(|(a, b)| a * b).sum();
@@ -753,14 +856,11 @@ impl<'a> Model<'a> {
                 for (r, kk) in row.iter_mut().zip(khv) { *r += d * kk; }
                 o[j] = row.iter().zip(qh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
             }
-            let oh = &mut out[vh * dv..(vh + 1) * dv];
             ops::rms_norm(&o, &norm_w, c.eps, oh);
-            // qwen4exp gates with sigmoid(z), the others with silu(z)
-            let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
             for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
-        }
+        });
         if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
-        self.mv(&self.t(il, "ssm_out.weight"), &out)
+        out
     }
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
@@ -809,20 +909,29 @@ impl<'a> Model<'a> {
 
     fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
-        let c = &self.cfg;
-        let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| {
-            if c.swa.get(il).copied().unwrap_or(false) {
-                ((pos + 1).saturating_sub(c.n_swa)..=pos).collect()
-            } else {
-                (0..pos + 1).collect()
-            }
-        });
-        let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
-        let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Vec::new() };
-        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
-        let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
+        let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(h);
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
+        let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
+        let v = self.mv(&self.t(il, "attn_v.weight"), h);
+        let out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
+    }
+
+    /// The cache cells row `pos` attends to without QSA: all up to it, or the window of a sliding-window layer.
+    fn cells(&self, il: usize, pos: usize) -> Vec<usize> {
+        let c = &self.cfg;
+        if c.swa.get(il).copied().unwrap_or(false) { ((pos + 1).saturating_sub(c.n_swa)..=pos).collect() } else { (0..pos + 1).collect() }
+    }
+
+    /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
+    /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+        let c = &self.cfg;
+        let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+        let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
+        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+        let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
         let (qn, kn) = (self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"));
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
@@ -830,8 +939,6 @@ impl<'a> Model<'a> {
             ops::rms_norm(&qg[i * qs..i * qs + hd], &qn, c.eps, qh);
             if use_rope { self.rope(qh, pos, rope_pos); }
         }
-        let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
-        let v = self.mv(&self.t(il, "attn_v.weight"), h);
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
@@ -839,7 +946,7 @@ impl<'a> Model<'a> {
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
         kc.extend_from_slice(&k);
-        vc.extend_from_slice(&v);
+        vc.extend_from_slice(v);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         let mut sc = vec![0f32; cells.len()];
@@ -861,7 +968,7 @@ impl<'a> Model<'a> {
                 for (o, gg) in oh.iter_mut().zip(gate) { *o *= ops::sigmoid(*gg); }
             }
         }
-        self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
+        out
     }
 
     fn ffn(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, h: &[f32]) -> Vec<f32> {
