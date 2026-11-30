@@ -1,7 +1,7 @@
 //! Slow single-token CPU reference forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_many_opt, vec_f32};
+use super::mat::{Mat, matvec_many, vec_f32};
 use super::ops::*;
 use super::{AttnKind, DsConfig};
 use crate::gguf::Gguf;
@@ -64,6 +64,8 @@ pub struct DsModel<'a> {
     pre_prev: [f32; 4],
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
+    cpu_share: std::cell::Cell<f32>,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -104,6 +106,7 @@ impl<'a> DsModel<'a> {
         Ok(DsModel {
             tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), pre_prev: [1.0, 0.0, 0.0, 0.0], toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            cpu_share: std::cell::Cell::new(0.5),
         })
     }
 
@@ -288,48 +291,102 @@ impl<'a> DsModel<'a> {
         self.tr("ffn_moe_topk", il as i32, &ids);
         let n = cfg.n_embd;
         let mut out = vec![0f32; n];
-        let (mut g, mut u, mut d) = (vec![0f32; cfg.n_ff_exp], vec![0f32; cfg.n_ff_exp], vec![0f32; n]);
         if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             for &(e, _) in &sel {
                 for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, cfg.n_expert); }
             }
         }
         let t1 = std::time::Instant::now();
-        // Every selected expert has a GPU slot (resident or staged): 2 GPU round trips per layer instead of 3 per expert.
-        let gu: Vec<_> = sel.iter().map(|s| l.gexps.expert(s.0, cfg.n_expert)).chain(sel.iter().map(|s| l.uexps.expert(s.0, cfg.n_expert))).collect();
-        let nf = cfg.n_ff_exp;
-        let fast = gu.iter().all(|m| m.gpu.is_some()).then(|| {
-            let gu_y = matvec_many_opt(&gu, cur, 0)?;
-            let k = sel.len();
-            let a: Vec<f32> = (0..k * nf).map(|i| act(gu_y[i], gu_y[k * nf + i], cfg.clamp_exp[il])).collect();
-            let dm: Vec<_> = sel.iter().map(|s| l.dexps.expert(s.0, cfg.n_expert)).collect();
-            matvec_many_opt(&dm, &a, nf)
-        }).flatten();
-        if let Some(dy) = &fast {
-            PROF[3].fetch_add(1000 * gu.iter().filter(|m| m.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
-            for (i, &(_, w)) in sel.iter().enumerate() { for j in 0..n { out[j] += w * dy[i * n + j]; } }
+        let (ne, lim) = (cfg.n_expert, cfg.clamp_exp[il]);
+        // A layer's gate, up and down experts share one GPU (picked per layer, keyed on the gate tensor), so a batch
+        // runs on one card with one readback.
+        let extra = l.uexps.data.len() + l.dexps.data.len();
+        let ex = |m: &Mat<'a>, e: usize, evict: bool| m.expert_opt_in(e, ne, evict, &l.gexps, extra);
+        // Experts resident in VRAM run on the GPU. Of the others the CPU computes `cpu_share` from the mapped file
+        // (integer Q8_K dots) while the GPU uploads and runs the rest, both at once, as in `gigachat4::forward`.
+        let (share, fixed) = self.share();
+        let mats: Vec<[Mat<'a>; 3]> = sel.iter().map(|&(e, _)| [&l.gexps, &l.uexps, &l.dexps].map(|m| ex(m, e, share == 0.0))).collect();
+        let miss = |m: &[Mat<'a>; 3]| m.iter().any(|x| x.gpu.is_none());
+        let n_miss = mats.iter().filter(|m| miss(m)).count();
+        let mut left = (share * n_miss as f32).round() as usize;
+        let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
+        for (m, &(e, w)) in mats.into_iter().zip(&sel) {
+            if miss(&m) && left > 0 {
+                left -= 1;
+                on_cpu.push((l.gexps.expert_host(e, ne), l.uexps.expert_host(e, ne), l.dexps.expert_host(e, ne), w));
+                continue;
+            }
+            // A miss the GPU takes: a free or evicted slot, else a copy staged for this use.
+            let tens = [&l.gexps, &l.uexps, &l.dexps];
+            let [g, u, d]: [Mat<'a>; 3] = std::array::from_fn(|i| {
+                if m[i].gpu.is_some() { return m[i]; }
+                let x = ex(tens[i], e, true);
+                if x.gpu.is_some() { x } else { x.staged() }
+            });
+            on_gpu.push((g, u, d, w));
         }
-        for (e, w) in sel.into_iter().filter(|_| fast.is_none()) {
-            let ge = l.gexps.expert(e, cfg.n_expert);
-            PROF[3].fetch_add((ge.gpu.is_some_and(|i| i != u32::MAX)) as u64 * 1000, std::sync::atomic::Ordering::Relaxed);
-            ge.matvec(cur, &mut g);
-            l.uexps.expert(e, cfg.n_expert).matvec(cur, &mut u);
-            for j in 0..g.len() { g[j] = act(g[j], u[j], cfg.clamp_exp[il]); }
-            l.dexps.expert(e, cfg.n_expert).matvec(&g, &mut d);
-            for j in 0..n { out[j] += w * d[j]; }
-        }
+        PROF[3].fetch_add(1000 * on_gpu.iter().filter(|x| x.0.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+        // The shared expert rides with the routed ones on the GPU (weight 1) when it has their shape and clamp: no
+        // round trips of its own. A trace keeps it apart, for its own dump.
+        let apart = self.trace || super::mat::dev_info().is_none() || cfg.n_shared != 1 || lim != cfg.clamp_shexp[il]
+            || !l.gsh.gpu.is_some_and(|i| i != u32::MAX);
+        if !apart { on_gpu.push((l.gsh, l.ush, l.dsh, 1.0)); }
+        let gpu_side = || {
+            let t = std::time::Instant::now();
+            if on_gpu.is_empty() { return (vec![0f32; n], 0.0); }
+            // One round trip with the clamp on the device, else two (gates and ups, then downs).
+            let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|x| [x.0, x.1, x.2][i]).collect() };
+            let mix = match super::mat::swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim) {
+                Some(dy) => {
+                    let mut mix = vec![0f32; n];
+                    for (x, d) in on_gpu.iter().zip(dy.chunks_exact(n)) {
+                        for (m, v) in mix.iter_mut().zip(d) { *m += x.3 * v; }
+                    }
+                    mix
+                }
+                None => crate::hy4::forward::run_experts(&on_gpu, cur, lim, n),
+            };
+            (mix, t.elapsed().as_secs_f32())
+        };
+        let cpu_side = || {
+            let t = std::time::Instant::now();
+            (crate::hy4::forward::run_experts(&on_cpu, cur, lim, n), t.elapsed().as_secs_f32())
+        };
+        let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { rayon::join(gpu_side, cpu_side) };
+        if !fixed && n_miss > 0 { self.balance(tg, tc); }
+        for j in 0..n { out[j] += a[j] + b[j]; }
         PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !apart { return out; }
         self.tr("ffn_moe_out", il as i32, &out);
+        let ts = std::time::Instant::now();
         let fs = cfg.n_ff_exp * cfg.n_shared;
         let (mut g, mut u, mut d) = (vec![0f32; fs], vec![0f32; fs], vec![0f32; n]);
         l.gsh.matvec(cur, &mut g);
         l.ush.matvec(cur, &mut u);
         for j in 0..fs { g[j] = act(g[j], u[j], cfg.clamp_shexp[il]); }
         l.dsh.matvec(&g, &mut d);
+        prof(4, ts);
         self.tr("ffn_shexp", il as i32, &d);
         for j in 0..n { out[j] += d[j]; }
         out
+    }
+
+    /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or `STRATA_DS_CPU_SHARE`;
+    /// `--fixed-experts` is 0: every expert on the GPU).
+    fn share(&self) -> (f32, bool) {
+        static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let fixed = *FIXED.get_or_init(|| {
+            let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
+            share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
+        });
+        if super::mat::dev_info().is_none() { return (1.0, true); }
+        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
+    }
+
+    /// Move the CPU share toward the side that finished first (GPU time `tg`, CPU time `tc`).
+    fn balance(&self, tg: f32, tc: f32) {
+        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
     }
 
     /// Feed one token at the next position; returns logits.
@@ -355,12 +412,16 @@ impl<'a> DsModel<'a> {
         let (mut cur, mut nrm) = (vec![0f32; n], vec![0f32; n]);
         for il in 0..self.cfg.n_layer {
             if let Some(e) = self.cfg.engram_index(il) {
+                let t = std::time::Instant::now();
                 self.engram(e, il, pos, &mut x);
+                prof(6, t);
                 self.tr("engram_out", il as i32, &x);
             }
             self.tr("layer_inp", il as i32, &x);
+            let th = std::time::Instant::now();
             let a = self.hc_mix(&self.layers[il].hc_attn, &x);
             hc_collapse(&x, &self.pre_prev, &mut cur);
+            prof(5, th);
             self.tr("hc_attn_pre", il as i32, &cur);
             rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut nrm);
             self.tr("attn_norm", il as i32, &nrm);
@@ -368,38 +429,53 @@ impl<'a> DsModel<'a> {
             let att = self.attention(il, pos, &nrm);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             self.tr("attn_out", il as i32, &att);
+            let th = std::time::Instant::now();
             let mut x2 = vec![0f32; 4 * n];
             hc_post(&att, &x, &a, &mut x2);
             x = x2;
             self.tr("hc_attn_post", il as i32, &x);
             let f = self.hc_mix(&self.layers[il].hc_ffn, &x);
             hc_collapse(&x, &a.pre, &mut cur);
+            prof(5, th);
             self.tr("hc_ffn_pre", il as i32, &cur);
             rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut nrm);
             self.tr("ffn_norm", il as i32, &nrm);
             let ff = self.ffn(il, &nrm);
             self.tr("ffn_out", il as i32, &ff);
+            let th = std::time::Instant::now();
             let mut x2 = vec![0f32; 4 * n];
             hc_post(&ff, &x, &f, &mut x2);
             x = x2;
+            prof(5, th);
             self.pre_prev = f.pre;
             self.tr("l_out", il as i32, &x);
         }
+        let th = std::time::Instant::now();
+        let logits = if want {
+            hc_collapse(&x, &self.pre_prev, &mut cur);
+            self.tr("hc_out", -1, &cur);
+            rms_norm_w(&cur, &self.out_norm, self.cfg.eps, &mut nrm);
+            self.tr("result_norm", -1, &nrm);
+            let mut logits = vec![0f32; self.cfg.n_vocab];
+            self.out_w.matvec(&nrm, &mut logits);
+            self.tr("result_output", -1, &logits);
+            logits
+        } else { vec![] };
+        prof(7, th);
         if std::env::var_os("STRATA_DS_PROF").is_some() {
-            let g = |i: usize| PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
+            use std::sync::atomic::Ordering::Relaxed;
+            let g = |i: usize| PROF[i].swap(0, Relaxed) as f64 / 1e3;
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
-            eprintln!("disk_read_MB {} prof ms: route {:.0} experts {:.0} attn {:.0} vram-expert-lookups hit {} miss {} total {:.0}", rb >> 20, g(0), g(1), g(2), super::mat::EX_LOOKUPS[0].swap(0, std::sync::atomic::Ordering::Relaxed), super::mat::EX_LOOKUPS[1].swap(0, std::sync::atomic::Ordering::Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
+            eprintln!("disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
+                rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
+                super::mat::EX_LOOKUPS[0].swap(0, Relaxed), super::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
         }
-        if !want { return vec![]; }
-        hc_collapse(&x, &self.pre_prev, &mut cur);
-        self.tr("hc_out", -1, &cur);
-        rms_norm_w(&cur, &self.out_norm, self.cfg.eps, &mut nrm);
-        self.tr("result_norm", -1, &nrm);
-        let mut logits = vec![0f32; self.cfg.n_vocab];
-        self.out_w.matvec(&nrm, &mut logits);
-        self.tr("result_output", -1, &logits);
         logits
     }
 }
 
-static PROF: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Add the microseconds since `t` to timer `i` of STRATA_DS_PROF.
+fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
+
+/// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
+static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];

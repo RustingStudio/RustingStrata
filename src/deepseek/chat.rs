@@ -8,9 +8,33 @@ pub fn gpu_defaults() {
     if std::env::var_os("STRATA_DS_GPU").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU", "1") } }
 }
 
+/// `gpu_defaults` for DeepSeek itself: without `--device` (STRATA_DS_DEVICES unset) it runs on every CUDA device, as
+/// `rustingstrata interface` does, so a second card adds VRAM for the expert cache instead of sitting idle.
+pub fn ds_defaults() {
+    gpu_defaults();
+    let cuda = std::env::var("STRATA_DS_BACKEND").map_or(true, |b| b == "cuda");
+    if cuda && std::env::var_os("STRATA_DS_DEVICES").is_none() {
+        let n = crate::cuda::device_uuids().len();
+        if let Some(v) = default_devices(n) { unsafe { std::env::set_var("STRATA_DS_DEVICES", v) } }
+    }
+}
+
+/// STRATA_DS_DEVICES for `n` CUDA devices: all of them, or None (the default device 0) for fewer than two.
+fn default_devices(n: usize) -> Option<String> {
+    (n > 1).then(|| (0..n).map(|d| d.to_string()).collect::<Vec<_>>().join(","))
+}
+
+#[test]
+fn every_cuda_device_by_default() {
+    assert_eq!(default_devices(0), None);
+    assert_eq!(default_devices(1), None);
+    assert_eq!(default_devices(2).as_deref(), Some("0,1"));
+    assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
+}
+
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    gpu_defaults();
+    ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
@@ -35,7 +59,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
 }
 
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
-    gpu_defaults();
+    ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
@@ -94,7 +118,7 @@ fn ctx_limit(g: &Gguf) -> usize {
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
-    gpu_defaults();
+    ds_defaults();
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
