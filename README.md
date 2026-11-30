@@ -72,6 +72,24 @@ asks a few questions in the terminal. `rustingstrata update` replaces the binary
 only says whether one is out); `serve` prints a line at start when a newer release is out. A binary installed by a
 package manager (the AUR package) is updated with that package manager.
 
+To uninstall, delete the binary and the data folders. The models folder can be large; keep it if other tools use
+the files.
+
+- Linux: `rm ~/.local/bin/rustingstrata` (AUR: `yay -R rustingstrata-bin`), then `rm -r ~/.cache/rusting_strata`
+  (kernels, calibration, expert profiles) and `~/.local/share/rusting_strata` (downloaded models, usage stats).
+- Windows (PowerShell): delete `%LOCALAPPDATA%\Programs\RustingStrata`, `%LOCALAPPDATA%\rusting_strata` and the
+  Start menu entry, then remove the first folder from the user PATH:
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
+Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
+$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
+[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
+```
+
+`XDG_CACHE_HOME`/`XDG_DATA_HOME` or `--models` move these folders; delete them where you pointed them. Models that
+the chat page found in the Hugging Face or llama.cpp cache stay there.
+
 A GPU run needs one of:
 
 - an NVIDIA driver with the CUDA NVRTC library (loaded at run time). Volta (sm_70), Turing (sm_75) and Ampere or newer
