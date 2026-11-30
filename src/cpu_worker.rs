@@ -84,13 +84,7 @@ impl CpuWorker {
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.
-                    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
-                    let mut r;
-                    while { r = unsafe { at(REQ).read_volatile() }; r != seq } {
-                        if st.load(Ordering::Relaxed) { return; }
-                        if ahead(r) || ahead(unsafe { at(SKIP).read_volatile() }) { break; }
-                        std::hint::spin_loop();
-                    }
+                    let Some(r) = wait_req(seq, || unsafe { at(REQ).read_volatile() }, || unsafe { at(SKIP).read_volatile() }, &st) else { return };
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
@@ -195,6 +189,20 @@ impl CpuWorker {
     pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
 }
 
+/// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
+/// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
+/// check, so a request the GPU never sends costs no core (#141).
+fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
+    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
+    let t0 = Instant::now();
+    loop {
+        let r = req();
+        if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
+        if stop.load(Ordering::Relaxed) { return None; }
+        if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
+    }
+}
+
 /// Copies `out.len()` (a multiple of 4) words from 16-byte aligned `p`. On write-combining memory (the Vulkan BAR
 /// mailbox) streaming loads fetch a whole 64-byte line per read instead of one uncached read per load.
 pub(crate) unsafe fn read_wc(p: *const u32, out: &mut [u32]) {
@@ -212,5 +220,40 @@ impl Drop for CpuWorker {
         self.stop.store(true, Ordering::Relaxed);
         self.tx = None;
         if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
+    /// thousand times a second instead of millions.
+    #[test]
+    fn a_wait_for_a_request_that_never_comes_naps() {
+        let (stop, checks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (st, ch) = (stop.clone(), checks.clone());
+        let t = std::thread::spawn(move || wait_req(5, || { ch.fetch_add(1, Ordering::Relaxed); 4 }, || 0, &st));
+        std::thread::sleep(Duration::from_millis(30));
+        let a = checks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        let b = checks.load(Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(t.join().unwrap(), None, "stop ends the wait");
+        assert!(b - a < 10_000, "{} checks in 100 ms: still spinning", b - a);
+    }
+
+    #[test]
+    fn a_wait_ends_on_its_seq_or_a_newer_one() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(wait_req(5, || 5, || 0, &stop), Some(5));
+        assert_eq!(wait_req(5, || 6, || 0, &stop), Some(6), "the GPU moved on");
+        assert_eq!(wait_req(5, || 4, || 5, &stop), Some(4), "the layer was skipped");
+        let req = AtomicU32::new(4);
+        std::thread::scope(|s| {
+            s.spawn(|| { std::thread::sleep(Duration::from_millis(10)); req.store(5, Ordering::Relaxed); });
+            assert_eq!(wait_req(5, || req.load(Ordering::Relaxed), || 0, &stop), Some(5), "a request after the spin is still seen");
+        });
     }
 }
