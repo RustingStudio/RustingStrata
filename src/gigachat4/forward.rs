@@ -193,6 +193,9 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 
 impl<'a> GigaChat4Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
+        // More of the expert cache in VRAM: 95% of free VRAM on a card with 8 GB or more free (decode +10% on a
+        // 12 GB card), the 80% default below that so a smaller card keeps room to stage experts.
+        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let cfg = GigaChat4Config::from_gguf(g)?;
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
         let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();

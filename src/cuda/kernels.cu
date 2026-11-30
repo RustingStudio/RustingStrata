@@ -2679,6 +2679,36 @@ extern "C" __global__ void idx_score(const float* q, const float* w, const float
     if (j0 + jl < nk) for (int r = 0; r < 4; r++) if (t0 + tg + r < nt) out[(size_t)(t0 + tg + r) * nk + j0 + jl] = s[r];
 }
 
+// `idx_score` for a few queries (decode): block = (32 keys, one query), warp w takes heads w*nh/8.. of the 32 keys
+// (lane = key), up to 8 heads at once for ILP, then lane 0..31 sums its key's heads in order. Same fmaf order per key
+// as `idx_score`, so the scores are bit-identical. nh a multiple of 8, at most 64.
+extern "C" __global__ void idx_score_dec(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ k, float* out, int nk, int nh) {
+    __shared__ float ks[32 * 129];
+    __shared__ float ds[64 * 32];
+    int j0 = blockIdx.x * 32, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, hpw = nh >> 3, h0 = (tid >> 5) * hpw;
+    for (int i = tid; i < 32 * 128; i += 256) {
+        int r = i >> 7, d = i & 127;
+        ks[r * 129 + d] = j0 + r < nk ? k[(size_t)(j0 + r) * 128 + d] : 0.0f;
+    }
+    __syncthreads();
+    const float* qt = q + ((size_t)t * nh + h0) * 128;
+    const float* kr = ks + lane * 129;
+    float d[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 128; i++) {
+        float kv = kr[i];
+#pragma unroll
+        for (int hh = 0; hh < 8; hh++) if (hh < hpw) d[hh] = fmaf(qt[hh * 128 + i], kv, d[hh]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < 8; hh++) if (hh < hpw) ds[(h0 + hh) * 32 + lane] = d[hh];
+    __syncthreads();
+    if (tid < 32 && j0 + tid < nk) {
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) s = fmaf(fmaxf(ds[h * 32 + tid], 0.0f), w[(size_t)t * nh + h], s);
+        out[(size_t)t * nk + j0 + tid] = s;
+    }
+}
+
 // The key splits of `mla_attn` merged: block = one (query, head), thread = one value of vd.
 extern "C" __global__ void mla_combine(const float* part, float* out, int vd, int nsp) {
     size_t th = blockIdx.x;
