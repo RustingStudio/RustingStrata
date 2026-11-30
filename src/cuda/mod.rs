@@ -79,6 +79,8 @@ pub struct Gpu {
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
+    /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
+    dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
@@ -508,11 +510,17 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 /// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
 /// both lists (394 / 325 names).
 pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
-    let int8 = move |&&t: &&GgmlType| sm80 && !t.float_x();
+    kernel_names_with(sm80, false)
+}
+
+fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
+    let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
+    let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
         .chain(QTYPES.iter().flat_map(|&t| ["dequant", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
-        .chain(QTYPES.iter().filter(int8).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t), kname("gemmd", t)]))
+        .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
+        .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
         .collect()
@@ -649,6 +657,8 @@ impl Gpu {
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
+        let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        if dp4a_gemm { crate::say!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -657,7 +667,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names(i8_gemm) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -689,7 +699,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -786,7 +796,7 @@ impl Gpu {
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
         // kernels are not loaded (`i8_gemm`), so this gate must dominate `STRATA_MMQ`; they take the f16 gemm_*/gemms_*.
-        let int8 = self.i8_gemm && self.int8_mma && Self::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && Self::mmq(ty) && cols.is_multiple_of(128);
         if !int8 || (!reuse && self.nb.load(Relaxed) < BESIDE) {
             if !same { q8.1 = None; }
             // A batched decode step of few blocks (an f16-path type such as BF16: k_proj is 16 blocks of 64 rows,
@@ -856,7 +866,7 @@ impl Gpu {
         if !same { q8.1 = None; }
         let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
         // A step of a batch of requests: at most 64 rows of x, no tile list.
-        if batched && tiles == 0 && xrow == 0 && nd <= 64 {
+        if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
             let xw = if pb >= 32 { 128 } else { 4096 / pb };  // GEMMD_XW
             let ks = if rows <= if nd > 32 { GEMMD_SPLIT_ROWS / 2 } else { GEMMD_SPLIT_ROWS } && cols >= 2 * xw { 2 } else { 1 };
@@ -891,7 +901,7 @@ impl Gpu {
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !self.int8_mma || !Self::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !(self.int8_mma || self.dp4a_gemm) || !Self::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1060,6 +1070,7 @@ impl Backend for Gpu {
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
+            dp4a_gemm: self.dp4a_gemm,
             q8,
             gd: Default::default(),
             sk: Default::default(),
@@ -1085,7 +1096,7 @@ impl Backend for Gpu {
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
     /// tensor cores (Volta), so a test comparing kernels must not expect `gemmi_*` there.
-    fn mmq(&self, ty: GgmlType) -> bool { self.i8_gemm && Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm) && Gpu::mmq(ty) }
     /// sm_70 runs `mma16816` on CUDA cores (the `__CUDA_ARCH__ < 800` branch in kernels.cu): the same f16 products
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
@@ -1305,7 +1316,7 @@ impl Backend for Gpu {
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
-    fn int8_gemm(&self, ty: GgmlType) -> bool { self.int8_mma && Self::mmq(ty) }
+    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && Self::mmq(ty) }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
@@ -2047,6 +2058,16 @@ mod tests {
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
         assert!(sm80.contains(&"gemmi_q4_k".to_string()));
         assert!(sm80.contains(&"gemmis_q2_k".to_string()));
+    }
+
+    #[test]
+    fn kernel_names_tu11x_dp4a() {
+        let tu11x = super::kernel_names_with(false, true);
+        assert_eq!(tu11x.len(), 436);
+        assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
+        assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
+        assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
+            "TU11x dp4a path must not require sm_80 gemmd_* kernels");
     }
 
     /// M1-T7/M2-T3, CPU-only: the per-family dynamic shared memory a launch can ask for, from the launcher's tile
