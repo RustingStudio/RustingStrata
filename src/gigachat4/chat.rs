@@ -319,7 +319,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
 }
 
 /// The chat of `rustingstrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only, no stop strings; thinking arrives inside `content` up to `</think>`; the
+/// ponytail: greedy only, no stop strings; thinking arrives as `reasoning_content`; the
 /// cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
@@ -343,7 +343,17 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let tools = q.tool_calls && !q.tools.is_empty();
         let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL);
         let mut alive = std::time::Instant::now();
+        // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
+        let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
         let (out, stopped) = decode(&mut m, tok, &mut lim, logits, n, |p| {
+            let mut p = p;
+            if thinking {
+                let (r, rest) = match p.find(THINK_END) { Some(i) => (&p[..i], Some(&p[i + THINK_END.len()..])), None => (p, None) };
+                reasoning += r;
+                if q.stream && !r.is_empty() && write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": r}), None)).is_err() { return false; }
+                match rest { Some(x) => { thinking = false; p = x; } None => return true }
+            }
+            if lead { p = p.trim_start(); lead = p.is_empty(); }
             let t = hold.push(p);
             !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
         });
@@ -373,7 +383,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
             let _ = write!(c, "data: [DONE]\n\n");
         } else {
-            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
+            let mut message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
+            if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
             let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
