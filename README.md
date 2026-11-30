@@ -114,7 +114,7 @@ your models folder. Any app that takes an OpenAI-compatible address (Open WebUI,
 use `http://127.0.0.1:8080/v1`.
 
 `rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server, speed test), GPU or CPU,
-the context length and the address, prints the command these make and runs it.
+which GPUs (every NVIDIA card by default), the context length and the address, prints the command these make and runs it.
 
 With flags:
 

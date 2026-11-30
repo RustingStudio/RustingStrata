@@ -112,8 +112,6 @@ pub const SAME_X: i32 = 4;
 /// do not change.
 pub const BATCHED: i32 = 8;
 
-/// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
-/// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
 pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
@@ -145,6 +143,8 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
     Ok(())
 }
 
+/// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
+/// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
 pub trait Backend: Send {
