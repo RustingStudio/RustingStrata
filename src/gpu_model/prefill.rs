@@ -222,8 +222,10 @@ impl GpuModel<'_> {
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
-        // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing.
-        if self.reset_counts_after_prefill { self.reset_counts(); }
+        // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing. The reset
+        // is `STRATA_NO_RESET_COUNTS`-gated: the first measured serve reply decoded at 20.8 tok/s (hit 31.8%) with the
+        // reset, against 29.9-31.1 (hit 60-62%) on the bench path that never resets, so the flag drops it for the A/B.
+        if self.reset_counts_after_prefill && std::env::var_os("STRATA_NO_RESET_COUNTS").is_none() { self.reset_counts(); }
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();

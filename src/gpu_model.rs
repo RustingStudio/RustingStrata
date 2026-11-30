@@ -3633,7 +3633,8 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Serve policy: follow the reply, not the prompt, in the expert placement after each prefill. `serve` turns it on;
-    /// a split model's other parts follow through `next`.
+    /// a split model's other parts follow through `next`. The reset it arms is `STRATA_NO_RESET_COUNTS`-gated at the
+    /// `prefill_with` call (measured: resetting costs the first reply ~9 tok/s decode and half the hit rate).
     pub fn set_decode_only(&mut self, on: bool) {
         self.reset_counts_after_prefill = on;
         // Fewer, larger swaps than a benchmark run: the reply's hot set is learned in a few steps, while 64 swaps
