@@ -129,6 +129,9 @@ impl<'a> DsModel<'a> {
             });
         }
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
+        // 80% default below that so a smaller card keeps room to stage experts.
+        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let n = cfg.n_layer;
         let vd = cfg.head_dim.next_multiple_of(64);
         let gkv = (super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0)
