@@ -419,12 +419,13 @@ fn restore_calib_env() {
 }
 
 impl Engine {
-    /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it; `--mmproj none` gives none.
+    /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
+    /// embeds the vision tower; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
         match &self.mmproj {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
-            None => vision::find_sibling(model),
+            None => vision::find_sibling(model).or_else(|| vision::embedded(model)),
         }
     }
 

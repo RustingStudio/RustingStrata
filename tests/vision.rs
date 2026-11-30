@@ -496,3 +496,34 @@ fn find_sibling_skips_unknown_projector() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, None);
 }
+
+/// A text model GGUF with the vision tower embedded (`clip.vision.*` keys under its own architecture) is its own
+/// projector; a plain text model is not.
+#[test]
+fn embedded_vision_tower() {
+    fn s(b: &mut Vec<u8>, x: &str) { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); }
+    let dir = std::env::temp_dir().join(format!("strata-embedded-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, vision: bool| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((1 + vision as u64).to_le_bytes());
+        s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, "qwen35");
+        if vision {
+            s(&mut b, "clip.vision.embedding_length");
+            b.extend(4u32.to_le_bytes());
+            b.extend(1152u32.to_le_bytes());
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, &b).unwrap();
+        p
+    };
+    let (with, without) = (file("vl.gguf", true), file("text.gguf", false));
+    let (a, b) = (rusting_strata::vision::embedded(&with), rusting_strata::vision::embedded(&without));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(a, Some(with));
+    assert_eq!(b, None);
+}
