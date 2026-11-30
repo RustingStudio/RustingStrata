@@ -228,24 +228,19 @@ impl ExpertCache {
     }
 
     /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
-    /// follows. A long prompt still decides the placement the reply starts with. `STRATA_PREFILL_PROTECT=1` makes it
-    /// blend gently instead (25% of steady state) and swap at most 10% of each pool's slots, so it does not flush the
-    /// hot decode cache; `strict` swaps nothing. Off by default: on Qwen3.6-35B-A3B (8k prompt, 128-token reply) it
-    /// lowered the reply's expert hit rate from 83% to 76%.
-    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
-        let n = self.n_expert;
+    /// follows. A long prompt still decides the placement the reply starts with.
+    ///
+    /// `keep_decode` (serve): the prompt blends in gently (25% of steady state) and swaps at most 10% of each pool's
+    /// slots, then `counts` go back to what decode had learned, so a turn's tool output neither flushes the last
+    /// reply's hot set nor erases its counts (#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
+    /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
+    /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
+    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
-            let protect = !mode.is_empty() && mode != "0";
-            let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
-            for il in 0..self.layers.len() {
-                let r = il * n..(il + 1) * n;
-                let psum: f32 = self.prompt[r.clone()].iter().sum();
-                let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
-                for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
-                let sum = self.counts[r.clone()].iter().sum::<f32>();
-                if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
-            }
+            let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
+            let kept = keep_decode.then(|| self.counts.clone());
+            self.blend_prompt(protect);
             let max_swaps = if protect {
                 let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
                 (min_pool / 10).max(1)
@@ -253,9 +248,25 @@ impl ExpertCache {
                 usize::MAX
             };
             self.swap(m, gpu, max_swaps)?;
+            if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
         Ok(())
+    }
+
+    /// `settle`'s blend: per layer, add the prompt's routing (capped at 25% of steady state when `protect`) to
+    /// `counts` and scale the layer back to steady-state size.
+    fn blend_prompt(&mut self, protect: bool) {
+        let n = self.n_expert;
+        let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
+        for il in 0..self.layers.len() {
+            let r = il * n..(il + 1) * n;
+            let psum: f32 = self.prompt[r.clone()].iter().sum();
+            let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
+            for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
+            let sum = self.counts[r.clone()].iter().sum::<f32>();
+            if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
+        }
     }
 
     /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
@@ -278,10 +289,6 @@ impl ExpertCache {
         }
         rs
     }
-
-    /// Forget the short-term routing counts: the prompt's thousands of tokens no longer outweigh the reply's first
-    /// tokens, so `adapt` follows the text being decoded instead of the prompt that produced it.
-    pub fn reset_counts(&mut self) { self.counts.fill(0.0); }
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
@@ -439,16 +446,13 @@ mod tests {
     #[test]
     fn prefill_protect_blends_gently_and_preserves_hot_decode_counts() {
         let mut c = fake(1, 4, 2, None);
-        // Simulate hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
+        // Hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
         c.counts = vec![40.0, 40.0, 0.0, 0.0];
         c.steady = 80.0;
         c.record_prompt(0, &[2, 2, 2, 2, 3, 3, 3, 3]);
-        // Under default protection, prompt contribution is capped at 0.25 * steady = 20.0 total (10 each),
-        // so hot decode experts 0 and 1 stay strictly hotter than cold prompt experts 2 and 3.
-        let psum: f32 = c.prompt[..4].iter().sum();
-        let cap = 0.25 * c.steady;
-        let pscale = if psum > cap { cap / psum } else { 1.0 };
-        for i in 0..4 { c.counts[i] += c.prompt[i] * pscale; }
-        assert!(c.counts[0] > c.counts[2] && c.counts[1] > c.counts[3]);
+        // Protected, the prompt adds at most 0.25 * steady; the layer is scaled back to steady, the decode set stays hotter.
+        c.blend_prompt(true);
+        let s: f32 = c.counts.iter().sum();
+        assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
     }
 }

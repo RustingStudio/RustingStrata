@@ -427,4 +427,6 @@ does not fit in RAM and the table is on ZFS, its rows are read with `O_DIRECT` i
 Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`), so on a model close to the machine's
 RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
-`STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+`STRATA_ADAPT_SWAPS` override that. A prompt moves at most 10% of the expert slots there and leaves the counts decode
+learned, so each turn starts from the last reply's hot set (`STRATA_PREFILL_PROTECT=0` lets the prompt place freely);
+`STRATA_RESET_COUNTS=1` turns that on for other commands.
