@@ -359,6 +359,23 @@ fn parse_safetensors<'a>(mmap: &'a [u8], st_path: &Path) -> anyhow::Result<BTree
     Ok(tensors)
 }
 
+/// A selector codebook stored vocabulary-major (`[vocab, rank]`) as a tensor of shape `[rank, vocab]`, which the row
+/// quantizer then stores rank-major: one GGUF row a vocabulary entry. The conversion writes the file once, so the
+/// bytes live for the process rather than borrowing the checkpoint's map.
+fn swapped_rows<'a>(st: &StTensor<'a>, name: &str) -> anyhow::Result<StTensor<'static>> {
+    let (r, c) = (st.shape[0] as usize, st.shape[1] as usize);
+    let elem = match st.dtype.as_str() { "BF16" | "F16" => 2, "F32" => 4, dt => bail!("{name}: unsupported dtype {dt}") };
+    anyhow::ensure!(st.raw.len() == r * c * elem, "{name}: {} bytes for {r}x{c} {elem}-byte elements", st.raw.len());
+    let mut out = vec![0u8; st.raw.len()];
+    for i in 0..r {
+        for j in 0..c {
+            let (src, dst) = (i * c * elem + j * elem, (j * r + i) * elem);
+            out[dst..dst + elem].copy_from_slice(&st.raw[src..src + elem]);
+        }
+    }
+    Ok(StTensor { shape: vec![st.shape[1], st.shape[0]], dtype: st.dtype.clone(), raw: Box::leak(out.into_boxed_slice()) })
+}
+
 fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
     use half::{bf16, f16};
     use rayon::prelude::*;
@@ -672,10 +689,19 @@ pub fn convert_safetensors_dflash_to_gguf(
     let mut prepared: Vec<(String, Vec<u64>, u32, Cow<'_, [u8]>)> = Vec::with_capacity(3 + 10 * n_layer as usize);
     let mut push_t = |hf_name: &str, gguf_name: String, dst_ty: u32| -> anyhow::Result<()> {
         let st = tensors.get(hf_name).with_context(|| format!("{}: missing DFlash tensor {hf_name}", st_path.display()))?;
-        let gguf_dims: Vec<u64> = st.shape.iter().copied().rev().collect();
-        let cols = *gguf_dims.first().unwrap_or(&0) as usize;
+        // The incoai DFlash2 checkpoints store the selector codebooks vocabulary-major (`[vocab, rank]`); the loader
+        // reads one vocabulary entry as one GGUF row over the rank, so those are laid out rank-major here. Every other
+        // DFlash checkpoint stores them rank-major already.
+        let codebook_swapped = hf_name.starts_with("candidate_selector.") && st.shape.len() == 2 && st.shape[0] > st.shape[1];
+        let gguf_dims: Vec<u64> = if codebook_swapped { st.shape.clone() } else { st.shape.iter().copied().rev().collect() };
+        let cols = *gguf_dims.last().unwrap_or(&0) as usize;
         let ty = if matches!(dst_ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0) && cols % 32 != 0 { GGML_TYPE_BF16 } else { dst_ty };
-        prepared.push((gguf_name, gguf_dims, ty, convert_st_tensor(st, hf_name, ty)?));
+        let data = if codebook_swapped {
+            // Transpose first, then quantize: the quantizer's row is the rank, and writes it in `gguf_dims` order.
+            let t = swapped_rows(st, hf_name)?;
+            convert_st_tensor(&t, hf_name, ty)?
+        } else { convert_st_tensor(st, hf_name, ty)? };
+        prepared.push((gguf_name, gguf_dims, ty, data));
         Ok(())
     };
     push_t("fc.weight", "dflash.fc.weight".into(), GGML_TYPE_Q8_0)?;
