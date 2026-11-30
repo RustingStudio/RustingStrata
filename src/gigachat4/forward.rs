@@ -771,7 +771,7 @@ impl<'a> GigaChat4Model<'a> {
                     for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
                 }
                 let mut mix = if gsum.as_ref().is_some_and(|g| g.1) { vec![0f32; xs.len() * nl] } else { swiglu(gate_sh, up_sh, down_sh, &xs, lim_sh) };
-                for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
+                mix.par_chunks_exact_mut(nl).enumerate().for_each(|(t, m)| {
                     let mut sum = vec![0f32; nl];
                     // An expert of the device's chunk has no row here: its weighted output is in `gsum`.
                     for (d, &(_, w)) in ds[t].iter().zip(&sels[t]).filter(|(d, _)| !d.is_empty()) {
@@ -779,7 +779,7 @@ impl<'a> GigaChat4Model<'a> {
                     }
                     if let Some((g, _)) = &gsum { for j in 0..nl { sum[j] += g[t * nl + j]; } }
                     for j in 0..nl { m[j] += sum[j]; }
-                }
+                });
                 mix
             }
         }

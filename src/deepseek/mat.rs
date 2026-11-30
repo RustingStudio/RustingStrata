@@ -911,9 +911,18 @@ pub(crate) mod dev {
             let kd = q.len() / (nt * nh);
             if kb.iter().chain(vb).any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let kaddr = self.rows_on_card(key, new, bytes_of(kc), 2 * hd)?;
-            let be = &self.parts[0].be;
             let idx = sel.map_or(&[][..], |s| s.0);
-            let (b, o) = sections(&**be, &[4 * q.len(), 4 * nt * nh * hd, 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * kl, 4 * nt * nh * vd])?;
+            let sz = [4 * q.len(), 4 * nt * nh * hd, 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * kl, 4 * nt * nh * vd];
+            // Short of VRAM (the expert cache took it): the two halves of the queries one after the other, as the CPU
+            // fallback is far slower. Each query's result does not depend on the others.
+            let Some((b, o)) = sections(&*self.parts[0].be, &sz) else {
+                if nt < 16 { return None; }
+                let (h, ns) = (nt / 2, sel.map_or(0, |s| s.1));
+                let mut y = self.mla_prompt(key, new, &q[..h * nh * kd], kc, sel.map(|s| (&s.0[..h * ns], ns)), &cnt[..h], kb, vb, hd, scale)?;
+                y.extend(self.mla_prompt(key, new, &q[h * nh * kd..], kc, sel.map(|s| (&s.0[h * ns..], ns)), &cnt[h..], kb, vb, hd, scale)?);
+                return Some(y);
+            };
+            let be = &self.parts[0].be;
             be.put(q, &b, 0).ok()?;
             if !idx.is_empty() { be.put(idx, &b, o[2] / 4).ok()?; }
             be.put(cnt, &b, o[3] / 4).ok()?;
