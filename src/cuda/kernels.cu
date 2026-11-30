@@ -5217,37 +5217,26 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         if (!skip) {
             const u16* qr0 = qs + (warp * 16 + g) * PQ;
             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
-#pragma unroll
-            for (int kk = 0; kk < HD; kk += 16) {
-                uint4 qa0 = *(const uint4*)(qr0 + kk), qa1 = *(const uint4*)(qr0 + kk + 8);
-                uint4 qb0 = *(const uint4*)(qr1 + kk), qb1 = *(const uint4*)(qr1 + kk + 8);
+#pragma unroll 2
+            for (int kk = 0; kk < HD; kk += 4) {
+                uint2 qa = *(const uint2*)(qr0 + kk);
+                uint2 qb = *(const uint2*)(qr1 + kk);
+                float q00 = h2f((u16)qa.x), q01 = h2f((u16)(qa.x >> 16)), q02 = h2f((u16)qa.y), q03 = h2f((u16)(qa.y >> 16));
+                float q10 = h2f((u16)qb.x), q11 = h2f((u16)(qb.x >> 16)), q12 = h2f((u16)qb.y), q13 = h2f((u16)(qb.y >> 16));
 #pragma unroll
                 for (int nt = 0; nt < FA_BKL / 8; nt++) {
                     const u16* kr0 = ks + (nt * 8 + 2 * t4) * PQ + kk;
                     const u16* kr1 = ks + (nt * 8 + 2 * t4 + 1) * PQ + kk;
-                    uint4 ka0 = *(const uint4*)kr0, ka1 = *(const uint4*)(kr0 + 8);
-                    uint4 kb0 = *(const uint4*)kr1, kb1 = *(const uint4*)(kr1 + 8);
-                    u32 c00 = 0, c01 = 0, c10 = 0, c11 = 0;
-                    c00 = fma_f16x2(qa0.x, ka0.x, c00); c00 = fma_f16x2(qa0.y, ka0.y, c00);
-                    c00 = fma_f16x2(qa0.z, ka0.z, c00); c00 = fma_f16x2(qa0.w, ka0.w, c00);
-                    c00 = fma_f16x2(qa1.x, ka1.x, c00); c00 = fma_f16x2(qa1.y, ka1.y, c00);
-                    c00 = fma_f16x2(qa1.z, ka1.z, c00); c00 = fma_f16x2(qa1.w, ka1.w, c00);
-                    c01 = fma_f16x2(qa0.x, kb0.x, c01); c01 = fma_f16x2(qa0.y, kb0.y, c01);
-                    c01 = fma_f16x2(qa0.z, kb0.z, c01); c01 = fma_f16x2(qa0.w, kb0.w, c01);
-                    c01 = fma_f16x2(qa1.x, kb1.x, c01); c01 = fma_f16x2(qa1.y, kb1.y, c01);
-                    c01 = fma_f16x2(qa1.z, kb1.z, c01); c01 = fma_f16x2(qa1.w, kb1.w, c01);
-                    c10 = fma_f16x2(qb0.x, ka0.x, c10); c10 = fma_f16x2(qb0.y, ka0.y, c10);
-                    c10 = fma_f16x2(qb0.z, ka0.z, c10); c10 = fma_f16x2(qb0.w, ka0.w, c10);
-                    c10 = fma_f16x2(qb1.x, ka1.x, c10); c10 = fma_f16x2(qb1.y, ka1.y, c10);
-                    c10 = fma_f16x2(qb1.z, ka1.z, c10); c10 = fma_f16x2(qb1.w, ka1.w, c10);
-                    c11 = fma_f16x2(qb0.x, kb0.x, c11); c11 = fma_f16x2(qb0.y, kb0.y, c11);
-                    c11 = fma_f16x2(qb0.z, kb0.z, c11); c11 = fma_f16x2(qb0.w, kb0.w, c11);
-                    c11 = fma_f16x2(qb1.x, kb1.x, c11); c11 = fma_f16x2(qb1.y, kb1.y, c11);
-                    c11 = fma_f16x2(qb1.z, kb1.z, c11); c11 = fma_f16x2(qb1.w, kb1.w, c11);
-                    s[nt][0] += h2f((u16)c00) + h2f((u16)(c00 >> 16));
-                    s[nt][1] += h2f((u16)c01) + h2f((u16)(c01 >> 16));
-                    s[nt][2] += h2f((u16)c10) + h2f((u16)(c10 >> 16));
-                    s[nt][3] += h2f((u16)c11) + h2f((u16)(c11 >> 16));
+                    uint2 ka = *(const uint2*)kr0;
+                    uint2 kb = *(const uint2*)kr1;
+                    // Accumulate Q*K directly in FP32 (matching tensor-core mma.f32.f16.f16.f32) so outlier channels
+                    // cannot lose logit precision or overflow f16 before softmax (qs is pre-scaled by 1/sqrt(HD)).
+                    float k00 = h2f((u16)ka.x), k01 = h2f((u16)(ka.x >> 16)), k02 = h2f((u16)ka.y), k03 = h2f((u16)(ka.y >> 16));
+                    float k10 = h2f((u16)kb.x), k11 = h2f((u16)(kb.x >> 16)), k12 = h2f((u16)kb.y), k13 = h2f((u16)(kb.y >> 16));
+                    s[nt][0] = fmaf(q00, k00, fmaf(q01, k01, fmaf(q02, k02, fmaf(q03, k03, s[nt][0]))));
+                    s[nt][1] = fmaf(q00, k10, fmaf(q01, k11, fmaf(q02, k12, fmaf(q03, k13, s[nt][1]))));
+                    s[nt][2] = fmaf(q10, k00, fmaf(q11, k01, fmaf(q12, k02, fmaf(q13, k03, s[nt][2]))));
+                    s[nt][3] = fmaf(q10, k10, fmaf(q11, k11, fmaf(q12, k12, fmaf(q13, k13, s[nt][3]))));
                 }
             }
         }
@@ -5452,18 +5441,22 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             }
 #pragma unroll
             for (int d = 0; d < HD / 8; d++) {
-                u32 oh0 = 0, oh1 = 0;
                 const u16* vp = vs + d * 8 + 2 * t4;
+                // Widen PV partial sums to FP32 every 8 keys to keep rounding tight across tiles.
 #pragma unroll
-                for (int k = 0; k < FA_BKL; k++) {
-                    u32 v2 = *(const u32*)(vp + k * PQ);
-                    oh0 = fma_f16x2(p0[k], v2, oh0);
-                    oh1 = fma_f16x2(p1[k], v2, oh1);
+                for (int ks8 = 0; ks8 < FA_BKL; ks8 += 8) {
+                    u32 oh0 = 0, oh1 = 0;
+#pragma unroll
+                    for (int k = ks8; k < ks8 + 8; k++) {
+                        u32 v2 = *(const u32*)(vp + k * PQ);
+                        oh0 = fma_f16x2(p0[k], v2, oh0);
+                        oh1 = fma_f16x2(p1[k], v2, oh1);
+                    }
+                    o[d][0] += h2f((u16)oh0);
+                    o[d][1] += h2f((u16)(oh0 >> 16));
+                    o[d][2] += h2f((u16)oh1);
+                    o[d][3] += h2f((u16)(oh1 >> 16));
                 }
-                o[d][0] += h2f((u16)oh0);
-                o[d][1] += h2f((u16)(oh0 >> 16));
-                o[d][2] += h2f((u16)oh1);
-                o[d][3] += h2f((u16)(oh1 >> 16));
             }
         }
 #else

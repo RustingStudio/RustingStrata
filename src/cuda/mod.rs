@@ -2277,4 +2277,120 @@ mod tests {
             assert_eq!(super::ink_attn_pick(kv, true, 128, 40), scalar, "kv mode {kv}: nr 40");
         }
     }
+
+    /// GPU parity test (run with `cargo test --lib cuda::tests::attn_prefill_parity_and_outliers -- --ignored --nocapture`):
+    /// verifies `attn_prefill_{64,128,256}` against an exact f64 causal reference on both normal and high-magnitude
+    /// outlier Q/K/V inputs across multiple KV tiles.
+    #[test]
+    #[ignore]
+    fn attn_prefill_parity_and_outliers() -> anyhow::Result<()> {
+        use crate::backend::Backend;
+        let gpu = super::Gpu::new(0)?;
+
+        fn lcg(state: &mut u64) -> f32 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = ((*state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            bits * 2.0 - 1.0
+        }
+
+        fn as_bytes<T>(s: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        }
+
+        for &(hd, outlier) in &[(64usize, false), (128, false), (256, false), (64, true), (128, true), (256, true)] {
+            let (t, nh, nkv) = (128usize, 4usize, 2usize);
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let mut rng = 0x5eed_cafe_0000u64 ^ ((hd as u64) << 16) ^ (outlier as u64);
+
+            let mut q = vec![0.0f32; t * nh * hd];
+            let mut k_f16 = vec![0u16; t * nkv * hd];
+            let mut v_f16 = vec![0u16; t * nkv * hd];
+            let mut k_f32 = vec![0.0f32; t * nkv * hd];
+            let mut v_f32 = vec![0.0f32; t * nkv * hd];
+
+            for i in 0..q.len() {
+                let mut x = lcg(&mut rng) * 1.5;
+                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier Q channels (~±37.5)
+                q[i] = x;
+            }
+            for i in 0..k_f16.len() {
+                let mut x = lcg(&mut rng) * 1.5;
+                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier K channels (~±37.5, |q*k| ~1400)
+                let h = half::f16::from_f32(x);
+                k_f16[i] = h.to_bits();
+                k_f32[i] = h.to_f32();
+            }
+            for i in 0..v_f16.len() {
+                let mut x = lcg(&mut rng) * if outlier { 8.0 } else { 1.5 };
+                if outlier && (i / (nkv * hd)) == 0 { x *= 2.0; }  // strong attention-sink V
+                let h = half::f16::from_f32(x);
+                v_f16[i] = h.to_bits();
+                v_f32[i] = h.to_f32();
+            }
+
+            let d_q = gpu.alloc(q.len() * 4)?;
+            let d_k = gpu.alloc(k_f16.len() * 2)?;
+            let d_v = gpu.alloc(v_f16.len() * 2)?;
+            let d_out = gpu.alloc(q.len() * 4)?;
+            let d_step = gpu.alloc(4)?;
+            gpu.htod(as_bytes(&q), &d_q, 0)?;
+            gpu.htod(as_bytes(&k_f16), &d_k, 0)?;
+            gpu.htod(as_bytes(&v_f16), &d_v, 0)?;
+            gpu.htod(&0i32.to_le_bytes(), &d_step, 0)?;
+
+            gpu.attn_prefill_m(
+                d_q.addr(), d_k.addr(), d_v.addr(), 0, d_out.addr(), d_step.addr(),
+                t, nh, nkv, hd, scale, 0, 0, 0, 0,
+            )?;
+            gpu.sync()?;
+
+            let mut got = vec![0.0f32; q.len()];
+            let mut got_bytes = vec![0u8; q.len() * 4];
+            gpu.dtoh(&d_out, 0, &mut got_bytes)?;
+            for (dst, ch) in got.iter_mut().zip(got_bytes.chunks_exact(4)) {
+                *dst = f32::from_le_bytes(ch.try_into().unwrap());
+            }
+
+            // Exact f64 causal attention reference (using the same f16-quantized Q*scale and K/V).
+            let mut max_abs = 0.0f64;
+            let mut max_ref = 0.0f64;
+            for qi in 0..t {
+                for h in 0..nh {
+                    let kvh = h / (nh / nkv);
+                    let q_row = &q[(qi * nh + h) * hd..(qi * nh + h + 1) * hd];
+                    let mut scores = vec![0.0f64; qi + 1];
+                    let mut mx = f64::NEG_INFINITY;
+                    for ki in 0..=qi {
+                        let k_row = &k_f32[(ki * nkv + kvh) * hd..(ki * nkv + kvh + 1) * hd];
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            let qs = half::f16::from_f32(q_row[d] * scale).to_f32() as f64;
+                            dot += qs * (k_row[d] as f64);
+                        }
+                        scores[ki] = dot;
+                        if dot > mx { mx = dot; }
+                    }
+                    let mut denom = 0.0f64;
+                    for s in &mut scores {
+                        *s = (*s - mx).exp();
+                        denom += *s;
+                    }
+                    for d in 0..hd {
+                        let mut acc = 0.0f64;
+                        for ki in 0..=qi {
+                            acc += (scores[ki] / denom) * (v_f32[(ki * nkv + kvh) * hd + d] as f64);
+                        }
+                        let g = got[(qi * nh + h) * hd + d];
+                        assert!(g.is_finite(), "non-finite output at hd={hd} outlier={outlier} qi={qi} h={h} d={d}: {g}");
+                        max_ref = max_ref.max(acc.abs());
+                        max_abs = max_abs.max((g as f64 - acc).abs());
+                    }
+                }
+            }
+            let rel = max_abs / max_ref.max(1.0);
+            eprintln!("attn_prefill_{hd} outlier={outlier}: max_abs={max_abs:.6e}, rel={rel:.6e} (max_ref={max_ref:.3})");
+            assert!(rel < 2e-3, "precision drift too high for hd={hd} outlier={outlier}: max_abs={max_abs}, rel={rel}");
+        }
+        Ok(())
+    }
 }
