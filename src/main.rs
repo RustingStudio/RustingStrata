@@ -768,20 +768,30 @@ fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     groups.len()
 }
 
-/// Decode and encode every `--image` with the projector at `mmproj`.
+/// Decode and encode every `--image` with the projector at `mmproj`. The last call's encodings are kept by source:
+/// a chat client sends its images again with every turn.
 fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    let projector = VisionProjector::open(mmproj)?;
-    let mut grids = Vec::with_capacity(images.len());
-    let mut embeddings = Vec::with_capacity(images.len());
+    use std::hash::{Hash, Hasher};
+    type Encoded = (u64, (usize, usize), Vec<Vec<f32>>);
+    static LAST: std::sync::Mutex<Vec<Encoded>> = std::sync::Mutex::new(Vec::new());
+    let mut last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut projector = None;
+    let mut kept = Vec::with_capacity(images.len());
     for src in images {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (mmproj, src).hash(&mut h);
+        let key = h.finish();
+        if let Some(i) = last.iter().position(|e| e.0 == key) { kept.push(last.swap_remove(i)); continue; }
+        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
         let img = vision::load_image(src)?;
         let t0 = Instant::now();
-        let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+        let (feats, nx, ny) = vision::encode_image(projector, &img)?;
         say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
-        grids.push((nx, ny));
-        embeddings.push(feats);
+        kept.push((key, (nx, ny), feats));
     }
-    Ok(ImageInput { grids, embeddings })
+    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect() };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+    Ok(input)
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.

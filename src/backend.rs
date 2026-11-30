@@ -114,6 +114,37 @@ pub const BATCHED: i32 = 8;
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
+/// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
+/// tokens, whether section s moves). One row of an image grid is one run.
+pub fn mrope_segments(pos: &[[i32; 4]]) -> Vec<(usize, usize, [bool; 4])> {
+    let (mut segs, mut a, n) = (vec![], 0, pos.len());
+    while a < n {
+        let inc: [bool; 4] = std::array::from_fn(|s| a + 1 < n && pos[a + 1][s] - pos[a][s] == 1);
+        let fits = |r: usize| (0..4).all(|s| pos[a + r][s] == pos[a][s] + if inc[s] { r as i32 } else { 0 });
+        let len = (1..n - a).take_while(|&r| fits(r)).count() + 1;
+        segs.push((a, len, inc));
+        a += len;
+    }
+    segs
+}
+
+/// `rope_mrope` of many tokens (`per` heads each, `stride` floats apart) at `x`, run by `segs` (`mrope_segments`):
+/// `pos` holds each segment's first positions as four [position, 0] pairs. A section that moves turns token by token,
+/// one that stays turns the segment's tokens as one.
+pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, segs: &[(usize, usize, [bool; 4])], pos: u64,
+                           n_rot: usize, base: f32, sections: [usize; 4]) -> anyhow::Result<()> {
+    for (k, &(a, len, inc)) in segs.iter().enumerate() {
+        let (half, mut lo, xa) = (n_rot / 2, 0, x + (4 * a * per * stride) as u64);
+        for (s, n) in sections.into_iter().enumerate() {
+            let hi = if s == 3 { half } else { (lo + n).min(half) };
+            let p = pos + (32 * k + 8 * s) as u64;
+            if hi > lo { g.rope_pairs(xa, stride, len * per, if inc[s] { per } else { len * per }, n_rot, p, base, lo, hi)?; }
+            lo = hi;
+        }
+    }
+    Ok(())
+}
+
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
 pub trait Backend: Send {

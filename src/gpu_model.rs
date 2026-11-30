@@ -489,6 +489,10 @@ pub struct GpuModel<'a> {
     /// Set during an image token's `step_embed`: its M-RoPE positions [t, y, x, z] are in `mrope_buf`.
     mrope: bool,
     mrope_buf: Buf,
+    /// Set while `prefill_chunk` runs image rows: segments (first row, rows, whether section s moves by one a row,
+    /// else stays) and each segment's first M-RoPE positions as four [position, 0] pairs, put in `pf_mrope_buf`.
+    pf_mrope: Option<(Vec<(usize, usize, [bool; 4])>, Vec<i32>)>,
+    pf_mrope_buf: Option<Buf>,
     /// DeltaNet (conv, s) copies per recurrent layer and the position, for `restore_state`.
     saved: Vec<(Buf, Buf)>,
     saved_pos: usize,
@@ -1207,7 +1211,7 @@ impl<'a> GpuModel<'a> {
         let reset_counts_after_prefill = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1318,15 +1322,30 @@ impl<'a> GpuModel<'a> {
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
-        let mut rows = p.images.iter().zip(embs).flat_map(|(span, e)| (span.start..).zip(e)).peekable();
         let mut logits = Vec::new();
-        // ponytail: one token per forward (decode speed); a batched prefill needs M-RoPE in the prefill kernels.
-        for (i, &id) in p.ids.iter().enumerate() {
-            if i > 0 && i % 64 == 0 { between(self)?; self.use_slot(cur); }
-            logits = match rows.next_if(|r| r.0 == i) {
-                Some((_, x)) => self.step_embed(x, p.positions[i], id)?,
-                None => { self.rope_offset = p.positions[i][0] - self.pos as i32; self.step(id)? }
-            };
+        // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
+        // Image rows go in batched forwards of up to a chunk (`prefill_image_rows`).
+        let mut i = 0;
+        for (span, e) in p.images.iter().zip(embs) {
+            if span.start > i {
+                self.rope_offset = p.positions[i][0] - self.pos as i32;
+                logits = self.prefill_with(&p.ids[i..span.start], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            }
+            // `between` after each batched run, or after 64 rows one per forward.
+            let (mut k, mut since) = (0, 0);
+            while k < e.len() {
+                if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
+                let j = span.start + k;
+                let n = self.prefill_image_rows(&e[k..], &p.positions[j..], &p.ids[j..])?;
+                if n > 0 { (k, since) = (k + n, 64); continue; }
+                logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
+                (k, since) = (k + 1, since + 1);
+            }
+            i = span.start + e.len();
+        }
+        if i < p.ids.len() {
+            self.rope_offset = p.positions[i][0] - self.pos as i32;
+            logits = self.prefill_with(&p.ids[i..], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
         }
         self.rope_offset = p.next_position - self.pos as i32;
         Ok(logits)

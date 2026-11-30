@@ -1204,6 +1204,20 @@ fn norm_rope_and_gate_ops_match_cpu() {
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, 1e7) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope");
+        // rope_mrope_segments: an image grid 5 wide, 3 high, after a text token, matches rope_mrope token by token.
+        let mut tp: Vec<[i32; 4]> = vec![[39; 4]];
+        tp.extend((0..15).map(|k| [40, 40 + k / 5, 40 + k % 5, 0]));
+        let segs = rusting_strata::backend::mrope_segments(&tp);
+        assert_eq!(segs.len(), 4, "{segs:?}");
+        let n = tp.len();
+        let dx = up(gpu, &x[..2 * n * hd]);
+        let first: Vec<i32> = segs.iter().flat_map(|&(a, ..)| tp[a].map(|p| [p, 0]).concat()).collect();
+        let step = up(gpu, &first);
+        rusting_strata::backend::rope_mrope_segments(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, 1e7, sec).unwrap();
+        let mut want = x[..2 * n * hd].to_vec();
+        for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, 1e7) }
+        let got = down::<f32>(gpu, &dx);
+        close(&got, &want, "rope_mrope_segments");
         // rms_norm_rope == rms_norm then rope_neox, from rows 160 floats apart.
         let dx = up(gpu, &x[..6 * 160]);
         let (d1, d2) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap());
