@@ -145,8 +145,45 @@ impl<'a> Weights<'a> {
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
         }
+        // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
+        if let Some(ag) = aux_g.filter(|ag| {
+            !ag.tensors.contains_key("dflash.fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+        }) {
+            for (name, t) in &ag.tensors {
+                let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+                let dst = match name.as_str() {
+                    "fc.weight" => "dflash.fc.weight".to_string(),
+                    "enc.output_norm.weight" => "dflash.hidden_norm.weight".to_string(),
+                    "output_norm.weight" => "dflash.norm.weight".to_string(),
+                    "selector_hidden.weight" => "dflash.selector.hidden_proj.weight".to_string(),
+                    "selector_predecessor.weight" => "dflash.selector.pred_codebook.weight".to_string(),
+                    "selector_successor.weight" => "dflash.selector.succ_codebook.weight".to_string(),
+                    _ if name.starts_with("blk.") => {
+                        if let Some(s) = name.strip_suffix("_base") {
+                            format!("dflash.{}_base.weight", s.replace(".ffn_conv", ".mlp_conv"))
+                        } else if let Some(rest) = name.strip_prefix("blk.") {
+                            format!("dflash.blk.{}", rest.replace(".ffn_conv", ".mlp_conv"))
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                w.built.insert(dst, Tensor {
+                    ty,
+                    cols: t.dims[0] as usize,
+                    rows: t.dims[1..].iter().product::<u64>() as usize,
+                    data: ag.bytes(t),
+                    scale: 1.0,
+                });
+            }
+        }
         // Standalone EAGLE3 draft GGUF: remap layer-0 draft weights onto blk.{n_layer}.* so they never shadow layer 0.
-        if let Some(ag) = aux_g.filter(|ag| ag.tensors.contains_key("fc.weight")) {
+        if let Some(ag) = aux_g.filter(|ag| {
+            ag.tensors.contains_key("fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("dflash")
+        }) {
             let nl = c.n_layer;
             for (name, t) in &ag.tensors {
                 if matches!(name.as_str(), "d2t" | "t2d" | "token_embd.weight") { continue; }
