@@ -170,9 +170,10 @@ impl<'a> Weights<'a> {
                     }
                     _ => continue,
                 };
+                let Some(&cols) = t.dims.first() else { continue };
                 w.built.insert(dst, Tensor {
                     ty,
-                    cols: t.dims[0] as usize,
+                    cols: cols as usize,
                     rows: t.dims[1..].iter().product::<u64>() as usize,
                     data: ag.bytes(t),
                     scale: 1.0,
