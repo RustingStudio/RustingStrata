@@ -50,6 +50,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         }
     }
     const MAX: usize = 8 << 20;
+    // Never sized up front: memory follows the bytes that arrive, not the size the client claims.
     let mut body = Vec::new();
     if chunked {
         // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
@@ -61,8 +62,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if n == 0 { break; }
             if n > MAX - body.len() { bail!("body too large"); }
             let at = body.len();
-            body.resize(at + n, 0);
-            r.read_exact(&mut body[at..])?;
+            r.by_ref().take(n as u64).read_to_end(&mut body)?;
+            if body.len() != at + n { bail!("chunked body cut off"); }
             line.clear();
             r.by_ref().take(1 << 10).read_line(&mut line)?;
             if !line.trim_end().is_empty() { bail!("bad chunk end"); }
@@ -74,8 +75,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         }
     } else {
         if len > MAX { bail!("body too large"); }
-        body.resize(len, 0);
-        r.read_exact(&mut body)?;
+        r.by_ref().take(len as u64).read_to_end(&mut body)?;
+        if body.len() != len { bail!("body cut off"); }
     }
     Ok(Request { method, path, host, auth, json, proxied, body, queued: None })
 }

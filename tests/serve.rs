@@ -765,6 +765,27 @@ fn reads_a_chunked_body() {
     assert!(bad("2\r\nabXX\r\n0\r\n\r\n"));
 }
 
+/// Headers that claim an 8 MB body (Content-Length, or a first chunk of 0x7a1200 bytes) and then nothing: the body
+/// is read as it arrives, so no read asks the socket for the claimed size (a `read_exact` into a buffer of that size,
+/// allocated and zeroed first, did) and the request fails.
+#[test]
+fn a_body_takes_memory_as_it_arrives() {
+    use std::io::Read;
+    /// Records the largest buffer it was asked to fill.
+    struct Peak(std::io::Cursor<Vec<u8>>, usize);
+    impl Read for Peak {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.1 = self.1.max(b.len()); self.0.read(b) }
+    }
+    let peak = |head: &str| {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{head}");
+        let mut r = std::io::BufReader::new(Peak(std::io::Cursor::new(raw.into_bytes()), 0));
+        assert!(read_request(&mut r).is_err(), "{head:?}");
+        r.get_ref().1
+    };
+    let peaks = [peak("Content-Length: 8000000\r\n\r\n"), peak("Transfer-Encoding: chunked\r\n\r\n7a1200\r\n")];
+    assert!(peaks.iter().all(|&p| p <= 64 << 10), "largest reads: {peaks:?}");
+}
+
 /// One at a time for the tests that load the whole model on the GPU: two do not fit in 12 GB.
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
