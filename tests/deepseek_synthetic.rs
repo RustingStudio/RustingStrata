@@ -165,6 +165,15 @@ fn run(g: &Gguf) -> Vec<Vec<f32>> {
     PROMPT.iter().map(|&t| m.step(t)).collect()
 }
 
+/// The logits after PROMPT[..8] and after PROMPT[8..], each fed by `prefill` (layer-major chunks of 3 tokens).
+fn chunked(g: &Gguf) -> Vec<Vec<f32>> {
+    set("STRATA_DS_CHUNK", Some("3"));
+    let mut m = DsModel::new(g).unwrap();
+    let r = vec![m.prefill(&PROMPT[..8]), m.prefill(&PROMPT[8..])];
+    set("STRATA_DS_CHUNK", None);
+    r
+}
+
 fn worst(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     a.iter().zip(b).flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs())).fold(0.0, f32::max)
 }
@@ -199,12 +208,19 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         set("STRATA_DS_GPU", None);
         // Reference: exact f32 dequantisation (no Q8_K activation rounding on the CPU int path).
         set("STRATA_CPU_REF", Some("1"));
+        let t = std::time::Instant::now();
         let cpu = run(&g);
+        eprintln!("q8={q8} CPU reference: {:.1} ms for {} tokens", t.elapsed().as_secs_f64() * 1e3, PROMPT.len());
         assert!(cpu.iter().flatten().all(|v| v.is_finite()), "CPU logits not finite");
         let top = cpu.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
         assert!(top > 1e-3, "degenerate logits");
         // Determinism of the reference.
         assert_eq!(worst(&cpu, &run(&g)), 0.0, "CPU reference is not deterministic");
+        // Chunked layer-major prefill gives the token-by-token logits.
+        let ends = [cpu[7].clone(), cpu[15].clone()];
+        let w = worst(&ends, &chunked(&g));
+        eprintln!("q8={q8} CPU chunked prefill: max |chunked - stepped| = {w:.2e}");
+        assert!(w < 1e-4, "q8={q8}: CPU chunked prefill differs from token-by-token by {w}");
         set("STRATA_CPU_REF", None);
 
         let _gpu = common::gpu_lock();
@@ -222,11 +238,18 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             let m = DsModel::new(&g).unwrap();
             if mat::dev_info().is_none() { eprintln!("SKIP: no GPU"); drop(m); break; }
             drop(m);
+            let t = std::time::Instant::now();
             let gpu = run(&g);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
             let (w, r) = (worst(&cpu, &gpu), rel_l2(&gpu, &cpu));
-            eprintln!("q8={q8} {label}: max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
+            eprintln!("q8={q8} {label}: {ms:.1} ms, max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
             let w = if q8 { r } else { w };
             assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
+            let ch = chunked(&g);
+            let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
+            eprintln!("q8={q8} {label} chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
+            let w = if q8 { r } else { w };
+            assert!(w < tol, "q8={q8} {label}: GPU chunked prefill differs from CPU by {w} (tolerance {tol})");
         }
         mat::dev_free();
         set("STRATA_DS_GPU", None);
