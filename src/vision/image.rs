@@ -70,14 +70,19 @@ fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     check_public_url(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut r = agent.get(url).call().with_context(|| format!("fetch {url}"))?;
+    let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        // A redirect target would skip `check_public_url`; with 0, ureq returns the 3xx response as is.
+        .max_redirects(0)
+        .build()
+        .into()
 }
 
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
@@ -89,7 +94,8 @@ pub fn check_public_url(url: &str) -> anyhow::Result<()> {
     let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();
     anyhow::ensure!(!addrs.is_empty(), "{host} did not resolve");
     for a in addrs {
-        if !is_public_ip(a.ip()) { bail!("image URL {url} resolves to a private or loopback address"); }
+        // `::ffff:a.b.c.d` connects to the IPv4 host, so it is judged as that host.
+        if !is_public_ip(a.ip().to_canonical()) { bail!("image URL {url} resolves to a private or loopback address"); }
     }
     Ok(())
 }
@@ -104,7 +110,8 @@ fn url_host(url: &str) -> Option<String> {
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast()),
+        // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [100, 64..=127, ..])),
         std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
     }
 }
@@ -270,5 +277,33 @@ mod tests {
         img.put_pixel(1, 1, image::Rgb([10, 11, 12]));
         let same = resize_bilinear(&img, 2, 2);
         assert_eq!(same.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    fn guard_refuses_non_public_hosts() {
+        // IP literals resolve without DNS, so no network is used.
+        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png"]
+            .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
+        assert!(allowed.is_empty(), "allowed {allowed:?}");
+        check_public_url("http://8.8.8.8/a.png").unwrap();
+    }
+
+    #[test]
+    fn agent_does_not_follow_redirects() {
+        use std::io::{BufRead, Write};
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let (url, target) = (format!("http://{}/a.png", first.local_addr().unwrap()), second.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = first.accept().unwrap();
+            // Read the whole request: closing with unread bytes sends a reset that could hide the 302.
+            for line in std::io::BufReader::new(&s).lines() { if line.unwrap().is_empty() { break; } }
+            write!(s, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        // The guard would refuse 127.0.0.1, so the agent is called directly; an error or the 302 itself is fine.
+        let _ = agent().get(&url).call();
+        let e = second.accept().expect_err("the agent followed the redirect");
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
     }
 }
