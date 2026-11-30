@@ -513,27 +513,44 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     let mut m = opts.build_model(g, tok)?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
-    let mut turn_ckpt: Option<(Checkpoint, Vec<f32>)> = None;
+    // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
+    // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
+    let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
+    let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
-        let (mut grids, mut embs) = (vec![], vec![]);
+        let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
+        let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
-            let p = projector.as_ref().context("this server has no --mmproj")?;
-            let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
-            grids.push((nx, ny));
-            embs.push(feats);
+            let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
+            let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
+                Some(e) => e.clone(),
+                None => {
+                    let p = projector.as_ref().context("this server has no --mmproj")?;
+                    let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
+                    ((nx, ny), feats)
+                }
+            };
+            grids.push(e.0);
+            embs.push(e.1.clone());
+            hashes.push(h);
+            fresh.insert(h, e);
         }
+        encoded = fresh;
         let has_images = !grids.is_empty();
         let seq = prompt_seq(tok, &render_with_effort(&q.messages, &q.tools, &effort), has_images.then_some((&grids[..], &embs[..])))?;
         let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
         ensure!(!ids.is_empty(), "cannot encode prompt");
         ensure!(ids.len() < m.max_ctx, "{}", crate::serve::too_long(ids.len(), m.max_ctx));
+        // Images that start before `k` must be the cached ones.
+        let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
+        let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
-        let (keep, logits) = crate::serve::alive(c, q.stream, || if !has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             (k, m.prefill_embds(&seq[k..]))
-        } else if !has_images && let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) {
+        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
             let k = ck.toks.len();
             m.restore(ck);
             (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
@@ -541,7 +558,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             m.reset();
             (0, m.prefill_embds(&seq))
         });
-        turn_ckpt = (!has_images).then(|| (m.checkpoint(), logits.clone()));
+        cur_imgs = hashes;
+        ckpt_imgs = cur_imgs.clone();
+        turn_ckpt = Some((m.checkpoint(), logits.clone()));
         let prefill_s = t.elapsed().as_secs_f64();
 
         let mut smp = opts.sampler.clone();
