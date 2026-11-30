@@ -513,6 +513,34 @@ mod avx2 {
         }
     }
 
+    /// `dot_iq4xs` of one row with four activations (see `super::int_dot4`): each 32-value group is decoded once,
+    /// and every lane runs `dot_iq4xs`'s operations in its order.
+    pub fn dot4_iq4xs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+        unsafe {
+            let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let m4 = _mm_set1_epi8(0xF);
+            let mut acc = [_mm256_setzero_ps(); 4];
+            for (i, b) in row.chunks_exact(136).enumerate() {
+                let sh = u16::from_le_bytes([b[2], b[3]]);
+                let mut sumi = [_mm256_setzero_si256(); 4];
+                for ib in 0..8 {
+                    let bits = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib) as *const __m128i);
+                    let w = _mm256_set_m128i(_mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)),
+                                             _mm_shuffle_epi8(values, _mm_and_si128(bits, m4)));
+                    let aw = _mm256_sign_epi8(w, w);
+                    let ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i16 | ((((sh >> (2 * ib)) & 3) as i16) << 4);
+                    let sc = _mm256_set1_epi16(ls - 32);
+                    for k in 0..4 {
+                        let p16 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(q8(&xq[k][i], 32 * ib), w));
+                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(p16, sc));
+                    }
+                }
+                for k in 0..4 { acc[k] = _mm256_fmadd_ps(ds(b, xq[k][i].d), _mm256_cvtepi32_ps(sumi[k]), acc[k]); }
+            }
+            acc.map(|a| hsum(a))
+        }
+    }
+
     /// Ternary `TQ1_0` (54 bytes = 256 trits in `{-1, 0, +1}`, f16 `d`): unpack `u_n = trit + 1` in `{0, 1, 2}`
     /// via `(3 * (v * 3^n mod 256)) >> 8` (`> 85` and `> 170`), dot against signed `Q8K` with `_mm256_maddubs_epi16`,
     /// and subtract `y.bs` once per block to account for the `-1` offset.
@@ -1769,7 +1797,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() {
-        return match ty { GgmlType::Q8_0 => Some(avx2::dot4_q8_0), GgmlType::IQ4NL => Some(avx2::dot4_iq4nl), GgmlType::Q5K => Some(avx2::dot4_q5k), GgmlType::Q6K => Some(avx2::dot4_q6k), GgmlType::Q2_0 => Some(avx2::dot4_q2_0), _ => None };
+        return match ty { GgmlType::Q8_0 => Some(avx2::dot4_q8_0), GgmlType::IQ4NL => Some(avx2::dot4_iq4nl), GgmlType::Q5K => Some(avx2::dot4_q5k), GgmlType::Q6K => Some(avx2::dot4_q6k), GgmlType::Q2_0 => Some(avx2::dot4_q2_0), GgmlType::IQ4XS => Some(avx2::dot4_iq4xs), _ => None };
     }
     let _ = ty;
     None
@@ -2005,7 +2033,7 @@ mod tests {
     /// A 4-activation kernel must give the bits of the single kernel (72 blocks, and 9: an odd count).
     #[test]
     fn dot4_matches_four_dots() {
-        for ty in [GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K] {
+        for ty in [GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2_0, GgmlType::IQ4XS] {
             let (Some(dot), Some(dot4)) = (int_dot(ty), int_dot4(ty)) else { continue };
             for cols in [2304usize, 288].into_iter().filter(|c| c % ty.block_elems() == 0) {
                 let rb = ty.row_bytes(cols as u64);
