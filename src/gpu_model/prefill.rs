@@ -451,6 +451,14 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
+        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
+        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
+        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument.
+        let gather = match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => false,
+            Some(n) => self.pos + t >= n,
+            None => self.pos + t >= super::QSA_GATHER_MIN,
+        };
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         let fill = self.mtp_synced();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
@@ -615,7 +623,9 @@ impl GpuModel<'_> {
                     if use_rope { g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, c.rope_base)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
-                    let (qm, mw) = match (qsa, &self.qsa) {
+                    // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
+                    // the mask path as the default A/B side).
+                    let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
@@ -627,13 +637,19 @@ impl GpuModel<'_> {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                    let rows = super::QSA_ROWS.min(t - r0);
+                                    if gather {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0)?;
+                                    } else {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw)?;
+                                    }
                                 }
-                                (b.mask.addr(), b.mw)
-                            } else { (0, 0) }
+                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                            } else { (0, 0, (0, 0)) }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
@@ -646,7 +662,15 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    if qsel.0 != 0 {
+                        // head_dim 256 with no sink or window on this model; a batch step keeps the mask path (its KV
+                        // lives in the per-row table, not this slot's cache, and rows never take the gather gate).
+                        anyhow::ensure!(hd == 256 && sink_addr == 0 && win == 0, "QSA gather prefill: head_dim {hd}, sink or window");
+                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                    } else {
+                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
