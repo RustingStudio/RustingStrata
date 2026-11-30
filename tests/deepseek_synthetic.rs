@@ -229,6 +229,8 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         // is exact f32; the GPU quantises the activation to its own blocks and CPU-computed misses to Q8_K, so the
         // bound is the relative L2 error (measured 5e-3 all resident, 1.9e-2 when the CPU computes misses with Q8_K).
         let tol = if q8 { 3e-2 } else { 1e-3 };
+        // GPU attention keeps the keys in f16: its bound.
+        let tol_f16 = if q8 { 3e-2 } else { 1e-2 };
         // (expert budget in bytes beyond the plain weights, label): every expert resident, a few (LRU + staging), none.
         for (extra, label) in [(Some(64 * ex), "all resident"), (Some(5 * ex), "five resident"), (None, "no budget")] {
             mat::dev_free();
@@ -238,18 +240,24 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             let m = DsModel::new(&g).unwrap();
             if mat::dev_info().is_none() { eprintln!("SKIP: no GPU"); drop(m); break; }
             drop(m);
-            let t = std::time::Instant::now();
-            let gpu = run(&g);
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            let (w, r) = (worst(&cpu, &gpu), rel_l2(&gpu, &cpu));
-            eprintln!("q8={q8} {label}: {ms:.1} ms, max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
-            let w = if q8 { r } else { w };
-            assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
-            let ch = chunked(&g);
-            let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
-            eprintln!("q8={q8} {label} chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
-            let w = if q8 { r } else { w };
-            assert!(w < tol, "q8={q8} {label}: GPU chunked prefill differs from CPU by {w} (tolerance {tol})");
+            // Attention on the CPU (f32 keys, the bound above) and on the GPU (`mla_attn`, f16 keys).
+            for cpu_attn in [true, false] {
+                set("STRATA_DS_CPU_ATTN", cpu_attn.then_some("1"));
+                let (label, tol) = (format!("{label}, {} attention", if cpu_attn { "CPU" } else { "GPU" }), if cpu_attn { tol } else { tol_f16 });
+                let t = std::time::Instant::now();
+                let gpu = run(&g);
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let (w, r) = (worst(&cpu, &gpu), rel_l2(&gpu, &cpu));
+                eprintln!("q8={q8} {label}: {ms:.1} ms, max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
+                let w = if q8 { r } else { w };
+                assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
+                let ch = chunked(&g);
+                let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
+                eprintln!("q8={q8} {label} chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
+                let w = if q8 { r } else { w };
+                assert!(w < tol, "q8={q8} {label}: GPU chunked prefill differs from CPU by {w} (tolerance {tol})");
+            }
+            set("STRATA_DS_CPU_ATTN", None);
         }
         mat::dev_free();
         set("STRATA_DS_GPU", None);
