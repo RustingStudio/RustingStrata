@@ -176,24 +176,44 @@ impl<'a> DsModel<'a> {
         }
     }
 
-    /// The hyper-connection coefficients of each stream set in `xs`.
-    fn hc_mix(&self, h: &Hcw, xs: &[Vec<f32>]) -> Vec<Hc> {
+    /// The hyper-connection coefficients of each stream set in `xs`, and the matrices `extra` on the rows `nrms`
+    /// ([matrix][token][rows], as `rows`). The rows do not depend on the coefficients, so a decode step runs both in
+    /// one GPU round trip.
+    fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> (Vec<Hc>, Vec<Vec<f32>>) {
         let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
-        let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
-        mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect()
+        let (mixes, ys) = if xs.len() == 1 {
+            // Job i reads x[i * w..]: the normed streams, then a padded copy of the row for each extra matrix.
+            let w = xn[0].len();
+            let mut x = xn[0].clone();
+            for _ in extra { x.extend(&nrms[0]); x.resize(x.len() + w - nrms[0].len(), 0.0); }
+            let ms: Vec<Mat<'a>> = std::iter::once(h.f).chain(extra.iter().copied()).collect();
+            let y = matvec_many(&ms, &x, w);
+            let mut at = 0;
+            let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
+            (ys.remove(0), ys)
+        } else {
+            let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
+            (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
+        };
+        (mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys)
     }
 
-    /// Attention of layer `il` for the normed rows `xs` of the tokens at `p0..`: their outputs, token after token.
-    fn attention(&mut self, il: usize, p0: usize, xs: &[Vec<f32>]) -> Vec<f32> {
-        use rayon::prelude::*;
-        let cfg = &self.cfg;
-        let (nt, nh, hd, ql) = (xs.len(), cfg.n_head, cfg.head_dim, cfg.q_lora);
+    /// The matrices that read attention's normed row: wq_a, wkv and the compressor's kv and gate.
+    fn first(&self, il: usize) -> Vec<Mat<'a>> {
         let l = &self.layers[il];
-        let xr: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
-        // wq_a, wkv and the compressor's kv/gate all read the normed row: one GPU round trip a token.
         let mut first = vec![l.wq_a, l.wkv];
         if let Some(cw) = &l.comp { first.push(cw.kv); first.extend(cw.gate); }
-        let ys = rows(&first, &xr);
+        first
+    }
+
+    /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
+    /// their outputs, token after token.
+    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>) -> Vec<f32> {
+        use rayon::prelude::*;
+        let first = self.first(il);
+        let cfg = &self.cfg;
+        let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
+        let l = &self.layers[il];
         // Each token's outputs of `first`, concatenated as one `matvec_many` gives them.
         let y0: Vec<Vec<f32>> = (0..nt).map(|t| first.iter().zip(&ys).flat_map(|(m, y)| y[t * m.rows..(t + 1) * m.rows].iter().copied()).collect()).collect();
         let qr: Vec<f32> = y0.iter().flat_map(|y| { let mut r = vec![0f32; ql]; rms_norm_w(&y[..ql], &l.q_a_norm, cfg.eps, &mut r); r }).collect();
@@ -281,12 +301,11 @@ impl<'a> DsModel<'a> {
         rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0)
     }
 
-    fn ffn(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
+    fn ffn(&self, il: usize, cur: &[f32], logits: &[f32]) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
-        let mut logits = vec![0f32; cfg.n_expert];
-        l.gate_inp.matvec(cur, &mut logits);
         self.tr("ffn_moe_logits", il as i32, &logits);
         let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
@@ -405,14 +424,13 @@ impl<'a> DsModel<'a> {
 
     /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
     /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
-    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>]) -> Vec<f32> {
+    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let (ne, n, lim, lim_sh) = (cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il], cfg.clamp_shexp[il]);
         let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        let logits = matvec_rows(&l.gate_inp, &xs);
         let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).map(|lg| route(lg, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale)).collect();
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
@@ -535,14 +553,14 @@ impl<'a> DsModel<'a> {
             }
             if nt == 1 { self.tr("layer_inp", il as i32, &xs[0]); }
             let th = std::time::Instant::now();
-            let a = self.hc_mix(&self.layers[il].hc_attn, &xs);
             let curs: Vec<Vec<f32>> = xs.iter().zip(&pre).map(|(x, p)| collapse(x, p)).collect();
-            prof(5, th);
             if nt == 1 { self.tr("hc_attn_pre", il as i32, &curs[0]); }
             let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].attn_norm, eps)).collect();
             if nt == 1 { self.tr("attn_norm", il as i32, &nrms[0]); }
+            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
+            prof(5, th);
             let ta = std::time::Instant::now();
-            let att = self.attention(il, p0, &nrms);
+            let att = self.attention(il, p0, nt, ys);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
@@ -552,13 +570,15 @@ impl<'a> DsModel<'a> {
                 *x = x2;
             }
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
-            let f = self.hc_mix(&self.layers[il].hc_ffn, &xs);
             let curs: Vec<Vec<f32>> = xs.iter().zip(&a).map(|(x, a)| collapse(x, &a.pre)).collect();
-            prof(5, th);
             if nt == 1 { self.tr("hc_ffn_pre", il as i32, &curs[0]); }
             let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].ffn_norm, eps)).collect();
             if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
-            let ff = if nt == 1 { self.ffn(il, &nrms[0]) } else { self.ffn_batch(il, &nrms) };
+            // The router reads the normed row with the hyper-connection mix: one round trip.
+            let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
+            prof(5, th);
+            let lg = lg.swap_remove(0);
+            let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
             for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
