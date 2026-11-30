@@ -42,13 +42,9 @@ impl Inkling2Opts {
         };
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
-        m.spec_draft_max = if self.ngram_cfg.is_enabled() {
-            self.ngram_cfg.draft_max
-        } else if self.ngram_cfg.draft_max != 16 {
-            self.ngram_cfg.draft_max
-        } else {
-            3
-        };
+        // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
+        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
+        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
             cfg.n_vocab = m.cfg.n_vocab;
