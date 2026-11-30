@@ -264,7 +264,7 @@ impl GpuModel<'_> {
 
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
-    fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+    pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);

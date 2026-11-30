@@ -1304,51 +1304,70 @@ impl<'a> GpuModel<'a> {
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
     /// through `step_embed` with their M-RoPE positions. `step` then uses the RoPE offset for text past the image.
     pub fn prefill_image(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        self.prefill_image_with(p, embs, &mut |_| Ok(()))
+        Ok(self.prefill_image_with(p, embs, &[], 0, &mut |_| Ok(()))?.0)
     }
 
-    /// `prefill_image` with `between` every 64 tokens (the other slots' decode steps, under `--parallel`); this slot
-    /// is made current again after it.
-    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<f32>> {
-        self.reset()?;
+    /// `prefill_image` with `prefill_cached`'s prefix cache and `between` every 64 tokens (the other slots' decode
+    /// steps, under `--parallel`; this slot is made current again after it). `hashes` name each image's source
+    /// (`Prompt::cache_keys`), so a cached prefix is reused across an image only when it is the same image; the
+    /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
+    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
-        self.parked.clear();
-        // The saved and stashed states of a model without recurrent state are positions in the KV just cleared.
-        (self.saved_ids, self.sys) = (vec![], None);
-        let cur = self.cur;
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
+        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        let keys = p.cache_keys(hashes);
+        let reused = self.cache_begin(&keys, keep)?;
+        if keep > reused {
+            self.prefill_image_range(p, embs, reused, keep, between)?;
+            self.save_state()?;
+            (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
+        }
+        let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
+        self.rope_offset = p.next_position - self.pos as i32;
+        Ok((logits, reused))
+    }
+
+    /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
+    fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        let cur = self.cur;
         let mut logits = Vec::new();
         // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
         // Image rows go in batched forwards of up to a chunk (`prefill_image_rows`).
-        let mut i = 0;
+        type Between<'a, M> = &'a mut dyn FnMut(&mut M) -> anyhow::Result<()>;
+        let text = |s: &mut Self, a: usize, b: usize, logits: &mut Vec<f32>, between: Between<Self>| -> anyhow::Result<()> {
+            if a >= b { return Ok(()) }
+            s.rope_offset = p.positions[a][0] - s.pos as i32;
+            *logits = s.prefill_with(&p.ids[a..b], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            Ok(())
+        };
+        let mut i = from;
         for (span, e) in p.images.iter().zip(embs) {
-            if span.start > i {
-                self.rope_offset = p.positions[i][0] - self.pos as i32;
-                logits = self.prefill_with(&p.ids[i..span.start], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
-            }
+            let end = span.start + e.len();
+            if end <= i { continue; }
+            if span.start >= to { break; }
+            text(self, i, span.start.min(to), &mut logits, between)?;
             // `between` after each batched run, or after 64 rows one per forward.
-            let (mut k, mut since) = (0, 0);
-            while k < e.len() {
+            let (mut k, mut since) = (i.max(span.start) - span.start, 0);
+            let stop = end.min(to) - span.start;
+            while k < stop {
                 if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
                 let j = span.start + k;
-                let n = self.prefill_image_rows(&e[k..], &p.positions[j..], &p.ids[j..])?;
+                let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;
                 if n > 0 { (k, since) = (k + n, 64); continue; }
                 logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
                 (k, since) = (k + 1, since + 1);
             }
-            i = span.start + e.len();
+            i = end.min(to);
         }
-        if i < p.ids.len() {
-            self.rope_offset = p.positions[i][0] - self.pos as i32;
-            logits = self.prefill_with(&p.ids[i..], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
-        }
-        self.rope_offset = p.next_position - self.pos as i32;
+        text(self, i, to, &mut logits, between)?;
         Ok(logits)
     }
 

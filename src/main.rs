@@ -310,12 +310,14 @@ impl Runner<'_> {
         };
         Ok((ids, logits, reused))
     }
-    /// Feed a prompt that contains image embeddings as a fresh sequence.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
+    /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
+    /// Returns the logits and the rows reused.
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); vision::feed_prompt(m, st, p, embs) }
-            Runner::Gpu(g) => g.prefill_image(p, embs),
-            Runner::Slot(c) => c.chat_image(p, embs),
+            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
+            Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }
     }
@@ -739,6 +741,8 @@ fn vram_margins(spec: &[String], devices: &[usize]) -> anyhow::Result<Vec<usize>
 struct ImageInput {
     grids: Vec<(usize, usize)>,
     embeddings: Vec<Vec<Vec<f32>>>,
+    /// Each image's source and projector, hashed: the prefix cache keys image rows by it.
+    hashes: Vec<u64>,
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -791,7 +795,7 @@ fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
         say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
         kept.push((key, (nx, ny), feats));
     }
-    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect() };
+    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect(), hashes: kept.iter().map(|e| e.0).collect() };
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
     Ok(input)
 }
@@ -1668,7 +1672,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings)?, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
@@ -2058,7 +2062,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings)?;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0)?.0;
                         (ids, logits)
                     }
                     None => {
@@ -3011,6 +3015,13 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
         // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
         if default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
+        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
+        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
+        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
+        if default_chunk <= s.ctx {
+            let (p, d) = (s.pp.iter().max().copied().unwrap_or(0) as f64, default_chunk as f64);
+            chunks.retain(|&c| c == d || p >= d && (c < d || p > d));
+        }
         if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
         chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         space.push(KnobSpec::new("chunk", chunks, false));
@@ -3668,8 +3679,8 @@ enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
     Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
-    /// `prefill_image` in a free slot, answered as `Chat` (no tokens reused).
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    /// `prefill_image_with` in a free slot, answered as `Chat`.
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -3707,9 +3718,9 @@ impl Client {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        let (p, embs) = (p.clone(), embs.to_vec());
-        Ok(self.submit(|owner, gone, back| Job::Image { p, embs, owner, gone, back })?.0)
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+        let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, keep, owner, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -3952,10 +3963,10 @@ impl Serving {
                                     g.owner = *owner;
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, &mut between).map(|l| (l, 0))]
+                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -4552,7 +4563,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings)?, 0),
+                    Some(p) => {
+                        // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                        let input = image_input.as_ref().unwrap();
+                        let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                        let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
+                        let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
+                        let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                            .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep)?;
+                        (p.ids.clone(), logits, reused)
+                    }
                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
@@ -5345,6 +5366,17 @@ mod calibrate_cli_tests {
         assert!(!chunks.is_empty());
         s.ctx = 4096;
         assert!(build_space("qwen35moe", &s, true)[0].values.contains(&4096.0));
+    }
+
+    #[test]
+    fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        (s.pp, s.ctx) = (vec![512], 8192);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
+        (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
+        s.pp = vec![6000];
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
     }
 
     #[test]
