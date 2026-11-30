@@ -1452,12 +1452,13 @@ impl<'a> GpuModel<'a> {
         self.kv_resize(s, upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
     }
 
-    /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows). Either all
-    /// of them change or, out of VRAM, none. The recorded graphs, which hold the old caches' addresses, go.
+    /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
+    /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
+    /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
         let mut fresh = vec![];
-        for l in &self.layers {
+        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                 for b in [&kc[s], &vc[s]] {
                     fresh.push(g.alloc(b.len() / cap * new).map_err(|e| anyhow::anyhow!(
@@ -1467,7 +1468,7 @@ impl<'a> GpuModel<'a> {
         }
         g.sync()?;
         let mut fresh = fresh.into_iter();
-        for l in &mut self.layers {
+        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
                     let nb = fresh.next().unwrap();
@@ -1749,7 +1750,7 @@ impl<'a> GpuModel<'a> {
     /// positions, each with the positions it holds.
     fn kv_bufs(&self) -> Vec<(&Buf, usize)> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
-        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, ctx)))
+        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
                 Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool, ctx))).collect(),
                 _ => vec![],
@@ -3178,6 +3179,9 @@ impl<'a> GpuModel<'a> {
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
+        // The head's KV grows with the slot's (#150).
+        let upto = self.mtp.as_ref().map_or(0, |h| h.pos) + nt;
+        self.kv_need(self.cur, upto)?;
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
