@@ -480,6 +480,8 @@ pub trait Backend: Send {
     fn idx_score(&self, _q: u64, _w: u64, _k: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer scores not implemented", self.name()) }
     /// Absorbed MLA attention: `nh` heads of pre-scaled f32 queries (hd) over f16 latent rows `kc` (hd, V their first
     /// vd); query t sees `cnt[t]` keys, positions `idx[t * ns..]` or 0.. when `idx` is 0. `out`: f32 [t][head][vd].
+    /// `qp` (not 0): the query dims from vd on are read there (rows `qps` apart) and `q` holds only the first vd
+    /// (rows vd apart); all dims are scaled by `qsc`.
     fn mla_attn(&self, _q: u64, _kc: u64, _idx: u64, _cnt: u64, _out: u64, _nt: usize, _nh: usize, _hd: usize, _vd: usize, _ns: usize, _nmax: usize, _qp: u64, _qps: usize, _qsc: f32) -> anyhow::Result<()> { anyhow::bail!("{}: MLA attention not implemented", self.name()) }
     /// Attention of a vision encoder: each of the `n` rows of `q` sees all `n` keys (no mask). `q`, `k`, `v` and `out`
     /// are f32 `[n][nh][hd]`.

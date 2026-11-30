@@ -17,6 +17,8 @@ pub(crate) mod dev {
     pub const STAGED: u32 = u32::MAX;
     /// Floats in each of the two activation scratch buffers of a GPU.
     pub const SCRATCH: usize = 5_000_000;
+    /// Words at the end of each part's `y` scratch that `gemv_many` keeps for its ids.
+    const IDS: usize = 1024;
     /// A tensor id holds its GPU in the top 8 bits (so STAGED, GPU 255, is never a real id) and its index there below.
     const SHIFT: u32 = 24;
     /// Holes in a `Part`'s `ts`. A `BTreeSet` so the lowest hole and the tail run are both cheap.
@@ -645,20 +647,40 @@ pub(crate) mod dev {
             if lim <= 0.0 || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
             if gs.iter().chain(us).chain(downs).any(|m| self.part_of(m) != Some(d)) { return None; }
             let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
-            if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 { return None; }
+            if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
             p.be.put(x, &p.x, 0).ok()?;
             let ((owned, ts), at) = (self.tensors(p, &[gs, us, downs])?, |i: usize| p.y.addr() + (4 * i) as u64);
             let mv = |w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize| if nt == 1 { p.be.gemv(w, x, y) } else { p.be.gemvn(w, x, xs, y, ys, nt) };
             let (cols, gu) = (gs[0].cols, ne * nt * nf);
-            for i in 0..ne {
-                mv(&ts[i], p.x.addr(), cols, at(i * nt * nf), nf).ok()?;
-                mv(&ts[ne + i], p.x.addr(), cols, at(gu + i * nt * nf), nf).ok()?;
+            let refs: Vec<&GpuTensor> = ts.iter().collect();
+            if nt > 1 || self.gemv_many(p, &refs[..2 * ne], p.x.addr(), 0, 2 * ne, at(0)).is_none() {
+                for i in 0..ne {
+                    mv(&ts[i], p.x.addr(), cols, at(i * nt * nf), nf).ok()?;
+                    mv(&ts[ne + i], p.x.addr(), cols, at(gu + i * nt * nf), nf).ok()?;
+                }
             }
             p.be.swiglu_clamp(at(0), at(gu), gu, lim).ok()?;
-            for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
+            if nt > 1 || self.gemv_many(p, &refs[2 * ne..], at(0), nf, 1, at(2 * gu)).is_none() {
+                for i in 0..ne { mv(&ts[2 * ne + i], at(i * nt * nf), nf, at(2 * gu + i * nt * nl), nl).ok()?; }
+            }
             let y = p.be.get(&p.y, 2 * gu, ne * nt * nl).ok()?;
             drop(owned);
             Some(y)
+        }
+        /// `Backend::moe_gemv` over matrices of one shape wherever they sit: y + j * rows = W_j x[j / xg] (rows `xs`
+        /// apart) for each W_j of `ws`, in one launch in place of one a matrix. The ids go to the last `IDS` words of
+        /// `p.y`. None (the caller runs its loop) off CUDA, on mixed shapes, scaled weights or offsets past i32.
+        /// ponytail: CUDA only; the Vulkan moe_gemv's id * stride may not be 64-bit, check before enabling it there.
+        fn gemv_many(&self, p: &Part, ws: &[&GpuTensor], x: u64, xs: usize, xg: usize, y: u64) -> Option<()> {
+            let w0 = ws.first()?;
+            if p.be.name() != "cuda" || ws.len() > IDS || ws.iter().any(|w| w.ty != w0.ty || w.rows != w0.rows || w.cols != w0.cols || w.scale != 1.0) { return None; }
+            let base = ws.iter().map(|w| w.ptr).min()?;
+            let gcd = |mut a: u64, mut b: u64| { while b != 0 { (a, b) = (b, a % b); } a };
+            let g = ws.iter().fold(0, |g, w| gcd(g, w.ptr - base)).max(1);
+            let ids = ws.iter().map(|w| i32::try_from((w.ptr - base) / g).ok()).collect::<Option<Vec<_>>>()?;
+            let at = p.y.len() / 4 - IDS;
+            p.be.put(&ids, &p.y, at).ok()?;
+            p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g as usize, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
         }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
@@ -900,10 +922,17 @@ pub(crate) mod dev {
                 let w = self.tensor(m.gpu?);
                 if nt <= 4 { be.gemvn(w, x, xs, y, ys, nt).ok() } else { be.gemm_dense(w, nt, x, xs, y, ys, 0).ok() }
             };
-            for (h, m) in kb.iter().enumerate() { mm(m, a(0) + 4 * (h * kd) as u64, nh * kd, a(1) + 4 * (h * hd) as u64, nh * hd)?; }
+            // nt <= 4: every (token, head) in one launch; the absorbed query rows are kl apart (`mla_attn` with qp).
+            let per_head = |ms: &[Mat]| -> Option<Vec<&GpuTensor>> { (0..nt * nh).map(|j| Some(self.tensor(ms[j % nh].gpu?))).collect() };
+            let many = |ms: &[Mat], x: u64, xs: usize, y: u64| nt <= 4 && per_head(ms).and_then(|ws| self.gemv_many(&self.parts[0], &ws, x, xs, 1, y)).is_some();
+            if !many(kb, a(0), kd, a(1)) {
+                for (h, m) in kb.iter().enumerate() { mm(m, a(0) + 4 * (h * kd) as u64, nh * kd, a(1) + 4 * (h * kl) as u64, nh * kl)?; }
+            }
             be.mla_attn(a(1), kaddr, if idx.is_empty() { 0 } else { a(2) }, a(3), a(4), nt, nh, hd, kl, sel.map_or(0, |s| s.1), *cnt.iter().max()? as usize,
                         a(0) + 4 * (kd - (hd - kl)) as u64, kd, scale).ok()?;
-            for (h, m) in vb.iter().enumerate() { mm(m, a(4) + 4 * (h * kl) as u64, nh * kl, a(5) + 4 * (h * vd) as u64, nh * vd)?; }
+            if !many(vb, a(4), kl, a(5)) {
+                for (h, m) in vb.iter().enumerate() { mm(m, a(4) + 4 * (h * kl) as u64, nh * kl, a(5) + 4 * (h * vd) as u64, nh * vd)?; }
+            }
             be.get(&b, o[5] / 4, nt * nh * vd).ok()
         }
         /// The address of rows (`rb` bytes each) that stay on the first GPU under `key`: the rows from `new` on (and

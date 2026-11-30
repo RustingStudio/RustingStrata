@@ -2547,7 +2547,7 @@ extern "C" __global__ void mla_attn(const float* q, const u16* kc, const unsigne
 // heads 16 (w & 1) .. +16 and, for S = Q K^T, keys 8 (w >> 1) .. +8 of the tile, for O += P V, a quarter of vd.
 // The online softmax goes through shared memory (S f32, P f16), warp w keeping max and sum of heads 4w .. 4w + 3.
 // Same inputs and outputs as `mla_attn`, Q scaled by qsc; with qp the dims from vd on come from qp (rows qps apart,
-// one a (query, head)). Needs hd % 16 == 0, vd % 32 == 0, vd <= 512, nh % 32 == 0.
+// one a (query, head)) and q holds only the first vd dims (rows vd apart). Needs hd % 16 == 0, vd % 32 == 0, vd <= 512, nh % 32 == 0.
 extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, const u16* kc, const unsigned* idx, const int* cnt, float* out,
                                                               float* part, int nh, int hd, int vd, int ns, int nsp, const float* qp, int qps, float qsc) {
     extern __shared__ float sm[];
@@ -2563,7 +2563,7 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
     for (int i = threadIdx.x; i < 32 * hd; i += 256) {
         int r = i / hd, d = i % hd;
         size_t th = (size_t)t * nh + h0 + r;
-        qs[r * hs + d] = f2h((qp && d >= vd ? qp[th * qps + d - vd] : q[th * hd + d]) * qsc);
+        qs[r * hs + d] = f2h((qp ? (d >= vd ? qp[th * qps + d - vd] : q[th * vd + d]) : q[th * hd + d]) * qsc);
     }
     const unsigned* sel = idx ? idx + (size_t)t * ns : nullptr;
     int per = ((n + nsp - 1) / nsp + 31) & ~31, jb = z * per, je = min(n, jb + per), hw = hd / 8;
