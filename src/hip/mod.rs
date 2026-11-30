@@ -311,9 +311,11 @@ impl Gpu {
 
     fn ptr(&self, b: &Buf) -> u64 { b.addr() }
 
-    /// qwen35moe and the other models this backend targets dequantize in the kernel, so the ops below are the
-    /// generic ones.
-    fn float_ty(ty: GgmlType) -> bool { matches!(ty, GgmlType::F32 | GgmlType::BF16) }
+    /// Float-input types: `gemv_*`/`moe_gemv_*` for these are the `DEF_FGEMV` kernels, which read x as f32, ignore
+    /// `rpw`, and cover exactly one row per warp, so they must take the float launch config (`gemv_cfg`) and no
+    /// quantized-x shared memory. The trellis types (TQ2_T, TQK6, TQK7) are float types too, as on CUDA
+    /// (`cuda::Gpu::float_ty`): giving them the int8 grid (rpw > 1) leaves most rows of the GEMV unwritten.
+    fn float_ty(ty: GgmlType) -> bool { ty.float_x() }
 
     fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
         let b = ty.block_elems().max(32);
