@@ -169,3 +169,19 @@ fn vulkan_inkling_turbo_hd64() {
     eprintln!("vulkan turbo hd64 prefill vs decode {:.2e}", rel_l2(&got, &want));
     assert!(rel_l2(&got, &want) < 5e-4, "vulkan turbo hd64 prefill vs decode");
 }
+
+/// Without cooperative matrices (STRATA_VK_NO_COOP) prefill takes attn_prefill_tile, which must rotate the query
+/// for a TurboQuant K half like decode does.
+#[test]
+fn vulkan_turbo_k_tile_prefill() {
+    let _lock = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_VK_NO_COOP", "1") };
+    for (k, v) in [("turbo4", "turbo4"), ("turbo4", "f16")] {
+        set(k, v);
+        let Some(vk) = open_vk() else { break };
+        let (_, _, pf, dec) = run(&vk, (4, 2, 128, 16, 3));
+        eprintln!("vulkan no-coop {k}/{v} prefill vs decode {:.2e}", rel_l2(&pf, &dec));
+        assert!(rel_l2(&pf, &dec) < 5e-4, "vulkan no-coop {k}/{v} prefill vs decode");
+    }
+    unsafe { std::env::remove_var("STRATA_VK_NO_COOP") };
+}
