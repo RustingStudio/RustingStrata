@@ -71,6 +71,8 @@ fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     check_public_url(url)?;
     let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    // Not followed (its target would skip the check above): say so, rather than fail to decode the 3xx body.
+    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); give the address it redirects to", r.status());
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
 }
