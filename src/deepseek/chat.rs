@@ -90,7 +90,7 @@ fn ctx_limit(g: &Gguf) -> usize {
 
 /// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
-/// ponytail: greedy only, no tools; the KV cache is reused only when the new prompt extends the last sequence.
+/// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
