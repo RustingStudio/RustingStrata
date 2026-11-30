@@ -133,8 +133,9 @@ pub struct GigaChat4Model<'a> {
     layers: Vec<Layer<'a>>,
     state: Vec<State>,
     rope: Rope,
-    /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
-    cpu_share: std::cell::Cell<f32>,
+    /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`), for decode
+    /// and for prefill chunks (`ffn_batch`): staging a chunk's experts pays off far sooner than one token's.
+    cpu_share: [std::cell::Cell<f32>; 2],
     /// Loaded with `MTP` on, and dropped when a draft cannot be rolled back.
     mtp: Option<Mtp<'a>>,
     /// MTP drafts checked and accepted.
@@ -256,7 +257,7 @@ impl<'a> GigaChat4Model<'a> {
             out_w: Mat::load(g, "output.weight")?,
             state: vec![State::default(); layers.len()],
             rope,
-            cpu_share: std::cell::Cell::new(0.5),
+            cpu_share: [std::cell::Cell::new(0.5), std::cell::Cell::new(0.1)],
             mtp,
             drafts: (0, 0),
             layers,
@@ -594,7 +595,7 @@ impl<'a> GigaChat4Model<'a> {
                 let nl = dexps.rows / ne;
                 // Experts resident in VRAM run on the GPU; of the others the CPU computes `cpu_share` while the GPU
                 // uploads and runs the rest (as in `kolibri::forward`).
-                let (share, fixed) = self.share();
+                let (share, fixed) = self.share(0);
                 let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
                 // An expert is a hit only when its three matrices are in VRAM (each has its own slot).
                 let mats: Vec<[Mat; 3]> = ex.iter().map(|&e| [gexps, uexps, dexps].map(|m| m.expert_opt(e, ne, share == 0.0))).collect();
@@ -656,7 +657,7 @@ impl<'a> GigaChat4Model<'a> {
                     (per_token(&list), t.elapsed().as_secs_f32())
                 };
                 let ((a, tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed && n_miss > 0 { self.balance(0, tg, tc); }
                 let mut mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !apart { return mix; }
                 if nt == 1 { self.tr("ffn_moe_out", il as i32, &mix); }
@@ -674,18 +675,18 @@ impl<'a> GigaChat4Model<'a> {
     }
 
     /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self) -> (f32, bool) {
+    fn share(&self, i: usize) -> (f32, bool) {
         static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let fixed = *FIXED.get_or_init(|| {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
         if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
-        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
+        (fixed.unwrap_or(self.cpu_share[i].get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
-    fn balance(&self, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+    fn balance(&self, i: usize, tg: f32, tc: f32) {
+        if tg + tc > 0.0 { self.cpu_share[i].set((self.cpu_share[i].get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
     }
 
     /// `ffn` for the tokens of a prefill chunk, token-major. A routed expert is read once and applied to every token
@@ -711,7 +712,7 @@ impl<'a> GigaChat4Model<'a> {
                         for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
                     });
                 }
-                let (share, fixed) = self.share();
+                let (share, fixed) = self.share(1);
                 let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
                 let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
                 let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
@@ -763,7 +764,7 @@ impl<'a> GigaChat4Model<'a> {
                     (out, t.elapsed().as_secs_f32())
                 };
                 let ((a, gsum, tg), (b, tc)) = rayon::join(gpu, cpu);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed && n_miss > 0 { self.balance(1, tg, tc); }
                 // Each token sums its experts in its own selection order, as `ffn` does; the shared expert is added last.
                 let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
                 for (e, dy) in a.iter().chain(&b) {
@@ -833,7 +834,7 @@ impl<'a> GigaChat4Model<'a> {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
+                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share[(nt > 1) as usize].get());
         }
         xs
     }
