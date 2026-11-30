@@ -1661,7 +1661,7 @@ fn gemv_partial_superblocks_and_q2_0() {
         for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
-                let (rows, nt, ne) = (40, 3, 4);  // ne experts of `rows` rows for moe_gemv
+                let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
                 let data = random_tensor(ty, ne * rows, cols, cols as u32 + ty as u32);
                 let all = Tensor { ty, cols, rows: ne * rows, data: &data, scale: 1.0 };
                 let t = Tensor { rows, data: &data[..ty.row_bytes(cols as u64) * rows], ..all };

@@ -939,6 +939,18 @@ impl Gpu {
     fn gemv_cfg(ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
         // Float types: one warp per row. Small matrices (32 rows) take one row per block to spread over many SMs;
         // from 4096 rows 8 per block, as an SM holds only 16 blocks (hc_attn_up 10240 x 320: 28.7 -> 24.8 us).
+        // Trellis types: 8 warps share the codebook a block loads to shared memory, 4 rows a warp. A single short
+        // matrix (k = 1, under 2048 columns) reads the codebook from global memory, a row a warp (rpw 0): its blocks
+        // have too little work to pay for the load. 8 warps a block either way, as the 16 KB table is in every
+        // block's static shared memory (one-warp blocks: 6 a SM). RTX 3060, tests/tq_probe.rs, us before -> after:
+        // experts 640x2560 TQK6 pair 230 -> 121, 2560x640 TQK7 147 -> 105; one matrix 640x2560 14.0 -> 10.8, 3 tokens
+        // 17.3 -> 11.7; 2560x640 15.0 -> 16.2, 3 tokens 18.0 -> 25.1 (4 rows a warp: 43, 36; the Flash-Next models
+        // have trellis experts only). `STRATA_RPW_TQ` (0, 1, 2 or 4) overrides.
+        if matches!(ty, GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7) {
+            let rpw = std::env::var("STRATA_RPW_TQ").ok().and_then(|v| v.parse().ok()).filter(|r| [0, 1, 2, 4].contains(r))
+                .unwrap_or(if k == 1 && cols < 2048 { 0 } else { 4usize });
+            return (cfg((rows.div_ceil(8 * rpw.max(1)) as u32, k as u32), 256, 0), rpw as i32);
+        }
         if Self::float_ty(ty) {
             let wpb = if rows >= 4096 { 8 } else { 1 };
             return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);

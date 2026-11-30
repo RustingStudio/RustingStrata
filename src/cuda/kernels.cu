@@ -325,17 +325,34 @@ template <int T> __device__ __forceinline__ const u8* tq_blk(const u8* b, int su
     t = (sub & 15) * 2;
     return b + (sub >> 4) * (2 + 4 * (T == 144 ? 8 : T == 145 ? 6 : 7));
 }
-template <int T> __device__ __forceinline__ void tq_deq8(const u8* b, int sub, float* o) {
+// The GEMV and GEMM kernels read the codebook from shared memory (SH): its gathers are random, which shared memory
+// serves in fewer passes than L1. A kernel that passes SH loads it first (tq_lut_load, then __syncthreads).
+// Same values either way, so the results are the same bits.
+__shared__ float2 s_tq_lut[2048];
+__device__ __forceinline__ void tq_lut_load() {
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) s_tq_lut[i] = make_float2(tq_lut[2 * i], tq_lut[2 * i + 1]);
+}
+template <int T> __device__ constexpr bool is_tq() { return T >= 144 && T <= 146; }
+template <int T, bool SH = false> __device__ __forceinline__ void tq_deq8(const u8* b, int sub, float* o) {
     int t; const u8* p = tq_blk<T>(b, sub, t); float d = ldh(p);
     for (int i = 0; i < 2; i++) {
         u32 pa, pb; tq_points<T>(p + 2, t + i, pa, pb);
-        o[4 * i] = tq_lut[2 * pa] * d; o[4 * i + 1] = tq_lut[2 * pa + 1] * d;
-        o[4 * i + 2] = tq_lut[2 * pb] * d; o[4 * i + 3] = tq_lut[2 * pb + 1] * d;
+        if constexpr (SH) {
+            float2 a = s_tq_lut[pa], c = s_tq_lut[pb];
+            o[4 * i] = a.x * d; o[4 * i + 1] = a.y * d; o[4 * i + 2] = c.x * d; o[4 * i + 3] = c.y * d;
+        } else {
+            o[4 * i] = tq_lut[2 * pa] * d; o[4 * i + 1] = tq_lut[2 * pa + 1] * d;
+            o[4 * i + 2] = tq_lut[2 * pb] * d; o[4 * i + 3] = tq_lut[2 * pb + 1] * d;
+        }
     }
 }
 template <> __device__ __forceinline__ void deq8<144>(const u8* b, int sub, float* o) { tq_deq8<144>(b, sub, o); }  // TQ2_T
 template <> __device__ __forceinline__ void deq8<145>(const u8* b, int sub, float* o) { tq_deq8<145>(b, sub, o); }  // TQK6
 template <> __device__ __forceinline__ void deq8<146>(const u8* b, int sub, float* o) { tq_deq8<146>(b, sub, o); }  // TQK7
+// deq8, from the shared codebook for the trellis types (their kernel loaded it).
+template <int T> __device__ __forceinline__ void deq8s(const u8* b, int sub, float* o) {
+    if constexpr (is_tq<T>()) tq_deq8<T, true>(b, sub, o); else deq8<T>(b, sub, o);
+}
 
 // Rows of `cols` values (a multiple of 32, or of the type's block): GEMVs loop over the full super-blocks, then the
 // lanes whose 8 values lie inside a partial last one (cols % 256) read it. Only the `_p` kernels (P = true) have that
@@ -345,28 +362,55 @@ template <> __device__ __forceinline__ void deq8<146>(const u8* b, int sub, floa
 
 // One warp per output row; lane `l` covers elements [8l, 8l+8) of every super-block. NT inputs (x + t * xst) share
 // each weight load; output t goes to y + t * yst.
-template <int T, int SBB, bool P, int NT = 1>
+// R > 1 (trellis types): rows row .. row + R - 1 (the first nr of them exist, rb bytes apart) share each x load; each
+// row sums the same products in the same order as with R = 1. SH: deq8s (the kernel loaded the shared codebook).
+template <int T, int SBB, bool P, int NT = 1, int R = 1, bool SH = false>
 __device__ __forceinline__ void gemv_row(const u8* __restrict__ w, const float* __restrict__ x, float* y, int row, int cols,
-                                         int xst = 0, int yst = 0, float sc = 1.0f) {
+                                         int xst = 0, int yst = 0, float sc = 1.0f, int nr = 1, size_t rb = 0) {
     int lane = threadIdx.x & 31;
-    float acc[NT] = {}, v[8];
+    float acc[R][NT] = {}, v[8];
     auto sb = [&](int s) {
-        deq8<T>(w + (size_t)s * SBB, lane, v);
+        float4 a[NT], c[NT];
 #pragma unroll
         for (int t = 0; t < NT; t++) {
             const float4* xs = (const float4*)(x + (size_t)t * xst + s * 256 + lane * 8);
-            float4 a = xs[0], c = xs[1];
-            acc[t] += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w;
+            a[t] = xs[0]; c[t] = xs[1];
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const u8* wr = w + (size_t)(r < nr ? r : nr - 1) * rb + (size_t)s * SBB;
+            if constexpr (SH) deq8s<T>(wr, lane, v); else deq8<T>(wr, lane, v);
+#pragma unroll
+            for (int t = 0; t < NT; t++)
+                acc[r][t] += v[0] * a[t].x + v[1] * a[t].y + v[2] * a[t].z + v[3] * a[t].w + v[4] * c[t].x + v[5] * c[t].y + v[6] * c[t].z + v[7] * c[t].w;
         }
     };
 #pragma unroll 4
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
 #pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
     for (int t = 0; t < NT; t++) {
-        float a = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t)t * yst + row] = a * sc;
+        float a = warp_sum(acc[r][t]);
+        if (lane == 0 && r < nr) y[(size_t)t * yst + row + r] = a * sc;
     }
+}
+// Trellis GEMV rows: warp w of the block takes rpw (1, 2 or 4) consecutive rows from row0 + w * rpw, with the shared
+// codebook (tq_rows_lut loads it). rpw 0: one row, codebook read from global memory (a short row, too little work to
+// pay for the load).
+__device__ __forceinline__ void tq_rows_lut(int rpw) { if (rpw) { tq_lut_load(); __syncthreads(); } }
+template <int T, int SBB, bool P, int NT = 1>
+__device__ __forceinline__ void tq_rows(const u8* w, const float* x, float* y, int row0, int rows, int cols, int rpw,
+                                        int xst = 0, int yst = 0, float sc = 1.0f) {
+    int row = row0 + (threadIdx.x >> 5) * max(rpw, 1), nr = min(max(rpw, 1), rows - row);
+    if (nr <= 0) return;
+    size_t rb = ROWB(cols, SBB);
+    const u8* wr = w + row * rb;
+    if (rpw == 0) gemv_row<T, SBB, P, NT>(wr, x, y, row, cols, xst, yst, sc);
+    else if (rpw == 4) gemv_row<T, SBB, P, NT, 4, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
+    else if (rpw == 2) gemv_row<T, SBB, P, NT, 2, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
+    else gemv_row<T, SBB, P, NT, 1, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
 }
 
 // ---- integer path: 8 weights of a super-block as int8 (two packed words), with dequant value = d * q - m ----
@@ -947,30 +991,48 @@ QTYPES(DEF_DEQUANT)
 
 // Float types and the trellis types (their codebook is float) read x directly.
 #define DEF_FGEMV(T, NAME, SBB) DEF_FGEMV_(T, NAME, SBB, false) DEF_FGEMV_(T, NAME##_p, SBB, true)
+// The trellis types (is_tq) load the shared codebook, then each warp takes rpw rows (tq_rows; Gpu::gemv_cfg).
 #define DEF_FGEMV_(T, NAME, SBB, P)                                                                                   \
-    extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int,     \
+    extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw, \
                                            const signed char*, long long w2, long long y2, int rows2,           \
                                            float sc1, float sc2) {                                              \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
-        if (row < rows) gemv_row<T, SBB, P>(w + row * ROWB(cols, SBB), x, y, row, cols, 0, 0, sc);              \
+        if constexpr (is_tq<T>()) {                                                                             \
+            tq_rows_lut(rpw);                                                                                   \
+            tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc); \
+        } else if (row < rows) gemv_row<T, SBB, P>(w + row * ROWB(cols, SBB), x, y, row, cols, 0, 0, sc);       \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
-                                               int x_stride, int xg, float* y, int rows, int cols, int,         \
+                                               int x_stride, int xg, float* y, int rows, int cols, int rpw,     \
                                                long long w2, long long y2) {                                   \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, k = blockIdx.y;                                 \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2);                                         \
-        if (row < rows && ids[k] >= 0)                                                                          \
+        if (ids[k] < 0) return;                                                                                 \
+        if constexpr (is_tq<T>()) {                                                                             \
+            tq_rows_lut(rpw);                                                                                   \
+            tq_rows<T, SBB, P>(w + ids[k] * stride, x + (size_t)(k / xg) * x_stride, y + (size_t)k * rows,      \
+                               blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw);                    \
+        } else if (row < rows)                                                                                  \
             gemv_row<T, SBB, P>(w + ids[k] * stride + row * ROWB(cols, SBB), x + (size_t)(k / xg) * x_stride,    \
                              y + (size_t)k * rows, row, cols);                                                   \
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
-                                            int, int nt, const signed char*, long long w2, long long y2, int rows2, \
+                                            int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
                                             float sc1, float sc2) {                                             \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
+        if constexpr (is_tq<T>()) {                                                                             \
+            tq_rows_lut(rpw);                                                                                   \
+            int r0 = blockIdx.x * blockDim.x / 32 * max(rpw, 1);                                                \
+            if (nt == 2) tq_rows<T, SBB, P, 2>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                       \
+            else if (nt == 3) tq_rows<T, SBB, P, 3>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                  \
+            else if (nt == 4) tq_rows<T, SBB, P, 4>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                  \
+            else tq_rows<T, SBB, P, 1>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                               \
+            return;                                                                                             \
+        }                                                                                                       \
         if (row >= rows) return;                                                                                \
         const u8* wr = w + row * ROWB(cols, SBB);                                                             \
         if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc);                                   \
@@ -1245,7 +1307,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
                 int lo, hi; float d, m;
                 QS<T>::get(blk, part * SUBS + j, lo, hi, d, m);
                 for (int e = 0; e < 4; e++) v[e] = d * (float)(signed char)(lo >> 8 * e), v[4 + e] = d * (float)(signed char)(hi >> 8 * e);
-            } else deq8<T>(blk, part * SUBS + j, v);
+            } else deq8s<T>(blk, part * SUBS + j, v);
             wv[q] = make_uint4(h2pack(v[0], v[1]), h2pack(v[2], v[3]), h2pack(v[4], v[5]), h2pack(v[6], v[7]));
         }
     };
@@ -1258,6 +1320,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
     const int nk = n64 * 64 / BK, kb0 = nk * blockIdx.z / gridDim.z, kb1 = nk * (blockIdx.z + 1) / gridDim.z;
     y += (size_t)blockIdx.z * nd * y_stride;
     if constexpr (T == 17 || T == 18 || T == 21 || T == 22) { QS<T>::load(); __syncthreads(); }
+    if constexpr (is_tq<T>()) { tq_lut_load(); __syncthreads(); }
     // SM: X step kb + 1 is loaded into registers with W's, during step kb's mma (2 float4 a thread; the big tile's
     // 8 cost more registers than they save: 48 rows of a batched BF16 step took 57.7 ms against 50.4).
     float4 xv[XM * BK / 4 / NT];
