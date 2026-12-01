@@ -846,11 +846,29 @@ mod tests {
     fn a_second_loan_does_not_overlap_the_first() {
         let g = Mem::new();
         let mut c = fake_pools(&[300], 4);
-        let (a1, l1, s1) = c.lend(&g, 10 * 128).unwrap().unwrap();
-        let (a2, l2, s2) = c.lend(&g, 10 * 128).unwrap().unwrap();
-        eprintln!("loan1 {a1:x}+{l1} ({s1}), loan2 {a2:x}+{l2} ({s2}), owner {}", c.pools[0].owner.len());
+        let (a1, l1, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
+        let (a2, l2, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
         assert!(a2 + l2 as u64 <= a1, "the second loan lies below the first, not over it");
         assert_eq!(c.pools[0].lent, 20, "the pool knows both loans are out");
+    }
+
+    /// `release` leaves a pool with a loan outstanding alone: the prefill scratch holds a view of those bytes for the
+    /// session, and reallocating the pool would free it under the scratch. With one pool it frees nothing; with a
+    /// second, un-lent pool the shortfall comes from that one.
+    #[test]
+    fn release_does_not_shrink_a_lent_pool() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[300, 300], 4);
+        let before: Vec<u64> = c.pools.iter().map(|p| p.buf.addr()).collect();
+        let (addr, len, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
+        let p = c.pools.iter().position(|p| addr >= p.buf.addr() && addr < p.buf.addr() + p.buf.len() as u64).unwrap();
+        let freed = c.release(&g, 1 << 20).unwrap();
+        assert!(freed > 0, "the other pool freed its slots");
+        assert_eq!(c.pools[p].buf.addr(), before[p], "the lent pool's buffer did not move");
+        assert_eq!(c.pools[p].buf.len(), 300 * 128, "nor shrink");
+        assert_eq!(c.pools[p].lent, 10, "its loan is still out");
+        assert_eq!(c.pools[1 - p].buf.len(), 0, "the other pool gave everything");
+        c.refill((addr, len));
     }
 
     /// A lent slot cannot be filled again: `swap` (and so `adapt`) builds its cold side and writes its placements
