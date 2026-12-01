@@ -23,6 +23,8 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
 | Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
 | Kolibri 1.1 Q4_K_M (43.4 GB), 561-token prompt | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [below](#kolibri-11-q4_k_m-434-gb) |
+| GigaChat 4 37B-A4B Q4_K_M (23 GB), 0.7k prompt | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [below](#gigachat-4-37b-a4b-q4_k_m) |
+| Ternary Bonsai 2 9B Q2_0 (2.6 GB), 512-token prompt | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (no PTQ1_0) | - | [below](#ternary-bonsai-2-ptq1_0-and-q2_0) |
 | Recursive Flint 39.8B UD-Q5_K_XL, 4102-token prompt | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [below](#recursive-flint-398b-ud-q5_k_xl) |
 
 ## Qwen3.6-35B-A3B UD-Q5_K_M
@@ -372,6 +374,71 @@ no slot in VRAM into one device buffer a call), the same request and method, `se
 VRAM in use: 10.2 GB with Vulkan, 9.7 GB with CUDA. Vulkan ran first, so CUDA had the warmer page cache. Top token
 against llama.cpp's greedy tokens (48 steps): 43 and 46 with Vulkan, 44 and 46 with CUDA after the 2k and 3.8k
 prompts. Vulkan was run on the RTX 3060 only.
+
+## GigaChat 4 37B-A4B Q4_K_M
+
+`GigaChat4-37B-A4B-Q4_K_M.gguf` (architecture `gigachat4`, 23 GB), measured 2026-11-29 on the reference machine
+(RTX 3060 12 GB, Ryzen 5 7600X, 30 GB RAM, NVMe). The file does not fit in VRAM. Both engines run as servers and
+answer the same streamed `/v1/chat/completions` request with 128 reply tokens, greedy: prefill is the prompt tokens
+over the time to the first token, decode is the other 127 tokens over the rest. Each prompt is a different slice of
+the repository's docs with a different first line, so no prompt cache is reused, and its length differs from run to
+run (the range is in the table). Each server first answers a 0.5k-token request that is not counted.
+RustingStrata: `serve --model <file> --gpu --ctx 8192`, then the same with `--mtp 1`. llama.cpp: the GigaChat 4
+branch at 0541e50e2, CUDA build, `llama-server -ngl 99 --n-cpu-moe 24 -c 8192` (8.6 GB of VRAM). Mean, the range of
+the runs in brackets.
+
+| Prompt | | Prefill (tok/s) | Decode (tok/s) | Runs |
+|---|---|---|---|---|
+| 0.7k (697-765 tokens) | RustingStrata | 259.3 (233.5-317.7) | 32.3 (24.0-40.2) | 4 |
+| 0.7k (545-720) | RustingStrata `--mtp 1` | 241.0 (190.3-279.5) | 33.3 (28.9-39.7) | 4 |
+| 0.7k (573-715) | llama.cpp `--n-cpu-moe 24` | 281.5 (244.7-303.5) | 37.2 (29.9-39.8) | 4 |
+| 3.5k (3440-3896) | RustingStrata | 301.6 (297.5-307.0) | 31.8 (29.2-33.3) | 3 |
+| 3.5k (3476-3872) | RustingStrata `--mtp 1` | 279.3 (277.2-280.4) | 30.3 (26.1-37.9) | 3 |
+| 3.5k (3586-4448) | llama.cpp `--n-cpu-moe 24` | 430.5 (387.4-455.5) | 39.9 (39.6-40.3) | 3 |
+
+llama.cpp is faster on this file: by about 9% in prefill and 15% in decode at 0.7k, and by 43% and 25% at 3.5k.
+RustingStrata's decode rises over the first requests while the expert placement adapts (24.0, 30.7, 34.3, 40.2 at
+0.7k). With `--mtp 1` the drafts do not pay for their check here: decode is within the run-to-run spread of the run
+without them. In RustingStrata's prefill most of the time goes to the experts that are not in VRAM (staged to the
+card or run on the CPU); the GPU kernels take about 0.3 s of a 512-token chunk.
+
+Quality vs llama.cpp is in [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb): 625 of 640 top tokens agree over
+20 prompts.
+
+Caveats: one session, the engines in turn (RustingStrata, RustingStrata `--mtp 1`, llama.cpp), not interleaved. Other
+programs held about 11 GB of RAM, so the page cache did not keep the whole file and the first runs read experts from
+the drive. CUDA only.
+
+## Ternary Bonsai 2 PTQ1_0 and Q2_0
+
+PrismML's Ternary Bonsai 2 2B and 9B (architecture `qwen35`, dense, every weight in PTQ1_0 or Q2_0, inputs rotated by
+a dense Hadamard transform), measured 2026-11-29 on the reference machine (RTX 3060 12 GB). Every file fits in VRAM:
+2B PTQ1_0 429 MB, 2B Q2_0 547 MB, 9B PTQ1_0 2.0 GB, 9B Q2_0 2.6 GB. RustingStrata:
+`bench --model <file> --gpu --backend cuda|vulkan --pp 512,4096 --tg 64 --reps 2`, so decode runs after the prompt.
+llama.cpp: the GigaChat 4 branch at 0541e50e2 (it has Q2_0 and the dense rotation, not PTQ1_0), CUDA build,
+`llama-bench -ngl 99 -fa 1 -p 512,4096 -n 64`, so its decode runs at an empty context. Mean of the runs, the range in
+brackets where it is wide.
+
+| Model, file | Engine | pp512 (tok/s) | pp4096 (tok/s) | Decode (tok/s), after 512 / 4096 |
+|---|---|---|---|---|
+| 2B PTQ1_0 | RustingStrata CUDA | 3757.5 (2884.3-4630.6) | 4773.2 | 174.5 / 168.6 |
+| 2B PTQ1_0 | RustingStrata Vulkan | 4246.1 | 4583.3 | 132.2 / 127.6 |
+| 2B Q2_0 | RustingStrata CUDA | 4899.3 | 5048.1 | 285.8 / 272.8 |
+| 2B Q2_0 | RustingStrata Vulkan | 2997.4 (1208.2-4786.5) | 4963.2 | 281.7 / 269.7 |
+| 2B Q2_0 | llama.cpp CUDA | 7089 | 7207 | 288.8 (empty context) |
+| 9B PTQ1_0 | RustingStrata CUDA | 1126.7 | 1141.8 | 46.1 / 46.0 |
+| 9B PTQ1_0 | RustingStrata Vulkan | 1032.7 | 1083.5 | 33.8 / 33.2 |
+| 9B Q2_0 | RustingStrata CUDA | 1220.3 | 1263.4 | 77.3 / 74.6 |
+| 9B Q2_0 | RustingStrata Vulkan | 1150.9 | 1097.5 (1006.9-1188.1) | 75.5 / 63.4 |
+| 9B Q2_0 | llama.cpp CUDA | 2001 | 1975 | 98.0 (empty context) |
+
+llama.cpp cannot run PTQ1_0, so on these files RustingStrata is the only one of the two. On Q2_0, llama.cpp prefills
+1.4 to 1.6 times faster and decodes the 9B 1.27 times faster; the 2B decodes at the same speed. PTQ1_0 is 22% smaller
+than Q2_0 but decodes slower here: unpacking five trits from a byte costs more than reading 2-bit codes, and these
+files are small enough that bandwidth is not the limit. Quality vs llama.cpp is in
+[MODELS.md](MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0): 637 of 640 top tokens agree for each file.
+
+Caveats: two runs a cell. The first run of a cell includes warm-up, which gives the wide ranges.
 
 ## Not yet measured
 

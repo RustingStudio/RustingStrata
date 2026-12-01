@@ -83,6 +83,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
+  GigaChat 4 (`gigachat4`) drafts one token a step with the MTP block of its own file (`--mtp 1`, greedy decode on
+  a GPU, not with a grammar). It is off by default; at a near tie the greedy output can differ from a run without it.
   Drafts only pay when most experts are in VRAM: on the 12 GB reference machine with the IQ2_XS file (CPU experts
   on most tokens) `--mtp 1` decodes slower than no drafts. With a `--device 0,1` split the head runs on the
   last device (EAGLE3 heads excepted: those decode without drafts on a split).
@@ -133,6 +135,26 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   same name (from another repo or quantizer) does not use it, and a warning asks to calibrate again. Vulkan adds
   `-vulkan` to the name, and a run on several cards adds the devices in `--device` order (`-dev0-1`), so a two-card
   calibration does not replace the one-card one.
+  A load prints the values it uses and where each came from: `settings: ctx 32768, kv q8, chunk 2048
+  (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB`.
+- `--preset FILE` (any command) reads flags from a file, one `name = value` line each, with the flag names
+  (`-` or `_`), so the settings of a setup live in one file:
+
+  ```toml
+  # qwen-32k.toml
+  model = "/models/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"
+  ctx = 32768
+  kv = "q8"
+  fixed_experts = true
+  device = [0, 1]
+  ```
+
+  `rustingstrata serve --preset qwen-32k.toml` runs it, and a flag on the command line wins over the file
+  (`--ctx 8192`). A key that only another command takes is skipped (one file serves `serve`, `chat` and
+  `calibrate`); a key that is no flag at all is an error. A flag can be set to `true` but not turned off from the
+  file. `rustingstrata calibrate --preset qwen-32k.toml` measures that setup and writes the tuned `chunk`, `mtp`
+  and `short` into the file (a line it had is replaced in place, comments stay), where later runs read them as
+  flags; the calibration file is written as before for runs without a preset.
 - `STRATA_AVX512=1` uses the AVX-512 kernels for experts that run on the CPU, in a build for a CPU that has
   AVX-512 VNNI and VBMI (a `target-cpu=native` build on such a machine; the release binaries do not have them). Their
   results differ from the default kernels in the last bits, so greedy output can change at a near tie.
@@ -267,11 +289,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - A request whose last message has role `assistant` (and no tool calls) continues that message: the reply holds only
   the new text. The chat page's continue button uses this.
 - Thinking is on by default (`--think false` turns it off). A request overrides it with `chat_template_kwargs.enable_thinking`
-  (Anthropic: `thinking: {"type": "enabled"}`; `enable_thinking: false` turns it off for that request).
+  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`).
   Inkling 2 has no setting without thinking: at effort 0 (`--think false`, `enable_thinking: false` or
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
   because the tool calls get worse without it. A `reasoning_effort` in the request has priority over `enable_thinking`.
+- The reasoning comes apart from the answer: as `reasoning_content` on `/v1/chat/completions` (also in a reply that
+  ends in tool calls), and as a `thinking` block before the `text` block on `/v1/messages`. Streamed, that block's
+  pieces are `thinking_delta`s, and it stops after an empty `signature_delta` (a local model has no signature).
 - `tools` and `tool_choice` work as in the OpenAI API: calls come back as `tool_calls` with `finish_reason:
   "tool_calls"`. `tool_choice: "required"` does not force a call. A streamed chat on `/v1/chat/completions` sends each
   call's name as soon as the model writes it, and for a model with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3
@@ -314,6 +339,14 @@ OpenCode and other agents use the OpenAI address.
 - A request with another history (an agent's side request for a title or a summary) parks the conversation's state in
   host memory (`--cache-ram`, 4096 MB by default), and the next request that continues it takes it back.
 - With customer keys, each key reuses only its own cached conversations; see [HOSTING.md](HOSTING.md).
+- `serve --slot-save-path DIR` turns on llama-server's slot endpoints (admin key only, main engine on the GPU):
+  `POST /slots/0?action=save` with `{"filename": "a.bin"}` writes slot 0's cached prompt to `DIR/a.bin`
+  (`n_saved`, `n_written`, `timings.save_ms`), `?action=restore` with the same body reads it back (`n_restored`,
+  `n_read`, `timings.restore_ms`), and `?action=erase` drops it (`n_erased`). The next request whose prompt starts
+  with the restored tokens prefills only the rest, even after a restart. The file holds the KV cache in the
+  server's `--kv` type and is only read by the same model, `--kv` and device split. A file name is letters, digits,
+  `-`, `_` and `.`, with no folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answering a
+  request is refused. Without the flag, and for the models outside the main engine, the endpoints answer 501.
 
 ## Several GPUs
 
@@ -343,8 +376,9 @@ where), a layer's FFN runs on the card that holds it, and the attention and tail
 
 `STRATA_DS_FAST_KERNELS` selects the kernels:
 
-- `auto` (default): the tiled controllers, `ink_attn_128` and the 16-query prefill (`kp16`) only when the run has more
-  than one device. One card keeps the `main` kernels, so the greedy output does not change.
+- `auto` (default): the tiled controllers, the 128-key decode attention (`ink_attn_128`, with `--kv q4`
+  `ink_attn_128_q4`) and the 16-query prefill (`kp16`, f16 cache) only when the run has more than one device. One card
+  keeps the `main` kernels, so the greedy output does not change.
 - `1`: force them on one card (the one-card kernel numbers in the PR).
 - `0`: force the old kernels on two cards (the A/B).
 
@@ -378,7 +412,9 @@ When the model files fit in RAM with 4 GiB to spare, they are read into the page
 start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
-toward the limit.
+toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
+container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
+`STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 

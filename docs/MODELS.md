@@ -11,7 +11,7 @@ The engine picks the code path from `general.architecture` in the file.
 |---|---|---|
 | Qwen3 | `qwen3`, `qwen3moe` | GPU forward with `--gpu` (CUDA or Vulkan), CPU reference without it |
 | Qwen3-Next | `qwen3next` | same |
-| Qwen3.5 / Qwen3.6 | `qwen35`, `qwen35moe` | same |
+| Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same |
 | Qwen3.8-Flash-Next | `qwen4exp` | same |
 | SenseNova-Loop | `sensenova_loop` | same |
 | Recursive Flint | `flint` | same |
@@ -20,6 +20,7 @@ The engine picks the code path from `general.architecture` in the file.
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | own forward, matvecs and expert cache on the CUDA card, greedy only |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | own forward, matvecs and expert cache on CUDA or Vulkan, greedy only |
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | own forward, matvecs, expert cache and attention on CUDA or Vulkan, greedy only |
+| [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | own forward, matvecs, attention and expert cache on the card, MTP drafts, greedy only |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | own forward, matvecs and expert cache on CUDA or Vulkan |
 | Raon-1 mini | `raon1` | own forward (4-stream Raon-mHC, 18 RDA + 7 gated NoPE MLA, SiTU-GLU MoE, effort steering), matvecs on CUDA or Vulkan |
 
@@ -45,14 +46,33 @@ and 32 GB RAM:
 
 ## GGUF types
 
-Supported GGUF types: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, TQ1_0, TQ2_0, Q2_K-Q6_K, IQ1_S, IQ1_M,
+Supported GGUF types: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, TQ1_0, TQ2_0, PTQ1_0, Q2_K-Q6_K, IQ1_S, IQ1_M,
 IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, NVFP4, and the trellis types TQ2_T, TQK6 and TQK7 of agentionai's
 llama.cpp fork.
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types and read inputs rotated by a Hadamard transform (`prism.hadamard.*`). `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on
 CPU, CUDA and Vulkan. `Gyro-M-TQ2_0` (TQ2_T) has the same layout and only supported types, but was not run here.
-Gyro-L (TQP5 to TQP7, PTQ1_0) is not supported yet.
+Gyro-L (TQP5 to TQP7) is not supported yet.
+
+## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
+
+PrismML's Ternary Bonsai 2 files (`Ternary-Bonsai-2-2B-PTQ1_0.gguf`, 429 MB, and `Ternary-Bonsai-2-9B-PTQ1_0.gguf`,
+2.0 GB) are Qwen3.5 dense models (`qwen35`) with every weight in PTQ1_0: blocks of 128 trits (five a byte) and one
+f16 scale, 1.75 bits a weight. The inputs of the projections are rotated by a dense Hadamard transform
+(`prism.hadamard.*` with `dense`), and the input of the DeltaNet output projection is first put back into the head
+order of the file. The Q2_0 files of the same models load too. They run with `--gpu` on CUDA and Vulkan, and on the
+CPU without it.
+
+```bash
+rustingstrata chat --model Ternary-Bonsai-2-9B-PTQ1_0.gguf --gpu
+```
+
+Quality: llama.cpp does not read PTQ1_0, so the reference is llama.cpp (GigaChat 4 branch at 0541e50e2, which has Q2_0
+and the dense rotation) on the Q2_0 file of the same model. Its greedy tokens fed through RustingStrata's forward on
+the PTQ1_0 file (`tools/parity.py`, 20 prompts, 32 tokens each) give the same top token at 637 of 640 steps (99.5%)
+for the 2B and the 9B on CUDA, and for the 2B and 9B on Vulkan. Speed is in
+[BENCHMARKS.md](BENCHMARKS.md#ternary-bonsai-2-ptq1_0-and-q2_0).
 
 ## Gemma 4 (26B-A4B UD-Q4_K_XL, 17 GB)
 
@@ -114,6 +134,39 @@ the card are read from the drive through the page cache, and the first request a
 path was run on the RTX 3060 only (no AMD or Intel card); its kernel for the attention over picked keys needs about
 35 KB of workgroup shared memory, and on a card with a smaller limit those layers' attention runs on the CPU.
 Decoding is greedy, there are no stop strings, and the model's thinking arrives inside `content`.
+
+## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
+
+`chat`, `generate`, `serve`, `score`, `bench` and `check` detect the `gigachat4` architecture
+([ai-sage/GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)) and run its own forward: 32 layers,
+three Gated DeltaNet layers then one MLA layer (one latent K/V head) whose lightning indexer picks 2048 keys once the
+context is longer than that; every norm is a gated RMS norm; a dense FFN in the first layer, then 192 experts a layer
+with 8 routed by a sigmoid and one shared, all with clamped SwiGLU; soft-capped logits. The MTP layer of the file drafts one
+token a step with `--mtp 1` (off by default).
+
+```bash
+rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
+rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
+```
+
+The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
+time. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
+the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
+attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens
+(`STRATA_DS_CHUNK`). The chat template is the GGUF's (`<|role_sep|>` / `<|message_sep|>`
+turns); thinking is on by default, `--think false` (or `"think": false` / `"reasoning_effort": "none"` in a request)
+gives an empty think block.
+
+Quality: llama.cpp's greedy tokens fed through RustingStrata's forward (`tools/parity.py`, 20 prompts of 36 to 1381
+tokens, 32 tokens each, `STRATA_FIXED_EXPERTS=1`) give the same top token at 625 of 640 steps (97.7%); with the
+attention on the CPU it is 627 of 640, with the misses on other prompts. Most misses are at steps where llama.cpp's
+two best tokens are close. Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#gigachat-4-37b-a4b-q4_k_m).
+
+Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, there are no stop strings and
+no tool calls, and the model's thinking arrives inside `content`. MTP drafts need the GPU and no grammar; at a near
+tie the greedy output with `--mtp 1` can differ from a run without it. The indexer scores every earlier key, so its
+cost grows with the context.
 
 ## DeepSeek-V4.1-Flash (IQ2_XXS, 249 GB)
 

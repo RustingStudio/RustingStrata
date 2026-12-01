@@ -1,8 +1,19 @@
 [package]
 name = "rusting_strata"
-version = "1.4.2"
+version = "1.4.4"
 edition = "2024"
 license-file = "LICENSE.md"
+description = "Pure-Rust GGUF inference engine for MoE models that do not fit in VRAM (CUDA via NVRTC, Vulkan, HIP)"
+repository = "https://github.com/RustingStudio/RustingStrata"
+readme = "README.md"
+keywords = ["llm", "gguf", "inference", "cuda", "vulkan"]
+categories = ["science", "command-line-utilities"]
+# CI files and the local-CPU build flag stay out of the crate (cargo install from crates.io ignores the latter anyway).
+exclude = [".github/", ".cargo/", ".dockerignore"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ os-name }-{ target-arch }{ binary-ext }"
+pkg-fmt = "bin"
 
 [[bin]]
 name = "rustingstrata"

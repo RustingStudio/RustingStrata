@@ -69,6 +69,10 @@ pub struct Gpu {
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
     graphs: Mutex<HashMap<u64, Graph>>,
+    /// Set when a capture or instantiate on this device failed for want of memory: captures are then skipped here and
+    /// every forward runs its ops directly. Per device, so one card's out-of-memory does not cost the others their
+    /// graphs.
+    graph_failed: std::sync::atomic::AtomicBool,
     /// Rope frequency tables, `base` and `n_rot` to the device buffer that holds them.
     fr: Mutex<(HashMap<(u32, usize), Buf>, Vec<(f32, usize)>)>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
@@ -241,7 +245,7 @@ impl Gpu {
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(),
                  beside_marks, next_beside_mark: Default::default(), beside_starts, lag: Default::default(),
                  fns, arch, kv_q8, flags: ink_flags(), pci, max_smem, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -722,7 +726,8 @@ impl Backend for Gpu {
     /// CUDA's stream-ordered allocator allows it, so anything a step allocates has to be made before the capture (the
     /// rope table defers itself, see `rope_fr`). `STRATA_HIP_GRAPH=0` turns capture off.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if *NO_GRAPH { return f() }
+        use std::sync::atomic::Ordering;
+        if *NO_GRAPH || self.graph_failed.load(Ordering::Relaxed) { return f() }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) {
             let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
             return self.hip.check(r, "hipGraphLaunch");
@@ -731,7 +736,18 @@ impl Backend for Gpu {
         // forward runs uncaptured (the CUDA backend caps for the same reason).
         if self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f() }
         if self.capturing() { return f() }  // never nest captures
-        self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture")?;
+        // A capture or instantiate failure is not fatal, and the ops of a failed capture never ran: latch the flag
+        // (later forwards here run uncaptured) and run `f`. An out-of-memory instantiate — seen on a 16 GB card when the
+        // core graph holds the whole repeating core — is exactly the case to survive. An empty graph is not: nothing
+        // was recorded, so a forward would compute nothing, and that is a bug that must fail loudly.
+        let failed = |e: anyhow::Error, f: &mut dyn FnMut() -> anyhow::Result<()>| {
+            self.graph_failed.store(true, Ordering::Relaxed);
+            crate::say!("hip: graph capture failed ({e:#}); forwards run uncaptured from here");
+            f()
+        };
+        if let Err(e) = self.hip.check(unsafe { (self.hip.stream_begin_capture)(self.stream, ffi::CAPTURE_MODE_THREAD_LOCAL) }, "hipStreamBeginCapture") {
+            return failed(e, f);
+        }
         let r = f();
         let mut graph: ffi::Graph = std::ptr::null_mut();
         let end = unsafe { (self.hip.stream_end_capture)(self.stream, &mut graph) };
@@ -739,7 +755,10 @@ impl Backend for Gpu {
         self.hip.check(end, "hipStreamEndCapture")?;
         anyhow::ensure!(!graph.is_null(), "empty HIP graph");
         let mut exec: ffi::GraphExec = std::ptr::null_mut();
-        self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate")?;
+        if let Err(e) = self.hip.check(unsafe { (self.hip.graph_instantiate)(&mut exec, graph, 0) }, "hipGraphInstantiate") {
+            unsafe { (self.hip.graph_destroy)(graph) };
+            return failed(e, f);
+        }
         self.hip.check(unsafe { (self.hip.graph_launch)(exec, self.stream) }, "hipGraphLaunch")?;
         // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
         let want = std::mem::take(&mut self.fr.lock().unwrap().1);
@@ -968,9 +987,9 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn hadamard(&self, x: u64, u: u64, s: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(block <= 1024, "prism.hadamard.block_size {block}: at most 1024 on the GPU");
-        launch!(self, "hadamard", cfg(((rows * n / block) as u32, 1), block as u32, 0), x, u, s, out, n as i32, block as i32, 1.0 / (block as f32).sqrt());
+    fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((2..=4096).contains(&block), "prism.hadamard.block_size {block}: 2 to 4096 on the GPU");
+        launch!(self, "hadamard", cfg(((rows * n / block) as u32, 1), block.min(1024) as u32, 0), x, u, s, perm, out, n as i32, block as i32, 1.0 / (block as f32).sqrt());
         Ok(())
     }
 
