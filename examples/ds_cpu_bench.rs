@@ -52,6 +52,10 @@ fn main() {
         let rows = 256;
         let t = best(20, || { let mut s = 0f32; for i in 0..rows { s += dot(&g[i * rb..(i + 1) * rb], &xq); } std::hint::black_box(s); });
         println!("{}: 1-thread dot {:.2} GB/s ({:.0} ns/row of {N})", ty.name(), (rows * rb) as f64 / t / 1e9, t / rows as f64 * 1e9);
+        if let Some(dot4) = rusting_strata::cpu_moe::int_dot4(ty) {
+            let t = best(20, || { let mut s = 0f32; for i in 0..rows { s += dot4(&g[i * rb..(i + 1) * rb], [&xq, &xq, &xq, &xq])[3]; } std::hint::black_box(s); });
+            println!("{}: 1-thread dot4 {:.0} ns/row (4 activations)", ty.name(), t / rows as f64 * 1e9);
+        }
 
         // Decode: 6 experts of one token, a different set every rep so the weights come from RAM.
         let mut set = 0;
