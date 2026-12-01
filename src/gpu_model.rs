@@ -54,6 +54,12 @@ impl std::fmt::Display for KvNoRoom {
 }
 impl std::error::Error for KvNoRoom {}
 
+/// The error of a K/V growth whose expert-cache `release` freed `freed` bytes and then failed a table sync.
+fn kv_sync_failed(new: usize, freed: usize, e: &anyhow::Error) -> String {
+    format!("growing a slot's KV cache to {new} positions released {freed} bytes of expert slots, then a table \
+             sync failed: the expert cache is unusable until the server restarts: {e:#}")
+}
+
 /// Tests: a growth of a slot's K/V past this many positions finds no VRAM (`GpuModel::kv_resize`).
 #[cfg(test)]
 static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
@@ -1704,11 +1710,7 @@ impl<'a> GpuModel<'a> {
                         // reporting a VRAM shortage that lowering --ctx would not fix.
                         let (freed, r) = c.release(g, short);
                         if let Err(e) = r {
-                            let what = ["growing a slot's KV cache to {new} positions released {freed} bytes of ",
-                                        "expert slots, then a table sync failed: the expert cache is unusable ",
-                                        "until the server restarts: {e:#}"].concat();
-                            let msg = format!("{what}");
-                            return Err(self.kv_restore_impl(s, &grown, msg));
+                            return Err(self.kv_restore_impl(s, &grown, kv_sync_failed(new, freed, &e)));
                         }
                     }
                     attempt = g.alloc(len);
@@ -4205,7 +4207,16 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally};
+    use super::{GpuModel, kv_sync_failed, split_ends, split_shares, tally};
+
+    /// The growth's sync-failure error carries its numbers and the cause, and no source indentation.
+    #[test]
+    fn kv_sync_failed_names_the_sizes_and_the_cause() {
+        let m = kv_sync_failed(8192, 4096, &anyhow::anyhow!("htod failed"));
+        assert!(m.contains("to 8192 positions released 4096 bytes"), "{m}");
+        assert!(m.ends_with("until the server restarts: htod failed"), "{m}");
+        assert!(!m.contains('{') && !m.contains("  "), "{m}");
+    }
 
     /// Layer counts given as shares come back as the same counts: a calibrated split loads as it was measured.
     #[test]

@@ -227,10 +227,10 @@ impl ExpertCache {
         let p = &self.pools[lx.pool];
         (p.buf.addr(), p.slot_bytes)
     }
-    /// Cache slot of expert `e` in layer `il`, or -1.
     /// Whether any pool was left with its device table out of step by a failed `release`: the model must not run a
     /// forward against this cache, since a lookup could read the wrong expert.
     pub fn unusable(&self) -> bool { self.pools.iter().any(|p| p.broken) }
+    /// Cache slot of expert `e` in layer `il`, or -1.
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
     pub fn resident_count(&self) -> usize { self.pools.iter().map(|p| p.owner.len()).sum() }
