@@ -122,7 +122,10 @@ placeholder position `p0`; `t = p0`, `x = p0 + i % nx`, `y = p0 + i / nx`, `z = 
   from public addresses: the host's addresses are checked when each connection is made, so also for every
   redirect, and loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused, also when
   written as IPv4-mapped, NAT64 or 6to4 IPv6 addresses; `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` turns the address
-  check off for a trusted local setup. The chat page has an attach button, drag/paste, previews and sends
+  check off for a trusted local setup. With `HTTP(S)_PROXY`/`ALL_PROXY` set, image downloads go through the
+  proxy like the server's other downloads (`NO_PROXY` applies): the proxy's own address is allowed, the image
+  host is checked before connecting but resolved again by the proxy, so a DNS answer that changes in between is
+  not caught, and redirects are not followed. The chat page has an attach button, drag/paste, previews and sends
   `image_url` blocks with the message.
 - GPU image prompts: prefill on the CPU, copy the CPU state into the GPU's KV/recurrent buffers
   (`GpuModel::load_state`), then decode on the GPU. The CPU prefill does the full M-RoPE; the GPU only needs
