@@ -133,8 +133,8 @@ pub struct GigaChat4Model<'a> {
     layers: Vec<Layer<'a>>,
     state: Vec<State>,
     rope: Rope,
-    /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`), for decode
-    /// and for prefill chunks (`ffn_batch`): staging a chunk's experts pays off far sooner than one token's.
+    /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
+    /// The decode and the prefill chunks balance apart: a chunk's misses are many experts of many tokens each.
     cpu_share: [std::cell::Cell<f32>; 2],
     /// Loaded with `MTP` on, and dropped when a draft cannot be rolled back.
     mtp: Option<Mtp<'a>>,
@@ -257,7 +257,7 @@ impl<'a> GigaChat4Model<'a> {
             out_w: Mat::load(g, "output.weight")?,
             state: vec![State::default(); layers.len()],
             rope,
-            cpu_share: [std::cell::Cell::new(0.5), std::cell::Cell::new(0.1)],
+            cpu_share: [std::cell::Cell::new(0.5), std::cell::Cell::new(0.5)],
             mtp,
             drafts: (0, 0),
             layers,
@@ -689,7 +689,8 @@ impl<'a> GigaChat4Model<'a> {
     }
 
     fn balance(&self, i: usize, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { self.cpu_share[i].set((self.cpu_share[i].get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+        let c = &self.cpu_share[i];
+        if tg + tc > 0.0 { c.set((c.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
     }
 
     /// `ffn` for the tokens of a prefill chunk, token-major. A routed expert is read once and applied to every token
@@ -716,8 +717,10 @@ impl<'a> GigaChat4Model<'a> {
                     });
                 }
                 let (share, fixed) = self.share(1);
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
+                // A chunk never evicts: its misses stream through `swiglu_chunk`'s slots or run on the CPU, and
+                // admitting each would thrash the cache the decode needs (hits fell to 0 with the share at 0).
+                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, false); if x.gpu.is_some() { x } else { x.staged() } };
+                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, false))).collect();
                 let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
                 let mut left = (share * n_miss as f32).round() as usize;
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);

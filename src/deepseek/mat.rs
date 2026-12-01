@@ -15,6 +15,8 @@ pub(crate) mod dev {
     /// Scratch slot for experts that missed the VRAM cache: copied up per use, so the CPU never dequantises them.
     pub const STAGE: usize = 16 << 20;
     pub const STAGED: u32 = u32::MAX;
+    /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
+    const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
     pub const SCRATCH: usize = 5_000_000;
     /// Words at the end of each part's `y` scratch that `gemv_many` keeps for its ids.
@@ -30,6 +32,8 @@ pub(crate) mod dev {
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
         scr: Mutex<Buf>,
+        /// `swiglu_chunk`'s staging slots for streamed experts (3 x `SLOT`), allocated on first use.
+        slots: Mutex<Buf>,
         /// Positions in `ts` whose `pin` was dropped: the pool re-pins the same expert over a long run, and without
         /// reuse its `ts` grows by a few entries a token. Sorted so the lowest hole and the tail run are both cheap.
         free_ts: std::collections::BTreeSet<usize>,
@@ -294,7 +298,7 @@ pub(crate) mod dev {
             let budget = capped_budget(budget, f, margin_of(i));
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
             let room = f.saturating_sub(budget + (768 << 20));
-            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
+            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
         Some(Dev { parts, ..Default::default() })
     }
@@ -851,23 +855,68 @@ pub(crate) mod dev {
             let (mut tiles, mut xrow) = (vec![], vec![]);
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
             let mut shape = [(GgmlType::F32, 0, 0); 3];
-            let (owned, ptrs) = self.weights(p, &[gates, ups, downs])?;
-            let mut ptrs = ptrs.into_iter();
-            for (side, mats) in [gates, ups, downs].into_iter().enumerate() {
+            let sides = [gates, ups, downs];
+            // Experts with a staged matrix stream through three VRAM slots (on CUDA, where the copies overlap the
+            // GEMMs): the resident experts first, then groups that fit a slot. Elsewhere `weights` copies them all.
+            let staged = |i: usize| sides.iter().map(|s| if s[i].gpu == Some(STAGED) { s[i].data.len().next_multiple_of(256) } else { 0 }).sum::<usize>();
+            let stream = p.be.beside_overlaps() && (0..gates.len()).any(|i| staged(i) > 0) && (0..gates.len()).all(|i| staged(i) <= SLOT);
+            let slots = if stream {
+                let mut b = p.slots.lock().unwrap();
+                if b.len() < 3 * SLOT { *b = p.be.alloc(3 * SLOT).ok().unwrap_or(Buf::new(0, 0, ())); }
+                (b.len() >= 3 * SLOT).then(|| b.clone())
+            } else { None };
+            let mut order: Vec<usize> = (0..gates.len()).collect();
+            // groups: (first, end) in `order`; copies: per group (host bytes, offset in the group's slot)
+            let (mut groups, mut copies): (Vec<(usize, usize)>, Vec<Vec<(&[u8], usize)>>) = (vec![], vec![]);
+            let mut at_of = vec![0u64; 3 * gates.len()];
+            let owned = match &slots {
+                Some(sb) => {
+                    order.sort_by_key(|&i| staged(i) > 0);
+                    let mut fill = SLOT;
+                    for (o, &i) in order.iter().enumerate() {
+                        for (side, mats) in sides.iter().enumerate() {
+                            if mats[i].gpu != Some(STAGED) { at_of[3 * i + side] = self.tensor(mats[i].gpu?).ptr; }
+                        }
+                        if staged(i) == 0 { continue; }
+                        if fill + staged(i) > SLOT { groups.push((o, o)); copies.push(vec![]); fill = 0; }
+                        let g = groups.len() - 1;
+                        groups[g].1 = o + 1;
+                        for (side, mats) in sides.iter().enumerate() {
+                            if mats[i].gpu != Some(STAGED) { continue; }
+                            at_of[3 * i + side] = sb.addr() + ((g % 3) * SLOT + fill) as u64;
+                            copies[g].push((mats[i].data, (g % 3) * SLOT + fill));
+                            fill += mats[i].data.len().next_multiple_of(256);
+                        }
+                    }
+                    Buf::new(0, 0, ())
+                }
+                None => {
+                    let (owned, ptrs) = self.weights(p, &sides)?;
+                    for (j, a) in ptrs.into_iter().enumerate() { at_of[3 * (j % gates.len()) + j / gates.len()] = a; }
+                    owned
+                }
+            };
+            // per expert in `order`: its first tile and its first pair
+            let (mut tile_at, mut pair_at) = (vec![0usize; gates.len() + 1], vec![0usize; gates.len() + 1]);
+            for (side, mats) in sides.iter().enumerate() {
                 let mut m0 = 0;
-                for (m, ps) in mats.iter().zip(pairs) {
-                    let w = ptrs.next()?;
+                for (o, &i) in order.iter().enumerate() {
+                    let (m, ps) = (&mats[i], &pairs[i]);
                     if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
                     shape[side] = (m.ty, m.rows, m.cols);
+                    if side == 0 { (tile_at[o], pair_at[o]) = (tiles.len() / 2, m0); }
                     for at in (0..ps.len()).step_by(GEMM_BM) {
-                        tiles.extend([w, (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                        tiles.extend([at_of[3 * i + side], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
                     }
                     m0 += ps.len();
                 }
+                if side == 0 { (tile_at[gates.len()], pair_at[gates.len()]) = (tiles.len() / 2, m0); }
             }
-            for &(t, j, w) in pairs.iter().flatten() {
-                (wts[t * k + j], inv[t * k + j]) = (w, xrow.len() as i32);
-                xrow.push(t as i32);
+            for &i in &order {
+                for &(t, j, w) in &pairs[i] {
+                    (wts[t * k + j], inv[t * k + j]) = (w, xrow.len() as i32);
+                    xrow.push(t as i32);
+                }
             }
             let (n_tiles, ints) = (tiles.len() / 6, 2 * tiles.len());
             if x.len() > p.x.len() / 4 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
@@ -883,14 +932,37 @@ pub(crate) mod dev {
             p.be.put(&wts, &p.y, ints + np).ok()?;
             p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
             let [(gt, gr, gc), (ut, ur, uc), (dt, dr, dc)] = shape;
-            p.be.gemm(gt, gr, gc, ia(0), n_tiles, p.x.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
-            if clamp {
-                p.be.gemm(ut, ur, uc, ia(4 * n_tiles), n_tiles, p.x.addr(), uc, nt, ia(ints), ya(upr), nf, 0).ok()?;
-                p.be.swiglu_clamp(ya(act), ya(upr), np * nf, lim).ok()?;
-            } else {
-                p.be.gemm(ut, ur, uc, ia(4 * n_tiles), n_tiles, p.x.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
+            // The experts order[a..b]: their tiles are contiguous on each side, their pairs too.
+            let run = |a: usize, b: usize| -> Option<()> {
+                let (t0, nn, p0, pn) = (tile_at[a], tile_at[b] - tile_at[a], pair_at[a], pair_at[b] - pair_at[a]);
+                if nn == 0 { return Some(()); }
+                p.be.gemm(gt, gr, gc, ia(4 * t0), nn, p.x.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
+                if clamp {
+                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, p.x.addr(), uc, nt, ia(ints), ya(upr), nf, 0).ok()?;
+                    p.be.swiglu_clamp(ya(act + p0 * nf), ya(upr + p0 * nf), pn * nf, lim).ok()?;
+                } else {
+                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, p.x.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
+                }
+                p.be.gemm(dt, dr, dc, ia(4 * (2 * n_tiles + t0)), nn, ya(act), nf, np, 0, ya(down), nl, 0).ok()
+            };
+            match &slots {
+                None => run(0, gates.len())?,
+                Some(sb) => {
+                    // Step s: the GEMMs of group s - 2 (whose copies the stream waits for after step s - 1), then the
+                    // copies of group s into the slot of group s - 3 (its GEMMs queued before this step's copies).
+                    let ng = groups.len();
+                    for st in 0..ng + 2 {
+                        p.be.beside(&mut || {
+                            let e = || anyhow::anyhow!("swiglu_chunk");
+                            if st == 1 { run(0, groups[0].0).ok_or_else(e)?; }
+                            if st >= 2 { run(groups[st - 2].0, groups[st - 2].1).ok_or_else(e)?; }
+                            if st < ng { for &(d, off) in &copies[st] { p.be.htod(d, sb, off)?; } }
+                            Ok(())
+                        }).ok()?;
+                    }
+                    p.be.beside_join().ok()?;
+                }
             }
-            p.be.gemm(dt, dr, dc, ia(8 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             trip();
             let y = p.be.get(&b, 0, nt * nl).ok()?;
