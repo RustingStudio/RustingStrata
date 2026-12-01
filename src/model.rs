@@ -160,7 +160,11 @@ impl<'a> Model<'a> {
             );
             draft_model = Some(Box::new(dm));
         } else if cfg.n_nextn == 0 {
-            if let Some(ag) = aux.filter(|_| w.layer(cfg.n_layer, "eagle3.fc.weight").is_ok()) {
+            let is_dflash_gguf = aux.is_some_and(|ag| {
+                ag.tensors.contains_key("dflash.fc.weight")
+                    || ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+            });
+            if let Some(ag) = aux.filter(|_| !is_dflash_gguf && w.layer(cfg.n_layer, "eagle3.fc.weight").is_ok()) {
                 let il = cfg.n_layer;
                 let wq = w.layer(il, "attn_q.weight")?;
                 let wk = w.layer(il, "attn_k.weight")?;
@@ -209,13 +213,16 @@ impl<'a> Model<'a> {
                 crate::say!(
                     "note: loaded standalone EAGLE3 draft head (extract_layers={extract_layers:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff}, draft_vocab={draft_vocab})"
                 );
-            } else if aux.is_some_and(|ag| ag.tensors.contains_key("dflash.fc.weight")) {
+            } else if is_dflash_gguf {
                 let ag = aux.unwrap();
+                let is_llamacpp_dflash = !ag.tensors.contains_key("dflash.fc.weight");
                 let u = |k: &str| ag.meta.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
                 let f = |k: &str| ag.meta.get(k).and_then(|v| v.as_f32());
                 let n_layer = u("dflash.block_count").context("dflash.block_count")?;
                 let block_size = u("dflash.block_size").unwrap_or(16).max(2);
-                let mask_token_id = u("dflash.mask_token_id").context("dflash.mask_token_id")? as u32;
+                let mask_token_id = u("dflash.mask_token_id")
+                    .or_else(|| u("tokenizer.ggml.mask_token_id"))
+                    .context("dflash.mask_token_id")? as u32;
                 let n_embd = u("dflash.embedding_length").unwrap_or(cfg.n_embd);
                 let n_ff = u("dflash.feed_forward_length").context("dflash.feed_forward_length")?;
                 let n_head = u("dflash.attention.head_count").unwrap_or(cfg.n_head);
@@ -233,7 +240,10 @@ impl<'a> Model<'a> {
                 let selector_top_k = u("dflash.selector_top_k").unwrap_or(0);
                 let target_layer_ids = ag.meta.get("dflash.target_layers").and_then(|v| v.as_arr())
                     .context("dflash.target_layers")?
-                    .iter().map(|v| v.as_u64().map(|x| x as usize).context("bad dflash target layer")).collect::<anyhow::Result<Vec<_>>>()?;
+                    .iter().map(|v| {
+                        let x = v.as_u64().context("bad dflash target layer")? as usize;
+                        Ok(if is_llamacpp_dflash { x.checked_sub(1).context("1-indexed dflash target layer 0")? } else { x })
+                    }).collect::<anyhow::Result<Vec<_>>>()?;
                 anyhow::ensure!(target_layer_ids.iter().all(|&id| id < cfg.n_layer), "dflash target_layer_ids out of range for {} layers: {target_layer_ids:?}", cfg.n_layer);
                 let layer_swa = ag.meta.get("dflash.attention.sliding_window_pattern").and_then(|v| v.as_arr())
                     .filter(|a| a.len() >= n_layer)
@@ -1395,6 +1405,134 @@ mod tests {
         ] {
             assert!(crate::gpu_model::dflash_check(&m, &bad).is_err());
         }
+    }
+
+    #[test]
+    fn load_llamacpp_dflash2_aux_gguf() {
+        let dir = std::env::temp_dir().join(format!("rusting_strata_llamacpp_dflash_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let w_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        let add_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            w_str(b, k);
+            b.extend(8u32.to_le_bytes()); // STRING
+            w_str(b, v);
+        };
+        let add_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            w_str(b, k);
+            b.extend(4u32.to_le_bytes()); // UINT32
+            b.extend(v.to_le_bytes());
+        };
+        let add_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            w_str(b, k);
+            b.extend(6u32.to_le_bytes()); // FLOAT32
+            b.extend(v.to_le_bytes());
+        };
+
+        let pack_gguf = |kvs: Vec<u8>, nkv: u64, tensors: &[(&str, &[u64])]| -> Vec<u8> {
+            let mut hdr = Vec::new();
+            let mut body = Vec::new();
+            for (name, dims) in tensors {
+                let nb = 4 * dims.iter().product::<u64>() as usize;
+                hdr.extend((name.len() as u64).to_le_bytes());
+                hdr.extend(name.as_bytes());
+                hdr.extend((dims.len() as u32).to_le_bytes());
+                for d in *dims { hdr.extend(d.to_le_bytes()); }
+                hdr.extend(0u32.to_le_bytes()); // F32
+                hdr.extend((body.len() as u64).to_le_bytes());
+                body.resize(body.len() + nb, 0);
+                while body.len() % 32 != 0 { body.push(0); }
+            }
+            let mut out = Vec::new();
+            out.extend(b"GGUF");
+            out.extend(3u32.to_le_bytes());
+            out.extend((tensors.len() as u64).to_le_bytes());
+            out.extend(nkv.to_le_bytes());
+            out.extend(kvs);
+            out.extend(hdr);
+            while out.len() % 32 != 0 { out.push(0); }
+            out.extend(body);
+            out
+        };
+
+        let mut tkvs = Vec::new();
+        add_str(&mut tkvs, "general.architecture", "qwen3");
+        add_u32(&mut tkvs, "qwen3.block_count", 2);
+        add_u32(&mut tkvs, "qwen3.embedding_length", 32);
+        add_u32(&mut tkvs, "qwen3.feed_forward_length", 32);
+        add_u32(&mut tkvs, "qwen3.attention.head_count", 2);
+        add_u32(&mut tkvs, "qwen3.attention.head_count_kv", 1);
+        add_u32(&mut tkvs, "qwen3.attention.key_length", 16);
+        add_f32(&mut tkvs, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        let pt = dir.join("target.gguf");
+        std::fs::write(&pt, pack_gguf(tkvs, 8, &[
+            ("token_embd.weight", &[32, 64]),
+            ("output_norm.weight", &[32]),
+            ("output.weight", &[32, 64]),
+        ])).unwrap();
+
+        let mut akvs = Vec::new();
+        add_str(&mut akvs, "general.architecture", "dflash");
+        add_u32(&mut akvs, "dflash.block_count", 1);
+        add_u32(&mut akvs, "dflash.block_size", 8);
+        add_u32(&mut akvs, "dflash.embedding_length", 32);
+        add_u32(&mut akvs, "dflash.feed_forward_length", 32);
+        add_u32(&mut akvs, "dflash.attention.head_count", 2);
+        add_u32(&mut akvs, "dflash.attention.head_count_kv", 1);
+        add_u32(&mut akvs, "dflash.attention.key_length", 16);
+        add_u32(&mut akvs, "dflash.attention.sliding_window", 2048);
+        add_u32(&mut akvs, "dflash.conv_kernel_size", 2);
+        add_u32(&mut akvs, "dflash.conv_group_size", 4);
+        add_u32(&mut akvs, "dflash.selector_rank", 8);
+        add_u32(&mut akvs, "dflash.selector_top_k", 4);
+        add_u32(&mut akvs, "tokenizer.ggml.mask_token_id", 42);
+        w_str(&mut akvs, "dflash.target_layers");
+        akvs.extend(9u32.to_le_bytes()); // ARRAY
+        akvs.extend(4u32.to_le_bytes()); // UINT32
+        akvs.extend(2u64.to_le_bytes());
+        akvs.extend(1u32.to_le_bytes());
+        akvs.extend(2u32.to_le_bytes());
+
+        let aux_gguf = dir.join("dflash2-llamacpp.gguf");
+        std::fs::write(&aux_gguf, pack_gguf(akvs, 15, &[
+            ("fc.weight", &[64, 32]),
+            ("enc.output_norm.weight", &[32]),
+            ("output_norm.weight", &[32]),
+            ("selector_hidden.weight", &[32, 8]),
+            ("selector_predecessor.weight", &[8, 64]),
+            ("selector_successor.weight", &[8, 64]),
+            ("blk.0.attn_conv_base", &[32, 2, 2]),
+            ("blk.0.attn_conv_proj.weight", &[32, 32]),
+            ("blk.0.ffn_conv_base", &[32, 2, 2]),
+            ("blk.0.ffn_conv_proj.weight", &[32, 32]),
+            ("blk.0.attn_norm.weight", &[32]),
+            ("blk.0.ffn_norm.weight", &[32]),
+            ("blk.0.attn_q_norm.weight", &[16]),
+            ("blk.0.attn_k_norm.weight", &[16]),
+            ("blk.0.attn_q.weight", &[32, 32]),
+            ("blk.0.attn_k.weight", &[32, 16]),
+            ("blk.0.attn_v.weight", &[32, 16]),
+            ("blk.0.attn_output.weight", &[32, 32]),
+            ("blk.0.ffn_gate.weight", &[32, 32]),
+            ("blk.0.ffn_up.weight", &[32, 32]),
+            ("blk.0.ffn_down.weight", &[32, 32]),
+        ])).unwrap();
+
+        let gt = Gguf::open(&pt).unwrap();
+        let ga = Gguf::open(&aux_gguf).unwrap();
+        let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(m.cfg.eagle3.is_none());
+        assert_eq!(m.cfg.n_nextn, 0);
+        let df = m.cfg.dflash.as_ref().expect("llamacpp dflash2 config loaded");
+        assert_eq!(df.mask_token_id, 42);
+        assert_eq!(df.target_layer_ids, vec![0, 1]);
+        crate::gpu_model::dflash_check(&m, df).unwrap();
     }
 
     #[test]
