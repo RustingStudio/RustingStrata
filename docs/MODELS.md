@@ -57,6 +57,16 @@ On the RTX 3060 (30 GB RAM, `--gpu`, 6 threads, about 6 GB of experts in VRAM, 8
 of `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` gives 28.7 tok/s decode and 174 tok/s prefill (median of 5 runs). Most of a
 decode token is the CPU's experts (11 to 16 ms a token of worker time, the 58 GB file does not fit in the page
 cache) and the expert GEMVs on the GPU; the trellis codebook is read from shared memory as f16 pairs.
+Two decode changes for the CPU experts, each measured in alternated runs against the one before (19 GB free RAM, page
+cache mostly empty at the start of each run, 89% hit rate): the worker's rayon threads spin for up to 2 ms while it
+waits for a layer's request, instead of sleeping, so a miss starts without wake-up latency (32.0 -> 33.0 tok/s, worker
+time 9.6 -> 8.7 ms a token, median of 6 pairs, all won); and the route that raises the request runs right after the
+router, so the shared expert and the rotation overlap the worker (33.6 -> 33.9 tok/s, median of 6 pairs, all won).
+What a miss costs: about 89% of the worker's requests find their experts in the page cache and take about 0.26 ms
+(median); the other 11% read about 1 MB from disk and take about 1 ms, the read alone about 0.7 ms (about 1.4 GB/s from
+this DRAM-less PCIe 3 NVMe drive). A warm expert costs about 0.14 ms on 6 threads, and the TQK dot scales only 4.4x
+from 1 to 12 threads, so neither part has much left on this machine. Pinning the threads, 8 to 12 threads, other row
+chunk sizes (8 to 64) gave no gain, and 12 spinning threads lost.
 Gyro-L (TQP5 to TQP7) is not supported yet.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
