@@ -1182,7 +1182,7 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
 }
 #if __CUDA_ARCH__ < 800 && !STRATA_HIP
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
-// by g & 3. PTX ISA 8.5 В§9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
+// by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
 // the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
 __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
@@ -1371,7 +1371,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
             }
     }
 #elif __CUDA_ARCH__ < 800 && GEMM_TC
-    // m8n8k4 D layout (PTX ISA 8.5 В§9.7.13.4.1): register i = 4*p4 + 2*p2 + e sits at row (t & 1) + 2*p2 + 4*hi
+    // m8n8k4 D layout (PTX ISA 8.5 §9.7.13.4.1): register i = 4*p4 + 2*p2 + e sits at row (t & 1) + 2*p2 + 4*hi
     // and column (t & 2) + 4*p4 + e of the 8x8 tile. For each fixed c, lanes {4c..4c+3} and {16+4c..19+4c} cover
     // that tile exactly once; the tile itself is picked by c (n8 = c) and j (m8 = j), or by c alone for SM.
     const int c = g & 3, hi = g >> 2;
@@ -5018,7 +5018,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     float invr[2] = {1.f, 1.f};
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
-    // Same storage as o / extra softmax state for the m8n8k4 layout (PTX ISA 8.5 В§9.7.13.4.1). o2[j][grp][i] ==
+    // Same storage as o / extra softmax state for the m8n8k4 layout (PTX ISA 8.5 §9.7.13.4.1). o2[j][grp][i] ==
     // &o[0][0][j * HD / 4 + grp * 8 + i]: the lane owns 4 rows (query half j, p2), so m and l need four entries each;
     // the m16n8k16 m / l above are dead here.
     float (&o2)[2][HD / 32][8] = reinterpret_cast<float (&)[2][HD / 32][8]>(o);
