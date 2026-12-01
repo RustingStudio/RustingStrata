@@ -530,6 +530,34 @@ mod avx2 {
         }
     }
 
+    /// `dot_iq4xs` of one row with four activations (see `super::int_dot4`): each 32-value group is decoded once,
+    /// and every lane runs `dot_iq4xs`'s operations in its order.
+    pub fn dot4_iq4xs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+        unsafe {
+            let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let m4 = _mm_set1_epi8(0xF);
+            let mut acc = [_mm256_setzero_ps(); 4];
+            for (i, b) in row.chunks_exact(136).enumerate() {
+                let sh = u16::from_le_bytes([b[2], b[3]]);
+                let mut sumi = [_mm256_setzero_si256(); 4];
+                for ib in 0..8 {
+                    let bits = _mm_loadu_si128(b.as_ptr().add(8 + 16 * ib) as *const __m128i);
+                    let w = _mm256_set_m128i(_mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)),
+                                             _mm_shuffle_epi8(values, _mm_and_si128(bits, m4)));
+                    let aw = _mm256_sign_epi8(w, w);
+                    let ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) as i16 | ((((sh >> (2 * ib)) & 3) as i16) << 4);
+                    let sc = _mm256_set1_epi16(ls - 32);
+                    for k in 0..4 {
+                        let p16 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(q8(&xq[k][i], 32 * ib), w));
+                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(p16, sc));
+                    }
+                }
+                for k in 0..4 { acc[k] = _mm256_fmadd_ps(ds(b, xq[k][i].d), _mm256_cvtepi32_ps(sumi[k]), acc[k]); }
+            }
+            acc.map(|a| hsum(a))
+        }
+    }
+
     /// Ternary `TQ1_0` (54 bytes = 256 trits in `{-1, 0, +1}`, f16 `d`): unpack `u_n = trit + 1` in `{0, 1, 2}`
     /// via `(3 * (v * 3^n mod 256)) >> 8` (`> 85` and `> 170`), dot against signed `Q8K` with `_mm256_maddubs_epi16`,
     /// and subtract `y.bs` once per block to account for the `-1` offset.
@@ -1021,6 +1049,35 @@ mod avx2 {
         }
     }
 
+    /// `dot_q2_0` of one row with four activations (see `super::int_dot4`): each block's crumbs are decoded once,
+    /// and every lane runs `dot_q2_0`'s operations in its order.
+    pub fn dot4_q2_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+        unsafe {
+            let (mut acc, mut sumf) = ([_mm256_setzero_ps(); 4], [0f32; 4]);
+            let ones = _mm256_set1_epi16(1);
+            for (i, sb) in row.chunks(72).enumerate() {
+                let m: [[f32; 8]; 4] = std::array::from_fn(|k| {
+                    let bs = _mm256_madd_epi16(_mm256_loadu_si256(xq[k][i].bs.as_ptr() as *const __m256i), ones);
+                    let mut m = [0f32; 8];
+                    _mm256_storeu_ps(m.as_mut_ptr(), _mm256_cvtepi32_ps(_mm256_hadd_epi32(bs, bs)));
+                    m
+                });
+                for (j, b) in sb.chunks_exact(18).enumerate() {
+                    let (w0, w1) = q2_0_crumbs(b);
+                    let db = d16(b);
+                    for k in 0..4 {
+                        let y = &xq[k][i];
+                        let p = _mm256_add_epi16(_mm256_maddubs_epi16(w0, q8(y, 64 * j)), _mm256_maddubs_epi16(w1, q8(y, 64 * j + 32)));
+                        let d = db * y.d;
+                        acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones)), acc[k]);
+                        sumf[k] -= d * m[k][j + j / 2 * 2];
+                    }
+                }
+            }
+            std::array::from_fn(|k| hsum(acc[k]) + sumf[k])
+        }
+    }
+
     /// Q4_0, Q4_1, Q5_0, Q5_1 (scalar `dot_q4`).
     pub fn dot_q4<const T: u8>(row: &[u8], xq: &[Q8K]) -> f32 {
         let (bb, oh, oq) = super::q4_layout(T);
@@ -1438,7 +1495,7 @@ mod avx2 {
                 unsafe { k(row, xq) }
             }
         )* } }
-        vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m);
+        vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
     }
 
     pub fn has_avx512_vl() -> bool {
@@ -2073,7 +2130,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
         let vl = avx2::has_avx512_vl();
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
-        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), _ => None };
+        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), _ => None };
     }
     let _ = ty;
     None
@@ -2130,6 +2187,34 @@ pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &
             *v = dot(&t.data[r * rb..(r + 1) * rb], xq) * t.scale;
         }
     });
+}
+
+/// `matvec_q8k` of each activation in `xq`: out[j] = t · x_j, with its bits. Each task reads its rows once for every
+/// four activations (`int_dot4` where the type has one), so a batch of tokens decodes each weight block a quarter as often.
+pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f32) -> Vec<Vec<f32>> {
+    const ROWS: usize = 32;
+    let (rb, n, dot4) = (t.ty.row_bytes(t.cols as u64), xq.len(), int_dot4(t.ty));
+    let mut out = vec![0f32; t.rows * n]; // [row][activation]
+    out.par_chunks_mut(ROWS * n).enumerate().for_each(|(c, ys)| {
+        let row = |r: usize| &t.data[(c * ROWS + r) * rb..(c * ROWS + r + 1) * rb];
+        let mut j = 0;
+        while j < n {
+            match dot4 {
+                Some(d4) if j + 4 <= n => {
+                    for r in 0..ys.len() / n {
+                        let v = d4(row(r), [&xq[j], &xq[j + 1], &xq[j + 2], &xq[j + 3]]);
+                        for k in 0..4 { ys[r * n + j + k] = v[k] * t.scale; }
+                    }
+                    j += 4;
+                }
+                _ => {
+                    for r in 0..ys.len() / n { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
+                    j += 1;
+                }
+            }
+        }
+    });
+    (0..n).map(|j| (0..t.rows).map(|r| out[r * n + j]).collect()).collect()
 }
 
 /// Rows `out.len()` of a batch of matrices: out[i] = mats[i / rows] row (i % rows) · x of that matrix, where
@@ -2312,7 +2397,7 @@ mod tests {
     /// A 4-activation kernel must give the bits of the single kernel (72 blocks, and 9: an odd count).
     #[test]
     fn dot4_matches_four_dots() {
-        for ty in [GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q4K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ1S, GgmlType::IQ1M] {
+        for ty in [GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q4K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::Q2_0, GgmlType::IQ4XS] {
             let (Some(dot), Some(dot4)) = (int_dot(ty), int_dot4(ty)) else { continue };
             // Offsets of the f16 scales after the first one.
             let more: &[usize] = match ty { GgmlType::Q2K => &[80, 82], GgmlType::Q3K => &[108], GgmlType::Q4K | GgmlType::Q5K => &[2], _ => &[] };
