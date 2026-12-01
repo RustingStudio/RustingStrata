@@ -191,8 +191,8 @@ struct Inner {
     dp_tile: bool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
-    /// The device has hardware 4 x int8 dot products: without int8 cooperative matrices, GEMMs of quantized
-    /// weights run as gemmi_dp, else as gemm_f_dp (`gemm_raw`).
+    /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
+    /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
     amd_coherent: bool,
@@ -446,14 +446,18 @@ impl Vk {
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
-        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it, and llama.cpp
-        // takes its float GEMM there; so does gemm_raw (issue #133). STRATA_VK_DP4=0 or 1 overrides the device's answer.
+        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
+        // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
+        // 340 tok/s on a Vega 56), so gemm_raw takes gemm_f_dp, as llama.cpp does. RADV keeps gemmi_dp there, as before
+        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
+        // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp)) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
         let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
-            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
         };
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
@@ -1098,6 +1102,8 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
+    // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
