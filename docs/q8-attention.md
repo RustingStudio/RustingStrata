@@ -15,7 +15,7 @@ The existing dispatch priorities still apply:
 | Operation | First applicable selection |
 | --- | --- |
 | HD128 prefill | F16 key-parallel when fast kernels or KP4 are enabled and OLD is off (KP4 selects the four-query variant). OLD selects the legacy HD128 prefill. Eligible full attention selects shared prefill for F16 or opted-in Q8. Otherwise use the existing grouped kernel. |
-| Decode | Eligible Q8 with HD128 enabled and OLD off selects specialized scalar decode. Eligible F16 with fast kernels enabled and OLD off selects the existing fast kernel. Otherwise use the original scalar kernel. |
+| Decode | Eligible Q8 with HD128 enabled and OLD off selects specialized scalar decode. Eligible F16 with fast kernels enabled and OLD off selects the existing fast kernel. Eligible fast Q4 uses the upstream Q4 kernel. Other cases use the upstream selector. |
 
 The shared F16 prefill at other supported head dimensions keeps its existing
 dispatch. Mixed K/V formats use the original dispatch. Models routed through
@@ -36,35 +36,29 @@ Compare the original baseline, the patched binary with both switches off, and
 the enabled paths in fresh processes. A successful Rust build alone covers
 neither runtime kernel compilation nor numerical equivalence.
 
-## Scope and overlap with upstream work
+## Qualification on upstream 1.4.5
 
-Both switches default to off. To enable both in PowerShell before starting the server:
+Runtime `8b3cadb40e86afd344e5de8c852940f3857bbcc1` includes upstream `a6329c4c3784f5f4c924e89357492e3bcbd63ced`. Both flags default to off. In PowerShell, set them before starting the server:
 
 ```powershell
 $env:STRATA_DS_ATTN_Q8_SHARED = '1'
 $env:STRATA_DS_ATTN_Q8_HD128 = '1'
 ```
 
-[Upstream PR #137](https://github.com/RustingStudio/RustingStrata/pull/137) changes quantized addressing in decode. We tested the additional HD128 specialization on a temporary merge of that PR with upstream main. Across five alternating pairs at 131072 positions, the median throughput gain for attention plus merge was 53.92%. All 48 shape/seed comparisons were bitwise exact. This measures an isolated CUDA operation. The performance branch contains neither the unmerged commits from #137 nor changes to response-channel policy.
+The runtime includes upstream #137's quantized row addressing and #138's expert pool. On top of #137, the opt-in HD128 specialization increased throughput of decode attention plus merge by 53.97% at 131072 keys (five positive paired comparisons). All 144 outputs across 16 shapes, three seeds and three configurations passed the equality and guard checks. This is a kernel-level measurement.
 
-The earlier combined branch failed its adaptive 128K OFF gate. Historical P11 gains and the AC-15 channel fix used a different runtime. [Historical benchmark](https://github.com/rislanov/strata-for-inkling-mini/blob/ad5a6ea/optimization-lab/experiments/20261128-ac15-fixed-128k/DECISION.md) · [Profiler and expert-placement controls](https://github.com/rislanov/strata-for-inkling-mini/blob/ad5a6ea/optimization-lab/experiments/20261128-p00-causal-128k/DECISION.md) · [Separate channel fix](https://github.com/rislanov/RustingStrata/tree/fix/inkling-response-channels)
+On the ordinary adaptive server, the clean upstream and candidate produced the same responses across 22 calls each. Both exhausted 512 tokens on the changed-record request with empty visible content. The two processes had identical sets of 919 resident expert pairs before the request and again after it. The separate response-channel fix is outside this patch. On Qwen3 8B all full-vocabulary logits matched. With flags off/on the median cold decode changes versus upstream were +0.12%/+0.19%; all nine sessions qualified and the worst paired change in decode was −0.34%.
 
-## Filled 128K benchmark
+[AC-08 workflow](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261201-pr1-upstream-integration/AC08.md) · [Qwen and coverage](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261201-pr1-upstream-integration/QWEN.md) · [Historical qualification on the previous base](https://github.com/rislanov/strata-for-inkling-mini/blob/d95fc54/optimization-lab/experiments/20261129-pr1-upstream-readiness/ACCEPTANCE.md)
 
-On Windows with one RTX 4070 Ti, Inkling-2-Mini-UD-Q4_K_M.gguf, Q8 K/V, ctx 131072, one slot, 14 CPU threads and chunk 256, nine unprofiled processes completed three balanced blocks. All 18 requests qualified (130944 input + 128 generated, cold then exact-cache repeat). Expert capacity was fixed at 5 GB, CPU share zero, physical full expert layers 6–11 in every arm. Model SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae`.
+## Filled 128K throughput
 
-| Paired median throughput change | Cold prefill | Cold decode | Cached decode |
+Nine bare server processes completed eighteen requests at 130944 input and 128 output tokens. U is upstream, P0 is the candidate with both switches disabled, P1 enables both. Three blocks paired the same prompt and output in each comparison. Each process used one RTX 4070 Ti, one slot, Q8 K/V, 14 CPU threads, prefill chunk 256, a fixed 5 GB expert budget, and expert slabs on layers 6–11. We report the median of the three paired throughput changes.
+
+| Comparison | Cold prefill | Cold decode | Exact-cache decode |
 |---|---:|---:|---:|
-| Both flags on / upstream | +28.32% | +14.92% | +15.62% |
-| Both flags on / both off | +31.76% | +18.27% | +16.36% |
-| Both off / upstream | −0.07% | −0.10% | −0.56% |
+| P1/U | +29.96% | +5.55% | +5.11% |
+| P1/P0 | +29.88% | +5.57% | +5.34% |
+| P0/U | +0.04% | −0.02% | −0.21% |
 
-[Absolute throughput by process, placement and acceptance thresholds](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/BENCHMARK.md) · [Build, driver, hashes and fixtures](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/manifest.json)
-
-The short Qwen3 8B decode control exceeded its 5% single-pair slowdown limit in one block (5.60% with both flags off and on). Its full-vocabulary logits and generic CUDA trace matched. See the linked benchmark for all three blocks.
-
-At final upstream verification, #137 had merged and upstream main had advanced to `faaf260e607e9def052d17c5c189d3ac46e77e27`. A trial merge found conflicts in both CUDA files. This qualification applies to the pinned base only. [Target delta and required retests](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261129-pr1-upstream-readiness/TARGET-DELTA.md)
-
-## Ordinary API and review status
-
-On the historical changed-record request, both releases consumed the same history (123626 cached + 32 new input tokens) with the original 512-token limit. Upstream returned the exact visible JSON `{"middle":"DV-714-Q"}` and stopped at 394 tokens. The enabled candidate exhausted all 512, returned empty visible content and emitted no tool call. Both had full expert layers 6–15 and two partial entries. Ordinary qualification failed. This result and the Qwen decode floor block submission. The reproducible 128K throughput and raw-logit results above use the separately controlled placement profile.
+All individual P1 comparisons were positive. The lowest P1/U cached decode improvement was 4.44%; the registered 5% threshold applies to the median. [Absolute rates and all pairs](https://github.com/rislanov/strata-for-inkling-mini/blob/main/optimization-lab/experiments/20261201-pr1-upstream-integration/BENCHMARK.md)
