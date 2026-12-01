@@ -166,6 +166,57 @@ These numbers check whether the CPU expert step is the cause of the 4x lead that
   0.92 above. A build for x86-64-v3 (no VNNI) gives 19.1 ms and 56.9 ms. Decode (6 threads, fused) stayed at
   1.53-1.67 ms against 1.53-1.58 ms before, within the noise of this desktop; the one-thread Q4_K dot in L2 fell from 28 to 24 GB/s,
   which decode does not reach at 6 threads.
+- **8-row prefill tiles for Q6_K, Q3_K, Q2_K and Q8_0, VNNI at run time.** The Q4_K tile above now has siblings:
+  Q6_K, Q3_K and Q2_K share one kernel (16 groups of 16, scale times code less an offset, Q2_K also less dmin times
+  min), and Q8_0 has its own (with VNNI the weights go in as w + 128 and 128 times the activation sum comes off). All
+  of them pick VNNI `vpdpbusd` at run time when the CPU has AVX-512 VL/VNNI, so the release binary (built for
+  x86-64-v3) gets it too; before, only a `target-cpu=native` build did. The results have the bits of the scalar dot
+  per (row, token), and so the bits of `int_dot` and `int_dot4`: the AVX2 one-row and four-token Q8_0, Q3_K and
+  Q2_K kernels now add each block in the scalar kernel's order (they summed in 8 float lanes), so a chunked prefill
+  gives the bits of token-by-token decode (`gemma4` `chunked_prefill_matches_token_by_token` checks this on a Q2_K
+  model). Q6_K, Q3_K and Q2_K take the tile from 8 tokens per expert; below that the four-token one-row kernel is
+  faster (Q6_K at 4 tokens: 30.4 ms against 43.6 ms with the tile, which had been the default).
+
+  `ds_cpu_bench <type> 12 <tokens> 7168 2048` (DeepSeek-V3/R1 shapes: n_embd 7168, expert FFN 2048; 48 experts,
+  best of 3; desktop not quiet, load average 1.5-2.5), TFLOPS at 6 x 7168 x 2048 = 88.1 MFLOP per expert-token,
+  `target-cpu=native` build, before (ee7bcf2) and after:
+
+| Quant | 4 tokens | 8 | 16 | 32 | 64 | 128 |
+|---|---|---|---|---|---|---|
+| Q4_K | 0.74 / 0.74 | 1.21 / 1.22 | 1.55 / 1.50 | 1.90 / 1.78 | 1.78 / 1.88 | 1.83 / 1.96 |
+| Q6_K | 0.41 / 0.53 | 0.66 / 0.70 | 0.94 / 1.05 | 1.14 / 1.37 | 1.30 / 1.58 | 1.36 / 1.65 |
+| Q8_0 | 0.42 / 0.41 | 0.60 / 0.79 | 0.62 / 1.31 | 0.61 / 1.59 | 0.61 / 1.73 | 0.59 / 1.67 |
+| Q2_K | 0.96 / 0.97 | 1.08 / 1.15 | 1.07 / 1.48 | 1.07 / 1.66 | 1.04 / 1.77 | 0.96 / 1.67 |
+| Q3_K | 0.81 / 0.82 | 0.84 / 1.03 | 0.85 / 1.44 | 0.83 / 1.66 | 0.81 / 1.79 | 0.77 / 1.69 |
+
+  Q4_K's kernel did not change there; its spread is the noise of this desktop. The x86-64-v3 build (what a release
+  binary runs), before / after:
+
+| Quant | 4 tokens | 16 | 64 |
+|---|---|---|---|
+| Q4_K | 0.70 / 0.68 | 1.24 / 1.63 | 1.38 / 1.98 |
+| Q6_K | 0.34 / 0.51 | 0.78 / 1.06 | 1.10 / 1.55 |
+| Q8_0 | 0.44 / 0.42 | 0.61 / 1.25 | 0.62 / 1.73 |
+| Q2_K | 1.02 / 1.01 | 1.00 / 1.46 | 0.99 / 1.71 |
+| Q3_K | 0.79 / 0.75 | 0.81 / 1.40 | 0.79 / 1.75 |
+
+  Against the roofline of this machine: at 4 tokens the k-quants read weights at 40-57 GB/s, 65-90% of the 60-65
+  GB/s read test (Q8_0 54-57 GB/s, Q6_K 54-57 GB/s, Q4_K 52 GB/s). From 32 tokens the step is compute-bound at
+  1.6-2.0 TFLOPS, about 45-50% of an int8 peak of about 3.8 TOPS. That peak is an estimate, not measured: 6 cores at
+  about 5 GHz, two 256-bit `vpdpbusd` per cycle (Zen 4, uops.info). The IQ types have no tile and stay at 0.5-0.9
+  TFLOPS (IQ2_XXS 0.61-0.68, IQ1_S 0.50-0.54, IQ4_XS 0.80-0.87, 4 to 128 tokens); they are now the slowest.
+
+  Decode is unchanged within the noise (12 threads, fused, 6 experts: Q8_0 4.75-4.90 ms against 4.77-4.81 ms, Q2_K
+  1.52-1.56 against 1.53-1.58, Q3_K 2.02-2.14 against 2.00-2.10). The one-thread Q8_0 dot in L2 fell from 179 to
+  217 ns a row of 7168, which 12-thread decode does not reach. The four-token Q3_K kernel lost about 8% at 4 tokens
+  (0.74-0.77 against 0.82-0.84 TFLOPS) for the same reason.
+
+  Threads (Q4_K / Q8_0, 64 tokens, `taskset -c 0-(N-1)`, cores 0-5 are the 6 physical cores): 1 thread 0.34 / 0.30
+  TFLOPS, 3 threads 1.00 / 0.86, 6 threads 1.82 / 1.64, 12 threads on the same 6 cores 1.83 / 1.66. That is 5.4x on
+  6 cores; the 8-row groups are split into chunks of 32 rows per task, so nothing in the split runs serially. Hosts
+  with 32 to 128 cores and two NUMA nodes are not measured.
+
+  Not tried: 8 tokens per pass on the AVX-512 path (32 registers), and tiles for the IQ types.
 - **Thread pool.** llama.cpp's CPU threads spin on an atomic between ops and take chunks from one counter; rayon
   parks idle threads and wakes them as work splits. A ggml-style spinning pool was built and timed with a 300 us idle
   gap before each pass (`STRATA_BENCH_GAP_US=300`, as the GPU part of a layer leaves the CPU idle), mean of 20 passes:
