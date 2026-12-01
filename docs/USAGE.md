@@ -82,7 +82,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
 - `--fast-cpu` (without `--gpu`) runs the CPU path with integer kernels instead of the F32 reference: activations
   are quantized to 8 bits (Q8_K) and dotted with the quantized weights directly, AVX2 where the machine has it.
-  Weight types without an integer kernel fall back to F32. Logits differ slightly from the reference, so greedy
+  Weight types with a decoder and no dedicated kernel use a vectorized F32 dot. Batched prefill shares each
+  decoded row across tokens without storing an expanded copy of the model. Logits can differ slightly from the reference, so greedy
   text can differ at a near tie. It is the mode to use on a machine without a usable GPU, including laptops whose
   integrated GPU is slower than their cores (on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s on
   `--fast-cpu` and 2.5 tok/s on Vulkan). The prompt is prefilled 32 tokens at a time per layer, with the same

@@ -2533,11 +2533,19 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
     });
 }
 
-/// `batch_rows` for matrices that each read several inputs: matrix i takes the quantized inputs `xq[j]` for j in
-/// `mats[i].1`, and its outputs are row after row, each row the dots of its inputs in group order. Each weight row is
-/// read once for all its inputs; the dots are `int_dot`'s (or `int_dot4`'s), so the bits are those of `batch_rows`.
-fn group_rows(mats: &[(Tensor, &[usize])], xq: &[Vec<Q8K>], out: &mut [f32]) {
-    let (dot, dot4) = (int_dot(mats[0].0.ty).unwrap(), int_dot4(mats[0].0.ty));
+/// `batch_rows` for matrices that each read several inputs: matrix i takes inputs `xs[j]` for j in `mats[i].1`.
+/// Outputs are in row order, with the inputs in group order within each row. Reusing the weight row
+/// preserves the arithmetic of `batch_rows`.
+fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
+    let ty = mats[0].0.ty;
+    let dot = int_dot(ty);
+    let xq: Vec<Vec<Q8K>> = if dot.is_some() {
+        xs.par_iter().map(|x| quantize_q8k(x)).collect()
+    } else {
+        Vec::new()
+    };
+    let dot4 = int_dot4(ty);
+    let fdot = float_dot(ty);
     let mut parts = Vec::with_capacity(mats.len());
     let mut rest = out;
     for (t, g) in mats {
@@ -2546,7 +2554,26 @@ fn group_rows(mats: &[(Tensor, &[usize])], xq: &[Vec<Q8K>], out: &mut [f32]) {
         rest = b;
     }
     parts.into_par_iter().for_each(|(t, g, o)| {
-        let rb = t.data.len() / t.rows;
+        let rb = t.row_bytes();
+        let Some(dot) = dot else {
+            // Keep the expert row in scratch while all its routed tokens consume it.
+            o.par_chunks_mut(16 * g.len()).enumerate().for_each_init(
+                || if fdot.is_none() { vec![0.0; t.cols] } else { Vec::new() },
+                |row, (c, outputs)| {
+                    for (r, ys) in outputs.chunks_exact_mut(g.len()).enumerate() {
+                        let r = c * 16 + r;
+                        if let Some(fdot) = fdot {
+                            let w = &t.data[r * rb..(r + 1) * rb];
+                            for (y, &i) in ys.iter_mut().zip(g) { *y = fdot(w, &xs[i]) * t.scale; }
+                        } else {
+                            t.row(r, row);
+                            for (y, &i) in ys.iter_mut().zip(g) { *y = row.iter().zip(&xs[i]).map(|(a, b)| a * b).sum(); }
+                        }
+                    }
+                },
+            );
+            return;
+        };
         o.par_chunks_mut(16 * g.len()).enumerate().for_each(|(c, o)| {
             for (k, o) in o.chunks_exact_mut(g.len()).enumerate() {
                 let r = c * 16 + k;
@@ -2627,13 +2654,12 @@ pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize
     let rot = c.hadamard.as_ref();
     let hr: Option<Vec<Vec<f32>>> = rot.map(|r| hs.iter().map(|h| r.rotated(h)).collect());
     let hs = hr.as_deref().unwrap_or(hs);
-    // The pairs of one expert read its weights once (`group_rows`), when its types have integer kernels.
-    if gate.ty == up.ty && int_dot(gate.ty).is_some() && int_dot(down.ty).is_some() && std::env::var_os("STRATA_PAIR_ROWS").is_none() {
+    // The pairs of one expert share its weight rows, including formats with only a decoder.
+    if gate.ty == up.ty && std::env::var_os("STRATA_PAIR_ROWS").is_none() {
         let mut order: Vec<usize> = (0..k).collect();
         order.sort_by_key(|&p| pairs[p].1);
         let groups: Vec<&[usize]> = order.chunk_by(|&a, &b| pairs[a].1 == pairs[b].1).collect();
         let toks: Vec<Vec<usize>> = groups.iter().map(|g| g.iter().map(|&p| pairs[p].0).collect()).collect();
-        let hq: Vec<Vec<Q8K>> = hs.par_iter().map(|h| quantize_q8k(h)).collect();
         let gu: Vec<(Tensor, &[usize])> = groups.iter().zip(&toks).flat_map(|(g, t)| { let e = pairs[g[0]].1; [(gate.expert(e, n), t.as_slice()), (up.expert(e, n), t.as_slice())] }).collect();
         // Pair p is input j of group g: (group start in units of rows, group size, j).
         let mut loc = vec![(0, 0, 0); k];
@@ -2643,18 +2669,17 @@ pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize
             at += g.len();
         }
         let mut tmp = vec![0f32; 2 * k * ff];
-        group_rows(&gu, &hq, &mut tmp);
+        group_rows(&gu, hs, &mut tmp);
         // tmp: per group, gate then up, ff rows each of the group's inputs.
         let acts: Vec<Vec<f32>> = loc.par_iter().map(|&(at, gl, j)| {
             let (g, u) = (&tmp[2 * ff * at..], &tmp[2 * ff * at + ff * gl..]);
             (0..ff).map(|i| ops::silu(g[i * gl + j]) * u[i * gl + j]).collect()
         }).collect();
         let racts: Option<Vec<Vec<f32>>> = rot.map(|r| acts.iter().map(|a| r.rotated(a)).collect());
-        let aq: Vec<Vec<Q8K>> = racts.as_ref().unwrap_or(&acts).par_iter().map(|a| quantize_q8k(a)).collect();
         let ds: Vec<(Tensor, &[usize])> = groups.iter().map(|g| (down.expert(pairs[g[0]].1, n), *g)).collect();
         let ne = c.n_embd;
         let mut tmp = vec![0f32; k * ne];
-        group_rows(&ds, &aq, &mut tmp);
+        group_rows(&ds, racts.as_ref().unwrap_or(&acts), &mut tmp);
         let mut o = vec![0f32; k * ne];
         o.par_chunks_mut(ne).zip(&loc).for_each(|(o, &(at, gl, j))| {
             for (r, v) in o.iter_mut().enumerate() { *v = tmp[ne * at + r * gl + j]; }
@@ -2758,28 +2783,37 @@ mod tests {
         }
     }
 
-    /// `group_rows` gives the bits of one `int_dot` per (matrix, input), with groups of 1, 5 and 2 inputs.
+    /// `group_rows` gives the bits of separate dots, with groups of 1, 5 and 2 inputs.
     #[test]
     fn group_rows_match_single_dots() {
         let (cols, rows) = (512, 37);
-        let xq: Vec<_> = (0..4).map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 13 + t * 29) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>())).collect();
-        let groups: [&[usize]; 3] = [&[2], &[0, 1, 3, 2, 0], &[3, 1]];
-        for ty in [GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q2_0] {
+        let xs: Vec<Vec<f32>> = (0..4).map(|t| (0..cols).map(|i| ((i * 13 + t * 29) % 97) as f32 * 0.37 - 17.0).collect()).collect();
+        let xq: Vec<_> = xs.iter().map(|x| quantize_q8k(x)).collect();
+        let groups: [&[usize]; 5] = [&[2], &[0, 1, 3, 2, 0], &[3, 1], &[1, 2, 3], &[0, 1, 2, 3, 0, 1, 2]];
+        for ty in [GgmlType::F16, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q2_0,
+            GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ4XS] {
             let rb = ty.row_bytes(cols as u64);
             let bb = ty.block_bytes();
-            let data: Vec<Vec<u8>> = (0..3).map(|m| {
+            let data: Vec<Vec<u8>> = (0..groups.len()).map(|m| {
                 let mut v: Vec<u8> = (0..rows * rb).map(|i| ((i * 37 + m * 11) % 251) as u8).collect();
                 for (i, b) in v.chunks_exact_mut(bb).enumerate() { b[..2].copy_from_slice(&[0, 0x3C + (i % 4) as u8]); }
                 v
             }).collect();
             let mats: Vec<(Tensor, &[usize])> = data.iter().zip(groups).map(|(d, g)| (Tensor { ty, cols, rows, data: d, scale: 0.5 }, g)).collect();
-            let mut got = vec![0f32; rows * 8];
-            group_rows(&mats, &xq, &mut got);
-            let (dot, mut at) = (int_dot(ty).unwrap(), 0);
+            let mut got = vec![0f32; rows * groups.iter().map(|g| g.len()).sum::<usize>()];
+            group_rows(&mats, &xs, &mut got);
+            let (dot, mut at) = (int_dot(ty), 0);
+            let mut row = vec![0.0; cols];
             for (t, g) in &mats {
                 for r in 0..rows {
                     for &x in g.iter() {
-                        assert_eq!(got[at].to_bits(), (dot(&t.data[r * rb..(r + 1) * rb], &xq[x]) * 0.5).to_bits(), "{ty:?} row {r}");
+                        let want = if let Some(dot) = dot {
+                            dot(&t.data[r * rb..(r + 1) * rb], &xq[x]) * t.scale
+                        } else {
+                            t.row(r, &mut row);
+                            row.iter().zip(&xs[x]).map(|(a, b)| a * b).sum()
+                        };
+                        assert_eq!(got[at].to_bits(), want.to_bits(), "{ty:?} row {r}");
                         at += 1;
                     }
                 }

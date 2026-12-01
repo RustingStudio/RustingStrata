@@ -121,6 +121,8 @@ impl<'a> Model<'a> {
         let mut y = vec![0.0; t.rows];
         if let Some(dot) = self.integer_kernel(t) {
             cpu_moe::matvec_q8k(t, activation.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+        } else if self.fast_matvec {
+            t.matmul(x, 1, &mut y);
         } else {
             t.matvec(x, &mut y);
         }
@@ -130,8 +132,18 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
-        let Some(dot) = self.integer_kernel(t) else { return xs.iter().map(|x| self.mv(t, x)).collect() };
-        let mut ys = cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot);
+        if !self.fast_matvec || xs.len() <= 1 {
+            return xs.iter().map(|x| self.mv(t, x)).collect();
+        }
+        let mut ys = if let Some(dot) = self.integer_kernel(t) {
+            cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+        } else {
+            // Any format with a row decoder can batch here. Decode each row only once.
+            let input: Vec<f32> = xs.iter().flatten().copied().collect();
+            let mut out = vec![0.0; xs.len() * t.rows];
+            t.matmul(&input, xs.len(), &mut out);
+            out.chunks_exact(t.rows).map(<[f32]>::to_vec).collect()
+        };
         for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
         ys
     }
@@ -816,6 +828,8 @@ impl<'a> Model<'a> {
                 blocks.truncate(shared / 256);
                 blocks.extend(cpu_moe::quantize_q8k(&tail));
                 cpu_moe::matvec_q8k(proj, &blocks, y, dot);
+            } else if self.fast_matvec {
+                proj.matmul(&tail, 1, y);
             } else {
                 proj.matvec(&tail, y);
             }
@@ -1924,7 +1938,16 @@ mod tests {
                 for (a, b) in got.iter().zip(&reference) { assert!((a - b).abs() < 0.01 * peak); }
             } else {
                 assert!(cache.get().is_none());
-                assert_eq!(got, reference);
+                for (a, b) in got.iter().zip(&reference) {
+                    assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{ty:?}: {a} vs {b}");
+                }
+                let xs = vec![x.clone(), x.iter().rev().copied().collect()];
+                let quantized = OnceCell::new();
+                let batched = model.mm(&t, &xs, &quantized);
+                assert!(quantized.get().is_none());
+                for (y, x) in batched.iter().zip(&xs) {
+                    assert_eq!(*y, model.mv(&t, x));
+                }
             }
             let (e, h) = x.split_at(cols / 2);
             let streams = [h, e].concat();

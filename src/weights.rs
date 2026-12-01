@@ -37,11 +37,15 @@ impl<'a> Tensor<'a> {
 
     /// y[r] = row_r · x for all rows.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
+    }
+
+    fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
         y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; self.cols], |buf, (ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 self.row(ci * 16 + k, buf);
-                *yv = buf.iter().zip(x).map(|(a, b)| a * b).sum();
+                *yv = dot(buf, x);
             }
         });
     }
@@ -49,6 +53,12 @@ impl<'a> Tensor<'a> {
     /// out[t][r] = row_r · x[t] for all rows and tokens. `x` is `n_tokens * cols`, `out` is `n_tokens * rows`.
     pub fn matmul(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
         assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if n_tokens <= 1 {
+            if n_tokens == 1 {
+                self.matvec_with(x, out, dot);
+            }
+            return;
+        }
         // Row-outer: each weight row is decoded once, whatever n_tokens is. Blocks of rows that fit the L2 cache stay
         // there while every token passes over them.
         let block = (1 << 16) / self.cols.max(1) + 1;
