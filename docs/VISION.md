@@ -119,10 +119,11 @@ placeholder position `p0`; `t = p0`, `x = p0 + i % nx`, `y = p0 + i / nx`, `z = 
   prompt through `feed_prompt`.
 - `serve` parses OpenAI `image_url` blocks and Anthropic `image` blocks (base64 or URL); `Msg` carries the
   image URLs and the template renders one `<image>` placeholder per image. An `http(s)` image is fetched only
-  when every address its host resolves to is public (not loopback, private, link-local or 100.64.0.0/10, also when
-  written as an IPv4-mapped IPv6 address), and a URL that redirects is refused (send the address it redirects
-  to); `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` turns the address check off for a trusted local setup. The chat page has an attach button, drag/paste, previews and
-  sends `image_url` blocks with the message.
+  from public addresses: the host's addresses are checked when each connection is made, so also for every
+  redirect, and loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused, also when
+  written as IPv4-mapped, NAT64 or 6to4 IPv6 addresses; `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` turns the address
+  check off for a trusted local setup. The chat page has an attach button, drag/paste, previews and sends
+  `image_url` blocks with the message.
 - GPU image prompts: prefill on the CPU, copy the CPU state into the GPU's KV/recurrent buffers
   (`GpuModel::load_state`), then decode on the GPU. The CPU prefill does the full M-RoPE; the GPU only needs
   the text RoPE offset (`GpuModel::rope_offset`), so no CUDA/Vulkan M-RoPE kernel is needed.
