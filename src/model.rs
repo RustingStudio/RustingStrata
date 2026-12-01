@@ -36,7 +36,12 @@ pub struct Model<'a> {
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
     fast_matvec: bool,
+    /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
+    lora_rt: HashMap<usize, Vec<RtLora>>,
 }
+
+/// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
+struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
 impl Model<'_> {
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
@@ -118,13 +123,16 @@ impl<'a> Model<'a> {
         } else {
             t.matvec(x, &mut y);
         }
+        self.lora_add(t, x, &mut y);
         y
     }
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Vec<f32>> {
         let Some(dot) = self.integer_kernel(t) else { return xs.iter().map(|x| self.mv(t, x)).collect() };
-        cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+        let mut ys = cpu_moe::matmul_q8k(t, xq.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot);
+        for (x, y) in xs.iter().zip(&mut ys) { self.lora_add(t, x, y); }
+        ys
     }
 
     /// Whether `prefill` can run its tokens a chunk at a time: the plain residual (no hyper-connections) and no
@@ -384,7 +392,7 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec };
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -401,8 +409,39 @@ impl<'a> Model<'a> {
                 "lora: target {name} is {}x{} with {ne} experts, adapter is {}x{} with {}", base.rows / ne, base.cols, e.out_dim, e.in_dim, e.n_expert);
         }
         self.w.clear_baked();
+        self.lora_rt.clear();
         self.loras = loras;
-        self.w.bake_lora(&self.loras)
+        // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
+        // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
+        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
+        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
+        for lora in &self.loras {
+            for (name, e) in &lora.entries {
+                if name.ends_with("ffn_down_exps.weight") { continue; }
+                let Ok(base) = self.w.get(name) else { crate::say!("lora: target {name} not found, skipping"); continue };
+                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
+                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
+                    continue;
+                }
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
+                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
+                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+            }
+        }
+        if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
+        Ok(())
+    }
+
+    /// Adds the run-time LoRA deltas of `t` (`lora_rt`) for input `x` (the input `t` reads) to `y`. The same sums as
+    /// the baked weights, W + mult B A, in another order.
+    fn lora_add(&self, t: &Tensor, x: &[f32], y: &mut [f32]) {
+        let Some(ls) = self.lora_rt.get(&(t.data.as_ptr() as usize)) else { return };
+        for l in ls {
+            for r in 0..l.rank {
+                let s = l.mult * l.a[r * x.len()..(r + 1) * x.len()].iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
+                for (o, yv) in y.iter_mut().enumerate() { *yv += s * l.b[o * l.rank + r]; }
+            }
+        }
     }
 
     pub fn lora_delta(&self, name: &str, x: &[f32], y: &mut [f32], expert: Option<usize>) {
@@ -1680,6 +1719,33 @@ mod tests {
         while gg.len() % 32 != 0 { gg.push(0); }
         gg.extend(body);
         std::fs::write(path, &gg).unwrap();
+    }
+
+    /// The fast CPU path adds a LoRA's delta at run time (`lora_add`), once per product in `mv` and in `mm`, as
+    /// the baked weights would: W x + mult B (A x).
+    #[test]
+    fn runtime_lora_adds_the_baked_delta() {
+        let path = std::env::temp_dir().join(format!("strata_runtime_lora_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let (a, b): (Vec<f32>, Vec<f32>) = ((0..128).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect(), (0..128).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.03).collect());
+        let adapter = adapter_file("runtime_lora", "blk.0.ffn_down.weight", 64, 2, 64, &a, &b);
+        let spec = [(adapter.display().to_string(), 1.0)];
+        let (rt, plain) = (Model::load_with_matvec(&g, None, &spec, true).unwrap(), Model::load_with_matvec(&g, None, &[], true).unwrap());
+        assert!(rt.w.lora_baked.is_empty() && rt.lora_rt.len() == 1, "the fast path must not bake");
+        let mut baked = Model::load_with_matvec(&g, None, &spec, false).unwrap();
+        assert!(baked.lora_rt.is_empty() && !baked.w.lora_baked.is_empty());
+        baked.fast_matvec = true;
+        let x: Vec<f32> = (0..64).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
+        let (t, tp, tb) = (rt.t(0, "ffn_down.weight"), plain.t(0, "ffn_down.weight"), baked.t(0, "ffn_down.weight"));
+        let want: Vec<f32> = baked.mv(&tb, &x).iter().zip(plain.mv(&tp, &x)).map(|(b, p)| b - p).collect();
+        let xs = vec![x.clone(), x.clone()];
+        for got in [rt.mv(&t, &x), rt.mm(&t, &xs, &OnceCell::new()).remove(1)] {
+            let got: Vec<f32> = got.iter().zip(plain.mv(&tp, &x)).map(|(r, p)| r - p).collect();
+            let d = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
+            assert!(want.iter().any(|w| w.abs() > 1e-3) && d < 1e-4, "delta off by {d}: {got:?} vs {want:?}");
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
