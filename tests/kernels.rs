@@ -2021,7 +2021,7 @@ fn qsa_selection_orders_tied_blocks() {
         let scores = g.zeros::<f32>(nbs).unwrap();
         let selected = g.zeros::<i32>(sst).unwrap();
         let step = up(g, &[(4 * nbs - 1) as i32, 0]);
-        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0).unwrap();
+        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0, 0).unwrap();
         let mut blocks: Vec<usize> = (0..nbs).collect();
         blocks.sort_by_key(|b| (std::cmp::Reverse(b % 50), *b));
         blocks.truncate(top);
