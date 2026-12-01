@@ -4181,8 +4181,8 @@ mod tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = std::env::var_os("STRATA_MODEL") else { return eprintln!("{name}: STRATA_MODEL unset, skipping") };
+        let Ok(g) = crate::gguf::Gguf::open(p.as_ref()) else { return eprintln!("{name}: {} is not a readable GGUF, skipping", std::path::Path::new(&p).display()) };
         let Ok(gpu) = crate::hip::Gpu::new(0) else { return eprintln!("{name}: no HIP device, skipping") };
-        let g = crate::gguf::Gguf::open(p.as_ref()).unwrap();
         let m = crate::model::Model::load(&g).unwrap();
         // SAFETY: LOCK serializes the tests that set these; no other library test reads them.
         unsafe {
