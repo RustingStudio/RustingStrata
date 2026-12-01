@@ -85,6 +85,31 @@ speeds of a server.
 
 Decode is the fused path that the engine uses: one parallel pass for all gate and up rows, and one for all down rows.
 
+Prefill of the other i-quants, 6 threads, 48 experts x 8 tokens (load average 2 to 8, so the ranges are wide). These
+types got 4-token kernels later; the left column is the build before them:
+
+| Quant | Before | With the 4-token kernel |
+|---|---|---|
+| IQ2_XS | 109-187 ms | 35-54 ms |
+| IQ2_S | 82-88 ms | 41-46 ms |
+| IQ3_XXS | 120-121 ms | 40-71 ms |
+| IQ3_S | 141-167 ms | 45 ms |
+| IQ1_S | 101-110 ms | 38 ms |
+| IQ1_M | 106 ms | 41-45 ms |
+
+The release binary is built for x86-64-v3 (AVX2), and a local build uses `-C target-cpu=native`. On a CPU with
+AVX-512VL and VNNI, the release binary now picks a copy of the 4-token kernels compiled for those features at run
+time. The results have the same bits. Prefill in the x86-64-v3 build, 6 threads, before and after this change:
+
+| Quant | x86-64-v3 kernels | With the run-time AVX-512VL copy | Native build |
+|---|---|---|---|
+| Q2_K | 27.7-27.8 ms | 21.6-22.1 ms | 19.0-20.3 ms |
+| IQ1_M | 42.0-42.4 ms | 36.0 ms | 34.9-35.0 ms |
+| IQ2_XXS | 30.2-31.1 ms | 29.1-29.5 ms | 27.3-27.5 ms |
+| Q4_K | 32.9-34.6 ms | 35.2-35.5 ms | 28.5-29.2 ms |
+
+Decode does not change: it reads each expert row for one token, and the memory bandwidth limits it.
+
 What these numbers show:
 
 - **Threads (`--threads`).** The default for DeepSeek is one thread per physical core. On this machine, the SMT threads
@@ -94,10 +119,11 @@ What these numbers show:
   keep the faster one.
 - **IQ2_XXS is compute-bound on the CPU.** One thread decodes it at about 6 GB/s of weights, compared with 23 GB/s for
   Q4_K. More cores help IQ2_XXS in a near-linear way. Q4_K stops at the memory bandwidth.
-- **AVX-512 (`STRATA_AVX512=1`)** works only in a binary built with `-C target-feature=+avx512f,+avx512bw,...`.
-  The release build targets x86-64-v3 and does not include it. On Zen 4, the AVX-512 kernels were not faster than
-  AVX2 for Q4_K (16.9 GB/s against 23.2 GB/s for one thread) or IQ2_XXS (5.4 GB/s against 6.4 GB/s). Do not build
-  for it on Zen 4. It is not measured on Intel Xeon, where it can differ.
+- **The 512-bit kernels (`STRATA_AVX512=1`)** work only in a binary built with
+  `-C target-feature=+avx512f,+avx512bw,...`. On Zen 4 they were not faster than the 256-bit kernels for Q4_K
+  (16.9 GB/s against 23.2 GB/s for one thread) or IQ2_XXS (5.4 GB/s against 6.4 GB/s). Do not build for them on Zen 4.
+  The run-time AVX-512VL copy above is a different thing: it keeps the 256-bit kernels and only lets the compiler use
+  the newer instructions. Neither is measured on Intel Xeon, where the result can differ.
 - **MXFP4 experts are not supported.** Use an IQ2_XXS, Q2_K, Q4_K or other GGML k-quant or i-quant GGUF.
 
 ### Advice that is not measured

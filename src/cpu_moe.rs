@@ -418,6 +418,7 @@ mod avx2 {
     fn sg(i: usize) -> i64 { unsafe { std::mem::transmute::<[i8; 8], i64>(SIGNS[i]) } }
 
     pub fn dot_iq2xs(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq2xs(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq2xs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq2xs(row, xq) }
     /// `N` dots of one row (see `super::int_dot4`): each block is decoded once for all activations.
     #[inline(always)]
@@ -446,6 +447,7 @@ mod avx2 {
     }
 
     pub fn dot_iq3xxs(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq3xxs(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq3xxs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq3xxs(row, xq) }
     #[inline(always)]
     fn dotn_iq3xxs<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
@@ -474,6 +476,7 @@ mod avx2 {
     }
 
     pub fn dot_iq3s(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq3s(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq3s(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq3s(row, xq) }
     #[inline(always)]
     fn dotn_iq3s<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
@@ -636,6 +639,7 @@ mod avx2 {
     }
 
     /// `dot_iq4nl` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_iq4nl(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
@@ -711,6 +715,7 @@ mod avx2 {
     }
 
     /// `dot_iq2xxs` of one row with four activations (see `super::int_dot4`): the grid, signs and scale once.
+    #[inline(always)]
     pub fn dot4_iq2xxs(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let mut acc = [_mm256_setzero_ps(); 4];
@@ -735,6 +740,7 @@ mod avx2 {
     }
 
     pub fn dot_iq2s(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq2s(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq2s(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq2s(row, xq) }
     #[inline(always)]
     fn dotn_iq2s<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
@@ -782,6 +788,7 @@ mod avx2 {
     }
 
     pub fn dot_iq1s(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq1s(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq1s(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq1s(row, xq) }
     #[inline(always)]
     fn dotn_iq1s<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
@@ -833,6 +840,7 @@ mod avx2 {
     });
 
     pub fn dot_iq1m(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq1m(row, [xq])[0] }
+    #[inline(always)]
     pub fn dot4_iq1m(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq1m(row, xq) }
     #[inline(always)]
     fn dotn_iq1m<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
@@ -886,6 +894,7 @@ mod avx2 {
     }
 
     /// `dot_q2k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q2k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let mut acc = [_mm256_setzero_ps(); 4];
@@ -916,6 +925,7 @@ mod avx2 {
     }
 
     /// `dot_q3k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q3k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let mut acc = [_mm256_setzero_ps(); 4];
@@ -1057,6 +1067,7 @@ mod avx2 {
     }
 
     /// `dot_q4k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
@@ -1101,6 +1112,7 @@ mod avx2 {
     }
 
     /// `dot_q8_0` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let (ones, mut acc) = (_mm256_set1_epi16(1), [_mm256_setzero_ps(); 4]);
@@ -1145,6 +1157,7 @@ mod avx2 {
     }
 
     /// `dot_q5k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q5k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let (m4, one) = (_mm256_set1_epi8(0xF), _mm256_set1_epi8(1));
@@ -1178,6 +1191,7 @@ mod avx2 {
     }
 
     /// `dot_q6k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
     pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
@@ -1325,6 +1339,26 @@ mod avx2 {
     pub fn has_avx512_tq() -> bool {
         is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vbmi")
+    }
+
+    /// The four-activation kernels above compiled again with AVX-512VL/VNNI, picked at run time (`super::int_dot4`).
+    /// The source and the order of the sums are the same, so are the bits; the compiler gets 32 vector registers,
+    /// vpdpwssd and vpternlog, which makes prefill up to 1.4x faster on Zen 4 in a binary built for x86-64-v3.
+    pub mod vl {
+        use super::*;
+        macro_rules! vl4 { ($($f:ident)*) => { $(
+            pub fn $f(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+                unsafe fn k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { super::$f(row, xq) }
+                unsafe { k(row, xq) }
+            }
+        )* } }
+        vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m);
+    }
+
+    pub fn has_avx512_vl() -> bool {
+        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vnni")
     }
 }
 
@@ -1951,7 +1985,10 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() {
-        return match ty { GgmlType::Q8_0 => Some(avx2::dot4_q8_0), GgmlType::IQ4NL => Some(avx2::dot4_iq4nl), GgmlType::Q5K => Some(avx2::dot4_q5k), GgmlType::Q6K => Some(avx2::dot4_q6k), GgmlType::Q4K => Some(avx2::dot4_q4k), GgmlType::Q2K => Some(avx2::dot4_q2k), GgmlType::Q3K => Some(avx2::dot4_q3k), GgmlType::IQ2XXS => Some(avx2::dot4_iq2xxs), GgmlType::IQ2XS => Some(avx2::dot4_iq2xs), GgmlType::IQ2S => Some(avx2::dot4_iq2s), GgmlType::IQ3XXS => Some(avx2::dot4_iq3xxs), GgmlType::IQ3S => Some(avx2::dot4_iq3s), GgmlType::IQ1S => Some(avx2::dot4_iq1s), GgmlType::IQ1M => Some(avx2::dot4_iq1m), _ => None };
+        // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
+        let vl = avx2::has_avx512_vl();
+        macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
+        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), _ => None };
     }
     let _ = ty;
     None
