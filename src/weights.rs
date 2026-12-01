@@ -285,6 +285,18 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
+/// Pins mapped pages in RAM (`mlock`): the kernel cannot reclaim them, so memory pressure leaves them in place and a
+/// prompt that streams them does not fault them back in. Returns 0, or -1 with the errno in
+/// `std::io::Error::last_os_error()` (`ENOMEM` when the pages would exceed the `ulimit -l` locked-memory limit). The
+/// lock lasts until the process exits; nothing in this crate unlocks these pages. A no-op elsewhere.
+#[cfg(target_os = "linux")]
+pub fn mlock(p: usize, n: usize) -> i32 {
+    unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
+    unsafe { mlock(p as *mut _, n) }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn mlock(_: usize, _: usize) -> i32 { 0 }
+
 /// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
 /// Task Manager. Emptying the working set after the upload leaves the pages in the file cache; the ones the CPU still
 /// reads come back on use (issue #100).
@@ -314,15 +326,34 @@ pub fn will_need(p: usize, n: usize) {
 /// Bytes of the GGUF files this process has mapped now.
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
-/// a no-op) and `preload` reads them. `STRATA_PRELOAD=0`/`1` overrides.
+/// Bytes of mapped tensors that are only ever read a few rows at a time (a per-layer token embedding table, 50 GB in
+/// Qwen3.8-Flash-Next): their pages never need to be in RAM together, so `fits_ram` leaves them out.
+static SPARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count (`add`) or uncount `n` bytes of a row-lookup table, see `SPARSE`.
+pub fn sparse(n: usize, add: bool) {
+    if add { SPARSE.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed); } else { SPARSE.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed); }
+}
+
+/// Whether the mapped model files, less their row-lookup tables (`SPARSE`), fit in RAM with 4 GiB to spare: then
+/// their pages stay in the page cache (`cold` is a no-op) and `preload` reads them. `STRATA_PRELOAD=0`/`1` overrides.
 // ponytail: MemTotal, not what other programs left free; use MemAvailable if that decides wrongly.
 pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => { static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new(); *RAM.get_or_init(crate::memory::total_ram) }.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t),
+        None => {
+            static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let o = std::sync::atomic::Ordering::Relaxed;
+            fits_ram_in(MAPPED.load(o), SPARSE.load(o), *RAM.get_or_init(crate::memory::total_ram))
+        }
     }
+}
+
+/// Whether `mapped - sparse` bytes of model files plus 4 GiB fit in `total` — the decision behind `fits_ram`, on its
+/// own so a test can drive it directly.
+fn fits_ram_in(mapped: u64, sparse: u64, total: Option<u64>) -> bool {
+    total.is_some_and(|t| mapped.saturating_sub(sparse) + (4 << 30) <= t)
 }
 
 /// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
@@ -509,4 +540,41 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
     for (x, y) in ca.zip(cb) { for i in 0..16 { acc[i] += x[i] * y[i]; } }
     acc.iter().sum::<f32>() + tail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fit boundary: the model, less its row-lookup tables, and 4 GiB must fit. A 50 GB table on a 94 GB machine
+    /// turns a 112 GB model from "too large" into "fits"; a model too large without the table still does not fit.
+    #[test]
+    fn fits_ram_in_leaves_the_sparse_table_out() {
+        let (ram, sparse) = (94u64 << 30, 50u64 << 30);
+        assert!(!fits_ram_in(ram - (4 << 30) + sparse + 1, sparse, Some(ram)), "one byte past the boundary");
+        assert!(fits_ram_in(ram - (4 << 30) + sparse, sparse, Some(ram)), "exactly at the boundary");
+        assert!(!fits_ram_in(ram - (4 << 30) + 1, 0, Some(ram)), "the same model without a sparse part does not fit");
+        assert!(fits_ram_in(0, sparse, Some(ram)), "a table larger than the mapped bytes saturates to nothing");
+        assert!(fits_ram_in(1 << 30, 0, Some(ram)));
+        assert!(!fits_ram_in(1 << 30, 0, None), "RAM unknown is not a fit");
+        assert!(!fits_ram_in(1 << 30, 0, Some(1 << 30)), "4 GiB must stay free");
+    }
+
+    /// The process-wide `SPARSE` count a `Gguf` adds on load and takes off on drop: adds and removes balance in any
+    /// order, and the count moves the fit decision.
+    #[test]
+    fn sparse_accounting_roundtrip() {
+        let count = || SPARSE.load(std::sync::atomic::Ordering::Relaxed);
+        let (a, b) = (1u64 << 20, 3u64 << 20);
+        let s0 = count();
+        sparse(a as usize, true);
+        sparse(b as usize, true);
+        assert_eq!(count(), s0 + a + b);
+        assert!(fits_ram_in(a + b, count(), Some((4 << 30) + a + b + s0)), "a counted table is left out");
+        assert!(!fits_ram_in(a + b, 0, Some((4 << 30) + a)), "an uncounted one is not");
+        sparse(a as usize, false);
+        assert_eq!(count(), s0 + b);
+        sparse(b as usize, false);
+        assert_eq!(count(), s0, "every add has its remove");
+    }
 }

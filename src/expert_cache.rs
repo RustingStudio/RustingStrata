@@ -11,6 +11,13 @@ use std::path::PathBuf;
 const KEEP: f32 = 0.95;
 const LONG_KEEP: f32 = 0.999;
 
+/// Slots a loan must leave in each pool it takes from (Strata's `g_lend_keep`): a pool that would fall below this
+/// lends nothing from its tail.
+pub const LEND_KEEP: usize = 128;
+
+/// Most a pool holds at full size (slots of one size share it): 2 GB, one allocation the drivers all accept.
+const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
 #[derive(Clone, Copy)]
@@ -61,6 +68,30 @@ fn profile_path(m: &Model) -> PathBuf {
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
 }
 
+/// The pools a cache over `range` creates, before any budget: `(slot_bytes, experts in pool)` per pool.
+fn pool_specs(m: &Model, range: std::ops::Range<usize>) -> Vec<(usize, usize)> {
+    let c = &m.cfg;
+    let n = c.n_expert;
+    let mut pool_specs: Vec<(usize, usize)> = Vec::new();
+    for il in range.clone() {
+        if !c.is_moe_layer(il) { continue; }
+        let mut off = 0;
+        for name in MATS {
+            let Ok(t) = m.w.layer(il, name) else { continue };
+            off = (off + t.expert(0, n).data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
+        }
+        let pid = pool_specs
+            .iter()
+            .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+            .unwrap_or_else(|| {
+                pool_specs.push((off, 0));
+                pool_specs.len() - 1
+            });
+        pool_specs[pid].1 += n;
+    }
+    pool_specs
+}
+
 impl ExpertCache {
     /// Allocate slots worth at most `budget` bytes for the layers in `range` (up to n_layer, or n_layer + 1 with the
     /// MTP layer) and fill them from the saved routing profile, or in layer order.
@@ -68,9 +99,10 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let specs = pool_specs(m, range.clone());
+        // The pool each layer joins: the first pool of its slot size with room for `n` more experts.
+        let mut filled = vec![0usize; specs.len()];
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
-        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
@@ -80,17 +112,13 @@ impl ExpertCache {
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
-            let pid = pool_specs
-                .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
-                .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
-                    pool_specs.len() - 1
-                });
-            pool_specs[pid].1 += n;
+            let pid = (0..specs.len())
+                .find(|&p| specs[p].0 == off && (filled[p] + n) * off <= MAX_POOL_FULL_BYTES)
+                .expect("pool_specs joins every layer to a pool");
+            filled[pid] += n;
             layers.push(Some((pid, mats)));
         }
-        let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
+        let total: usize = specs.iter().map(|(b, k)| b * k).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
@@ -110,7 +138,7 @@ impl ExpertCache {
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
         let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
+            let r = specs.iter().map(|&(slot_bytes, k)| {
                 let slots = (frac * k as f64) as usize;
                 Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
             }).collect::<anyhow::Result<Vec<_>>>();
@@ -256,6 +284,84 @@ impl ExpertCache {
         }
         self.prompt.fill(0.0);
         Ok(())
+    }
+
+    /// Lend `bytes` of VRAM from the end of the pool that can spare them (the largest first): its tail slots are
+    /// evicted — their table entries say -1 — and their bytes belong to the caller until `refill` gives the range
+    /// back. Returns `(device address, bytes, slots)` or `None` when no pool can hold it while keeping [`LEND_KEEP`]
+    /// slots.
+    ///
+    /// The loan is one contiguous range because its user (the prefill slab) reads it as a single base, so the slots it
+    /// takes are the last `bytes / slot_bytes` of the pool — the coldest set, since `new` fills `owner` hottest-first
+    /// (`order` is sorted by count). The lent slots drop out of `owner`, whose length is what `swap` and `adapt` use to
+    /// pick cold sides and place hot experts — so a lent slot is invisible to both and never holds an expert again
+    /// until it is given back. The caller holds the range as a `Buf::new(addr, len, ())` view, which frees nothing
+    /// (backend.rs:26-30).
+    ///
+    /// The loan is held for a session today: `refill` exists for a serve loop that gives the range back between
+    /// requests, and is called nowhere yet.
+    pub fn lend(&mut self, gpu: &dyn Backend, bytes: usize) -> Option<(u64, usize, usize)> {
+        let mut order: Vec<usize> = (0..self.pools.len()).collect();
+        order.sort_by(|&a, &b| self.pools[b].buf.len().cmp(&self.pools[a].buf.len()).then(a.cmp(&b)));
+        let p = *order.iter().find(|&&p| {
+            let pool = &self.pools[p];
+            let have = pool.buf.len() / pool.slot_bytes;
+            have > LEND_KEEP && (have - LEND_KEEP) * pool.slot_bytes >= bytes
+        })?;
+        let pool = &self.pools[p];
+        let n = bytes.div_ceil(pool.slot_bytes);
+        let (addr, len) = (pool.buf.addr(), n * pool.slot_bytes);
+        let end = addr + pool.buf.len() as u64 - len as u64;
+        self.lend_pool(gpu, p, n);
+        Some((end, len, n))
+    }
+
+    /// Evict the last `n` slots of pool `p`. `owner` shrinks by `n`, which is what makes the slots unfillable (see
+    /// `lend`); each one's table entry is set to -1 and the layers are synced.
+    fn lend_pool(&mut self, gpu: &dyn Backend, p: usize, n: usize) {
+        let cnt = self.pools[p].owner.len();
+        let mut touched = Vec::with_capacity(n);
+        for slot in cnt - n..cnt {
+            let (il, e) = self.pools[p].owner[slot];
+            self.layers[il].as_mut().unwrap().table[e] = -1;
+            touched.push(il);
+        }
+        self.pools[p].owner.truncate(cnt - n);
+        touched.sort();
+        touched.dedup();
+        for il in touched { let _ = self.sync_table(gpu, il); }
+    }
+
+    /// Give a loan back: the `(address, bytes)` range's slots are theirs again, empty (table -1), and the next
+    /// `adapt`/`settle` refills them hot-first.
+    ///
+    /// Not called in this tree: the loan is held for the session (see `lend`). Kept for a serve loop that lends to
+    /// a prompt and gives the range back after it.
+    pub fn refill(&mut self, loaned: (u64, usize)) {
+        let (addr, bytes) = loaned;
+        let Some(p) = (0..self.pools.len()).find(|&p| {
+            let pool = &self.pools[p];
+            let end = pool.buf.addr() + pool.buf.len() as u64;
+            addr + bytes as u64 == end && bytes % pool.slot_bytes == 0 && bytes > 0
+        }) else { return };
+        let n = bytes / self.pools[p].slot_bytes;
+        // The slots were truncated off `owner`; re-add them unowned, which is `owner`'s "empty" state (a swap writes
+        // the (layer, expert) pair before `place` copies anything there). The next `adapt` or `settle` fills them
+        // hot-first through the existing swap path — no new code.
+        let len = self.pools[p].owner.len();
+        self.pools[p].owner.resize(len + n, (0, 0));
+    }
+
+    /// Whether a pool the budget will create can hold `bytes` at its tail while keeping [`LEND_KEEP`] slots in it:
+    /// the test `lend` applies once the pools exist. Pure, so the load sizes its budget before allocating anything.
+    pub fn can_lend(m: &Model, range: std::ops::Range<usize>, budget: usize, bytes: usize) -> bool {
+        let specs = pool_specs(m, range);
+        let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+        let frac = (budget as f64 / total.max(1) as f64).min(1.0);
+        specs.iter().any(|&(b, k)| {
+            let slots = (frac * k as f64) as usize;
+            slots > LEND_KEEP && (slots - LEND_KEEP) * b >= bytes
+        })
     }
 
     /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
@@ -512,6 +618,28 @@ mod tests {
     /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
+    /// A cache over pools of the given slot counts (one pool each, 128-byte slots), every slot filled in order, no
+    /// device: the lend and release tests' whole state.
+    fn fake_pools(slots: &[usize], n: usize) -> ExpertCache {
+        let total: usize = slots.iter().sum();
+        let mut c = ExpertCache { pools: vec![], layers: (0..total / n).map(|_| None).collect(), n_expert: n,
+            counts: vec![1.0; total / n * n], long: vec![1.0; total / n * n], prompt: vec![0.0; total / n * n],
+            steady: 1.0, profile: None, recorded: false, swaps: 0 };
+        for (p, &slots) in slots.iter().enumerate() {
+            let addr = 0x1_0000 * (p as u64 + 1);
+            c.pools.push(Pool { buf: Buf::new(addr, slots * 128, ()), slot_bytes: 128, owner: Vec::new() });
+            for s in 0..slots {
+                let (il, e) = (s / n, s % n);
+                c.pools[p].owner.push((il, e));
+                c.layers[il].get_or_insert_with(|| LayerExperts {
+                    pool: p, mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
+                    table: vec![-1; n], table_dev: Buf::new(0, 4 * n, ()),
+                }).table[e] = (c.pools[p].owner.len() - 1) as i32;
+            }
+        }
+        c
+    }
+
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
         let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
         let ls = (0..layers).map(|il| Some(LayerExperts {
@@ -665,5 +793,56 @@ mod tests {
         let pscale = if psum > cap { cap / psum } else { 1.0 };
         for i in 0..4 { c.counts[i] += c.prompt[i] * pscale; }
         assert!(c.counts[0] > c.counts[2] && c.counts[1] > c.counts[3]);
+    }
+
+    #[test]
+    fn lend_takes_whole_slots_off_the_end_of_a_pool() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        let cnt = c.pools[0].owner.len();
+        let gone_experts: Vec<(usize, usize)> = c.pools[0].owner[cnt - 3..].to_vec();
+        let (addr, len, slots) = c.lend(&g, 3 * 128).expect("a 300-slot pool lends 3 slots");
+        assert_eq!((slots, len), (3, 3 * 128));
+        assert_eq!(addr, c.pools[0].buf.addr() + c.pools[0].buf.len() as u64 - len as u64, "the loan is the pool's tail");
+        assert_eq!(c.pools[0].owner.len(), cnt - 3, "the lent slots left `owner`");
+        for (il, e) in gone_experts {
+            assert_eq!(c.layers[il].as_ref().unwrap().table[e], -1, "a lent expert's table says -1");
+        }
+        // The bytes are the caller's: whatever writes them is not a slot any more.
+        let loan_from = (c.pools[0].buf.len() - len) as usize / 128;
+        assert!(c.pools[0].owner.len() <= loan_from);
+    }
+
+    /// A lent slot cannot be filled again: `swap` (and so `adapt`) builds its cold side and writes its placements
+    /// only over `0..owner.len()`, which the lend shrank, so no index it can choose falls in the loan. `refill` grows
+    /// `owner` back and the next `swap`/`settle` fills the slots through the existing path.
+    #[test]
+    fn lent_slots_are_invisible_to_swap_and_refill_restores_them() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        let full = c.pools[0].owner.len();
+        let (addr, len, slots) = c.lend(&g, 5 * 128).unwrap();
+        let loan_from = (c.pools[0].buf.len() - len) as usize / 128;
+        assert_eq!(c.pools[0].owner.len(), full - slots, "swap's cold side stops below the loan");
+        assert!(c.pools[0].owner.len() <= loan_from, "every `owner` index `swap` can pick is below the loan");
+        c.refill((addr, len));
+        assert_eq!(c.pools[0].owner.len(), full, "the slots are owner again");
+        // The returned entries are placeholders `swap` overwrites before `place` writes anything; their tables are
+        // untouched by `refill` (the caller's scratch bytes were never an expert).
+        assert!(c.pools[0].owner[loan_from..].iter().all(|&(il, e)| c.layers[il].as_ref().unwrap().table[e] >= 0
+            || c.pools[0].owner.iter().filter(|o| **o == (il, e)).count() > 1));
+    }
+
+    /// A pool that cannot keep `LEND_KEEP` slots after the loan lends nothing, and no pool lends past its keep.
+    #[test]
+    fn a_pool_below_lend_keep_lends_nothing() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[LEND_KEEP + 2], 2);
+        assert!(c.lend(&g, 3 * 128).is_none(), "128 kept out of 130 leaves 2 slots: no 3-slot loan");
+        assert_eq!(c.lend(&g, 128).map(|r| r.2), Some(1), "a one-slot loan leaves exactly the keep");
+        // A small pool is skipped; the large one lends. Nothing lends past its own keep.
+        let mut c = fake_pools(&[50, 300], 2);
+        assert_eq!(c.lend(&g, 4 * 128).map(|r| r.2), Some(4));
+        assert_eq!(c.lend(&g, 300 * 128), None, "no pool can lend past its keep");
     }
 }

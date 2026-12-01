@@ -1,0 +1,60 @@
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+index e629edc..9abfa6d 100644
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -1161,6 +1161,22 @@ impl<'a> GpuModel<'a> {
+         } else { None };
+         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
+         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
++        // ponytail: measurement switch, not for a build. STRATA_PF_PIN=1 page-locks the routed experts of every MoE
++        // layer, so their prefill staging copies are DMAs from the mapped file instead of a host copy through the ring.
++        if std::env::var_os("STRATA_PF_PIN").is_some_and(|v| v == "1") {
++            let t0 = std::time::Instant::now();
++            let (mut n, mut gb) = (0, 0.0);
++            for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
++                for name in crate::expert_cache::MATS {
++                    match m.w.layer(il, name).and_then(|t| Ok((t.data.len(), gpu.pin_host(t.data)?))) {
++                        Ok((len, true)) => { n += 1; gb += len as f64 / 1e9; }
++                        Ok((_, false)) => crate::say!("pf-pin: layer {il} {name} not pinned (backend does not pin host memory)"),
++                        Err(e) => crate::say!("pf-pin: layer {il} {name} not pinned ({e:#})"),
++                    }
++                }
++            }
++            crate::say!("pf-pin: pinned {n} tensors, {gb:.1} GB in {:.1} s", t0.elapsed().as_secs_f64());
++        }
+         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
+         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
+         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
+diff --git a/src/gpu_model/prefill.rs b/src/gpu_model/prefill.rs
+index 2b1b7a8..07b9685 100644
+--- a/src/gpu_model/prefill.rs
++++ b/src/gpu_model/prefill.rs
+@@ -389,6 +389,10 @@ impl GpuModel<'_> {
+         // ponytail: the chunked prefill does not fill a hyper-connection draft head (it starts without the prompt:
+         // lower acceptance at first, same output). Fill it as one more hc layer here if that costs speed.
+         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
++        // ponytail: measurement switches, not for a build. STRATA_PF_NOCOPY=1 skips the staging copies (the output is
++        // wrong; it measures the GEMMs alone). STRATA_PF_PIN=1 skips `weights::cold` for what `gpu_model.rs` pinned.
++        let on = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
++        let (no_copy, pinned) = (on("STRATA_PF_NOCOPY"), on("STRATA_PF_PIN"));
+         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
+         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
+         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
+@@ -761,6 +765,7 @@ impl GpuModel<'_> {
+                         None => (h, SAME_X),
+                     };
+                     let copy = |j: usize| -> anyhow::Result<()> {
++                        if no_copy { return Ok(()); }
+                         let grp = &staged[j];
+                         for (name, mat) in MATS.iter().zip(&lx.mats) {
+                             let w = self.m.w.layer(il, name)?;
+@@ -770,7 +775,8 @@ impl GpuModel<'_> {
+                                 let slice = &w.data[e * mat.bytes..(e + run.len()) * mat.bytes];
+                                 g.htod(slice, &pf.staging, half(j) + STAGE * mat.off + i * mat.bytes)?;
+                                 // Release cold streamed prefill experts from OS page cache when the model exceeds RAM.
+-                                crate::weights::cold(slice);
++                                // Not the ones `pin_host` locked: dropped pages would have to be faulted back in.
++                                if !pinned { crate::weights::cold(slice); }
+                                 i += run.len();
+                             }
+                         }

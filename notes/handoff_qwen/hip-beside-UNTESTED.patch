@@ -1,0 +1,69 @@
+diff --git a/src/hip/mod.rs b/src/hip/mod.rs
+index 44ec0f7..734d91b 100644
+--- a/src/hip/mod.rs
++++ b/src/hip/mod.rs
+@@ -38,6 +38,10 @@ pub struct Gpu {
+     /// The copy queue of `htod_side`, and the events its marks are recorded in (reused round robin: a wait already
+     /// queued keeps the record it saw).
+     side: ffi::Stream,
++    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
++    beside: std::sync::atomic::AtomicBool,
++    /// The side stream after the last `beside`'s copies; the next `beside` makes the main stream wait for it.
++    lag: Mutex<Option<Event>>,
+     marks: Vec<Event>,
+     next_mark: std::sync::atomic::AtomicUsize,
+     /// Host ranges `pin_host` registered (start, end, the address registered): `htod` copies from them directly.
+@@ -224,7 +228,7 @@ impl Gpu {
+         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
+         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
+         let pci = hip.pci_bus_id(device as i32);
+-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_q8, flags: ink_flags(), pci, max_smem, am: am_buf,
++        Ok(Gpu { hip, device, stream, side, beside: Default::default(), lag: Default::default(), marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_q8, flags: ink_flags(), pci, max_smem, am: am_buf,
+                  graphs: Mutex::new(HashMap::new()), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+     }
+ 
+@@ -588,11 +592,42 @@ impl Backend for Gpu {
+         Ok(b)
+     }
+ 
+-    /// `htod_on` the kernels' stream.
+-    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.stream, src, dst, off) }
++    /// `htod_on` the kernels' stream, or the copy queue inside `beside`.
++    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
++        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
++        self.htod_on(st, src, dst, off)
++    }
+ 
+     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
+ 
++    fn beside_overlaps(&self) -> bool { true }
++
++    /// Same order as CUDA: the side queue catches up with the main one, `f`'s copies queue there beside its launches,
++    /// and the main queue waits on the previous `beside`'s event only, so this step's copies can hide behind the next
++    /// step's kernels.
++    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
++        use std::sync::atomic::Ordering::Relaxed;
++        let start = Event::new(&self.hip)?;
++        start.record(self.stream)?;
++        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.side, start.ev, 0) }, "hipStreamWaitEvent")?;
++        self.beside.store(true, Relaxed);
++        let r = f();
++        self.beside.store(false, Relaxed);
++        let e = Event::new(&self.hip)?;
++        e.record(self.side)?;
++        if let Some(p) = self.lag.lock().unwrap().replace(e) {
++            self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, p.ev, 0) }, "hipStreamWaitEvent")?;
++        }
++        r
++    }
++
++    fn beside_join(&self) -> anyhow::Result<()> {
++        self.lag.lock().unwrap().take();
++        let e = Event::new(&self.hip)?;
++        e.record(self.side)?;
++        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, e.ev, 0) }, "hipStreamWaitEvent")
++    }
++
+     /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
+     /// mapped read-only).
+     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
