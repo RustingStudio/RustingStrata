@@ -327,6 +327,17 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     gpu_defaults();
     let mut m = GigaChat4Model::new(g)?;
     let max_ctx = m.cfg.n_ctx;
+    // One untimed prefill at load: the model does not fit in free RAM on a 30 GB desktop, so the first prompt read its
+    // experts off the drive one page fault at a time (33 tok/s instead of ~400). This fills the VRAM expert cache and
+    // reads the CPU's experts into the page cache before a request waits on them. STRATA_WARMUP=0 skips it.
+    if std::env::var("STRATA_WARMUP").as_deref() != Ok("0") {
+        let t = std::time::Instant::now();
+        let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
+        let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
+        m.prefill(&ids);
+        m.reset();
+        crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
+    }
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let think = q.think.unwrap_or(true) && q.reasoning_effort.as_deref() != Some("none");

@@ -416,6 +416,9 @@ that is lower than the machine's RAM (a container or a systemd unit with `Memory
 toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
 container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
 `STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
+A model that does not fit is not read ahead, so its first prompt waits for the drive. `serve` for GigaChat 4 runs
+one untimed 512-token prefill at load for that reason (`STRATA_WARMUP=0` skips it; see
+[MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb)).
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 

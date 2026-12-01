@@ -158,6 +158,13 @@ attention and the indexer on the CPU instead. A prompt goes through the layers i
 turns); thinking is on by default, `--think false` (or `"think": false` / `"reasoning_effort": "none"` in a request)
 gives an empty think block.
 
+`serve` runs one untimed 512-token prefill when it loads the model (`warm-up: ... s` in the log), so the first
+request does not read its experts off the drive. On the RTX 3060 / 30 GB RAM desktop, where the 22 GB file does not
+stay in the page cache next to other programs, the first 483-token request 30 s after start (page cache emptied
+before each start) prefilled at 33 tok/s without it (3 runs: 32.9 to 33.0) and at 180 to 231 tok/s with it (5 runs);
+the requests after it ran at 320 to 520 tok/s either way, including after 2 minutes idle. The warm-up takes 10 to 17 s
+from a cold page cache, and a request that arrives during it waits for it. `STRATA_WARMUP=0` skips it.
+
 Quality: llama.cpp's greedy tokens fed through RustingStrata's forward (`tools/parity.py`, 20 prompts of 36 to 1381
 tokens, 32 tokens each, `STRATA_FIXED_EXPERTS=1`) give the same top token at 625 of 640 steps (97.7%); with the
 attention on the CPU it is 627 of 640, with the misses on other prompts. Most misses are at steps where llama.cpp's
