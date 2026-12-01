@@ -5,6 +5,8 @@ use base64::Engine as _;
 use image::{DynamicImage, RgbImage};
 use std::path::Path;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// A decoded RGB image with rows top-to-bottom and interleaved channels (`R G B R G B ...`).
 pub type Rgb = RgbImage;
@@ -70,21 +72,30 @@ fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     check_public_url(url)?;
+    // The agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
     let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
-    // Not followed (its target would skip the check above): say so, rather than fail to decode the 3xx body.
-    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); give the address it redirects to", r.status());
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(30)))
-        // A redirect target would skip `check_public_url`; with 0, ureq returns the 3xx response as is.
-        .max_redirects(0)
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::new(), PublicResolver::default())
+}
+
+/// ureq's resolver, refusing a host with any address `check_public_url` would refuse; it runs for every connection.
+#[derive(Debug, Default)]
+struct PublicResolver(DefaultResolver);
+
+impl Resolver for PublicResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
+    }
 }
 
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
@@ -113,8 +124,14 @@ fn url_host(url: &str) -> Option<String> {
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [100, 64..=127, ..])),
-        std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        // 192.0.0.0/24 holds IETF protocol assignments and 240.0.0.0/4 is reserved.
+        // 198.18.0.0/15 stays allowed: fake-IP DNS proxies (Clash, Surge, sing-box in TUN mode) answer every name with one.
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
+        std::net::IpAddr::V6(v6) => match v6.octets() {
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 host they carry, so they are judged as that host.
+            [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] | [0x20, 0x02, a, b, c, d, ..] => is_public_ip([a, b, c, d].into()),
+            _ => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        },
     }
 }
 
@@ -284,28 +301,21 @@ mod tests {
     #[test]
     fn guard_refuses_non_public_hosts() {
         // IP literals resolve without DNS, so no network is used.
-        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png"]
+        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png",
+            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png"]
             .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
         assert!(allowed.is_empty(), "allowed {allowed:?}");
-        check_public_url("http://8.8.8.8/a.png").unwrap();
+        // 198.18.0.1 on purpose: fake-IP DNS proxies answer every name with an address in 198.18.0.0/15.
+        for u in ["http://8.8.8.8/a.png", "http://[64:ff9b::808:808]/a.png", "http://198.18.0.1/a.png"] { check_public_url(u).unwrap(); }
     }
 
     #[test]
-    fn agent_does_not_follow_redirects() {
-        use std::io::{BufRead, Write};
-        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        second.set_nonblocking(true).unwrap();
-        let (url, target) = (format!("http://{}/a.png", first.local_addr().unwrap()), second.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let (mut s, _) = first.accept().unwrap();
-            // Read the whole request: closing with unread bytes sends a reset that could hide the 302.
-            for line in std::io::BufReader::new(&s).lines() { if line.unwrap().is_empty() { break; } }
-            write!(s, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
-        });
-        // The guard would refuse 127.0.0.1, so the agent is called directly; an error or the 302 itself is fine.
-        let _ = agent().get(&url).call();
-        let e = second.accept().expect_err("the agent followed the redirect");
-        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+    fn agent_checks_the_address_when_it_connects() {
+        // No `check_public_url` here: the agent's own lookup refuses 127.0.0.1, as it does for every connection and redirect hop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let e = agent().get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
+        assert!(e.to_string().contains("private or loopback"), "{e}");
+        assert_eq!(listener.accept().expect_err("the agent connected").kind(), std::io::ErrorKind::WouldBlock);
     }
 }
