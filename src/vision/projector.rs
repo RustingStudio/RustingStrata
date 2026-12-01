@@ -818,7 +818,7 @@ fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usiz
 fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, mx: usize) -> anyhow::Result<()> {
     let c = &p.model.cfg;
     let e = c.n_embd;
-    anyhow::ensure!(n <= 65535 && c.n_head * c.d_head == e, "vision: {n} patches or the head shape do not fit the GPU blocks");
+    anyhow::ensure!(n <= 65535 && x.len() == n * e && c.n_head * c.d_head == e, "vision: {n} patches or the head shape do not fit the GPU blocks");
     let act = match c.ffn { FfnKind::Gelu => 1, FfnKind::GeluErf => 2, FfnKind::GeluQuick => 3, FfnKind::Silu => 4 };
     // Five [n][e] buffers; the FFN runs `R` rows at a time, so its wide middle stays small (the text model has most of
     // the VRAM). h holds the norms and the attention output, q the projections back to e.
@@ -841,6 +841,18 @@ fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: us
         let name = |s: &str| format!("v.blk.{il}.{s}");
         let w = |s: &str| p.model.tensor(&name(s)).and_then(|t| upload_weight(b, &t)).map(|(g, _)| g);
         b.vit_norm(xb.addr(), h.addr(), vec(name("ln1.weight"))?.addr(), vec(name("ln1.bias"))?.addr(), n, e, c.eps)?;
+        // The kernels do not bound-check: a mmproj with other shapes must stop here (the CPU path then runs).
+        let shape = |s: &str, cols: usize, rows: usize| -> anyhow::Result<()> {
+            let t = p.model.tensor(&name(s))?;
+            anyhow::ensure!(t.cols == cols && t.rows == rows, "vision: {s} is {}x{}, not {cols}x{rows}", t.cols, t.rows);
+            Ok(())
+        };
+        for (s, cols, rows) in [("attn_qkv.weight", e, 3 * e), ("attn_out.weight", e, e), ("ffn_up.weight", e, c.n_ff), ("ffn_down.weight", c.n_ff, e)] {
+            shape(s, cols, rows)?;
+        }
+        for (s, len) in [("ln1.weight", e), ("ln1.bias", e), ("ln2.weight", e), ("ln2.bias", e), ("attn_qkv.bias", 3 * e), ("attn_out.bias", e), ("ffn_up.bias", c.n_ff), ("ffn_down.bias", e)] {
+            anyhow::ensure!(p.model.to_f32(&name(s))?.len() == len, "vision: {s} is not {len} long");
+        }
         let qkv = p.model.tensor(&name("attn_qkv.weight"))?;
         let qkv_b = vec(name("attn_qkv.bias"))?;
         let rb = qkv.data.len() / qkv.rows;
