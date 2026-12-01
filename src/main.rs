@@ -2475,6 +2475,9 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let mut m = rusting_strata::deepseek::forward::DsModel::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2521,6 +2524,9 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     let mut m = <$model>::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2574,6 +2580,9 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2630,6 +2639,9 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let mut m = opts.build_model(g, &tok)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2696,6 +2708,9 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
     let eos = tok.eos_ids();
     let chunk = std::env::var("STRATA_GLM_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
