@@ -72,16 +72,23 @@ fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     check_public_url(url)?;
-    // The agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
+    // Without a proxy, the agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
     let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    // A 3xx comes back only through a proxy (see `agent_with`): say so, rather than fail to decode its body.
+    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); redirects are not followed through a proxy, give the address it redirects to", r.status());
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
 }
 
-fn agent() -> ureq::Agent {
+fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
+
+fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(30)))
+        // A proxy resolves the hosts it connects to, so the connect-time check cannot see a redirect target through it.
+        .max_redirects(if proxy.is_some() { 0 } else { 10 })
+        .proxy(proxy)
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::new(), PublicResolver::default())
 }
@@ -93,7 +100,9 @@ struct PublicResolver(DefaultResolver);
 impl Resolver for PublicResolver {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let addrs = self.0.resolve(uri, config, timeout)?;
-        if std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        // The configured proxy is the operator's choice, so its own address is let through.
+        let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
+        if is_proxy || std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
         Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
     }
 }
@@ -314,8 +323,34 @@ mod tests {
         // No `check_public_url` here: the agent's own lookup refuses 127.0.0.1, as it does for every connection and redirect hop.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let e = agent().get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
+        let e = agent_with(None).get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
         assert!(e.to_string().contains("private or loopback"), "{e}");
         assert_eq!(listener.accept().expect_err("the agent connected").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_proxy_is_used_and_its_redirect_is_not_followed() {
+        use std::io::{BufRead, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let (addr, target) = (proxy.local_addr().unwrap(), second.local_addr().unwrap());
+        // A fake CONNECT proxy that answers the tunneled request itself, so nothing leaves the machine.
+        let proxied = std::thread::spawn(move || {
+            let (s, _) = proxy.accept().unwrap();
+            let (mut lines, mut w) = (std::io::BufReader::new(&s).lines(), &s);
+            let connect = lines.next().unwrap().unwrap();
+            // Read each whole head: closing with unread bytes sends a reset that could hide the reply.
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
+            connect
+        });
+        let r = agent_with(Some(ureq::Proxy::new(&format!("http://{addr}")).unwrap())).get("http://8.8.8.8/a.png").call().unwrap();
+        // The proxy's own loopback address was let through, and it was asked for 8.8.8.8, which it never contacts.
+        assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
+        assert_eq!(r.status(), 302);
+        assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
     }
 }
