@@ -1264,6 +1264,13 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
+#if !STRATA_HIP
+__device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
+    u32 r;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+#endif
 
 // act: 0 = store, 1 = y = silu(y) * result (SwiGLU over a gate already in y), 2 = y += result.
 // tiles = null: one dense matrix wd over positions 0 .. nd, tile blockIdx.y = positions BM * blockIdx.y ...
@@ -1695,16 +1702,21 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 }
 #endif
 
-// sm_80+ only: Volta and Turing have no usable int8 tensor-core path here (see the guard above).
+// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path.
 // SM: as in gemm_q (gemmis_*, the tiles of at most 32 positions, 16 x 16 outputs per warp).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || MMA_FMA
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 80, XM = SM ? 32 : BM;  // smem pitch in bytes: 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
+#if MMA_FMA
+    constexpr int NB = 1;
+#else
+    constexpr int NB = 2;
+#endif
     static_assert(BM == 128, "one X row half per thread");
-    __shared__ __align__(16) signed char xq[2][XM * P], wq[64 * P];
-    __shared__ __align__(16) float xd[2][XM][2], xsum[2][XM][4];
+    __shared__ __align__(16) signed char xq[NB][XM * P], wq[64 * P];
+    __shared__ __align__(16) float xd[NB][XM][2], xsum[NB][XM][4];
     __shared__ __align__(16) float2 wdm[4][64];  // W scale and min per 16 weights: [16-group][row]
     GemmTile tl = tiles ? tiles[blockIdx.y] : GemmTile{wd, (int)blockIdx.y * XM, min(XM, nd - (int)blockIdx.y * XM)};
     if (tiles && (tl.cnt <= 32) != SM) return;
@@ -1715,7 +1727,11 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
+#if MMA_FMA
+        int b = 0;
+#else
         int b = kb & 1;
+#endif
         if (SM && xr_ >= XM) { cp_async_commit(); return; }
         cp_async16(&xq[b][xr_ * P + xh * 32], xp + kb * 64 + xh * 32, xok);
         cp_async16(&xq[b][xr_ * P + xh * 32 + 16], xp + kb * 64 + xh * 32 + 16, xok);
@@ -1752,11 +1768,17 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb++) {
+#if !MMA_FMA
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
+#endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
+#if MMA_FMA
+        const int b = 0;
+#else
         const int b = kb & 1;
+#endif
         constexpr int KS = scale32<T>() ? 32 : 16;  // depth of one mma (one weight scale)
         constexpr int MT = SM ? 1 : 2, NT8 = SM ? 2 : 4;
         // X scales and sums of the step for this thread's rows (g, g + 8 of each mt), one vector load each.
@@ -1769,6 +1791,70 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                 xdv[mt][i] = *(const float2*)xd[b][r];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)xsum[b][r];
             }
+#if MMA_FMA
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const float* xs = (const float*)&xsv[mt][i];
+                    da[mt][i] = h * KS / 32 ? xdv[mt][i].y : xdv[mt][i].x;
+                    if (QI<T>::MIN) sa[mt][i] = KS == 32 ? xs[2 * h] + xs[2 * h + 1] : xs[h];
+                }
+            #pragma unroll
+            for (int nt = 0; nt < NT8; nt++) {
+                int n = wn + nt * 8;
+                float4 q = *(const float4*)&wdm[h * KS / 16][n + 2 * t];
+                dbv[nt][0] = q.x; mb[nt][0] = q.y; dbv[nt][1] = q.z; mb[nt][1] = q.w;
+            }
+            int sum[MT][NT8][4] = {};
+            #pragma unroll
+            for (int kk = 0; kk < KS; kk += 16) {
+                int4 av[MT][2], bv[NT8][2];
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    int r = wm + mt * 16 + g;
+                    av[mt][0] = *(const int4*)&xq[0][r * P + h * KS + kk];
+                    av[mt][1] = *(const int4*)&xq[0][(r + 8) * P + h * KS + kk];
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NT8; nt++) {
+                    int n = wn + nt * 8 + 2 * t;
+                    bv[nt][0] = *(const int4*)&wq[n * P + h * KS + kk];
+                    bv[nt][1] = *(const int4*)&wq[(n + 1) * P + h * KS + kk];
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NT8; nt++)
+                        #pragma unroll
+                        for (int ri = 0; ri < 2; ri++)
+                            #pragma unroll
+                            for (int ci = 0; ci < 2; ci++) {
+                                int s = sum[mt][nt][2 * ri + ci];
+                                s = __dp4a(av[mt][ri].x, bv[nt][ci].x, s);
+                                s = __dp4a(av[mt][ri].y, bv[nt][ci].y, s);
+                                s = __dp4a(av[mt][ri].z, bv[nt][ci].z, s);
+                                s = __dp4a(av[mt][ri].w, bv[nt][ci].w, s);
+                                sum[mt][nt][2 * ri + ci] = s;
+                            }
+            }
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+                #pragma unroll
+                for (int nt = 0; nt < NT8; nt++)
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        float f = (float)sum[mt][nt][i] * (da[mt][i >> 1] * dbv[nt][i & 1]);
+                        if (QI<T>::MIN) f -= sa[mt][i >> 1] * mb[nt][i & 1];
+                        acc[mt][nt][i] += f;
+                    }
+        }
+        __syncthreads();
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#else
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             u32 a[2][4], bw[4][2];
@@ -1812,6 +1898,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         }
         __syncthreads();
         if (kb + 1 < nk) stw();
+#endif
     }
     #pragma unroll
     for (int mt = 0; mt < (SM ? 1 : 2); mt++)
@@ -1841,6 +1928,9 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                    \
     }
 ITYPES(DEF_GEMMI)
+#endif
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
 // ---- small-batch int8 GEMM (batched decode: at most 64 positions) ----
 // grid = ks * ceil(rows / 128), block = 256, dynamic shared memory (Gpu::gemm_raw has the size); pb = 8, 16, 32 or 64
@@ -5405,6 +5495,33 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
                     }
         }
+#elif MMA_FMA && !STRATA_HIP
+        if (!skip) {
+            const u16* qr0 = qs + (warp * 16 + g) * PQ;
+            const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
+#pragma unroll 2
+            for (int kk = 0; kk < HD; kk += 4) {
+                uint2 qa = *(const uint2*)(qr0 + kk);
+                uint2 qb = *(const uint2*)(qr1 + kk);
+                float q00 = h2f((u16)qa.x), q01 = h2f((u16)(qa.x >> 16)), q02 = h2f((u16)qa.y), q03 = h2f((u16)(qa.y >> 16));
+                float q10 = h2f((u16)qb.x), q11 = h2f((u16)(qb.x >> 16)), q12 = h2f((u16)qb.y), q13 = h2f((u16)(qb.y >> 16));
+#pragma unroll
+                for (int nt = 0; nt < FA_BKL / 8; nt++) {
+                    const u16* kr0 = ks + (nt * 8 + 2 * t4) * PQ + kk;
+                    const u16* kr1 = ks + (nt * 8 + 2 * t4 + 1) * PQ + kk;
+                    uint2 ka = *(const uint2*)kr0;
+                    uint2 kb = *(const uint2*)kr1;
+                    // Accumulate Q*K directly in FP32 (matching tensor-core mma.f32.f16.f16.f32) so outlier channels
+                    // cannot lose logit precision or overflow f16 before softmax (qs is pre-scaled by 1/sqrt(HD)).
+                    float k00 = h2f((u16)ka.x), k01 = h2f((u16)(ka.x >> 16)), k02 = h2f((u16)ka.y), k03 = h2f((u16)(ka.y >> 16));
+                    float k10 = h2f((u16)kb.x), k11 = h2f((u16)(kb.x >> 16)), k12 = h2f((u16)kb.y), k13 = h2f((u16)(kb.y >> 16));
+                    s[nt][0] = fmaf(q00, k00, fmaf(q01, k01, fmaf(q02, k02, fmaf(q03, k03, s[nt][0]))));
+                    s[nt][1] = fmaf(q00, k10, fmaf(q01, k11, fmaf(q02, k12, fmaf(q03, k13, s[nt][1]))));
+                    s[nt][2] = fmaf(q10, k00, fmaf(q11, k01, fmaf(q12, k02, fmaf(q13, k03, s[nt][2]))));
+                    s[nt][3] = fmaf(q10, k10, fmaf(q11, k11, fmaf(q12, k12, fmaf(q13, k13, s[nt][3]))));
+                }
+            }
+        }
 #else
         if (!skip)
 #pragma unroll
@@ -5587,6 +5704,42 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         mma884(o2[j][grp], a0, a1, b0, b1);
                     }
                 }
+        }
+#elif MMA_FMA && !STRATA_HIP
+        if (!skip) {
+            u32 p0[FA_BKL], p1[FA_BKL];
+#pragma unroll
+            for (int nt = 0; nt < FA_BKL / 8; nt++) {
+                u32 e0 = h2pack(s[nt][0], s[nt][1]), e1 = h2pack(s[nt][2], s[nt][3]);
+#pragma unroll
+                for (int src = 0; src < 4; src++) {
+                    u32 w0 = __shfl_sync(0xffffffff, e0, 4 * g + src);
+                    u32 w1 = __shfl_sync(0xffffffff, e1, 4 * g + src);
+                    p0[nt * 8 + 2 * src]     = (w0 & 0xffffu) | ((w0 & 0xffffu) << 16);
+                    p0[nt * 8 + 2 * src + 1] = (w0 >> 16) | (w0 & 0xffff0000u);
+                    p1[nt * 8 + 2 * src]     = (w1 & 0xffffu) | ((w1 & 0xffffu) << 16);
+                    p1[nt * 8 + 2 * src + 1] = (w1 >> 16) | (w1 & 0xffff0000u);
+                }
+            }
+#pragma unroll
+            for (int d = 0; d < HD / 8; d++) {
+                const u16* vp = vs + d * 8 + 2 * t4;
+                // Widen PV partial sums to FP32 every 8 keys to keep rounding tight across tiles.
+#pragma unroll
+                for (int ks8 = 0; ks8 < FA_BKL; ks8 += 8) {
+                    u32 oh0 = 0, oh1 = 0;
+#pragma unroll
+                    for (int k = ks8; k < ks8 + 8; k++) {
+                        u32 v2 = *(const u32*)(vp + k * PQ);
+                        oh0 = fma_f16x2(p0[k], v2, oh0);
+                        oh1 = fma_f16x2(p1[k], v2, oh1);
+                    }
+                    o[d][0] += h2f((u16)oh0);
+                    o[d][1] += h2f((u16)(oh0 >> 16));
+                    o[d][2] += h2f((u16)oh1);
+                    o[d][3] += h2f((u16)(oh1 >> 16));
+                }
+            }
         }
 #else
         if (!skip)
