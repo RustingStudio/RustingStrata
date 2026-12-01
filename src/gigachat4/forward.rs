@@ -482,7 +482,7 @@ impl<'a> GigaChat4Model<'a> {
             None => self.mla_heads(il, &q, &sels, p0, scale, gpu, &lists, &causal),
         };
         if nt == 1 { self.tr("attn_pregate", il as i32, &heads); }
-        for (x, g) in heads.iter_mut().zip(&p[0]) { *x *= sigmoid(*g); }
+        heads.par_chunks_mut(4096).zip(p[0].par_chunks(4096)).for_each(|(h, g)| for (x, g) in h.iter_mut().zip(g) { *x *= sigmoid(*g); });
         matvec_rows(&w.out, &heads.chunks_exact(nh * vd).collect::<Vec<_>>())
     }
 
@@ -856,8 +856,9 @@ impl<'a> GigaChat4Model<'a> {
         let hr: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
         let att = if matches!(self.layers[il].mixer, Mixer::Gdn(_)) { self.gdn(il, &hr) } else { let t = std::time::Instant::now(); let a = self.mla(il, &hr, p0); t_mla = t.elapsed().as_secs_f64(); a };
         if nt == 1 { self.tr("attn_out", il as i32, &att); }
-        let post: Vec<Vec<f32>> = att.par_chunks_exact(n).map(|a| self.layers[il].post_attn_norm.apply(a, eps)).collect();
-        for (x, a) in xs.iter_mut().zip(&post) { for j in 0..n { x[j] += a[j]; } }
+        xs.par_iter_mut().zip(att.par_chunks_exact(n)).for_each(|(x, a)| {
+            for (x, a) in x.iter_mut().zip(self.layers[il].post_attn_norm.apply(a, eps)) { *x += a; }
+        });
         if nt == 1 { self.tr("attn_residual", il as i32, &xs[0]); }
         let t_attn = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
@@ -866,8 +867,9 @@ impl<'a> GigaChat4Model<'a> {
         // A few tokens with MTP (a draft check) go the decode way: each picked expert once for all of them.
         let f = if nt == 1 || (nt <= 4 && self.mtp.is_some()) { self.ffn(il, &hs) } else { self.ffn_batch(il, &hs) };
         if nt == 1 { self.tr("ffn_out", il as i32, &f); }
-        let post: Vec<Vec<f32>> = f.par_chunks_exact(n).map(|a| self.layers[il].post_ffw_norm.apply(a, eps)).collect();
-        for (x, a) in xs.iter_mut().zip(&post) { for j in 0..n { x[j] += a[j]; } }
+        xs.par_iter_mut().zip(f.par_chunks_exact(n)).for_each(|(x, a)| {
+            for (x, a) in x.iter_mut().zip(self.layers[il].post_ffw_norm.apply(a, eps)) { *x += a; }
+        });
         if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
         [t_attn, t_mla, t.elapsed().as_secs_f64()]
     }
