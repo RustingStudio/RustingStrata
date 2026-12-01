@@ -1044,56 +1044,141 @@ mod avx2 {
         }
     }
 
-    pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 {
-        unsafe {
-            let m4 = _mm256_set1_epi8(0xF);
-            let mut acc = _mm256_setzero_ps();
-            let mut sumf = 0.0;
-            for (b, y) in row.chunks_exact(144).zip(xq) {
-                let sm: [(u8, u8); 8] = std::array::from_fn(|j| crate::quant::scale_min_k4(j, &b[4..16]));
-                let mut sumi = _mm256_setzero_si256();
-                for j in 0..4 {
-                    let bits = ld(b, 16 + 32 * j);
-                    let (s0, s1) = (sm[2 * j].0 as i32, sm[2 * j + 1].0 as i32);
-                    sumi = _mm256_add_epi32(sumi, udot32(_mm256_and_si256(bits, m4), q8(y, 64 * j), s0, s0));
-                    sumi = _mm256_add_epi32(sumi, udot32(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), q8(y, 64 * j + 32), s1, s1));
-                }
-                let m: i32 = (0..8).map(|j| sm[j].1 as i32 * (y.bs[2 * j] + y.bs[2 * j + 1]) as i32).sum();
-                acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d16(b)), _mm256_cvtepi32_ps(sumi), acc);
-                sumf -= y.d * d16(&b[2..]) * m as f32;
-            }
-            hsum(acc) + sumf
-        }
-    }
+    /// Horizontal sum of eight i32.
+    #[inline(always)]
+    unsafe fn hsum_i32(v: __m256i) -> i32 { unsafe {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+        _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)))
+    } }
+
+    /// Q4_K with the integer sums of the scalar `dot_q4k` and its float steps per block in its order, so this,
+    /// `dot4_q4k` and the 8-row prefill kernel `q4k_x8` give the same bits.
+    pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 { dot4_q4k_n(row, [xq])[0] }
 
     /// `dot_q4k` of one row with four activations (see `super::int_dot4`).
     #[inline(always)]
-    pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+    pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dot4_q4k_n(row, xq) }
+
+    #[inline(always)]
+    fn dot4_q4k_n<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
-            let (mut acc, mut sumf) = ([_mm256_setzero_ps(); 4], [0f32; 4]);
+            let mut sumf = [0f32; T];
             for (i, b) in row.chunks_exact(144).enumerate() {
                 let sm: [(u8, u8); 8] = std::array::from_fn(|j| crate::quant::scale_min_k4(j, &b[4..16]));
-                let mut sumi = [_mm256_setzero_si256(); 4];
+                let mut sumi = [_mm256_setzero_si256(); T];
                 for j in 0..4 {
                     let bits = ld(b, 16 + 32 * j);
                     let (s0, s1) = (sm[2 * j].0 as i32, sm[2 * j + 1].0 as i32);
                     let (w0, w1) = (_mm256_and_si256(bits, m4), _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4));
-                    for k in 0..4 {
+                    for k in 0..T {
                         let y = &xq[k][i];
                         sumi[k] = _mm256_add_epi32(sumi[k], udot32(w0, q8(y, 64 * j), s0, s0));
                         sumi[k] = _mm256_add_epi32(sumi[k], udot32(w1, q8(y, 64 * j + 32), s1, s1));
                     }
                 }
                 let (d, dm) = (d16(b), d16(&b[2..]));
-                for k in 0..4 {
+                for k in 0..T {
                     let y = &xq[k][i];
                     let m: i32 = (0..8).map(|j| sm[j].1 as i32 * (y.bs[2 * j] + y.bs[2 * j + 1]) as i32).sum();
-                    acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(y.d * d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
-                    sumf[k] -= y.d * dm * m as f32;
+                    sumf[k] += d * y.d * hsum_i32(sumi[k]) as f32 - dm * y.d * m as f32;
                 }
             }
-            std::array::from_fn(|k| hsum(acc[k]) + sumf[k])
+            sumf
+        }
+    }
+
+    /// Eight bytes at `p` as eight i32 lanes.
+    #[inline(always)]
+    unsafe fn lanes(p: *const u8) -> __m256i { unsafe { _mm256_cvtepu8_epi32(_mm_loadl_epi64(p as *const __m128i)) } }
+
+    /// Interleaves 8 Q4_K rows of `rb` bytes from `w` into `tile` (`super::X8_BLOCK` per block of 256 columns).
+    pub fn repack_q4k_x8(w: &[u8], rb: usize, tile: &mut [u8]) {
+        let (k1, k2, k3) = (0x3f3f3f3fu32, 0x0f0f0f0fu32, 0x03030303u32);
+        for (i, t) in tile.chunks_exact_mut(super::X8_BLOCK).enumerate() {
+            let b: [&[u8]; 8] = std::array::from_fn(|r| &w[r * rb + 144 * i..][..144]);
+            for r in 0..8 {
+                t[4 * r..4 * r + 4].copy_from_slice(&d16(b[r]).to_le_bytes());
+                t[32 + 4 * r..36 + 4 * r].copy_from_slice(&d16(&b[r][2..]).to_le_bytes());
+                // The 8 scales and 8 mins of `scale_min_k4`, four at a time (llama.cpp's utmp masks).
+                let u = |o: usize| u32::from_le_bytes(b[r][4 + o..8 + o].try_into().unwrap());
+                let (u0, u1, u2) = (u(0), u(4), u(8));
+                let sc = (u0 & k1) as u64 | (((u2 & k2) | ((u0 >> 6) & k3) << 4) as u64) << 32;
+                let mn = (u1 & k1) as u64 | ((((u2 >> 4) & k2) | ((u1 >> 6) & k3) << 4) as u64) << 32;
+                for s in 0..8 { t[64 + 8 * s + r] = (sc >> (8 * s)) as u8; t[128 + 8 * s + r] = (mn >> (8 * s)) as u8; }
+            }
+            // The 4-byte runs: an 8x8 transpose of 32-bit lanes per 32 bytes of the 8 rows.
+            unsafe {
+                for c in 0..4 {
+                    let v: [__m256i; 8] = std::array::from_fn(|r| ld(b[r], 16 + 32 * c));
+                    let t0: [__m256i; 4] = std::array::from_fn(|h| _mm256_unpacklo_epi32(v[2 * h], v[2 * h + 1]));
+                    let t1: [__m256i; 4] = std::array::from_fn(|h| _mm256_unpackhi_epi32(v[2 * h], v[2 * h + 1]));
+                    let u = [_mm256_unpacklo_epi64(t0[0], t0[1]), _mm256_unpackhi_epi64(t0[0], t0[1]), _mm256_unpacklo_epi64(t1[0], t1[1]), _mm256_unpackhi_epi64(t1[0], t1[1]),
+                        _mm256_unpacklo_epi64(t0[2], t0[3]), _mm256_unpackhi_epi64(t0[2], t0[3]), _mm256_unpacklo_epi64(t1[2], t1[3]), _mm256_unpackhi_epi64(t1[2], t1[3])];
+                    for k in 0..4 {
+                        let o = t.as_mut_ptr().add(192 + 32 * (8 * c + k));
+                        _mm256_storeu_si256(o as *mut __m256i, _mm256_permute2x128_si256::<0x20>(u[k], u[k + 4]));
+                        _mm256_storeu_si256(o.add(128) as *mut __m256i, _mm256_permute2x128_si256::<0x31>(u[k], u[k + 4]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Q4_K times `T` activations for the 8 rows of a `repack_q4k_x8` tile: one 32-byte load serves 8 rows,
+    /// each activation run of 4 bytes is broadcast, and the i32 lane r collects row r (llama.cpp's
+    /// `ggml_gemm_q4_K_8x8_q8_K` idea). Per row the integer sums and float steps are those of the scalar `dot_q4k`,
+    /// so the bits are the same.
+    #[inline(always)]
+    pub fn q4k_x8<const T: usize>(tile: &[u8], xq: [&[Q8K]; T]) -> [[f32; 8]; T] {
+        unsafe {
+            let m4 = _mm256_set1_epi8(0xF);
+            let mut acc = [_mm256_setzero_ps(); T];
+            for (i, t) in tile.chunks_exact(super::X8_BLOCK).enumerate() {
+                let p = t.as_ptr();
+                let mut isum = [_mm256_setzero_si256(); T];
+                for j in 0..4 {
+                    // Sub-blocks 2j (low nibbles) and 2j+1 (high nibbles): 8 products of 4 a lane stay within i16.
+                    let (mut a0, mut a1) = ([_mm256_setzero_si256(); T], [_mm256_setzero_si256(); T]);
+                    for k in 0..8 {
+                        let w = _mm256_loadu_si256(p.add(192 + 32 * (8 * j + k)) as *const __m256i);
+                        let (w0, w1) = (_mm256_and_si256(w, m4), _mm256_and_si256(_mm256_srli_epi16(w, 4), m4));
+                        for u in 0..T {
+                            let q = xq[u][i].qs.as_ptr();
+                            let q0 = _mm256_set1_epi32((q.add(64 * j + 4 * k) as *const i32).read_unaligned());
+                            let q1 = _mm256_set1_epi32((q.add(64 * j + 32 + 4 * k) as *const i32).read_unaligned());
+                            #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
+                            { a0[u] = _mm256_dpbusd_epi32(a0[u], w0, q0); a1[u] = _mm256_dpbusd_epi32(a1[u], w1, q1); }
+                            #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
+                            { a0[u] = _mm256_add_epi16(a0[u], _mm256_maddubs_epi16(w0, q0)); a1[u] = _mm256_add_epi16(a1[u], _mm256_maddubs_epi16(w1, q1)); }
+                        }
+                    }
+                    let (s0, s1) = (lanes(p.add(64 + 16 * j)), lanes(p.add(72 + 16 * j)));
+                    #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
+                    for u in 0..T { isum[u] = _mm256_add_epi32(isum[u], _mm256_add_epi32(_mm256_mullo_epi32(a0[u], s0), _mm256_mullo_epi32(a1[u], s1))); }
+                    // maddubs leaves i16 pairs: each i32 lane takes the scale in both halves.
+                    #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
+                    let (s0, s1) = (_mm256_or_si256(s0, _mm256_slli_epi32(s0, 16)), _mm256_or_si256(s1, _mm256_slli_epi32(s1, 16)));
+                    #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
+                    for u in 0..T { isum[u] = _mm256_add_epi32(isum[u], _mm256_add_epi32(_mm256_madd_epi16(a0[u], s0), _mm256_madd_epi16(a1[u], s1))); }
+                }
+                let (d, dm) = (_mm256_loadu_ps(p as *const f32), _mm256_loadu_ps(p.add(32) as *const f32));
+                // Lane r: the mins of sub-blocks 2q and 2q+1 as an i16 pair.
+                let mp: [__m256i; 4] = std::array::from_fn(|q| _mm256_or_si256(lanes(p.add(128 + 16 * q)), _mm256_slli_epi32(lanes(p.add(136 + 16 * q)), 16)));
+                for u in 0..T {
+                    let y = &xq[u][i];
+                    let mut ms = _mm256_setzero_si256();
+                    for q in 0..4 {
+                        let pr = (y.bs[4 * q] + y.bs[4 * q + 1]) as u16 as i32 | ((y.bs[4 * q + 2] + y.bs[4 * q + 3]) as i32) << 16;
+                        ms = _mm256_add_epi32(ms, _mm256_madd_epi16(mp[q], _mm256_set1_epi32(pr)));
+                    }
+                    let yd = _mm256_set1_ps(y.d);
+                    let v = _mm256_sub_ps(_mm256_mul_ps(_mm256_mul_ps(d, yd), _mm256_cvtepi32_ps(isum[u])), _mm256_mul_ps(_mm256_mul_ps(dm, yd), _mm256_cvtepi32_ps(ms)));
+                    acc[u] = _mm256_add_ps(acc[u], v);
+                }
+            }
+            std::array::from_fn(|u| std::mem::transmute::<__m256, [f32; 8]>(acc[u]))
         }
     }
 
@@ -1994,6 +2079,37 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     None
 }
 
+/// Bytes of one Q4_K block of 8 rows in a `repack_q4k_x8` tile: d[8] and dmin[8] as f32 (64), the scales and then
+/// the mins as [sub-block][row] bytes (128), and the 128 quant bytes of each row as 32 runs of 4 bytes, run k of
+/// rows 0..8 together (1024).
+pub const X8_BLOCK: usize = 1216;
+
+/// Q4_K rows of `w` (`rb` bytes each, a multiple of 8 rows) times every activation of `xq`, scaled by `sc`:
+/// `o[r * n + t]`, n = `xq.len()`. Each 8 rows are repacked into an L1-sized tile and then read once for all the
+/// activations, so the repack costs no resident memory. The same bits as `int_dot` per (row, activation). False when
+/// the binary has no AVX2 kernel (or STRATA_Q4K_X8=0): then the caller takes its usual path.
+pub fn q4k_rows_x8(w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+    #[cfg(target_feature = "avx2")]
+    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
+        let n = xq.len();
+        let mut tile = vec![0u8; rb / 144 * X8_BLOCK];
+        for (g, o) in o.chunks_exact_mut(8 * n).enumerate() {
+            avx2::repack_q4k_x8(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile);
+            let mut put = |t: usize, v: [f32; 8]| for (r, v) in v.into_iter().enumerate() { o[r * n + t] = v * sc; };
+            let mut t = 0;
+            while t + 4 <= n {
+                let v = avx2::q4k_x8(&tile, [&xq[t][..], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
+                for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
+                t += 4;
+            }
+            for t in t..n { put(t, avx2::q4k_x8(&tile, [&xq[t][..]])[0]); }
+        }
+        return true;
+    }
+    let _ = (w, rb, xq, sc, o);
+    false
+}
+
 /// y = t · x for every row, using the integer kernel when the type has one.
 pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
     let rb = t.data.len() / t.rows;
@@ -2212,6 +2328,27 @@ mod tests {
                 let xq: Vec<_> = (0..4).map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 13 + t * 29) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>())).collect();
                 let got = dot4(&row, [&xq[0], &xq[1], &xq[2], &xq[3]]);
                 for (g, x) in got.iter().zip(&xq) { assert_eq!(g.to_bits(), dot(&row, x).to_bits(), "{ty:?}, {cols} values"); }
+            }
+        }
+    }
+
+    /// The 8-row Q4_K prefill kernel gives the bits of `int_dot` and of the scalar `dot_q4k` per (row, activation),
+    /// with 6 activations (one group of 4 and two single ones) and 16 rows.
+    #[test]
+    fn q4k_x8_matches_dots() {
+        let (cols, rows, n) = (2304usize, 16usize, 6usize);
+        let rb = GgmlType::Q4K.row_bytes(cols as u64);
+        let mut w: Vec<u8> = (0..rows * rb).map(|i| (i * 37 % 251) as u8).collect();
+        for (i, b) in w.chunks_exact_mut(144).enumerate() { b[..4].copy_from_slice(&[0, 0x3C + (i % 4) as u8, 0x66, 0x2E + (i % 3) as u8]); }
+        let xq: Vec<_> = (0..n).map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 13 + t * 29) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>())).collect();
+        let mut o = vec![0f32; rows * n];
+        if !q4k_rows_x8(&w, rb, &xq, 0.5, &mut o) { return; }
+        let dot = int_dot(GgmlType::Q4K).unwrap();
+        for r in 0..rows {
+            let row = &w[r * rb..(r + 1) * rb];
+            for t in 0..n {
+                assert_eq!(o[r * n + t].to_bits(), (dot(row, &xq[t]) * 0.5).to_bits(), "row {r} token {t}");
+                assert_eq!(o[r * n + t].to_bits(), (dot_q4k(row, &xq[t]) * 0.5).to_bits(), "scalar, row {r} token {t}");
             }
         }
     }

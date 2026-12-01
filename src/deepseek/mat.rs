@@ -1451,7 +1451,9 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
         let mut by_row = vec![0f32; m.rows * n];
         let dot4 = crate::cpu_moe::int_dot4(m.ty);
         let sc = m.scale;
+        let x8 = m.ty == GgmlType::Q4K && m.rows % 8 == 0;
         by_row.par_chunks_mut(32 * n).enumerate().for_each(|(c, o)| {
+            if x8 && crate::cpu_moe::q4k_rows_x8(&m.data[c * 32 * rb..][..o.len() / n * rb], rb, &xq, sc, o) { return; }
             for (k, o) in o.chunks_exact_mut(n).enumerate() {
                 let w = &m.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
                 let mut t = 0;
