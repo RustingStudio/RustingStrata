@@ -297,7 +297,10 @@ pub(crate) mod dev {
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
             let budget = capped_budget(budget, f, margin_of(i));
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
-            let room = f.saturating_sub(budget + (768 << 20));
+            // `STRATA_DS_ROOM_GB` sets that room by hand (DeepSeek keeps a layer's plain weights on one GPU, so this
+            // splits the layers between the cards).
+            let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
+                .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
             Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
         Some(Dev { parts, ..Default::default() })
@@ -1023,10 +1026,14 @@ pub(crate) mod dev {
         /// The key rows stay on the card under `key`: rows from `new` on (and any not yet uploaded) go up, the ones
         /// before are taken as unchanged since the last call.
         pub fn mla_attn(&mut self, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
-            let kaddr = self.rows_on_card(key, new, bytes_of(kc), 2 * hd)?;
-            let be = &self.parts[0].be;
+            self.mla_attn_on(0, key, new, q, kc, sel, cnt, nh, hd, vd)
+        }
+        /// `mla_attn` on GPU `d`, its key rows kept there.
+        pub fn mla_attn_on(&mut self, d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
+            let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
+            let be = &self.parts[d].be;
             let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));
-            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
+            let (b, o) = sections(&self.parts[d], &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
             be.put(q, &b, 0).ok()?;
             if !idx.is_empty() { be.put(idx, &b, o[1] / 4).ok()?; }
             be.put(cnt, &b, o[2] / 4).ok()?;
@@ -1081,6 +1088,10 @@ pub(crate) mod dev {
         /// The address of rows (`rb` bytes each) that stay on the first GPU under `key`: the rows from `new` on (and
         /// any not yet uploaded) go up, the ones before are taken as unchanged since the last call.
         fn rows_on_card(&mut self, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+            self.rows_on(0, key, new, data, rb)
+        }
+        /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
+        fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
             let n = data.len() / rb;
             let from = match self.kv.get(&key) {
                 Some((b, f)) if b.len() >= data.len() => (*f).min(new),
@@ -1088,15 +1099,15 @@ pub(crate) mod dev {
                     // Room for twice the rows (at least 4096); short of VRAM, give back expert slots first.
                     self.kv.remove(&key);
                     let bytes = rb * (2 * n).max(4096);
-                    let b = match self.parts.first()?.be.alloc(bytes) {
+                    let b = match self.parts.get(d)?.be.alloc(bytes) {
                         Ok(b) => b,
-                        Err(_) => { self.release(0, bytes); self.parts[0].be.alloc(bytes).ok()? }
+                        Err(_) => { self.release(d, bytes); self.parts[d].be.alloc(bytes).ok()? }
                     };
                     self.kv.insert(key, (b, 0));
                     0
                 }
             };
-            let be = &self.parts[0].be;
+            let be = &self.parts[d].be;
             let (b, f) = self.kv.get_mut(&key)?;
             if from < n { be.htod(&data[from * rb..], b, from * rb).ok()?; }
             *f = n;
@@ -1515,6 +1526,13 @@ pub fn mla_prompt(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[
 pub fn mla_attn(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().mla_attn(key, new, q, kc, sel, cnt, nh, hd, vd))
 }
+/// `Dev::mla_attn_on` on the open GPU path.
+pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().mla_attn_on(d, key, new, q, kc, sel, cnt, nh, hd, vd))
+}
+/// `Dev::pick`: move the plain weights on to the next GPU unless `len` more bytes fit on the current one (a whole
+/// layer before loading it, so its matrices share a GPU).
+pub fn dev_pick(len: usize) { if let Some(d) = dev::get() { d.lock().unwrap().pick(len); } }
 /// `dev::free`, for a server that changes models.
 pub fn dev_free() { dev::free() }
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in

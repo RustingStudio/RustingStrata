@@ -259,6 +259,30 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
             }
             set("STRATA_DS_CPU_ATTN", None);
         }
+        // Two GPUs (device 0 listed twice), the room of the first one only layer 0's plain weights: layer 1 and its
+        // key rows go to the second, and each layer's attention runs on its own GPU.
+        mat::dev_free();
+        let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum();
+        set("STRATA_DS_DEVICES", Some("0,0"));
+        set("STRATA_DS_ROOM_GB", Some(&format!("{}", (l0 + 4096) as f64 / 1e9)));
+        set("STRATA_DS_GPU_EXPERTS", Some(&format!("{}", (plain + 64 * ex) as f64 / 1e9)));
+        let m = DsModel::new(&g).unwrap();
+        if mat::dev_info().is_some() {
+            assert_eq!(m.attn_cards(), [0, 1], "q8={q8}: the layers' attention is not split over the two GPUs");
+            drop(m);
+            let t = std::time::Instant::now();
+            let gpu = run(&g);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let (w, r) = (worst(&cpu, &gpu), rel_l2(&gpu, &cpu));
+            eprintln!("q8={q8} two GPUs, GPU attention: {ms:.1} ms, max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
+            assert!(if q8 { r } else { w } < tol_f16, "q8={q8} two GPUs: GPU logits differ from CPU by {w} / {r}");
+            let ch = chunked(&g);
+            let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
+            eprintln!("q8={q8} two GPUs chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
+            assert!(if q8 { r } else { w } < tol_f16, "q8={q8} two GPUs: chunked prefill differs from CPU by {w} / {r}");
+        }
+        set("STRATA_DS_DEVICES", None);
+        set("STRATA_DS_ROOM_GB", None);
         mat::dev_free();
         set("STRATA_DS_GPU", None);
         set("STRATA_DS_GPU_EXPERTS", None);
