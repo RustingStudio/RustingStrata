@@ -72,6 +72,11 @@ Qwen3.8-Flash-Next UD-IQ4_XS, `--gpu --backend hip --ctx 131072 --kv q8 --mtp 0 
 | 32K prefill / decode | 253.4 / 9.1 | 300.6 / 19.7 |
 | 32K resident experts | 2209 | 3216 |
 
+**Superseded (2026-12-01, `notes/kv-grow-measured.md`):** this table is a `bench` at `--chunk 4096` on a
+pre-merge tree. Under `serve` with the comparison harness the flag is 10% better at 8K and *loses* prefill
+past 32K (64K 547 against 663, 120K 418 against 643 tok/s, decode 14.8 against 22.2); the flag-off numbers are
+in that note's later section. Do not quote the 2.5x as the flag's current win.
+
 Plan line at load, fixed vs growing: KV 1632 MB → 6 MB, expert slots 5175 MB → 6861-7536 MB. The 32K runs grow
 512 → 32768, six doublings, without an OOM.
 

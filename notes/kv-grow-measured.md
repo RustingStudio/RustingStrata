@@ -60,3 +60,35 @@ a shrink, which is an inconsistency with the non-shrinking path and not a bug (i
 since the reset).
 
 `cargo test --lib`: 199 passed, 1 ignored, before and after the flag discussion.
+
+## Under `serve`: the flag loses prefill past 32K (2026-12-01, 17:51-18:00)
+
+The ladder above ran `bench` at 4K-120K with `--tg 16` and `--vram-margin 3000`. The same flag under `serve`
+with the comparison harness (`notes/handoff_qwen/harness.py`, prompts of 8K/32K/64K/120K), one session, the
+four runs back to back: Strata, `main`, this branch with the flag off, this branch with `STRATA_KV_GROW_MOE=1`.
+All at `--vram-margin 2048`, `--kv q8`, `--ctx 131072`.
+
+| prompt | flag off prefill / decode | flag on prefill / decode |
+|---|---|---|
+| 8K | 590.4 / 19.33 | **606.0 / 21.34** |
+| 32K | 650.5 / 21.70 | **669.6 / 22.07** |
+| 64K | **663.2** / 21.70 | 546.9 / 22.00 |
+| 120K | **643.0** / **22.17** | 418.4 / 14.78 |
+
+Prefill with the flag on falls away with depth while the flag-off run stays flat. Decode is 10% better at 8K,
+equal at 64K, and 33% worse at 120K.
+
+The plan lines show the flag doing what it is for — KV 6 MB instead of 1632 MB, expert slots 8212 MB against
+6636, resident experts 3505 against 2832 — and the log rules out the obvious explanations:
+
+- the VRAM releases are six of 65 MB, about a second in total at the start of the 120K request, 390 MB or 4.7%
+  of the pool; the 64K request is already slow (551 tok/s at 4K tokens against the flag-off 680) before any
+  release line, so they are not it;
+- the hit rate is higher with the flag on (41.7% against 38.8%), not lower;
+- the expert pool is larger, not smaller.
+
+So the loss is in the growing K/V path on the prefill side, not in the pool. It is not chased down here: the
+flag is off by default and this branch's actual state is the flag-off column. `handoff_kv_grow.md`'s
+122.5 → 308.4 (2.5x prefill, 2.2x decode at 4K) was a `bench` at `--chunk 4096` on a pre-merge tree and does
+**not** reproduce under `serve`; treat it as historical, not as the flag's current win.
+
