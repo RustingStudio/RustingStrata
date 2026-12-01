@@ -54,3 +54,61 @@ STRATA_DS_CHUNK=512          # prefill chunk in tokens
   synthetic 2-layer model (RTX 3060), `STRATA_DS_PROF=1` reports 11 syncs per decoded token with GPU attention on one
   GPU and 14 with the layers split over two device entries. The real model has many more layers, so the count per
   token grows with the layer count. Each sync also waits for the GPU to finish, so fewer is better on any host.
+
+## CPU tuning for a many-core host with 1 TB RAM
+
+The routed experts that miss VRAM run on the CPU, so on this host the CPU sets much of the decode speed and most of
+the prefill speed when the expert cache is small. Time the CPU expert kernels on the serving host before you pick
+settings:
+
+```sh
+cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <threads> 8
+```
+
+It needs no model file and no GPU. It runs random weights at DeepSeek-V4.1-Flash shapes (n_embd 4096, expert FFN 2048,
+6 experts a token, 48 experts in the pool) and prints three numbers for each quant type: the one-thread dot rate, the
+decode expert step (6 experts on one token), and the prefill step (48 experts with 8 tokens each). Run it once with
+the physical core count and once with the logical count.
+
+### Measured on the development machine, not on the L40S host
+
+The numbers below come from a Ryzen 5 7600X (Zen 4, 6 cores and 12 threads, dual-channel DDR5, 30 GB RAM). During the
+runs, another process used about one core (load average 4 to 5). Use them for the ratios, not for the absolute
+speeds of a server.
+
+| Quant, threads | Decode, 6 experts | Prefill, 48 experts x 8 tokens |
+|---|---|---|
+| IQ2_XXS, 6 threads | 1.48 ms | 38.2 ms (101.5 ms before the 4-token kernel) |
+| IQ2_XXS, 12 threads | 1.28 ms | 31.7 ms |
+| Q4_K, 6 threads | 1.62 ms | 35.2 ms (55.9 ms before) |
+| Q4_K, 12 threads | 1.55 ms | 32.0 ms |
+
+Decode is the fused path that the engine uses: one parallel pass for all gate and up rows, and one for all down rows.
+
+What these numbers show:
+
+- **Threads (`--threads`).** The default for DeepSeek is one thread per physical core. On this machine, the SMT threads
+  made the CPU expert step 4% to 16% faster in decode and 9% to 21% faster in prefill with the 4-token kernels.
+  The default comes from the other MoE engines on a GPU, where 6 threads beat 12 on this Ryzen (see the comment in
+  `src/main.rs`). The full DeepSeek model with SMT threads is not measured. On the serving host, try both counts with `rustingstrata bench ... --threads N` and
+  keep the faster one.
+- **IQ2_XXS is compute-bound on the CPU.** One thread decodes it at about 6 GB/s of weights, compared with 23 GB/s for
+  Q4_K. More cores help IQ2_XXS in a near-linear way. Q4_K stops at the memory bandwidth.
+- **AVX-512 (`STRATA_AVX512=1`)** works only in a binary built with `-C target-feature=+avx512f,+avx512bw,...`.
+  The release build targets x86-64-v3 and does not include it. On Zen 4, the AVX-512 kernels were not faster than
+  AVX2 for Q4_K (16.9 GB/s against 23.2 GB/s for one thread) or IQ2_XXS (5.4 GB/s against 6.4 GB/s). Do not build
+  for it on Zen 4. It is not measured on Intel Xeon, where it can differ.
+- **MXFP4 experts are not supported.** Use an IQ2_XXS, Q2_K, Q4_K or other GGML k-quant or i-quant GGUF.
+
+### Advice that is not measured
+
+- **NUMA.** On a two-socket host, the page cache spreads the GGUF over both nodes as it reads the file, and each expert
+  read can cross the socket link. Try `numactl --interleave=all rustingstrata serve ...` against
+  `numactl --cpunodebind=0 --membind=0 ... --threads <cores of node 0>`. Choose the second only if the model fits in
+  the RAM of one node. Drop the page cache (`echo 3 > /proc/sys/vm/drop_caches`) between the two runs so the second
+  run reads the file again under its own policy.
+- **`STRATA_DS_CHUNK`.** A larger prefill chunk gives each routed expert more tokens. The 4-token CPU kernels then
+  read each weight row once for four tokens. With 384 experts and 6 used, a chunk of 512 gives each expert about 8
+  tokens. A chunk of 2048 gives about 32 tokens, if the scratch memory fits.
+- **`STRATA_DS_CPU_SHARE`.** Leave it unset. The engine adapts it per layer from the measured CPU and GPU times.
+  Set it only to test a fixed split.
