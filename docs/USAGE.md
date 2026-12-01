@@ -82,9 +82,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
   A model with experts keeps `--ctx` of KV for its one slot, because the expert slots take the VRAM a cache that
   started small would grow into. `STRATA_KV_GROW_MOE=1` grows it instead, from 512 positions as a dense model's
-  cache does, and gives the expert slots the difference: on Qwen3.8-Flash-Next (q8 KV, `--vram-margin 3000`) decode
-  at 8K/32K/64K went 35.8/33.7/42.3 to 37.7/35.2/44.7 tok/s, with 144 to 1300 more experts resident. It is off by
-  default. A slot whose cache cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions of its
+  cache does, and gives the expert slots the difference: on Qwen3.8-Flash-Next (q8 KV, `--vram-margin 3000`, a
+  single slot) decode at 8K/32K/64K went 35.8/33.7/42.3 to 37.7/35.2/44.7 tok/s, with 144 to 1300 more experts
+  resident. It grows the cache of the one slot a MoE keeps; `--parallel` still reserves `--ctx` for each slot. It is
+  off by default. A slot whose cache cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions of its
   context (rounded up to a multiple of 128) as a sliding window and drops the older rows, so a run that would have
   failed with "no VRAM to grow a slot's KV cache" completes with a shortened context instead (a message says where
   the window starts); the same prompt on a slot that holds every position and attends through the same window gives
