@@ -84,6 +84,13 @@ resident experts (no change, the pages stayed cached); paging out all resident e
 pairs); a parallel copy into the pinned ring (648 -> 560 ms of copy, 1.31 -> 1.29 s, one run); the CPU taking a fixed
 share of the missed experts with the fewest tokens (0.3: warm 1.23 to 1.33 s, cold unchanged; 0.5: warm 1.6 to 1.7 s,
 the CPU bound; 0.15: unstable).
+A pinned host-RAM tier for the staged experts was tried and reverted (`cuMemHostAlloc`, first come first kept, the
+kept experts' mapped pages paged out, the CPU and staged reads redirected to the tier). Same prompt on every rep
+(`bench --gpu --pp 512 --tg 32 --reps 3`, 2 pairs): with 8 GB the best rep was 470 to 473 tok/s against 384 to 388, the
+median 303 against 281 to 291, decode 31.9 to 32.4 against 32.0 to 33.4. With 8 different prompts of 778 to 1282
+tokens through `serve` (2 rounds), only 37 to 50% of the staged bytes came from the 8 GB tier, and prefill fell from
+163 to 320 tok/s to 106 to 237 (8 GB) and 108 to 270 (4 GB); decode was unchanged. The tier takes its RAM from the
+page cache of a model that already does not fit, so the misses are read from disk more often.
 Gyro-L (TQP5 to TQP7) is not supported yet.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
@@ -227,6 +234,14 @@ These tries did not help (prefill within noise, 3-run medians):
 - Pinning the mapped file with `cuMemHostRegister`, so the DMA reads it directly: read-only registration gives
   `CUDA_ERROR_NOT_SUPPORTED`. Other flags often give `CUDA_ERROR_INVALID_VALUE` and cost about 130 ms a prefill to
   register (120 to 150 tok/s).
+- A pinned host-RAM tier for staged experts (`cuMemHostAlloc`, not write-combined; the first staged experts copied
+  in, their mapped pages paged out, and the CPU experts, staged copies and VRAM cache uploads read from the tier).
+  The bound first: `examples/pin_bench.rs` sends 5 GB of this file to the card in 4 MB pieces while 11 threads read
+  5 GB of it; through the ring it took 334 to 335 ms, from a pinned copy 203 to 204 ms (3 runs), so at most about
+  130 ms of a 920 ms prefill at a 100% hit rate. Measured, `bench --gpu --pp 512 --tg 32 --reps 3`: without the tier
+  prefill 538 to 543 tok/s and decode 44.4 to 45.9; with 6 GB 123 to 137 tok/s and decode 22.8 to 24.7 (3 pairs);
+  with 3 GB 134 tok/s and decode 25.0. The model (23 GB) does not fit the 20 GB of available RAM, and the pinned
+  memory comes out of the page cache, so more of the experts are read from disk. Reverted.
 
 A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
