@@ -3859,6 +3859,109 @@ mod tests {
     fn no_cache_has_no_fast_path_bytes() {
         fn _uses(g: &GpuModel) -> (bool, usize) { (g.expert_fast_path(), g.expert_bytes_per_token()) }
     }
+
+    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP device), one slot of 2048 positions whose
+    /// attention K/V starts at `KV_START` and grows (`STRATA_KV_GROW_MOE`, so an MoE grows too). Expert placement and
+    /// the prefill's CPU share are fixed, so two runs of one prompt compute the same bits.
+    fn with_growing_slot(name: &str, f: impl FnOnce(&mut GpuModel<'_>)) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = std::env::var_os("STRATA_MODEL") else { return eprintln!("{name}: STRATA_MODEL unset, skipping") };
+        let Ok(gpu) = crate::hip::Gpu::new(0) else { return eprintln!("{name}: no HIP device, skipping") };
+        let g = crate::gguf::Gguf::open(p.as_ref()).unwrap();
+        let m = crate::model::Model::load(&g).unwrap();
+        // SAFETY: LOCK serializes the tests that set these; no other library test reads them.
+        unsafe {
+            std::env::set_var("STRATA_KV_GROW_MOE", "1");
+            std::env::set_var("STRATA_FIXED_EXPERTS", "1");
+            std::env::set_var("STRATA_CPU_FRAC", "0.5");
+        }
+        let gm = GpuModel::load(&m, Box::new(gpu), 2048, 256, 3000 << 20, 0);
+        unsafe { std::env::remove_var("STRATA_KV_GROW_MOE"); std::env::remove_var("STRATA_FIXED_EXPERTS") }
+        let mut gm = gm.unwrap();
+        gm.adapt_every = 0;
+        assert_eq!((gm.kv_cap.as_slice(), gm.kv0), (&[super::KV_START][..], super::KV_START), "{name}: the slot's K/V does not grow");
+        f(&mut gm);
+        unsafe { std::env::remove_var("STRATA_CPU_FRAC") }
+    }
+
+    /// The current slot's attention K and V caches, read back.
+    fn attn_kv(gm: &GpuModel) -> Vec<Vec<u8>> {
+        gm.layers.iter().filter_map(|l| match &l.mixer { super::Mixer::Attn { kc, vc, .. } => Some([&kc[gm.cur], &vc[gm.cur]]), _ => None })
+            .flatten().map(|b| gm.gpu.get::<u8>(b, 0, b.len()).unwrap()).collect()
+    }
+
+    /// `n` token ids from `seed`, past the control tokens.
+    fn prompt(n: usize, seed: u32) -> Vec<u32> { (0..n as u32).map(|i| 100 + (i * 7919 + seed) % 20000).collect() }
+
+    /// The token after `first` and the `n - 1` greedy steps after it.
+    fn greedy(gm: &mut GpuModel, first: &[f32], n: usize) -> Vec<u32> {
+        let mut t = crate::ops::argmax(first) as u32;
+        let mut out = vec![];
+        for _ in 0..n { out.push(t); t = crate::ops::argmax(&gm.step(t).unwrap()) as u32; }
+        out
+    }
+
+    /// `reset` gives a grown slot's K/V back: the caches return to `kv0` positions and read zero, and the same prompt
+    /// after it computes the bits it did before the shrink (also the control that the next test's bitwise
+    /// comparison relies on).
+    #[test]
+    fn reset_shrinks_a_grown_slot() {
+        with_growing_slot("reset_shrinks_a_grown_slot", |gm| {
+            let (p, kv0) = (prompt(700, 0), gm.kv0);
+            let first = gm.prefill(&p).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(grown > kv0 && grown >= p.len(), "cap {grown} after {} tokens", p.len());
+            let lens: Vec<usize> = attn_kv(gm).iter().map(Vec::len).collect();
+            gm.reset().unwrap();
+            assert_eq!(gm.kv_cap[0], kv0);
+            assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.sys.is_none());
+            for (i, (b, n)) in attn_kv(gm).iter().zip(&lens).enumerate() {
+                assert_eq!(b.len(), n / grown * kv0, "buffer {i}");
+                assert!(b.iter().all(|&x| x == 0), "buffer {i} is not zeroed");
+            }
+            let again = gm.prefill(&p).unwrap();
+            assert_eq!(gm.kv_cap[0], grown);
+            let diff = first.iter().zip(&again).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("reset_shrinks_a_grown_slot: max |dlogit| before and after the shrink {diff}");
+            assert!(first == again, "the prompt after the shrink computes other logits (max diff {diff})");
+        });
+    }
+
+    /// The serve flow of a reused prefix: a slot's state is saved at a grown K/V cap, another prompt parks it and
+    /// resets the slot (which shrinks its K/V to `kv0`), and the first prompt again takes it back (`unpark` regrows
+    /// the K/V and copies the parked rows in). The restored rows, the logits and 16 greedy tokens are those of the
+    /// slot before it shrank.
+    #[test]
+    fn unpark_regrows_a_shrunk_slot() {
+        with_growing_slot("unpark_regrows_a_shrunk_slot", |gm| {
+            gm.cache_ram = 4 << 30;
+            let resident = gm.cache.as_ref().map(|c| c.resident_count());
+            let (p, q, kv0) = (prompt(700, 0), prompt(40, 5), gm.kv0);
+            let k = p.len() - 1;
+            let rows = |gm: &GpuModel| -> Vec<Vec<u8>> { let cap = gm.kv_cap[0]; attn_kv(gm).into_iter().map(|b| b[..b.len() / cap * k].to_vec()).collect() };
+            let (l0, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(reused == 0 && grown > kv0, "reused {reused}, cap {grown}");
+            let kv_want = rows(gm);
+            let want = greedy(gm, &l0, 16);
+            // Another prompt parks P's state and resets the slot.
+            let (_, reused) = gm.prefill_cached(&q, 0, q.len() - 1).unwrap();
+            assert_eq!(reused, 0);
+            assert_eq!(gm.kv_cap[0], kv0, "the reset did not shrink the slot");
+            assert!(gm.parked.len() == 1 && gm.parked[0].ids == p[..k], "P's state is not parked");
+            // P again: its parked state comes back into the regrown K/V.
+            let (l1, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            assert_eq!(reused, k, "P's state was not taken back");
+            assert_eq!(gm.kv_cap[0], grown);
+            for (i, (a, b)) in rows(gm).iter().zip(&kv_want).enumerate() { assert!(a == b, "K/V buffer {i}: the restored rows differ"); }
+            let diff = l0.iter().zip(&l1).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("unpark_regrows_a_shrunk_slot: max |dlogit| of the never-shrunk and the unparked slot {diff}");
+            assert!(l0 == l1, "the unparked slot computes other logits (max diff {diff})");
+            assert_eq!(greedy(gm, &l1, 16), want);
+            assert_eq!(gm.cache.as_ref().map(|c| c.resident_count()), resident, "experts were released: placement changed");
+        });
+    }
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
