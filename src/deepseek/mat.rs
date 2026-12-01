@@ -1042,6 +1042,36 @@ pub(crate) mod dev {
             trip();
             be.get(&b, o[3] / 4, nt * nh * vd).ok()
         }
+        /// DeepSeek-V4.1 attention of one decode token on GPU `d` in one round trip: q = wq_b qr, roped into the
+        /// padded query rows of `mla_attn_on` (`cs`: cos, sin of each rope pair at the token's position; times
+        /// `scale`, sink dims from vd), attention over the rows `idx` of the key rows under `key`, the output de-roped,
+        /// wo_a group by group (`wo_a[g]` reads heads' slice g) and wo_b. None when a matrix is on another GPU or the
+        /// backend lacks a kernel.
+        pub fn ds_attn_on(&mut self, d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+            if std::iter::once(wq_b).chain(wo_a).chain([wo_b]).any(|m| self.part_of(m) != Some(d)) { return None; }
+            let (hd, n_rot, og) = (wq_b.rows / nh, cs.len(), wo_a.len());
+            let (gsz, r) = (nh * hd / og, wo_a.first()?.rows);
+            let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * w)?;
+            let p = &self.parts[d];
+            let (owned, ts) = self.tensors(p, &[&[*wq_b], wo_a, &[*wo_b]])?;
+            let be = &p.be;
+            let (b, o) = sections(p, &[4 * qr.len(), 4 * nh * hd, 4 * nh * w, 4 * idx.len(), 4, 4 * nh * vd, 4 * nh * hd, 4 * og * r, 4 * wo_b.rows, 4 * n_rot])?;
+            let a = |i: usize| b.addr() + o[i] as u64;
+            be.put(qr, &b, 0).ok()?;
+            be.put(idx, &b, o[3] / 4).ok()?;
+            be.put(&[idx.len() as i32], &b, o[4] / 4).ok()?;
+            be.put(cs, &b, o[9] / 4).ok()?;
+            be.gemv(&ts[0], a(0), a(1)).ok()?;
+            be.ds_rope(a(1), hd, a(2), w, nh, nh, hd, w, n_rot, a(9), false, scale, vd).ok()?;
+            be.mla_attn(a(2), kaddr, a(3), a(4), a(5), 1, nh, w, vd, idx.len(), idx.len(), 0, 0, 1.0).ok()?;
+            be.ds_rope(a(5), vd, a(6), hd, nh, nh, hd, hd, n_rot, a(9), true, 1.0, 0).ok()?;
+            for g in 0..og { be.gemv(&ts[1 + g], a(6) + 4 * (g * gsz) as u64, a(7) + 4 * (g * r) as u64).ok()?; }
+            be.gemv(&ts[1 + og], a(7), a(8)).ok()?;
+            trip();
+            let y = be.get(&b, o[8] / 4, wo_b.rows).ok();
+            drop(owned);
+            y
+        }
         /// A whole absorbed MLA attention of a prompt on the first GPU: `q` [t][head][kd] (nope dims, then rope dims,
         /// roped), `kb[h]` (kl x nope) absorbs head h's query, `mla_attn` runs on the cached rows `kc` (hd = kl + rope
         /// a row, scores times `scale`), `vb[h]` (vd x kl) maps head h's output. Returns [t][head][vd]. None when a
@@ -1530,6 +1560,10 @@ pub fn mla_attn(key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u3
 pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
     dev::get().and_then(|g| g.lock().unwrap().mla_attn_on(d, key, new, q, kc, sel, cnt, nh, hd, vd))
 }
+/// `Dev::ds_attn_on` on the open GPU path.
+pub fn ds_attn_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+    dev::get().and_then(|g| g.lock().unwrap().ds_attn_on(d, key, new, kc, idx, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale))
+}
 /// `Dev::pick`: move the plain weights on to the next GPU unless `len` more bytes fit on the current one (a whole
 /// layer before loading it, so its matrices share a GPU).
 pub fn dev_pick(len: usize) { if let Some(d) = dev::get() { d.lock().unwrap().pick(len); } }
@@ -1595,8 +1629,8 @@ impl<'a> Mat<'a> {
 
     /// Like `load` for a matrix used as `n` row groups (grouped output projection): each group gets its own VRAM copy.
     pub fn load_groups(g: &'a Gguf, name: &str, n: usize) -> anyhow::Result<Self> {
-        let mut m = Self::load(g, name)?;
-        m.gpu = None;
+        // From the host: `load` would upload the whole matrix too, a second copy no one reads.
+        let mut m = Self::load_host(g, name)?;
         if let Some(d) = dev::get() {
             let (gr, rb) = (m.rows / n, m.ty.row_bytes(m.cols as u64));
             let mut d = d.lock().unwrap();

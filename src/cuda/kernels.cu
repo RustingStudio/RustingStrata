@@ -2224,6 +2224,26 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
     if (i < n) g[i] = silu(fminf(g[i], lim)) * fminf(fmaxf(u[i], -lim), lim);
 }
 
+// DeepSeek-V4.1 query/output rows for `mla_attn`: row r of x (hd floats, xs apart) times `scale` into row r of y
+// (ow floats, ys apart), its last n_rot dims rotated in adjacent pairs by cs (cos, sin of each pair; `inverse`
+// de-ropes), dims hd..ow zero but dim sink + r % nh, which is 1 (sink 0: no sink dims).
+extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int rows, int nh, int hd, int ow, int n_rot,
+                                   const float* cs, int inverse, float scale, int sink) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * ow) return;
+    int r = i / ow, j = i % ow, off = hd - n_rot;
+    const float* xr = x + (size_t)r * xs;
+    float v;
+    if (j >= hd) v = (sink > 0 && j == sink + r % nh) ? 1.f : 0.f;
+    else if (j < off) v = xr[j] * scale;
+    else {
+        int p = (j - off) / 2;
+        float c = cs[2 * p], s = inverse ? -cs[2 * p + 1] : cs[2 * p + 1], a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
+        v = ((j - off) % 2 == 0 ? a * c - b * s : a * s + b * c) * scale;
+    }
+    y[(size_t)r * ys + j] = v;
+}
+
 // Inkling's SITU on rows of 2n floats, n gates then n ups: gate = beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb)
 // (lb not above 0: times the up as it is). Gate and up are first multiplied by sc[row] (sc null: by 1).
 extern "C" __global__ void situ(float* y, int n, int rows, const float* sc, float beta, float lb) {

@@ -298,11 +298,6 @@ impl<'a> DsModel<'a> {
         let y0: Vec<Vec<f32>> = (0..nt).map(|t| first.iter().zip(&ys).flat_map(|(m, y)| y[t * m.rows..(t + 1) * m.rows].iter().copied()).collect()).collect();
         let qr: Vec<f32> = y0.iter().flat_map(|y| { let mut r = vec![0f32; ql]; rms_norm_w(&y[..ql], &l.q_a_norm, cfg.eps, &mut r); r }).collect();
         if nt == 1 { self.tr("qr_norm", il as i32, &qr); }
-        let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
-        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
-            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
-        }
-        if nt == 1 { self.tr("q", il as i32, &q); }
 
         // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
@@ -344,6 +339,14 @@ impl<'a> DsModel<'a> {
             if let Some(g) = self.gkv.get_mut(self.card[il]) { let r = g.push(&kv); g.raw[il].push(r); }
             self.cache[il].raw.push(kv);
         }
+        // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
+        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
+        let l = &self.layers[il];
+        let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
+        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
+            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+        }
+        if nt == 1 { self.tr("q", il as i32, &q); }
         let gpu = self.attn_gpu(il, p0, &q);
 
         let cfg = &self.cfg;
@@ -396,18 +399,45 @@ impl<'a> DsModel<'a> {
     fn attn_gpu(&mut self, il: usize, p0: usize, q: &[f32]) -> Option<Vec<f32>> {
         let cfg = &self.cfg;
         let d = self.card[il];
-        let g = self.gkv.get_mut(d)?;
-        let (nh, hd, w, vd) = (cfg.n_head, cfg.head_dim, g.w, g.vd);
+        let (nh, hd) = (cfg.n_head, cfg.head_dim);
         let nt = q.len() / (nh * hd);
-        let src = cfg.kv_src[il].max(0) as usize;
-        let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let (idx, ns, cnt) = self.key_lists(il, p0, nt)?;
+        let g = self.gkv.get_mut(d)?;
+        let (w, vd) = (g.w, g.vd);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut qg = vec![0f32; nt * nh * w];
         for (i, d) in qg.chunks_exact_mut(w).enumerate() {
             for (d, v) in d.iter_mut().zip(&q[i * hd..(i + 1) * hd]) { *d = v * scale; }
             d[vd + i % nh] = 1.0;
         }
-        // Each token's keys as in `attention`: the sink, its window's raw rows, the compressed rows by its position.
+        let n = g.rows.len() / w;
+        let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
+        g.sent = n;
+        Some(y)
+    }
+
+    /// `attention`'s wq_b, GPU attention, de-rope, wo_a and wo_b for one decode token at `p0` in one round trip
+    /// (`ds_attn_on`), its keys already in the caches. None where that does not apply.
+    fn attn_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+        let (idx, ..) = self.key_lists(il, p0, 1)?;
+        let (d, nh, hd) = (self.card[il], self.cfg.n_head, self.cfg.head_dim);
+        let l = &self.layers[il];
+        let cs: Vec<f32> = (0..l.rope.n_dims / 2).flat_map(|i| { let (c, s) = l.rope.cs(p0 as f32, i); [c, s] }).collect();
+        let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
+        let g = &mut self.gkv[d];
+        let n = g.rows.len() / g.w;
+        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        g.sent = n;
+        Some(y)
+    }
+
+    /// Each of the `nt` tokens at `p0..` its key rows in layer `il`'s GPU rows (as in `attention`: the sink, its
+    /// window's raw rows, the compressed rows complete by its position), padded to `ns` each, and their counts.
+    fn key_lists(&self, il: usize, p0: usize, nt: usize) -> Option<(Vec<u32>, usize, Vec<i32>)> {
+        let cfg = &self.cfg;
+        let g = self.gkv.get(self.card[il])?;
+        let src = cfg.kv_src[il].max(0) as usize;
+        let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
         let lists: Vec<Vec<u32>> = (0..nt).map(|t| {
             let pos = p0 + t;
             let w0 = (pos + 1).saturating_sub(cfg.window);
@@ -417,10 +447,7 @@ impl<'a> DsModel<'a> {
         let ns = lists.iter().map(|l| l.len()).max()?;
         let idx: Vec<u32> = lists.iter().flat_map(|l| l.iter().copied().chain(std::iter::repeat(0)).take(ns)).collect();
         let cnt: Vec<i32> = lists.iter().map(|l| l.len() as i32).collect();
-        let n = g.rows.len() / w;
-        let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
-        g.sent = n;
-        Some(y)
+        Some((idx, ns, cnt))
     }
 
     /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
