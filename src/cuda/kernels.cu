@@ -3328,64 +3328,91 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // With dtb set, beta and g are raw and get ssm_gates' gates here (dtb, ga as its dt_bias, a).
 // The state after each of the first min(nsnap, T - 1) tokens also goes to snap (S's layout, one state each).
 // tab: grid.z rows of one token, row r as token r of y, beta, g and o, with its state at tab[2r + 1].
+// The block's k, q, v, beta and g go through shared memory C tokens at a time, and k and q are read from there in
+// the sums, which keeps the registers low enough (48, was 119) for 5 blocks an SM: on a 28-SM card all 128 blocks of a 32-head layer run at
+// once instead of in 3 waves. The arithmetic per token is unchanged (bit-identical to the register version).
 // ponytail: sequential scan (latency-bound per token); a chunked WY form would use tensor cores for long prompts.
-extern "C" __global__ void deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
+extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
                                         int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
                                         const float* dtb, const float* ga, const u64* tab) {
+    __shared__ __align__(16) float kq[4096];  // [C][k dk | q dk]
+    __shared__ float vs[512];                 // [C][rows of the block]
+    __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
     if (tab) {
         size_t r = blockIdx.z;
         S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * nv; g += r * nv; o += r * nv * dv;
     }
     int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
-    int j0 = (blockIdx.y * 8 + (threadIdx.x >> 5)) * R, j = j0 + lane / L;
-    if (j0 >= dv) return;  // whole warp past the end (R divides dv)
-    float4* row = (float4*)(S + ((size_t)vh * dv + j) * dk);
+    int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2;
+    // C tokens a stage: C (2 dk) <= 4096 and C rb <= 512 (rb = 4096 / dk), so C = min(2048 / dk, dk / 8).
+    const int C = min(2048 / dk, dk / 8);
+    bool act = j0 < dv;  // R divides dv: a warp is all in or all out
     float r[16];
+    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
 #pragma unroll
-    for (int i = 0; i < 4; i++) { float4 v = row[s + L * i]; r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w; }
-    // Token inputs do not depend on the state: token tok + 1's are loaded while token tok computes.
-    float nk_[16], nq[16], ng, nb, nvv;
-    auto ld = [&](int tok) {
-        const float* yt = y + (size_t)tok * ych;
-        const float4* q4 = (const float4*)(yt + kh * dk);
-        const float4* k4 = (const float4*)(yt + nk * dk + kh * dk);
+    for (int i = 0; i < 4; i++) {
+        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+    }
+    for (int t0 = 0; t0 < T; t0 += C) {
+        int n = min(C, T - t0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < n * 2 * h4; i += 256) {
+            int tt = i / (2 * h4), c = i % (2 * h4);
+            const float* yt = y + (size_t)(t0 + tt) * ych;
+            ((float4*)kq)[i] = c < h4 ? ((const float4*)(yt + nk * dk + kh * dk))[c] : ((const float4*)(yt + kh * dk))[c - h4];
+        }
+        for (int i = threadIdx.x; i < n * rb; i += 256) {
+            int tt = i / rb, c = i % rb;
+            vs[i] = jb + c < dv ? y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f;
+        }
+        if (threadIdx.x < n) gb[threadIdx.x] = g[(t0 + threadIdx.x) * nv + vh];
+        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh];
+        __syncthreads();
+        if (!act) continue;
+        for (int u = 0; u < n; u++) {
+            int tok = t0 + u;
+            const float4* k4 = (const float4*)(kq + u * 2 * dk) + s;
+            const float4* q4 = k4 + h4;
+            float ng = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f;
+            if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
+            float decay = expf(ng);
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            float4 v = k4[s + L * i]; nk_[4 * i] = v.x; nk_[4 * i + 1] = v.y; nk_[4 * i + 2] = v.z; nk_[4 * i + 3] = v.w;
+            for (int i = 0; i < 4; i++) {
+                float4 kv = k4[L * i];
+                r[4 * i] *= decay; sk += r[4 * i] * kv.x;
+                r[4 * i + 1] *= decay; sk += r[4 * i + 1] * kv.y;
+                r[4 * i + 2] *= decay; sk += r[4 * i + 2] * kv.z;
+                r[4 * i + 3] *= decay; sk += r[4 * i + 3] * kv.w;
+            }
+            for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
+            float d = bt * (vt - sk);
             if (o) {
-                v = q4[s + L * i]; nq[4 * i] = v.x; nq[4 * i + 1] = v.y; nq[4 * i + 2] = v.z; nq[4 * i + 3] = v.w;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 kv = k4[L * i], qv = q4[L * i];
+                    r[4 * i] += d * kv.x; oq += r[4 * i] * qv.x;
+                    r[4 * i + 1] += d * kv.y; oq += r[4 * i + 1] * qv.y;
+                    r[4 * i + 2] += d * kv.z; oq += r[4 * i + 2] * qv.z;
+                    r[4 * i + 3] += d * kv.w; oq += r[4 * i + 3] * qv.w;
+                }
+                for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
+                if (s == 0) o[(size_t)tok * nv * dv + vh * dv + j] = oq * scale;
             } else {
-                nq[4 * i] = 0.0f; nq[4 * i + 1] = 0.0f; nq[4 * i + 2] = 0.0f; nq[4 * i + 3] = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float4 kv = k4[L * i];
+                    r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
+                }
+            }
+            if (tok < min(nsnap, T - 1)) {
+                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
+#pragma unroll
+                for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
             }
         }
-        ng = g[tok * nv + vh]; nb = beta[tok * nv + vh]; nvv = yt[2 * nk * dk + vh * dv + j];
-        if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; nb = sigmoid(nb); }
-    };
-    ld(0);
-    for (int tok = 0; tok < T; tok++) {
-        float kk[16], qv[16], decay = expf(ng), bt = nb, vt = nvv, sk = 0.0f, oq = 0.0f;
-#pragma unroll
-        for (int e = 0; e < 16; e++) { kk[e] = nk_[e]; qv[e] = nq[e]; }
-        if (tok + 1 < T) ld(tok + 1);
-#pragma unroll
-        for (int e = 0; e < 16; e++) { r[e] *= decay; sk += r[e] * kk[e]; }
-        for (int off = L >> 1; off; off >>= 1) sk += __shfl_xor_sync(0xffffffff, sk, off);
-        float d = bt * (vt - sk);
-        if (o) {
-#pragma unroll
-            for (int e = 0; e < 16; e++) { r[e] += d * kk[e]; oq += r[e] * qv[e]; }
-            for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
-            if (s == 0) o[(size_t)tok * nv * dv + vh * dv + j] = oq * scale;
-        } else {
-#pragma unroll
-            for (int e = 0; e < 16; e++) r[e] += d * kk[e];
-        }
-        if (tok < min(nsnap, T - 1)) {
-            float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
-#pragma unroll
-            for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
-        }
     }
+    if (!act) return;
 #pragma unroll
     for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }
