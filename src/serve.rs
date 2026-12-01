@@ -50,7 +50,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         }
     }
     const MAX: usize = 8 << 20;
-    // Never sized up front: memory follows the bytes that arrive, not the size the client claims.
+    // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
+    // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
     if chunked {
         // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
@@ -63,7 +64,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if n > MAX - body.len() { bail!("body too large"); }
             let at = body.len();
             r.by_ref().take(n as u64).read_to_end(&mut body)?;
-            if body.len() != at + n { bail!("chunked body cut off"); }
+            if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
             line.clear();
             r.by_ref().take(1 << 10).read_line(&mut line)?;
             if !line.trim_end().is_empty() { bail!("bad chunk end"); }
@@ -76,9 +77,35 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     } else {
         if len > MAX { bail!("body too large"); }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
-        if body.len() != len { bail!("body cut off"); }
+        if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
     Ok(Request { method, path, host, auth, json, proxied, body, queued: None })
+}
+
+/// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
+pub const REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A connection read until `end`, which the accept loop sets `REQUEST_TIME` ahead (the error names that limit). Each
+/// read still waits at most 30 s for the next byte, but that alone let a client that sends a byte every 29 s hold its
+/// connection, and a place in `--max-waiting`, for as long as it liked.
+pub struct Deadline<'a> { c: &'a std::net::TcpStream, end: std::time::Instant }
+
+impl<'a> Deadline<'a> {
+    pub fn new(c: &'a std::net::TcpStream, end: std::time::Instant) -> Self { Deadline { c, end } }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        let late = || Error::new(ErrorKind::TimedOut, format!("the request did not arrive within {} s", REQUEST_TIME.as_secs()));
+        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        // `set_read_timeout` refuses a zero duration.
+        if left.is_zero() { return Err(late()); }
+        let wait = left.min(std::time::Duration::from_secs(30));
+        self.c.set_read_timeout(Some(wait))?;
+        // A read that waited for all the time left ran into `end` (Unix reports WouldBlock, Windows TimedOut).
+        self.c.read(b).map_err(|e| if wait == left && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { late() } else { e })
+    }
 }
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays

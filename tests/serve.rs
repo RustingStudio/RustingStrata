@@ -1,5 +1,5 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
-use rusting_strata::serve::{Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
 /// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
 /// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
@@ -784,6 +784,46 @@ fn a_body_takes_memory_as_it_arrives() {
     };
     let peaks = [peak("Content-Length: 8000000\r\n\r\n"), peak("Transfer-Encoding: chunked\r\n\r\n7a1200\r\n")];
     assert!(peaks.iter().all(|&p| p <= 64 << 10), "largest reads: {peaks:?}");
+}
+
+/// A body shorter than it claims fails as `read_exact` made it fail: an `io::Error` of kind `UnexpectedEof`, with a
+/// `Content-Length` and inside a chunk.
+#[test]
+fn a_cut_off_body_is_an_unexpected_eof() {
+    let kind = |raw: &str| read_request(&mut raw.as_bytes()).err().and_then(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
+    assert_eq!(kind("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"), Some(std::io::ErrorKind::UnexpectedEof));
+    assert_eq!(kind("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"), Some(std::io::ErrorKind::UnexpectedEof));
+}
+
+/// A whole request must arrive by its deadline, though each read may wait 30 s for the next byte: one body byte every
+/// 100 ms against a deadline of 400 ms fails at the deadline with `TimedOut`, long before the 100 bytes are in. The
+/// same request sent at once is read.
+#[test]
+fn a_request_that_trickles_in_fails_at_its_deadline() {
+    use std::{io::Write, time::{Duration, Instant}};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+    // The body one byte every `gap`; a zero gap sends the whole request in one write.
+    let read = |gap: Duration| {
+        std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            if gap.is_zero() { c.write_all(&[&head[..], &[b'x'; 100]].concat()).unwrap(); return; }
+            c.write_all(head).unwrap();
+            // Until the server closes the connection.
+            for _ in 0..100 { std::thread::sleep(gap); if c.write_all(b"x").is_err() { break; } }
+        });
+        let (s, _) = l.accept().unwrap();
+        let t = Instant::now();
+        let r = read_request(&mut std::io::BufReader::new(Deadline::new(&s, t + Duration::from_millis(400))));
+        (r, t.elapsed())
+    };
+    let (r, took) = read(Duration::from_millis(100));
+    let e = r.err().expect("the trickled request was read");
+    assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "{e:#}");
+    assert!(took < Duration::from_millis(1500), "failed after {took:?}");
+    assert_eq!(read(Duration::ZERO).0.unwrap().body, [b'x'; 100]);
 }
 
 /// One at a time for the tests that load the whole model on the GPU: two do not fit in 12 GB.
