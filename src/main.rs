@@ -2199,8 +2199,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 let (tx, oc, st, a, k, allowed, held, hub, offer) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone());
                 std::thread::spawn(move || {
-                    let q = c.set_read_timeout(Some(Duration::from_secs(30))).and_then(|_| c.set_write_timeout(Some(Duration::from_secs(30))))
-                        .map_err(Into::into).and_then(|_| serve::read_request(&mut BufReader::new(&c)));
+                    let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
+                        .and_then(|_| serve::read_request(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME))));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
