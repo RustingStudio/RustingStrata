@@ -34,6 +34,9 @@ struct Pool {
     buf: Buf,
     slot_bytes: usize,
     owner: Vec<(usize, usize)>,
+    /// A `release` shrank this pool and then failed a table sync: its device table may point at slots that no longer
+    /// hold the experts it names, so no forward may use it again. Set only on that path; `lend`/`refill` roll back.
+    broken: bool,
     /// Slots at the tail lent to a caller (`lend`): their bytes are not the pool's until `refill`. `owner` is already
     /// shorter than `buf.len() / slot_bytes` by this much; `release` and a second `lend` both need to know.
     lent: usize,
@@ -147,7 +150,7 @@ impl ExpertCache {
         let pools = loop {
             let r = specs.iter().map(|&(slot_bytes, k)| {
                 let slots = (frac * k as f64) as usize;
-                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots), lent: 0 })
+                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots), lent: 0, broken: false })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
                 Ok(p) => break p,
@@ -225,6 +228,9 @@ impl ExpertCache {
         (p.buf.addr(), p.slot_bytes)
     }
     /// Cache slot of expert `e` in layer `il`, or -1.
+    /// Whether any pool was left with its device table out of step by a failed `release`: the model must not run a
+    /// forward against this cache, since a lookup could read the wrong expert.
+    pub fn unusable(&self) -> bool { self.pools.iter().any(|p| p.broken) }
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
     pub fn resident_count(&self) -> usize { self.pools.iter().map(|p| p.owner.len()).sum() }
@@ -534,14 +540,16 @@ impl ExpertCache {
             let mut map = vec![usize::MAX; len];
             for (j, &s) in keep.iter().enumerate().take(kept) { map[s] = j; }
             let touched: Vec<usize> = (0..self.layers.len()).filter(|&il| self.layers[il].as_ref().is_some_and(|l| l.pool == p)).collect();
+            let mut broken = false;
             for il in touched {
                 let lx = self.layers[il].as_mut().unwrap();
                 for t in lx.table.iter_mut() {
                     *t = if *t >= 0 { map.get(*t as usize).copied().filter(|&j| j != usize::MAX).map_or(-1, |j| j as i32) } else { -1 };
                 }
-                if let Err(e) = self.sync_table(gpu, il) { err.get_or_insert(e); }
+                if let Err(e) = self.sync_table(gpu, il) { err.get_or_insert(e); broken = true; }
             }
             self.pools[p].owner = keep.iter().take(kept).map(|&s| old_owner[s]).collect();
+            self.pools[p].broken = broken;
             freed += got;
             dropped += len - kept;
             left = left.saturating_sub(got);
@@ -694,7 +702,7 @@ mod tests {
             steady: 1.0, profile: None, recorded: false, swaps: 0 };
         for (p, &slots) in slots.iter().enumerate() {
             let addr = 0x1_0000 * (p as u64 + 1);
-            c.pools.push(Pool { buf: Buf::new(addr, slots * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0 });
+            c.pools.push(Pool { buf: Buf::new(addr, slots * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0, broken: false });
             for s in 0..slots {
                 let (il, e) = (s / n, s % n);
                 c.pools[p].owner.push((il, e));
@@ -708,7 +716,7 @@ mod tests {
     }
 
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0 };
+        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0, broken: false };
         let ls = (0..layers).map(|il| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
@@ -933,6 +941,24 @@ mod tests {
         assert!(freed > 0, "the freed count is a value, not just a message: {freed}");
         assert!(format!("{e:#}").contains("released"), "{e:#}");
         assert!(c.pools[0].buf.len() < 300 * 128, "the pool shrank before the failure");
+    }
+
+    /// A `release` whose table sync failed marks its pool unusable, so no forward can route through the stale device
+    /// table; a `release` that syncs cleanly does not.
+    #[test]
+    fn a_release_that_cannot_sync_marks_the_cache_unusable() {
+        let mut g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        assert!(!c.unusable());
+        g.fail_put = true;
+        let (freed, r) = c.release(&g, 4 * 128);
+        assert!(r.is_err() && freed > 0, "the release freed bytes and then failed");
+        assert!(c.unusable(), "a stale device table must stop the next forward");
+        let mut g2 = Mem::new();
+        let mut c2 = fake_pools(&[300], 4);
+        let (_, r) = c2.release(&g2, 4 * 128);
+        r.unwrap();
+        assert!(!c2.unusable(), "a clean release leaves the cache usable");
     }
 
     /// `release` leaves a pool with a loan outstanding alone: the prefill scratch holds a view of those bytes for the

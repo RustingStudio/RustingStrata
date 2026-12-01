@@ -1704,7 +1704,10 @@ impl<'a> GpuModel<'a> {
                         // reporting a VRAM shortage that lowering --ctx would not fix.
                         let (freed, r) = c.release(g, short);
                         if let Err(e) = r {
-                            let msg = format!("growing a slot's KV cache to {new} positions released {freed} bytes of expert                                 slots, then a table sync failed: the expert cache is now smaller and its tables may be stale,                                 so this growth is abandoned (raise --vram-margin before the next run): {e:#}");
+                            let what = ["growing a slot's KV cache to {new} positions released {freed} bytes of ",
+                                        "expert slots, then a table sync failed: the expert cache is unusable ",
+                                        "until the server restarts: {e:#}"].concat();
+                            let msg = format!("{what}");
                             return Err(self.kv_restore_impl(s, &grown, msg));
                         }
                     }
@@ -2484,6 +2487,10 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        // A failed `release` can leave a pool's device table naming slots that hold other experts: a forward would
+        // read the wrong weights with no error, so refuse rather than return wrong logits.
+        ensure!(!self.cache.as_ref().is_some_and(|c| c.unusable()),
+                "the expert cache is unusable after a failed table sync (a KV growth released slots and could not sync); restart the server");
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
