@@ -283,8 +283,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
   Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on, because the grammar
   holds for the thinking text too. A grammar that does not parse is a `400` with the reason. With a grammar or a
-  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request, and each token checks the whole vocabulary
-  against the grammar (about 10 ms per token for a 150K vocabulary). `/v1/messages` takes neither field.
+  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
+  model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
+  that let free text through). `/v1/messages` takes neither field.
 - `response_format` (OpenAI) makes the reply JSON through the same grammar check: `{"type": "json_object"}` takes
   any JSON object, and `{"type": "json_schema", "json_schema": {"schema": {...}}}` (or llama.cpp's
   `{"type": "json_object", "schema": {...}}`) takes JSON that fits the schema. The schema may use `type` (one or a
