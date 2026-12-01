@@ -80,11 +80,9 @@ fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(body)
 }
 
-/// One agent for every image download, so its connections are pooled; the proxy variables are read once.
-fn agent() -> ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| agent_with(ureq::Proxy::try_from_env())).clone()
-}
+/// A new agent per image download, as before: downloads are rare next to inference, and the proxy variables are read
+/// each time (a cached agent would keep the first ones for the whole process).
+fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
 
 fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
