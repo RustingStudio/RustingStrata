@@ -134,8 +134,9 @@ pub struct GigaChat4Model<'a> {
     state: Vec<State>,
     rope: Rope,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
-    /// The decode and the prefill chunks balance apart: a chunk's misses are many experts of many tokens each.
-    cpu_share: [std::cell::Cell<f32>; 2],
+    /// The decode balances in [0]; a prefill chunk in [1 + layer], each layer apart: a chunk's misses are many
+    /// experts of many tokens each, and how many miss differs a lot between layers (few in the middle ones).
+    cpu_share: Vec<std::cell::Cell<f32>>,
     /// Loaded with `MTP` on, and dropped when a draft cannot be rolled back.
     mtp: Option<Mtp<'a>>,
     /// MTP drafts checked and accepted.
@@ -257,7 +258,7 @@ impl<'a> GigaChat4Model<'a> {
             out_w: Mat::load(g, "output.weight")?,
             state: vec![State::default(); layers.len()],
             rope,
-            cpu_share: [std::cell::Cell::new(0.5), std::cell::Cell::new(0.5)],
+            cpu_share: vec![std::cell::Cell::new(0.5); 1 + layers.len()],
             mtp,
             drafts: (0, 0),
             layers,
@@ -713,20 +714,23 @@ impl<'a> GigaChat4Model<'a> {
                 }
                 if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     by_e.keys().collect::<Vec<_>>().par_iter().for_each(|&&e| {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
+                        for m in [gexps, uexps, dexps] { m.prefetch_expert_whole(e, ne); }
                     });
                 }
-                let (share, fixed) = self.share(1);
+                let (share, fixed) = self.share(1 + il);
                 // A chunk never evicts: its misses stream through `swiglu_chunk`'s slots or run on the CPU, and
                 // admitting each would thrash the cache the decode needs (hits fell to 0 with the share at 0).
                 let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, false); if x.gpu.is_some() { x } else { x.staged() } };
                 let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, false))).collect();
-                let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
+                // The CPU takes the misses with the fewest tokens: its time grows with the tokens, while a staged
+                // expert costs the GPU mostly its copy.
+                let mut misses: Vec<usize> = gates.iter().filter(|g| g.1.gpu.is_none()).map(|g| g.0).collect();
+                let n_miss = misses.len();
+                misses.sort_by_key(|e| by_e[e].len());
+                misses.truncate((share * n_miss as f32).round() as usize);
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
                 for (e, g) in gates {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
+                    if g.gpu.is_none() && misses.contains(&e) {
                         on_cpu.push((e, g, uexps.expert_host(e, ne), dexps.expert_host(e, ne)));
                     } else {
                         on_gpu.push((e, if g.gpu.is_some() { g } else { g.staged() }, on(uexps, e), on(dexps, e)));
@@ -770,7 +774,7 @@ impl<'a> GigaChat4Model<'a> {
                     (out, t.elapsed().as_secs_f32())
                 };
                 let ((a, gsum, tg), (b, tc)) = rayon::join(gpu, cpu);
-                if !fixed && n_miss > 0 { self.balance(1, tg, tc); }
+                if !fixed && n_miss > 0 { self.balance(1 + il, tg, tc); }
                 // Each token sums its experts in its own selection order, as `ffn` does; the shared expert is added last.
                 let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
                 for (e, dy) in a.iter().chain(&b) {
@@ -839,8 +843,8 @@ impl<'a> GigaChat4Model<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
-            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share[(nt > 1) as usize].get());
+            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2} (prefill: mean of the layers)",
+                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), if nt > 1 { self.cpu_share[1..].iter().map(|c| c.get()).sum::<f32>() / (self.cpu_share.len() - 1) as f32 } else { self.cpu_share[0].get() });
         }
         xs
     }

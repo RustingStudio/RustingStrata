@@ -179,7 +179,13 @@ form (the new one made them 3 to 5% slower) and measured the same as before (1.3
 64 positions an expert (`gemmi_*`) did not change. In `bench --pp 512` under nsys (4 prefills) `gemmis_q6_k`
 took 168 ms instead of 246 (with the loop form on every type then), but prefill stayed at 467 to 510 tok/s
 against 487 to 513 (5 alternated runs each): the experts on the CPU (about 3500 of 11700 expert calls a prompt miss
-the card) set the FFN time, about 650 ms of a 1020 ms prefill (`STRATA_DS_PROF=1`). A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+the card) set the FFN time, about 650 ms of a 1020 ms prefill (`STRATA_DS_PROF=1`). A prompt chunk now balances the
+CPU's share of the misses in each layer apart (the middle layers have almost no misses, the last 13 most of them) and
+gives the CPU the misses with the fewest tokens: `bench --gpu --pp 512 --tg 32 --reps 3`, 5 alternated pairs, prefill
+422.6 to 532.3 tok/s (median 525.6) before and 509.8 to 572.9 (median 569.2) after, decode median 45.0 and 45.7
+tok/s; the FFN took 530 to 546 ms of a prefill instead of 650 to 724. A prompt chunk also asks the drive for its
+experts' whole matrices (one madvise read only the first 256 KB of each): from a cold page cache the first 512-token
+prefill took 12.3 to 13.4 s instead of 18.8 to 19.7 (5 runs each); warm it changed nothing measurable. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
 the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
 attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens

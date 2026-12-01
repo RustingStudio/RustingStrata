@@ -1701,9 +1701,16 @@ impl<'a> Mat<'a> {
     pub fn host_only(&self) -> bool { self.gpu.is_none() || self.gpu == Some(dev::STAGED) }
 
     /// Ask the kernel to read expert e's pages now (madvise WILLNEED), so all selected experts of a layer queue on the SSD together.
+    /// One madvise reads at most one readahead window of its range (256 KB on the desktop, a quarter of a GigaChat 4
+    /// expert matrix); the rest comes in a page fault at a time. `prefetch_expert_whole` asks for all of it.
+    pub fn prefetch_expert(&self, e: usize, n_expert: usize) { self.prefetch(e, n_expert, false) }
+
+    /// `prefetch_expert` of the whole matrix, in `weights::will_need` steps: a cold GigaChat 4 prompt chunk took 12.3
+    /// to 13.4 s instead of 18.9 to 19.7. A decode step calls it too often for that (its decode lost 5%).
+    pub fn prefetch_expert_whole(&self, e: usize, n_expert: usize) { self.prefetch(e, n_expert, true) }
+
     #[cfg(target_os = "linux")]
-    pub fn prefetch_expert(&self, e: usize, n_expert: usize) {
-        unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
+    fn prefetch(&self, e: usize, n_expert: usize, whole: bool) {
         // A model that fits in RAM is read into the page cache at start (`weights::preload`) and stays there: once
         // those reads are queued the call would only cost its page-table walk, about 4 us per expert matrix.
         if crate::weights::preloaded() { return; }
@@ -1712,12 +1719,14 @@ impl<'a> Mat<'a> {
         // other experts out of the page cache.
         if dev::get().is_some_and(|d| d.lock().unwrap().resident(&self.data[e * sz..])) { return; }
         let a = self.data[e * sz..].as_ptr() as usize;
+        if whole { return crate::weights::will_need(a, sz); }
+        unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
         let start = a & !4095;
         unsafe { madvise(start as *mut std::ffi::c_void, a + sz - start, 3) };
     }
     /// No madvise outside Linux (the MSVC linker has no such symbol, issue #21): the pages are read when touched.
     #[cfg(not(target_os = "linux"))]
-    pub fn prefetch_expert(&self, _e: usize, _n_expert: usize) {}
+    fn prefetch(&self, _e: usize, _n_expert: usize, _whole: bool) {}
 
     pub fn row_into(&self, r: usize, out: &mut [f32]) {
         let rb = self.ty.row_bytes(self.cols as u64);
