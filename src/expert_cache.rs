@@ -350,14 +350,16 @@ impl ExpertCache {
             if let Err(e) = self.sync_table(gpu, il) {
                 for &(il, e, t) in &old { self.layers[il].as_mut().unwrap().table[e] = t; }
                 self.pools[p].lent -= n;
-                // The host tables are back; the device may still hold the -1s if this fails too, so say so rather
-                // than let the two views disagree silently.
+                // The host tables are back; the device may still hold the -1s where this fails too. Try every layer,
+                // and report the first failure rather than let the two views disagree silently.
+                let mut again: Option<anyhow::Error> = None;
                 for il in touched {
-                    if let Err(e2) = self.sync_table(gpu, il) {
-                        return Err(e.context(format!("and putting the tables back failed on layer {il}: {e2:#}")));
-                    }
+                    if let Err(e2) = self.sync_table(gpu, il) { again.get_or_insert(e2.context(format!("layer {il}"))); }
                 }
-                return Err(e);
+                return Err(match again {
+                    None => e,
+                    Some(e2) => e.context(format!("and putting the tables back failed: {e2:#}")),
+                });
             }
         }
         self.pools[p].owner.truncate(cnt - n);

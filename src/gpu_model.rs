@@ -1698,10 +1698,13 @@ impl<'a> GpuModel<'a> {
                     // runtime's and the kernel's count, and the allocator needs room of its own), so leave headroom.
                     let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
                     if let Some(c) = self.cache.as_mut() {
-                        // The bytes are gone even when a table sync failed: retry with them, and only report the
-                        // failure if the retry cannot use them.
+                        // A table sync that fails leaves the cache's host and device views disagreeing: no retry
+                        // against that cache is sound, so the growth fails with the slot restored as it was.
                         let (_, r) = c.release(g, short);
-                        if let Err(e) = r { crate::say!("warning: releasing expert slots: {e:#}"); }
+                        if let Err(e) = r {
+                            let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                            return Err(self.kv_restore_impl(s, &grown, msg));
+                        }
                     }
                     attempt = g.alloc(len);
                 }
