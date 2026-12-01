@@ -53,6 +53,10 @@ llama.cpp fork.
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types and read inputs rotated by a Hadamard transform (`prism.hadamard.*`). `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on
 CPU, CUDA and Vulkan. `Gyro-M-TQ2_0` (TQ2_T) has the same layout and only supported types, but was not run here.
+On the RTX 3060 (30 GB RAM, `--gpu`, 6 threads, about 6 GB of experts in VRAM, 88% hit rate), `bench --pp 512 --tg 128`
+of `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` gives 28.7 tok/s decode and 174 tok/s prefill (median of 5 runs). Most of a
+decode token is the CPU's experts (11 to 16 ms a token of worker time, the 58 GB file does not fit in the page
+cache) and the expert GEMVs on the GPU; the trellis codebook is read from shared memory as f16 pairs.
 Gyro-L (TQP5 to TQP7) is not supported yet.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)

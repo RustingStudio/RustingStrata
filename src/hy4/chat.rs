@@ -184,6 +184,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     use serde_json::json;
     gpu_defaults();
     let mut m = Hy4Model::new(g)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;

@@ -507,6 +507,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is

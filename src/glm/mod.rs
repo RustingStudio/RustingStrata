@@ -417,6 +417,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::GlmModel::new(g)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let stop = stop_ids(g, tok);
     let ctx = ctx_limit(&m);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
