@@ -27,6 +27,9 @@ pub(crate) mod dev {
     pub(crate) struct Part {
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize,
+        /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
+        /// a decode token).
+        scr: Mutex<Buf>,
         /// Positions in `ts` whose `pin` was dropped: the pool re-pins the same expert over a long run, and without
         /// reuse its `ts` grows by a few entries a token. Sorted so the lowest hole and the tail run are both cheap.
         free_ts: std::collections::BTreeSet<usize>,
@@ -291,18 +294,21 @@ pub(crate) mod dev {
             let budget = capped_budget(budget, f, margin_of(i));
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
             let room = f.saturating_sub(budget + (768 << 20));
-            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, free_ts: FreeTs::new() })
+            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
         Some(Dev { parts, ..Default::default() })
     }
-    /// One zeroed buffer for sections of these byte sizes, and the offset of each (a multiple of 8): one allocation
-    /// for a call, because an allocation a section costs Vulkan over a millisecond each.
+    /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
+    /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
+    /// The calls run one at a time under the `Dev` lock, and each reads its results back before returning.
     fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) } }
-    fn sections(be: &dyn Backend, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
+    fn sections(p: &Part, sizes: &[usize]) -> Option<(Buf, Vec<usize>)> {
         let mut n = 0;
         // 16-byte sections: float4 loads (deltanet_seq)
         let offs = sizes.iter().map(|s| { n += s.next_multiple_of(16); n - s.next_multiple_of(16) }).collect();
-        Some((be.alloc(n).ok()?, offs))
+        let mut scr = p.scr.lock().unwrap();
+        if scr.len() < n { *scr = p.be.alloc(n).ok()?; }
+        Some((scr.clone(), offs))
     }
     impl Dev {
         fn reclaim(&mut self) {
@@ -914,7 +920,7 @@ pub(crate) mod dev {
         pub fn attn_rows(&self, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
             if be.kv_words(k.len()) != k.len() { return None; }
-            let (b, o) = sections(&**be, &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
+            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
@@ -929,7 +935,7 @@ pub(crate) mod dev {
         pub fn attn_sel(&self, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
             if be.kv_words(k.len()) != k.len() { return None; }
-            let (b, o) = sections(&**be, &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
+            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
             be.put(v, &b, o[2] / 2).ok()?;
@@ -948,7 +954,7 @@ pub(crate) mod dev {
             let kaddr = self.rows_on_card(key, new, bytes_of(kc), 2 * hd)?;
             let be = &self.parts[0].be;
             let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));
-            let (b, o) = sections(&**be, &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
+            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * vd])?;
             be.put(q, &b, 0).ok()?;
             if !idx.is_empty() { be.put(idx, &b, o[1] / 4).ok()?; }
             be.put(cnt, &b, o[2] / 4).ok()?;
@@ -970,7 +976,7 @@ pub(crate) mod dev {
             let sz = [4 * q.len(), 4 * nt * nh * hd, 4 * idx.len().max(1), 4 * nt, 4 * nt * nh * kl, 4 * nt * nh * vd];
             // Short of VRAM (the expert cache took it): the two halves of the queries one after the other, as the CPU
             // fallback is far slower. Each query's result does not depend on the others.
-            let Some((b, o)) = sections(&*self.parts[0].be, &sz) else {
+            let Some((b, o)) = sections(&self.parts[0], &sz) else {
                 if nt < 16 { return None; }
                 let (h, ns) = (nt / 2, sel.map_or(0, |s| s.1));
                 let mut y = self.mla_prompt(key, new, &q[..h * nh * kd], kc, sel.map(|s| (&s.0[..h * ns], ns)), &cnt[..h], kb, vb, hd, scale)?;
@@ -1032,7 +1038,7 @@ pub(crate) mod dev {
             let (nv, nt) = (dtb.len(), beta.len() / dtb.len());
             let (ch, kw) = (qkv.len() / nt, w.len() / (qkv.len() / nt));
             let f = |v: &[f32]| 4 * v.len();
-            let (b, o) = sections(&**be, &[f(s), f(qkv), f(qkv), f(beta), f(alpha), f(conv), f(w), f(dtb), f(a), 4 * nt * nv * dv])?;
+            let (b, o) = sections(&self.parts[0], &[f(s), f(qkv), f(qkv), f(beta), f(alpha), f(conv), f(w), f(dtb), f(a), 4 * nt * nv * dv])?;
             for (i, v) in [&*s, qkv, &[][..], beta, alpha, &*conv, w, dtb, a].into_iter().enumerate() {
                 if !v.is_empty() { be.put(v, &b, o[i] / 4).ok()?; }
             }
@@ -1087,7 +1093,7 @@ pub(crate) mod dev {
             }).collect::<Option<_>>()?;
             let wt = |i: usize| owned[i].as_ref().unwrap_or_else(|| self.tensor(ms[i].gpu.unwrap()));
             let sz = [f(x), 0, 0, f(w), f(dtb), f(a), f(norm), 4 * nt * ch, 4 * nt * ch, 4 * nt * nv * dv, 4 * nt * nv, 4 * nt * nv, 4 * nt * nv * dv, 4 * nt * ms[4].rows];
-            let (b, o) = sections(&**be, &sz)?;
+            let (b, o) = sections(&self.parts[0], &sz)?;
             for (i, v) in [x, &[][..], &[][..], w, dtb, a, norm].into_iter().enumerate() { if !v.is_empty() { be.put(v, &b, o[i] / 4).ok()?; } }
             let at = |i: usize| match i { 1 => s_at, 2 => conv_at, _ => b.addr() + o[i] as u64 };
             let mm = |i: usize, x: u64, y: u64| -> Option<()> {
@@ -1133,7 +1139,7 @@ pub(crate) mod dev {
             let kaddr = self.rows_on_card(key, new, bytes_of(ik), 4 * hd)?;
             let be = &self.parts[0].be;
             let (nt, nk) = (w.len() / nh, ik.len() / hd);
-            let (b, o) = sections(&**be, &[4 * q.len(), 4 * w.len(), 4 * nt * nk])?;
+            let (b, o) = sections(&self.parts[0], &[4 * q.len(), 4 * w.len(), 4 * nt * nk])?;
             be.put(q, &b, 0).ok()?;
             be.put(w, &b, o[1] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;

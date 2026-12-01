@@ -397,7 +397,12 @@ impl<'a> GigaChat4Model<'a> {
         let alpha_kv = (c.n_embd as f32 / kl as f32).sqrt();
         let qr: Vec<f32> = p[1].par_chunks_exact(c.q_lora).flat_map_iter(|x| w.q_a_norm.apply(x, eps).into_iter().map(|v| v * alpha_q)).collect();
         let qrs: Vec<&[f32]> = qr.chunks_exact(c.q_lora).collect();
-        let mut q = matvec_rows(&w.q_b, &qrs);
+        // one decode token past the indexer's window: its indexer query rides with q (one round trip)
+        let long: Vec<usize> = (0..nt).filter(|&t| w.ix.is_some() && p0 + t >= c.idx_top_k).collect();
+        let (mut q, mut iq) = match &w.ix {
+            Some(ix) if nt == 1 && long.len() == 1 => { let mut r = rows(&[w.q_b, ix.q_b], &qrs); let iq = r.pop(); (r.pop().unwrap(), iq) }
+            _ => (matvec_rows(&w.q_b, &qrs), None),
+        };
         if nt == 1 { self.tr("q", il as i32, &q); }
         let rope = &self.rope;
         let kvs: Vec<f16> = p[2].par_chunks_exact(row).enumerate().flat_map_iter(|(t, kv)| {
@@ -421,12 +426,10 @@ impl<'a> GigaChat4Model<'a> {
                 rope_neox(&self.rope, &mut ik, p0 + t);
                 self.state[il].ik.extend_from_slice(&ik);
             }
-            let long: Vec<usize> = (0..nt).filter(|&t| p0 + t >= c.idx_top_k).collect();
             if !long.is_empty() {
-                let iq = matvec_rows(&ix.q_b, &long.iter().map(|&t| qrs[t]).collect::<Vec<_>>());
+                let mut iq = iq.take().unwrap_or_else(|| matvec_rows(&ix.q_b, &long.iter().map(|&t| qrs[t]).collect::<Vec<_>>()));
                 let sc = 1.0 / ((hd * c.idx_n_head) as f32).sqrt();
                 let nq = c.idx_n_head * hd;
-                let mut iq = iq;
                 let rope = &self.rope;
                 iq.par_chunks_exact_mut(nq).zip(&long).for_each(|(q, &t)| {
                     for h in q.chunks_exact_mut(hd) { rope_neox(rope, h, p0 + t); }
