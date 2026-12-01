@@ -409,6 +409,20 @@ Caveats: one session, the engines in turn (RustingStrata, RustingStrata `--mtp 1
 programs held about 11 GB of RAM, so the page cache did not keep the whole file and the first runs read experts from
 the drive. CUDA only.
 
+Prefill streaming (2026-12-01, same machine): `bench --model <file> --gpu --pp 512,3584 --tg 32 --reps 2`, release
+1.4.5 (a6329c4) plus the sections-scratch commit, against the commit that streams a chunk's missed experts through
+three VRAM slots and never evicts from a chunk. The binaries ran in turn, twice each; every number is the median of
+the per-prompt rates from `STRATA_DS_PROF` (pp512 is the warm second prompt of each run, so 2 values each). Other jobs
+kept the load average at 5-13 and about 20 GB of RAM free, and another server held about 3 GB of VRAM.
+
+| | pp512 (tok/s) | pp3584 (tok/s) | pp3584 with `STRATA_DS_CPU_SHARE=0` |
+|---|---|---|---|
+| before | 150.3, 181.4 | 308.1 (275.6-359.5) | 83.3 (78.4-88.1) |
+| streamed misses | 282.7, 346.2 | 374.4 (331.0-381.4) | 345.1 (321.9-368.2) |
+
+Decode after the prompt did not change beyond the spread (33.3 vs 32.8 tok/s at 3.5k). Parity vs llama.cpp over the
+same 20 prompts: 620 of 640 with the streaming commit, 619 of 640 for 1.4.5 in the same session.
+
 ## Ternary Bonsai 2 PTQ1_0 and Q2_0
 
 PrismML's Ternary Bonsai 2 2B and 9B (architecture `qwen35`, dense, every weight in PTQ1_0 or Q2_0, inputs rotated by
