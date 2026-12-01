@@ -183,11 +183,28 @@ Strata, which did write it (chunked scans on the gfx11 matrix cores in `gdn_tc.c
 gain in whole-prompt time (docs/DETAILS.md), it is off by default because the rounding differs from the token-by-token
 FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
 
+## Prefill on an MoE model
+
+A prompt's expert staging used to run in order with the GEMMs, so the kernels waited on the link. Three changes
+each pay on their own; all numbers are Qwen3.8-Flash-Next UD-IQ4_XS on the RX 9070 XT over PCIe 3.0.
+
+- **`beside`.** CUDA's `beside` is ported onto the pinned-ring `htod`: the copies of one staging group go to the
+  side stream while the previous group's GEMMs run on the main stream, one step behind. +2% at 32K.
+- **`STRATA_MLOCK_EXPERTS`.** The routed experts' pages are locked and, on HIP, registered with the device, so a
+  staging copy is a DMA out of the mapped file instead of a host copy through the ring (~9 GB/s on one thread
+  against the link's 14). pp 9000 924 to 1002 tok/s.
+- **The CPU's share.** The experts with the fewest (token, expert) pairs of a missed set run on the CPU beside the
+  GPU's copies, balanced per layer. pp 4096 1042 to 1291 tok/s.
+
+`STRATA_ZERO_COPY_EXPERTS=1` makes the kernels read the registered pages in place instead of copying them; it is
+measured slower (pp 9000 879-906 against 953-1023) and stays off. `STRATA_QSA_GATHER=N` moves the prompt length at
+which QSA prefill attends its selected cells with the gather kernel instead of the tile sweep (8K by default; the
+sweep costs depth/64 tiles a query, the gather a fixed ~2048 cells, so the gather is 1.85x at 120K and 4-5% behind
+at 8K).
+
 ## Next
 
-1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
-   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to).
-2. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
+1. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
    numbers from Strata in the handoff).
 
 ## Inkling 2 decode

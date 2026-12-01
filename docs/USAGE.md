@@ -80,6 +80,15 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
+  A model with experts keeps `--ctx` of KV for its one slot, because the expert slots take the VRAM a cache that
+  started small would grow into. `STRATA_KV_GROW_MOE=1` grows it instead, from 512 positions as a dense model's
+  cache does, and gives the expert slots the difference: on Qwen3.8-Flash-Next (q8 KV, `--vram-margin 3000`) decode
+  at 8K/32K/64K went 35.8/33.7/42.3 to 37.7/35.2/44.7 tok/s, with 144 to 1300 more experts resident. It is off by
+  default. A slot whose cache cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions of its
+  context (rounded up to a multiple of 128) as a sliding window and drops the older rows, so a run that would have
+  failed with "no VRAM to grow a slot's KV cache" completes with a shortened context instead (a message says where
+  the window starts); the same prompt on a slot that holds every position and attends through the same window gives
+  the same greedy tokens.
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
@@ -427,3 +436,21 @@ Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`)
 RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
 `STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+
+`STRATA_MLOCK_EXPERTS=1` locks the routed experts' mapped pages (`mlock`), so memory pressure cannot reclaim them
+while a prompt streams them: on Qwen3.8-Flash-Next that is 57.6 GB, and 4K prefill went 331 to 676 tok/s. The lock
+lasts until the process exits; a range that cannot be locked (the `ulimit -l` limit) says so and the rest locks.
+On HIP the locked pages are also registered with the device, so a prompt's staging copies read the file directly
+instead of through one host thread (`expert pages: registered … MB`): pp 9000 went 924 to 1002 tok/s. Neither
+happens when the model exceeds RAM, where each staged run's pages are dropped under the device.
+
+`STRATA_ZERO_COPY_EXPERTS=1` reads a missed expert's weights in place from those registered pages instead of copying
+them. It is slower and off by default: kernel reads reach about 11.8 GB/s against the DMA's 14.1, and blocks waiting
+on the bus hold the cores the resident experts' tiles would use (pp 9000: 953-1023 tok/s staged, 879-906 in place,
+bit-identical logits). It is the same-binary A/B side for the staging path.
+
+A prompt chunk runs a share of the experts that missed VRAM on the CPU, beside the GPU's copies and GEMMs, and
+stages the rest over PCIe; the share starts at 40% a layer and follows whichever side finishes first. On
+Qwen3.8-Flash-Next UD-IQ4_XS (8-core Ryzen, PCIe 3.0) pp 4096 went 1042 to 1291 tok/s and pp 9000 1024 to 1153.
+`STRATA_CPU_FRAC=X` fixes the share (0 to 1) instead, and `STRATA_CPU_FRAC=0` leaves a prompt chunk on the staged
+path alone. `--fixed-experts` keeps the starting share, so two runs of one prompt compute the same bits.
