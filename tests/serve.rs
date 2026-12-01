@@ -915,3 +915,52 @@ fn a_running_prompt_keeps_the_stream_alive() {
     peer.read_to_string(&mut got).unwrap();
     assert_eq!(got, ": keep-alive\n\n".repeat(3));
 }
+
+/// An image the server cannot use is answered with a 400 that names the reason, not a dropped connection: a model
+/// served with `--mmproj none` gets an image in a chat request and in `/v1/messages/count_tokens`. Model-gated like
+/// `serve_parallel_smoke`, but on the CPU: the request fails before the model runs.
+#[test]
+fn serve_answers_an_image_it_cannot_use_with_a_400() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    use std::io::{Read, Write};
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--model"]).arg(&model)
+        .args(["--mmproj", "none", "--ctx", "512", "--addr", &addr])
+        .spawn().unwrap();
+    // The whole reply; empty when the server closes the connection without one.
+    let send = |raw: String| -> String {
+        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+        let _ = c.write_all(raw.as_bytes());
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        s
+    };
+    let result = (|| -> Result<(), String> {
+        // The listener opens before the model is loaded: wait until `/health` answers 200.
+        for i in 0.. {
+            if send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200") { break; }
+            if i == 3000 || p.try_wait().unwrap().is_some() { return Err("server exited, or not healthy within 300 s".into()) }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // A 1x1 PNG, as an OpenAI `image_url` part and as an Anthropic `image` block.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}], "max_tokens": 4});
+        let count = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
+            let body = body.to_string();
+            let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }
+        }
+        Ok(())
+    })();
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+    let _ = p.kill();
+    let _ = p.wait();
+    result.unwrap_or_else(|e| panic!("{e}"));
+}

@@ -4460,19 +4460,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            match serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) {
-                Ok(req) => {
-                    let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
-                    let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-                    let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
-                        let mmproj = e.mmproj_for(&l.path);
-                        let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                        let input = load_images(mmproj, &images)?;
-                        build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
-                    };
-                    send(&mut w, "200 OK", json!({"input_tokens": n}))
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
+            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
+                let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+                Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let input = load_images(mmproj, &images)?;
+                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                })
+            });
+            match n {
+                Ok(n) => send(&mut w, "200 OK", json!({"input_tokens": n})),
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    sent
                 }
-                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             }
         }
         // The Anthropic Messages API (Claude Code) is translated to a chat request, and the reply back.
@@ -4544,16 +4550,28 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
             let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-            let image_input = if images.is_empty() { None } else {
-                let mmproj = e.mmproj_for(&l.path);
-                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                Some(load_images(mmproj, &images)?)
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
+            let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
+                let image_input = if images.is_empty() { None } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    Some(load_images(mmproj, &images)?)
+                };
+                let vision_prompt = match &image_input {
+                    Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
+                    None => None,
+                };
+                let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
+                Ok((image_input, vision_prompt, ids))
+            })() {
+                Ok(x) => x,
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    return sent;
+                }
             };
-            let vision_prompt = match &image_input {
-                Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
-                None => None,
-            };
-            let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
             // One line per chat request, and one when it finishes (see `log` above).
             say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
