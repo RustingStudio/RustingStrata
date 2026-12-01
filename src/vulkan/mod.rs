@@ -59,6 +59,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
+    ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
@@ -1557,6 +1558,10 @@ impl Backend for Vk {
     }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
+        // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
+        if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
+            return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
+        }
         self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
     }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {

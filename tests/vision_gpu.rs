@@ -37,3 +37,22 @@ fn gpu_encode_matches_cpu() {
         assert!(worst > 0.999, "{}: GPU token cosine {worst} vs the CPU", p.cfg().projector_type);
     }
 }
+
+/// Encode time of a 2048x1536 image (the #149 report: 63x47 merged tokens) with the Qwen3.6 mmproj on the GPU.
+/// `cargo test --release --test vision_gpu encode_time -- --ignored --nocapture`; STRATA_TEST_BACKENDS=vulkan for Vulkan.
+/// Run it on its own: it turns the GPU on for the process, so gpu_encode_matches_cpu after it compares GPU to GPU.
+#[test]
+#[ignore = "timing only"]
+fn encode_time() {
+    let kind = std::env::var("STRATA_TEST_BACKENDS").ok().filter(|k| k.as_str() == "vulkan");
+    let p = std::env::var(MMPROJS[0].0).unwrap_or_else(|_| MMPROJS[0].1.to_string());
+    if !Path::new(&p).exists() { eprintln!("skip: {p} missing"); return; }
+    let proj = VisionProjector::open(Path::new(&p)).expect("open mmproj");
+    let img = image::RgbImage::from_fn(2048, 1536, |x, y| image::Rgb([(x % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8]));
+    use_gpu(kind, 0);
+    for _ in 0..2 {
+        let t = std::time::Instant::now();
+        let (f, nx, ny) = rusting_strata::vision::encode_image(&proj, &img).unwrap();
+        eprintln!("{nx}x{ny} tokens ({} rows) encoded in {:.2} s", f.len(), t.elapsed().as_secs_f64());
+    }
+}

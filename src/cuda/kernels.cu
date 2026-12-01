@@ -2953,6 +2953,122 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
     }
 }
 
+// vit_attn on the tensor cores (sm_80+): flash attention over f16 copies of q, k and v, f32 softmax and output.
+// A block takes 64 query rows of head blockIdx.y (16 a warp) and walks the keys 32 at a time, as attn_prefill_t's
+// mma16816 path but without a mask (only the keys past n) and with the head padded to HP (a multiple of 16) by zero
+// columns. hd % 4 == 0 (float4 loads). Other GPUs, and HIP, run the scalar vit_attn (the launcher picks).
+template <int HP>
+__device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
+#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+    constexpr int BQ = 64, BK = 32, PQ = HP + 8;
+    __shared__ __align__(16) u16 qs[BQ * PQ], ks[BK * PQ], vs[BK * PQ];
+    const int h = blockIdx.y, q0 = blockIdx.x * BQ, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t4 = lane & 3, lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8;
+    const size_t ld = (size_t)nh * hd;
+    const int c4 = hd >> 2;  // float4 chunks a row
+    // The pad columns hd .. HP are never written by the tile loads: zero them once.
+    for (int i = tid; i < (BQ + 2 * BK) * (HP - hd); i += blockDim.x) {
+        const int r = i / (HP - hd), d = hd + i % (HP - hd);
+        if (r < BQ) qs[r * PQ + d] = 0;
+        else if (r < BQ + BK) ks[(r - BQ) * PQ + d] = 0;
+        else vs[(r - BQ - BK) * PQ + d] = 0;
+    }
+    auto tile = [&](u16* dst, const float* src, int r0, int rows, float mul) {
+        for (int i = tid; i < rows * c4; i += blockDim.x) {
+            const int r = i / c4, d = (i - r * c4) * 4;
+            float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (r0 + r < n) x = *(const float4*)(src + (size_t)(r0 + r) * ld + h * hd + d);
+            u32* p = (u32*)(dst + r * PQ + d);
+            p[0] = h2pack(x.x * mul, x.y * mul);
+            p[1] = h2pack(x.z * mul, x.w * mul);
+        }
+    };
+    tile(qs, q, q0, BQ, scale);
+    __syncthreads();
+    u32 a[HP / 16][4];
+#pragma unroll
+    for (int kk = 0; kk < HP / 16; kk++) ldsm4<PQ, true>(a[kk], qs + (warp * 16 + lr) * PQ + kk * 16 + lc);
+    float o[HP / 8][4], m[2] = {__int_as_float(0xff800000), __int_as_float(0xff800000)}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int d = 0; d < HP / 8; d++) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
+    for (int k0 = 0; k0 < n; k0 += BK) {
+        __syncthreads();
+        tile(ks, k, k0, BK, 1.f);
+        tile(vs, v, k0, BK, 1.f);
+        __syncthreads();
+        float s[BK / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < HP / 16; kk++)
+#pragma unroll
+            for (int nt = 0; nt < BK / 8; nt += 2) {
+                u32 b[4];  // keys nt*8 / dims kk, keys nt*8 / dims kk+8, keys nt*8+8 / dims kk, keys nt*8+8 / dims kk+8
+                ldsm4<PQ, false>(b, ks + (nt * 8 + (lane & 7) + (lane >> 4) * 8) * PQ + kk * 16 + ((lane >> 3) & 1) * 8);
+                mma16816(s[nt], a[kk][0], a[kk][1], a[kk][2], a[kk][3], b[0], b[1]);
+                mma16816(s[nt + 1], a[kk][0], a[kk][1], a[kk][2], a[kk][3], b[2], b[3]);
+            }
+        float mx[2] = {m[0], m[1]};
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                if (k0 + nt * 8 + 2 * t4 + (e & 1) >= n) s[nt][e] = __int_as_float(0xff800000);
+                mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
+            }
+        float c[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            // Key k0 < n is in every tile, so mx is finite; c is 0 on the first tile (m = -inf).
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
+            c[r] = __expf(m[r] - mx[r]);
+            m[r] = mx[r];
+            l[r] *= c[r];
+        }
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) { const float p = __expf(s[nt][e] - mx[e >> 1]); s[nt][e] = p; l[e >> 1] += p; }
+#pragma unroll
+        for (int d = 0; d < HP / 8; d++) { o[d][0] *= c[0]; o[d][1] *= c[0]; o[d][2] *= c[1]; o[d][3] *= c[1]; }
+#pragma unroll
+        for (int kb = 0; kb < BK / 16; kb++) {
+            const u32 a0 = h2pack(s[2 * kb][0], s[2 * kb][1]), a1 = h2pack(s[2 * kb][2], s[2 * kb][3]);
+            const u32 a2 = h2pack(s[2 * kb + 1][0], s[2 * kb + 1][1]), a3 = h2pack(s[2 * kb + 1][2], s[2 * kb + 1][3]);
+#pragma unroll
+            for (int d = 0; d < HP / 8; d += 2) {
+                u32 b[4];  // transposed: keys kb*16 / dims d*8, keys +8 / dims d*8, keys / dims d*8+8, keys +8 / dims d*8+8
+                ldsm4t<PQ, true>(b, vs + (kb * 16 + lr) * PQ + d * 8 + lc);
+                mma16816(o[d], a0, a1, a2, a3, b[0], b[1]);
+                mma16816(o[d + 1], a0, a1, a2, a3, b[2], b[3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] += __shfl_xor_sync(0xffffffff, l[r], 1);
+        l[r] += __shfl_xor_sync(0xffffffff, l[r], 2);
+        const int t = q0 + warp * 16 + g + 8 * r;
+        if (t >= n) continue;
+        float* orow = out + (size_t)t * ld + h * hd;
+#pragma unroll
+        for (int d = 0; d < HP / 8; d++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int col = d * 8 + 2 * t4 + e;
+                if (col < hd) orow[col] = o[d][2 * r + e] / l[r];
+            }
+    }
+#endif
+}
+extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_80(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
+    vit_attn_tc_t<80>(q, k, v, out, n, nh, hd, scale);
+}
+extern "C" __global__ void __launch_bounds__(128) vit_attn_tc_128(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
+    vit_attn_tc_t<128>(q, k, v, out, n, nh, hd, scale);
+}
+
 // Inkling 2 decode, after ink_route: the expert pool lookup of the k routed experts (slots[j] = table[ids[j]], -1 =
 // on the CPU; wh[j] = wts[j] on a hit, else 0), the routing copied to the host-mapped mailbox `mb` (cpu_worker's
 // layout for one token), and the request flag raised with the activation `h` when an expert missed, else only the
