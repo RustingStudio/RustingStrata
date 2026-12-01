@@ -1,0 +1,21 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 y; F32 bias; uint stride; uint cols; int act; } p;
+
+// y[r][c] = act(y[r][c] + bias[c]) for row r = workgroup y. act: 0 none, 1 GELU (tanh), 2 GELU (erf,
+// Abramowitz-Stegun 7.1.26 as the CPU encoder), 3 quick GELU, 4 SiLU.
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.cols) return;
+    uint i = gl_WorkGroupID.y * p.stride + c;
+    float x = p.y.v[i] + p.bias.v[c];
+    if (p.act == 1) x = 0.5 * x * (1.0 + tanh(0.79788456 * x * (1.0 + 0.044715 * x * x)));
+    else if (p.act == 2) {
+        float z = x * 0.70710678, t = fdiv(1.0, 1.0 + 0.3275911 * abs(z));
+        float e = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t * expf_(-z * z);
+        x = 0.5 * x * (1.0 + (z >= 0.0 ? e : -e));
+    } else if (p.act == 3) x = fdiv(x, 1.0 + expf_(-1.702 * x));
+    else if (p.act == 4) x = silu(x);
+    p.y.v[i] = x;
+}

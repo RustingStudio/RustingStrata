@@ -145,12 +145,15 @@ fn decode(
     m: &mut RaonModel,
     mut df: Option<&mut RaonDFlash>,
     tok: &Tokenizer,
+    lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
     n: usize,
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
-    let spec_on = std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    // A grammar or bias checks each token, so the drafts are off then.
+    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    if lim.is_some() { df = None; }
     let (mut out, mut shown) = (Vec::new(), 0);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         let s = tok.decode(out).unwrap_or_default();
@@ -161,7 +164,7 @@ fn decode(
         true
     };
     while out.len() < n {
-        let next = crate::ops::argmax(&logits) as u32;
+        let next = if lim.is_some() { crate::grammar::greedy(lim, &mut logits) } else { crate::ops::argmax(&logits) as u32 };
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         if !emit(&out, &mut shown) { break; }
@@ -237,7 +240,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) ->
     let ids = tok.encode(prompt)?;
     anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     let logits = m.prefill(&ids);
-    decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+    decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), show);
     println!();
     Ok(())
 }
@@ -277,7 +280,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
             0
         };
         let logits = m.prefill(&ids[keep..]);
-        let (out, _) = decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+        let (out, _) = decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), show);
         println!();
         let reply = tok.decode(&out).unwrap_or_default();
         let stored = if think { format!("{THINK_OPEN}{reply}") } else { reply };
@@ -299,11 +302,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let ids = tok.encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
             .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+        let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream {
-            let _ = write!(c, "{}", crate::serve::sse_head(c));
-        }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
@@ -311,7 +313,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let tools = q.tool_calls && !q.tools.is_empty();
         let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL_TAG);
         let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode(&mut m, None, &tok, logits, n, |p| {
+        let (out, stopped) = decode(&mut m, None, &tok, &mut lim, logits, n, |p| {
             let t = hold.push(p);
             (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });

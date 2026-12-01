@@ -3235,6 +3235,57 @@ extern "C" __global__ void attn_sel(const float* q, const u16* kc, const u16* vc
     for (int r = 0; r < nd; r++) o[c + 32 * r] = acc[r] / l;
 }
 
+// Vision encoder layer norm with bias: block = row of n (256 threads), out = (x - mean) / sqrt(var + eps) * w + b.
+extern "C" __global__ void vit_norm(const float* x, float* out, const float* w, const float* b, int n, float eps) {
+    const float* xr = x + (size_t)blockIdx.x * n;
+    float* o = out + (size_t)blockIdx.x * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += 256) s += xr[i];
+    const float mean = block_sum(s) / (float)n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += 256) { float d = xr[i] - mean; v += d * d; }
+    const float inv = 1.0f / sqrtf(block_sum(v) / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += 256) o[i] = (xr[i] - mean) * inv * w[i] + b[i];
+}
+
+// y[r][c] = act(y[r][c] + bias[c]) for rows blockIdx.y, rows `stride` floats apart. act: 0 none, 1 GELU (tanh),
+// 2 GELU (erf, Abramowitz-Stegun 7.1.26 as the CPU encoder), 3 quick GELU, 4 SiLU.
+extern "C" __global__ void vit_bias(float* y, int stride, const float* bias, int cols, int act) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= cols) return;
+    float* p = y + (size_t)blockIdx.y * stride + c;
+    float x = *p + bias[c];
+    if (act == 1) x = 0.5f * x * (1.0f + tanhf(0.79788456f * x * (1.0f + 0.044715f * x * x)));
+    else if (act == 2) {
+        const float z = x * 0.70710678f, t = 1.0f / (1.0f + 0.3275911f * fabsf(z));
+        const float e = 1.0f - (((((1.0614054f * t - 1.4531521f) * t) + 1.4214138f) * t - 0.28449672f) * t + 0.2548296f) * t * expf(-z * z);
+        x = 0.5f * x * (1.0f + (z >= 0.0f ? e : -e));
+    } else if (act == 3) x = x / (1.0f + expf(-1.702f * x));
+    else if (act == 4) x = silu(x);
+    *p = x;
+}
+
+// Qwen3-VL vision RoPE (ops::rope_vision) of the nh heads of token blockIdx.x, x [n][nh][hd]. The tokens are in 2x2
+// merge-block order: token t is patch (w2 m + dx, h2 m + dy) of a grid `mx` blocks wide. Pairs (i, i + hd/2); the first
+// hd/4 turn by the row, the rest by the column, each section with its own exponent.
+extern "C" __global__ void vit_rope(float* x, int nh, int hd, int m, int mx, float base) {
+    const int t = blockIdx.x, half = hd / 2, sec = half / 2;
+    const int dx = t % m, dy = (t / m) % m, blk = t / (m * m);
+    const int px = (blk % mx) * m + dx, py = (blk / mx) * m + dy;
+    const float ts = powf(base, -2.0f / (float)half);
+    float* xr = x + (size_t)t * nh * hd;
+    for (int j = threadIdx.x; j < nh * half; j += blockDim.x) {
+        const int h = j / half, i = j % half;
+        const int pos = i < sec ? py : px, loc = i < sec ? i : i - sec;
+        float sn, cs;
+        sincosf((float)pos * powf(ts, (float)loc), &sn, &cs);
+        float* r = xr + h * hd;
+        const float a = r[i], b = r[i + half];
+        r[i] = a * cs - b * sn;
+        r[i + half] = a * sn + b * cs;
+    }
+}
+
 // Vision encoder attention: each of the n query rows sees all n keys, no mask. q, k, v and out are f32 [n][nh][hd],
 // A block takes 32 query rows of head blockIdx.y (8 a warp) and walks the keys 32 at a time through shared memory,
 // one key a lane, with an online softmax. The 8 rows of a warp share each K and V load; the probabilities go through
