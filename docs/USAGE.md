@@ -94,13 +94,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   A model with experts keeps `--ctx` of KV for its one slot, because the expert slots take the VRAM a cache that
   started small would grow into. `STRATA_KV_GROW_MOE=1` grows it instead, from 512 positions as a dense model's
   cache does, and gives the expert slots the difference: on Qwen3.8-Flash-Next (q8 KV, `--vram-margin 3000`, a
-  single slot) decode at 8K/32K/64K went 35.8/33.7/42.3 to 37.7/35.2/44.7 tok/s, with 144 to 1300 more experts
-  resident. It grows the cache of the one slot a MoE keeps; `--parallel` still reserves `--ctx` for each slot. It is
+  single slot, `bench`) decode at 8K/32K/64K went 35.8/33.7/42.3 to 37.7/35.2/44.7 tok/s, with 144 to 1300 more
+  experts resident. It grows the cache of the one slot a MoE keeps; `--parallel` still reserves `--ctx` for each slot. It is
   off by default. A slot whose cache cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions of its
   context (rounded up to a multiple of 128) as a sliding window and drops the older rows, so a run that would have
   failed with "no VRAM to grow a slot's KV cache" completes with a shortened context instead (a message says where
   the window starts); the same prompt on a slot that holds every position and attends through the same window gives
-  the same greedy tokens.
+  the same greedy tokens. Under `serve` the flag is a win at 8K and loses prefill past 32K (64K 547 against 663,
+  120K 418 against 643 tok/s, decode 14.8 against 22.2); `notes/kv-grow-measured.md` has the ladder.
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.

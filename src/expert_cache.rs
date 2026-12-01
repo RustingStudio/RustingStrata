@@ -30,7 +30,14 @@ pub struct LayerExperts {
     pub table_dev: Buf,
 }
 
-struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
+struct Pool {
+    buf: Buf,
+    slot_bytes: usize,
+    owner: Vec<(usize, usize)>,
+    /// Slots at the tail lent to a caller (`lend`): their bytes are not the pool's until `refill`. `owner` is already
+    /// shorter than `buf.len() / slot_bytes` by this much; `release` and a second `lend` both need to know.
+    lent: usize,
+}
 
 pub struct ExpertCache {
     pools: Vec<Pool>,
@@ -140,7 +147,7 @@ impl ExpertCache {
         let pools = loop {
             let r = specs.iter().map(|&(slot_bytes, k)| {
                 let slots = (frac * k as f64) as usize;
-                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
+                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots), lent: 0 })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
                 Ok(p) => break p,
@@ -301,25 +308,28 @@ impl ExpertCache {
     ///
     /// The loan is held for a session today: `refill` exists for a serve loop that gives the range back between
     /// requests, and is called nowhere yet.
-    pub fn lend(&mut self, gpu: &dyn Backend, bytes: usize) -> Option<(u64, usize, usize)> {
+    pub fn lend(&mut self, gpu: &dyn Backend, bytes: usize) -> anyhow::Result<Option<(u64, usize, usize)>> {
         let mut order: Vec<usize> = (0..self.pools.len()).collect();
         order.sort_by(|&a, &b| self.pools[b].buf.len().cmp(&self.pools[a].buf.len()).then(a.cmp(&b)));
-        let p = *order.iter().find(|&&p| {
+        let Some(p) = order.iter().copied().find(|&p| {
             let pool = &self.pools[p];
-            let have = pool.buf.len() / pool.slot_bytes;
+            // The pool's own slots end where the last loan begins: a second loan must not hand out bytes the first
+            // one holds (`lent`), and `owner` already stops there.
+            let have = pool.owner.len();
             have > LEND_KEEP && (have - LEND_KEEP) * pool.slot_bytes >= bytes
-        })?;
+        }) else { return Ok(None) };
         let pool = &self.pools[p];
         let n = bytes.div_ceil(pool.slot_bytes);
         let (addr, len) = (pool.buf.addr(), n * pool.slot_bytes);
-        let end = addr + pool.buf.len() as u64 - len as u64;
-        self.lend_pool(gpu, p, n);
-        Some((end, len, n))
+        // The loan is the last `n` slots of `owner`, not the buffer's tail: the tail may be a previous loan.
+        let end = addr + ((pool.owner.len() - n) * pool.slot_bytes) as u64;
+        self.lend_pool(gpu, p, n)?;
+        Ok(Some((end, len, n)))
     }
 
     /// Evict the last `n` slots of pool `p`. `owner` shrinks by `n`, which is what makes the slots unfillable (see
     /// `lend`); each one's table entry is set to -1 and the layers are synced.
-    fn lend_pool(&mut self, gpu: &dyn Backend, p: usize, n: usize) {
+    fn lend_pool(&mut self, gpu: &dyn Backend, p: usize, n: usize) -> anyhow::Result<()> {
         let cnt = self.pools[p].owner.len();
         let mut touched = Vec::with_capacity(n);
         for slot in cnt - n..cnt {
@@ -328,9 +338,13 @@ impl ExpertCache {
             touched.push(il);
         }
         self.pools[p].owner.truncate(cnt - n);
+        self.pools[p].lent += n;
         touched.sort();
         touched.dedup();
-        for il in touched { let _ = self.sync_table(gpu, il); }
+        // A table that still points at a lent slot reads scratch bytes as expert weights: report the failure rather
+        // than leave it to the next forward.
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
     }
 
     /// Give a loan back: the `(address, bytes)` range's slots are theirs again, empty (table -1), and the next
@@ -351,6 +365,7 @@ impl ExpertCache {
         // hot-first through the existing swap path — no new code.
         let len = self.pools[p].owner.len();
         self.pools[p].owner.resize(len + n, (0, 0));
+        self.pools[p].lent = self.pools[p].lent.saturating_sub(n);
     }
 
     /// Whether a pool the budget will create can hold `bytes` at its tail while keeping [`LEND_KEEP`] slots in it:
@@ -438,12 +453,16 @@ impl ExpertCache {
     /// Shrink the pools until `bytes` of VRAM are free, dropping each pool's coldest slots (the KV of a growing
     /// slot may take them; `swap`/`settle` refill what remains from the routing counts, hottest first). Best
     /// effort: returns what was freed, no error when less than `bytes` could be.
-    pub fn release(&mut self, gpu: &dyn Backend, bytes: usize) -> usize {
-        if gpu.sync().is_err() { return 0; }
+    pub fn release(&mut self, gpu: &dyn Backend, bytes: usize) -> anyhow::Result<usize> {
+        gpu.sync()?;
         let n = self.n_expert;
         let (mut freed, mut dropped, mut left) = (0, 0, bytes);
         for p in 0..self.pools.len() {
             if left == 0 { break; }
+            // A pool with a loan outstanding is not ours to move: `lend` hands the prefill slab a view of these bytes
+            // for the session (`Buf::new(addr, len, ())`), and reallocating the pool frees it under that view. The
+            // other pools shrink instead, and a growth that finds nothing takes the sliding window.
+            if self.pools[p].lent > 0 { continue; }
             let slot_bytes = self.pools[p].slot_bytes;
             let len = self.pools[p].owner.len();
             let drop = left.div_ceil(slot_bytes.max(1)).min(len);
@@ -490,7 +509,7 @@ impl ExpertCache {
                 for t in lx.table.iter_mut() {
                     *t = if *t >= 0 { map.get(*t as usize).copied().filter(|&j| j != usize::MAX).map_or(-1, |j| j as i32) } else { -1 };
                 }
-                let _ = self.sync_table(gpu, il);
+                self.sync_table(gpu, il)?;
             }
             self.pools[p].owner = keep.iter().take(kept).map(|&s| old_owner[s]).collect();
             freed += got;
@@ -503,7 +522,7 @@ impl ExpertCache {
         if freed > 0 {
             crate::say!("expert slots: released {} MB ({dropped} slots) for a KV growth", freed >> 20);
         }
-        freed
+        Ok(freed)
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -639,7 +658,7 @@ mod tests {
             steady: 1.0, profile: None, recorded: false, swaps: 0 };
         for (p, &slots) in slots.iter().enumerate() {
             let addr = 0x1_0000 * (p as u64 + 1);
-            c.pools.push(Pool { buf: Buf::new(addr, slots * 128, ()), slot_bytes: 128, owner: Vec::new() });
+            c.pools.push(Pool { buf: Buf::new(addr, slots * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0 });
             for s in 0..slots {
                 let (il, e) = (s / n, s % n);
                 c.pools[p].owner.push((il, e));
@@ -653,7 +672,7 @@ mod tests {
     }
 
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
+        let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new(), lent: 0 };
         let ls = (0..layers).map(|il| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
@@ -685,7 +704,7 @@ mod tests {
         // Give each slot's start a byte that names its owner, so the copy can be checked.
         let pool = c.pools[0].buf.clone();
         d.store(&pool, |v| for s in 0..8 { v[s * 128] = s as u8 + 1 });
-        let freed = c.release(&d, 2 * 128);
+        let freed = c.release(&d, 2 * 128).unwrap();
         assert_eq!(freed, 2 * 128);
         assert_eq!(c.resident_count(), 6);
         assert_eq!(c.slot_bytes_total(), 6 * 128);
@@ -711,13 +730,13 @@ mod tests {
     fn release_frees_enough_and_no_more() {
         let d = Mem::new();
         let mut c = fake(2, 4, 4, None);
-        assert_eq!(c.release(&d, 0), 0);
+        assert_eq!(c.release(&d, 0).unwrap(), 0);
         assert_eq!(c.resident_count(), 8);
-        let freed = c.release(&d, 129);
+        let freed = c.release(&d, 129).unwrap();
         assert_eq!(freed, 2 * 128, "129 bytes take two 128-byte slots");
         assert_eq!(c.resident_count(), 6);
         // More than the pool holds: everything goes, and the pool is empty rather than gone.
-        let freed = c.release(&d, 1 << 40);
+        let freed = c.release(&d, 1 << 40).unwrap();
         assert_eq!(freed, 6 * 128);
         assert_eq!(c.resident_count(), 0);
         assert_eq!(c.slot_bytes_total(), 0);
@@ -731,7 +750,7 @@ mod tests {
         d.fail_dtoh = true;
         let mut c = fake(2, 4, 4, None);
         let before = (c.resident_count(), c.slot_bytes_total(), c.slot(0, 0));
-        assert_eq!(c.release(&d, 4 * 128), 0);
+        assert_eq!(c.release(&d, 4 * 128).unwrap(), 0);
         assert_eq!((c.resident_count(), c.slot_bytes_total(), c.slot(0, 0)), before);
     }
 
@@ -810,9 +829,9 @@ mod tests {
         let mut c = fake_pools(&[300], 4);
         let cnt = c.pools[0].owner.len();
         let gone_experts: Vec<(usize, usize)> = c.pools[0].owner[cnt - 3..].to_vec();
-        let (addr, len, slots) = c.lend(&g, 3 * 128).expect("a 300-slot pool lends 3 slots");
+        let (addr, len, slots) = c.lend(&g, 3 * 128).unwrap().expect("a 300-slot pool lends 3 slots");
         assert_eq!((slots, len), (3, 3 * 128));
-        assert_eq!(addr, c.pools[0].buf.addr() + c.pools[0].buf.len() as u64 - len as u64, "the loan is the pool's tail");
+        assert_eq!(addr, c.pools[0].buf.addr() + ((cnt - 3) * 128) as u64, "the loan starts where `owner` now ends");
         assert_eq!(c.pools[0].owner.len(), cnt - 3, "the lent slots left `owner`");
         for (il, e) in gone_experts {
             assert_eq!(c.layers[il].as_ref().unwrap().table[e], -1, "a lent expert's table says -1");
@@ -820,6 +839,18 @@ mod tests {
         // The bytes are the caller's: whatever writes them is not a slot any more.
         let loan_from = (c.pools[0].buf.len() - len) as usize / 128;
         assert!(c.pools[0].owner.len() <= loan_from);
+    }
+
+    /// A second loan starts above the first, never over it: `owner` is the boundary, not the buffer's end.
+    #[test]
+    fn a_second_loan_does_not_overlap_the_first() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        let (a1, l1, s1) = c.lend(&g, 10 * 128).unwrap().unwrap();
+        let (a2, l2, s2) = c.lend(&g, 10 * 128).unwrap().unwrap();
+        eprintln!("loan1 {a1:x}+{l1} ({s1}), loan2 {a2:x}+{l2} ({s2}), owner {}", c.pools[0].owner.len());
+        assert!(a2 + l2 as u64 <= a1, "the second loan lies below the first, not over it");
+        assert_eq!(c.pools[0].lent, 20, "the pool knows both loans are out");
     }
 
     /// A lent slot cannot be filled again: `swap` (and so `adapt`) builds its cold side and writes its placements
@@ -830,16 +861,12 @@ mod tests {
         let g = Mem::new();
         let mut c = fake_pools(&[300], 4);
         let full = c.pools[0].owner.len();
-        let (addr, len, slots) = c.lend(&g, 5 * 128).unwrap();
-        let loan_from = (c.pools[0].buf.len() - len) as usize / 128;
-        assert_eq!(c.pools[0].owner.len(), full - slots, "swap's cold side stops below the loan");
-        assert!(c.pools[0].owner.len() <= loan_from, "every `owner` index `swap` can pick is below the loan");
+        let (addr, len, slots) = c.lend(&g, 5 * 128).unwrap().unwrap();
+        let loan_from = c.pools[0].owner.len();
+        assert_eq!(loan_from, full - slots, "swap's cold side stops below the loan");
         c.refill((addr, len));
         assert_eq!(c.pools[0].owner.len(), full, "the slots are owner again");
-        // The returned entries are placeholders `swap` overwrites before `place` writes anything; their tables are
-        // untouched by `refill` (the caller's scratch bytes were never an expert).
-        assert!(c.pools[0].owner[loan_from..].iter().all(|&(il, e)| c.layers[il].as_ref().unwrap().table[e] >= 0
-            || c.pools[0].owner.iter().filter(|o| **o == (il, e)).count() > 1));
+        assert_eq!(c.pools[0].lent, 0, "the pool has no loan out");
     }
 
     /// A pool that cannot keep `LEND_KEEP` slots after the loan lends nothing, and no pool lends past its keep.
@@ -847,11 +874,11 @@ mod tests {
     fn a_pool_below_lend_keep_lends_nothing() {
         let g = Mem::new();
         let mut c = fake_pools(&[LEND_KEEP + 2], 2);
-        assert!(c.lend(&g, 3 * 128).is_none(), "128 kept out of 130 leaves 2 slots: no 3-slot loan");
-        assert_eq!(c.lend(&g, 128).map(|r| r.2), Some(1), "a one-slot loan leaves exactly the keep");
+        assert!(c.lend(&g, 3 * 128).unwrap().is_none(), "128 kept out of 130 leaves 2 slots: no 3-slot loan");
+        assert_eq!(c.lend(&g, 128).unwrap().map(|r| r.2), Some(1), "a one-slot loan leaves exactly the keep");
         // A small pool is skipped; the large one lends. Nothing lends past its own keep.
         let mut c = fake_pools(&[50, 300], 2);
-        assert_eq!(c.lend(&g, 4 * 128).map(|r| r.2), Some(4));
-        assert_eq!(c.lend(&g, 300 * 128), None, "no pool can lend past its keep");
+        assert_eq!(c.lend(&g, 4 * 128).unwrap().map(|r| r.2), Some(4));
+        assert_eq!(c.lend(&g, 300 * 128).unwrap(), None, "no pool can lend past its keep");
     }
 }

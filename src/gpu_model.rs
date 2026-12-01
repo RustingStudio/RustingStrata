@@ -1235,7 +1235,11 @@ impl<'a> GpuModel<'a> {
         } else { None };
         // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
         // non-MoE model or STRATA_EXPERT_MB — its own slab as before.
-        let pf = match cache.as_mut().and_then(|c| lend.and_then(|b| c.lend(&*gpu, b))) {
+        let lent = match (cache.as_mut(), lend) {
+            (Some(c), Some(b)) => c.lend(&*gpu, b)?,
+            _ => None,
+        };
+        let pf = match lent {
             Some((addr, len, slots)) => {
                 crate::say!("prefill scratch: lent {} MB of the expert pools ({} slots; the pool refills them when the loan returns)",
                     mb(len), slots);
@@ -1691,7 +1695,7 @@ impl<'a> GpuModel<'a> {
                     // The driver also refuses an allocation of exactly the free bytes (`mem_info` is a min of the
                     // runtime's and the kernel's count, and the allocator needs room of its own), so leave headroom.
                     let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
-                    if let Some(c) = self.cache.as_mut() { c.release(g, short); }
+                    if let Some(c) = self.cache.as_mut() { c.release(g, short)?; }
                     attempt = g.alloc(len);
                 }
                 match attempt {

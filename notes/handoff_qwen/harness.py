@@ -32,6 +32,10 @@ for i, t in enumerate(sizes):
                     now = time.time(); tf = tf or now; tl = now; n += 1; reply += s
     pt = usage["prompt_tokens"] if usage else None
     ct = usage["completion_tokens"] if usage else n
+    if tf is None:
+        print(json.dumps({"label": label, "target": t, "warmup": i == 0, "prompt_tokens": pt,
+                          "completion_tokens": ct, "chunks": 0, "error": "no content chunk", "reply": reply[:200]}), flush=True)
+        continue
     rec = {"label": label, "target": t, "warmup": i == 0, "prompt_tokens": pt, "completion_tokens": ct,
            "chunks": n, "ttft_s": round(tf - t0, 3), "decode_s": round(tl - tf, 3),
            "prefill_tps": round(pt / (tf - t0), 1) if pt else None,

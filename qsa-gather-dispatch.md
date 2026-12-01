@@ -11,6 +11,11 @@ calibration file; the engine defaults it). GPU: gfx1201, HIP backend, 64 KiB wor
 
 ## Part A — the serve reset A/B (small, do first, it unblocks a commit)
 
+**Superseded (2026-12-01):** this part shipped as `STRATA_NO_RESET_COUNTS`, and `main`'s #139 then replaced the
+per-prompt count reset with `keep_decode_set`, which does what the flag was an A/B for. The flag and the reset are
+both gone from the tree; the text below is kept as the record of the measurement, not as an instruction. Read the
+code, not this section, for how serve places experts now.
+
 `src/main.rs:3856` calls `g.set_decode_only(true)` on the serve path; that sets
 `reset_counts_after_prefill` (src/gpu_model.rs:3629), and `prefill_with`
 (src/gpu_model/prefill.rs:226) then calls `self.reset_counts()` after `adapt_experts()`. Measured

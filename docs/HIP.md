@@ -197,10 +197,10 @@ each pay on their own; all numbers are Qwen3.8-Flash-Next UD-IQ4_XS on the RX 90
   GPU's copies, balanced per layer. pp 4096 1042 to 1291 tok/s.
 
 `STRATA_ZERO_COPY_EXPERTS=1` makes the kernels read the registered pages in place instead of copying them; it is
-measured slower (pp 9000 879-906 against 953-1023) and stays off. `STRATA_QSA_GATHER=N` moves the prompt length at
-which QSA prefill attends its selected cells with the gather kernel instead of the tile sweep (8K by default; the
-sweep costs depth/64 tiles a query, the gather a fixed ~2048 cells, so the gather is 1.85x at 120K and 4-5% behind
-at 8K).
+measured slower (pp 9000 879-906 against 953-1023) and stays off. From 8K prompt positions on, QSA prefill attends
+its selected cells with the gather kernel instead of the tile sweep (`QSA_GATHER_MIN`, `gpu_model.rs`); the sweep
+costs depth/64 tiles a query, the gather a fixed ~2048 cells, so the gather is 1.85x at 120K and 4-5% behind at 8K.
+`STRATA_QSA_GATHER=N` moves the switch point, and `STRATA_QSA_GATHER=0` turns the gather off.
 
 ## Next
 
