@@ -350,7 +350,13 @@ impl ExpertCache {
             if let Err(e) = self.sync_table(gpu, il) {
                 for &(il, e, t) in &old { self.layers[il].as_mut().unwrap().table[e] = t; }
                 self.pools[p].lent -= n;
-                for il in touched { let _ = self.sync_table(gpu, il); }
+                // The host tables are back; the device may still hold the -1s if this fails too, so say so rather
+                // than let the two views disagree silently.
+                for il in touched {
+                    if let Err(e2) = self.sync_table(gpu, il) {
+                        return Err(e.context(format!("and putting the tables back failed on layer {il}: {e2:#}")));
+                    }
+                }
                 return Err(e);
             }
         }
@@ -379,6 +385,7 @@ impl ExpertCache {
         // The slots were truncated off `owner`; re-add them unowned, which is `owner`'s "empty" state (a swap writes
         // the (layer, expert) pair before `place` copies anything there). The next `adapt` or `settle` fills them
         // hot-first through the existing swap path — no new code.
+        anyhow::ensure!(self.pools[p].lent >= n, "refill: the pool has {} slots out, not {n}", self.pools[p].lent);
         let len = self.pools[p].owner.len();
         self.pools[p].owner.resize(len + n, (0, 0));
         self.pools[p].lent -= n;
@@ -470,8 +477,8 @@ impl ExpertCache {
     /// Shrink the pools until `bytes` of VRAM are free, dropping each pool's coldest slots (the KV of a growing
     /// slot may take them; `swap`/`settle` refill what remains from the routing counts, hottest first). Best
     /// effort: returns what was freed, no error when less than `bytes` could be.
-    pub fn release(&mut self, gpu: &dyn Backend, bytes: usize) -> anyhow::Result<usize> {
-        gpu.sync()?;
+    pub fn release(&mut self, gpu: &dyn Backend, bytes: usize) -> (usize, anyhow::Result<()>) {
+        if let Err(e) = gpu.sync() { return (0, Err(e)); }
         let n = self.n_expert;
         let (mut freed, mut dropped, mut left) = (0, 0, bytes);
         // A table sync that fails after a pool has already shrunk leaves the device table stale. The slots are gone
@@ -543,10 +550,10 @@ impl ExpertCache {
         if freed > 0 {
             crate::say!("expert slots: released {} MB ({dropped} slots) for a KV growth", freed >> 20);
         }
-        match err {
-            None => Ok(freed),
+        (freed, match err {
+            None => Ok(()),
             Some(e) => Err(e.context(format!("expert slots: released {freed} bytes, then a table sync failed"))),
-        }
+        })
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -731,7 +738,7 @@ mod tests {
         // Give each slot's start a byte that names its owner, so the copy can be checked.
         let pool = c.pools[0].buf.clone();
         d.store(&pool, |v| for s in 0..8 { v[s * 128] = s as u8 + 1 });
-        let freed = c.release(&d, 2 * 128).unwrap();
+        let (freed, r) = c.release(&d, 2 * 128); r.unwrap();
         assert_eq!(freed, 2 * 128);
         assert_eq!(c.resident_count(), 6);
         assert_eq!(c.slot_bytes_total(), 6 * 128);
@@ -757,13 +764,13 @@ mod tests {
     fn release_frees_enough_and_no_more() {
         let d = Mem::new();
         let mut c = fake(2, 4, 4, None);
-        assert_eq!(c.release(&d, 0).unwrap(), 0);
+        assert_eq!(c.release(&d, 0).0, 0);
         assert_eq!(c.resident_count(), 8);
-        let freed = c.release(&d, 129).unwrap();
+        let (freed, r) = c.release(&d, 129); r.unwrap();
         assert_eq!(freed, 2 * 128, "129 bytes take two 128-byte slots");
         assert_eq!(c.resident_count(), 6);
         // More than the pool holds: everything goes, and the pool is empty rather than gone.
-        let freed = c.release(&d, 1 << 40).unwrap();
+        let (freed, r) = c.release(&d, 1 << 40); r.unwrap();
         assert_eq!(freed, 6 * 128);
         assert_eq!(c.resident_count(), 0);
         assert_eq!(c.slot_bytes_total(), 0);
@@ -777,7 +784,7 @@ mod tests {
         d.fail_dtoh = true;
         let mut c = fake(2, 4, 4, None);
         let before = (c.resident_count(), c.slot_bytes_total(), c.slot(0, 0));
-        assert_eq!(c.release(&d, 4 * 128).unwrap(), 0);
+        assert_eq!(c.release(&d, 4 * 128).0, 0);
         assert_eq!((c.resident_count(), c.slot_bytes_total(), c.slot(0, 0)), before);
     }
 
@@ -919,7 +926,9 @@ mod tests {
         let mut g = Mem::new();
         let mut c = fake_pools(&[300], 4);
         g.fail_put = true;
-        let e = c.release(&g, 4 * 128).expect_err("the table sync fails");
+        let (freed, r) = c.release(&g, 4 * 128);
+        let e = r.expect_err("the table sync fails");
+        assert!(freed > 0, "the freed count is a value, not just a message: {freed}");
         assert!(format!("{e:#}").contains("released"), "{e:#}");
         assert!(c.pools[0].buf.len() < 300 * 128, "the pool shrank before the failure");
     }
@@ -934,7 +943,7 @@ mod tests {
         let before: Vec<u64> = c.pools.iter().map(|p| p.buf.addr()).collect();
         let (addr, len, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
         let p = c.pools.iter().position(|p| addr >= p.buf.addr() && addr < p.buf.addr() + p.buf.len() as u64).unwrap();
-        let freed = c.release(&g, 1 << 20).unwrap();
+        let (freed, r) = c.release(&g, 1 << 20); r.unwrap();
         assert!(freed > 0, "the other pool freed its slots");
         assert_eq!(c.pools[p].buf.addr(), before[p], "the lent pool's buffer did not move");
         assert_eq!(c.pools[p].buf.len(), 300 * 128, "nor shrink");

@@ -1235,13 +1235,10 @@ impl<'a> GpuModel<'a> {
         } else { None };
         // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
         // non-MoE model or STRATA_EXPERT_MB — its own slab as before.
-        // A failed loan is not a failed load: the scratch allocates its own slab instead (the cache budget was sized
-        // with the loan in mind, so this is the fallback the code had before the loan existed).
+        // A failed loan fails the load: it is a device or table-sync error, and the cache's host and device views may
+        // disagree, so carrying on with a private slab would prefill against an expert cache nobody can trust.
         let lent = match (cache.as_mut(), lend) {
-            (Some(c), Some(b)) => match c.lend(&*gpu, b) {
-                Ok(l) => l,
-                Err(e) => { crate::say!("prefill scratch: no loan from the expert pools ({e:#}); it takes its own slab"); None }
-            },
+            (Some(c), Some(b)) => c.lend(&*gpu, b)?,
             _ => None,
         };
         let pf = match lent {
@@ -1700,7 +1697,12 @@ impl<'a> GpuModel<'a> {
                     // The driver also refuses an allocation of exactly the free bytes (`mem_info` is a min of the
                     // runtime's and the kernel's count, and the allocator needs room of its own), so leave headroom.
                     let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
-                    if let Some(c) = self.cache.as_mut() { c.release(g, short)?; }
+                    if let Some(c) = self.cache.as_mut() {
+                        // The bytes are gone even when a table sync failed: retry with them, and only report the
+                        // failure if the retry cannot use them.
+                        let (_, r) = c.release(g, short);
+                        if let Err(e) = r { crate::say!("warning: releasing expert slots: {e:#}"); }
+                    }
                     attempt = g.alloc(len);
                 }
                 match attempt {
