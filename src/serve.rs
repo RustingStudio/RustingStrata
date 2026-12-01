@@ -15,6 +15,9 @@ pub struct Request {
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
     pub proxied: bool,
+    /// `Origin` and `Access-Control-Request-Headers`, for `--cors-origin`.
+    pub origin: String,
+    pub cors_headers: String,
     pub body: Vec<u8>,
     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
     pub queued: Option<std::sync::Arc<Queued>>,
@@ -29,6 +32,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
     let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
@@ -45,6 +49,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => json = v.starts_with("application/json"),
             "forwarded" | "x-real-ip" => proxied = true,
+            "origin" => origin = v.to_string(),
+            "access-control-request-headers" => cors_headers = v.to_string(),
             _ if k.starts_with("x-forwarded-") => proxied = true,
             _ => {}
         }
@@ -77,7 +83,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         body.resize(len, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Request { method, path, host, auth, json, proxied, body, queued: None })
+    Ok(Request { method, path, host, auth, json, proxied, origin, cors_headers, body, queued: None })
 }
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
@@ -154,7 +160,7 @@ impl Queued {
                 // A dropped request leaves only this thread's reference: write nothing for it.
                 if *g || std::sync::Arc::strong_count(&q) == 1 { return; }
                 // Written under the lock, so `take` returns after a write in progress.
-                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(SSE_HEAD.as_bytes()) };
+                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(sse_head(&c).as_bytes()) };
                 if out.is_err() { return; }
                 wait = KEEP;
             }
@@ -170,7 +176,47 @@ impl Queued {
 }
 
 /// The response head of a streamed chat.
-pub const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+pub fn sse_head(c: &std::net::TcpStream) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n", cors(c))
+}
+
+/// `--cors-origin`: the origins whose pages may call the server (`*` for any). Not set: no CORS headers.
+pub static CORS_ORIGINS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The CORS header lines (each ending in CRLF) for a request from `origin`; empty when `--cors-origin` is not set or
+/// does not name it. `requested` is the preflight's `Access-Control-Request-Headers`, allowed besides the key headers.
+pub fn cors_lines(origin: &str, requested: &str) -> String {
+    CORS_ORIGINS.get().map_or_else(String::new, |a| cors_lines_for(a, origin, requested))
+}
+
+fn cors_lines_for(allowed: &[String], origin: &str, requested: &str) -> String {
+    let o = if allowed.iter().any(|a| a == "*") { "*" } else if !origin.is_empty() && allowed.iter().any(|a| a == origin) { origin } else { return String::new() };
+    let extra = if requested.is_empty() { String::new() } else { format!(", {requested}") };
+    format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+        Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key{extra}\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n")
+}
+
+/// The CORS lines of each open connection's request, by peer address: the response heads are written in many
+/// places, each takes its connection's lines (`cors`) once, as every connection carries one response.
+static CORS_CONNS: std::sync::Mutex<Option<std::collections::HashMap<std::net::SocketAddr, String>>> = std::sync::Mutex::new(None);
+
+/// Keeps `r`'s CORS lines for the response head of connection `c` (nothing when `--cors-origin` is not set).
+pub fn cors_keep(c: &std::net::TcpStream, r: &Request) {
+    let lines = cors_lines(&r.origin, "");
+    if lines.is_empty() { return }
+    let Ok(p) = c.peer_addr() else { return };
+    let mut m = CORS_CONNS.lock().unwrap();
+    let m = m.get_or_insert_default();
+    // ponytail: a connection whose head was never written leaves its entry; the cap bounds that.
+    if m.len() > 4096 { m.clear(); }
+    m.insert(p, lines);
+}
+
+/// The CORS lines kept for connection `c` (`cors_keep`), taken for its response head; empty without them.
+pub fn cors(c: &std::net::TcpStream) -> String {
+    if CORS_ORIGINS.get().is_none() { return String::new() }
+    c.peer_addr().ok().and_then(|p| CORS_CONNS.lock().unwrap().as_mut()?.remove(&p)).unwrap_or_default()
+}
 
 /// `alive` with the time between two comments (`None`: no stream, nothing is written).
 pub fn alive_every<T>(c: &std::net::TcpStream, every: Option<std::time::Duration>, f: impl FnOnce() -> T) -> T {
@@ -231,8 +277,9 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
 }
 
 /// Writes one response with a body.
-pub fn send(c: &mut impl std::io::Write, status: &str, ty: &str, b: &str) {
-    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
+    use std::io::Write;
+    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{b}", b.len(), cors(c));
 }
 
 /// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
@@ -734,6 +781,17 @@ fn date(secs: u64) -> String {
 
 #[cfg(test)]
 mod usage_tests {
+    /// `--cors-origin`: a listed origin is echoed, `*` allows any, another origin gets no CORS lines.
+    #[test]
+    fn cors_origins() {
+        let list = ["http://a.example".to_string(), "http://b.example".into()];
+        let l = super::cors_lines_for(&list, "http://b.example", "x-stainless-os");
+        assert!(l.starts_with("Access-Control-Allow-Origin: http://b.example\r\n") && l.contains("x-api-key, x-stainless-os\r\n") && l.contains("Vary: Origin"));
+        assert!(super::cors_lines_for(&list, "http://evil.example", "").is_empty());
+        assert!(super::cors_lines_for(&list, "", "").is_empty());
+        assert!(super::cors_lines_for(&["*".into()], "", "").starts_with("Access-Control-Allow-Origin: *\r\n"));
+    }
+
     #[test]
     fn slot_file_names_stay_in_the_folder() {
         for f in ["a.bin", "slot_0-save.bin", "x"] { assert!(super::plain_file_name(f), "{f}"); }

@@ -543,7 +543,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             (k, m.prefill_embds(&seq[k..]))

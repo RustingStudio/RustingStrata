@@ -192,6 +192,13 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
+- `--cors-origin http://127.0.0.1:9999` (`serve`, comma-separated, or `*` for any origin) lets a web UI served from
+  another origin call the server from a browser. The responses carry `Access-Control-Allow-Origin` (the request's
+  origin when it is listed, or `*`), `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization`,
+  `Content-Type`, `x-api-key` and what the preflight asks for) and `Vary: Origin`, and a preflight `OPTIONS` is
+  answered `204` before the key check. Every other request still needs the key. Without the flag no CORS headers
+  are sent and a browser on another origin cannot call the server. Set `--api-key` with it: without a key any page
+  the browser opens may then use the server.
 - `--auto-unload 600` (`serve`) frees the model after 600 seconds without a chat request: the VRAM and the memory of
   the process go back to the system, so an idle home server does not hold the GPU. The next chat request loads the
   model again with the same options and is answered after the load; the model stays in `/v1/models` meanwhile, and
