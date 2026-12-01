@@ -176,10 +176,15 @@ pub struct ClipModel {
 impl ClipModel {
     pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
         let g = Gguf::open(path)?;
+        // A model GGUF with the vision tower embedded (clip.vision.* keys and v.* tensors next to the text
+        // model's) opens as its own projector; a separate file must say it is one.
+        if !has_embedded_vision(&g) {
+            let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
+            anyhow::ensure!(arch == "clip", "{}: not a CLIP projector (architecture {arch})", path.display());
+            anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
+                "{}: general.type is not mmproj", path.display());
+        }
         let cfg = ClipConfig::from_gguf(&g)?;
-        anyhow::ensure!(cfg.arch == "clip", "{}: not a CLIP projector (architecture {})", path.display(), cfg.arch);
-        anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
-            "{}: general.type is not mmproj", path.display());
         Ok(ClipModel { g, cfg })
     }
 
@@ -230,6 +235,18 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         Ok(_) => true,
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
     })
+}
+
+/// A text model GGUF that also carries a vision tower: `clip.vision.*` metadata under a non-clip architecture.
+fn has_embedded_vision(g: &Gguf) -> bool {
+    g.meta.get("general.architecture").and_then(Value::as_str).is_some_and(|a| a != "clip")
+        && g.meta.contains_key("clip.vision.embedding_length")
+}
+
+/// `model` itself when it embeds a vision tower (see `has_embedded_vision`), so no `--mmproj` is needed.
+pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
+    let g = Gguf::open(model).ok()?;
+    has_embedded_vision(&g).then(|| model.to_path_buf())
 }
 
 /// Validate that the projector's output width matches the text model's embedding width.

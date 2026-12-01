@@ -575,26 +575,35 @@ fn gemm_expert_throughput() {
         let gpu = &*gpu;
         eprintln!("backend {bk}");
         let g = Gguf::open(&p).unwrap();
-        let w = Weights::new(&g).unwrap();
-        for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight"] {
+        // Straight from the file: Weights::new refuses own-forward architectures such as gigachat4.
+        let get = |n: &str| { let t = &g.tensors[n]; Tensor { ty: GgmlType::from_u32(t.ty).unwrap(), cols: t.dims[0] as usize, rows: t.dims[1..].iter().product::<u64>() as usize, data: g.bytes(t), scale: 1.0 } };
+        // STRATA_BENCH_LAYER picks a MoE layer (GigaChat 4's layer 0 is dense).
+        let l = std::env::var("STRATA_BENCH_LAYER").unwrap_or_else(|_| "0".into());
+        for name in ["ffn_gate_exps", "ffn_down_exps"].map(|n| format!("blk.{l}.{n}.weight")) {
+            let name = name.as_str();
             if !g.tensors.contains_key(name) { continue; }
-            let t = w.get(name).unwrap();
+            let t = get(name);
             let ne = g.tensors[name].dims[2] as usize;
             let (rows, eb) = (t.rows / ne, t.data.len() / ne);
             let dt = gpu.upload(&t).unwrap();
-            for c in [8usize, 32, 64] {
+            for c in [8usize, 21, 32, 64] {
                 let m = ne * c;
                 let tiles: Vec<u64> = (0..ne).flat_map(|e| [dt.ptr + (e * eb) as u64, (c * e) as u64 | (c as u64) << 32]).collect();
-                let (dtl, dx) = (up(gpu, &tiles), up(gpu, &xs(m * t.cols)));
+                // Gate/up read the rows of a 512-token chunk through `xrow`, as `swiglu_chunk` does; down its own rows.
+                let gate = name.contains("gate");
+                let n_x = if gate { 512 } else { m };
+                let xrow: Vec<i32> = (0..m).map(|i| (i * 7919 % n_x) as i32).collect();
+                let (dtl, dx, dr) = (up(gpu, &tiles), up(gpu, &xs(n_x * t.cols)), up(gpu, &xrow));
                 let dy = gpu.zeros::<f32>(m * rows).unwrap();
-                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), ne, dx.addr(), t.cols, m, 0, dy.addr(), rows, 0).unwrap();
-                for _ in 0..3 { run(); }
+                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), ne, dx.addr(), t.cols, n_x, if gate { dr.addr() } else { 0 }, dy.addr(), rows, SAME_X * gate as i32).unwrap();
+                for _ in 0..30 { run(); }
                 gpu.sync().unwrap();
                 let t0 = std::time::Instant::now();
-                for _ in 0..10 { run(); }
+                for _ in 0..20 { run(); }
                 gpu.sync().unwrap();
-                let s = t0.elapsed().as_secs_f64() / 10.0;
-                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:2} per expert: {:8.3} ms", t.ty.name(), t.cols, s * 1e3);
+                let s = t0.elapsed().as_secs_f64() / 20.0;
+                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:2} per expert: {:8.3} ms {:6.1} GB/s {:5.2} TFLOP/s", t.ty.name(), t.cols, s * 1e3,
+                    t.data.len() as f64 / s / 1e9, 2.0 * (m * rows * t.cols) as f64 / s / 1e12);
             }
         }
     }
@@ -1204,6 +1213,20 @@ fn norm_rope_and_gate_ops_match_cpu() {
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, 1e7) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope");
+        // rope_mrope_segments: an image grid 5 wide, 3 high, after a text token, matches rope_mrope token by token.
+        let mut tp: Vec<[i32; 4]> = vec![[39; 4]];
+        tp.extend((0..15).map(|k| [40, 40 + k / 5, 40 + k % 5, 0]));
+        let segs = rusting_strata::backend::mrope_segments(&tp);
+        assert_eq!(segs.len(), 4, "{segs:?}");
+        let n = tp.len();
+        let dx = up(gpu, &x[..2 * n * hd]);
+        let first: Vec<i32> = segs.iter().flat_map(|&(a, ..)| tp[a].map(|p| [p, 0]).concat()).collect();
+        let step = up(gpu, &first);
+        rusting_strata::backend::rope_mrope_segments(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, 1e7, sec).unwrap();
+        let mut want = x[..2 * n * hd].to_vec();
+        for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, 1e7) }
+        let got = down::<f32>(gpu, &dx);
+        close(&got, &want, "rope_mrope_segments");
         // rms_norm_rope == rms_norm then rope_neox, from rows 160 floats apart.
         let dx = up(gpu, &x[..6 * 160]);
         let (d1, d2) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap());
@@ -1647,7 +1670,7 @@ fn gemv_partial_superblocks_and_q2_0() {
         for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
-                let (rows, nt, ne) = (40, 3, 4);  // ne experts of `rows` rows for moe_gemv
+                let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
                 let data = random_tensor(ty, ne * rows, cols, cols as u32 + ty as u32);
                 let all = Tensor { ty, cols, rows: ne * rows, data: &data, scale: 1.0 };
                 let t = Tensor { rows, data: &data[..ty.row_bytes(cols as u64) * rows], ..all };

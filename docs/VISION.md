@@ -4,7 +4,8 @@ Status: Qwen3-VL image input works on the CPU path and on the GPU path. The proj
 preprocessing, prompt expansion and M-RoPE text integration run against `qwen3.5-2b` +
 `qwen3.5-2b-mmproj.gguf`; `generate`/`chat --image` and `serve` image requests (OpenAI `image_url` and
 Anthropic image blocks) work with or without `--gpu`. Without `--mmproj` the first `mmproj*.gguf` next to
-the model is used; `--mmproj none` loads no projector. Qwen3.8 Flash-Next (`qwen4exp`, with PLE and QSA
+the model is used; `--mmproj none` loads no projector, and `serve` then answers an image request with a `400` that
+names `--mmproj`. Qwen3.8 Flash-Next (`qwen4exp`, with PLE and QSA
 layers) takes images too, on the CPU and the GPU: an image row gets the PLE input of its placeholder token and
 the QSA indexer turns it by its M-RoPE positions. Checked with unsloth's UD-IQ2_XS and `mmproj-F16.gguf`
 (the same `qwen3vl_merger` graph as Qwen3.6, `projection_dim` 2560).
@@ -118,8 +119,15 @@ placeholder position `p0`; `t = p0`, `x = p0 + i % nx`, `y = p0 + i / nx`, `z = 
 - `generate --image` and `chat --image` load the projector, encode the images, expand `<image>`, and feed the
   prompt through `feed_prompt`.
 - `serve` parses OpenAI `image_url` blocks and Anthropic `image` blocks (base64 or URL); `Msg` carries the
-  image URLs and the template renders one `<image>` placeholder per image. The chat page has an attach
-  button, drag/paste, previews and sends `image_url` blocks with the message.
+  image URLs and the template renders one `<image>` placeholder per image. An `http(s)` image is fetched only
+  from public addresses: the host's addresses are checked when each connection is made, so also for every
+  redirect, and loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused, also when
+  written as IPv4-mapped, NAT64 or 6to4 IPv6 addresses; `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` turns the address
+  check off for a trusted local setup. With `HTTP(S)_PROXY`/`ALL_PROXY` set, image downloads go through the
+  proxy like the server's other downloads (`NO_PROXY` applies): the proxy's own address is allowed, the image
+  host is checked before connecting but resolved again by the proxy, so a DNS answer that changes in between is
+  not caught, and redirects are not followed. The chat page has an attach button, drag/paste, previews and sends
+  `image_url` blocks with the message.
 - GPU image prompts: prefill on the CPU, copy the CPU state into the GPU's KV/recurrent buffers
   (`GpuModel::load_state`), then decode on the GPU. The CPU prefill does the full M-RoPE; the GPU only needs
   the text RoPE offset (`GpuModel::rope_offset`), so no CUDA/Vulkan M-RoPE kernel is needed.

@@ -134,7 +134,9 @@ pub struct GigaChat4Model<'a> {
     state: Vec<State>,
     rope: Rope,
     /// Share of a layer's VRAM-cache misses that the CPU computes while the GPU runs the rest (see `ffn`).
-    cpu_share: std::cell::Cell<f32>,
+    /// The decode balances in [0]; a prefill chunk in [1 + layer], each layer apart: a chunk's misses are many
+    /// experts of many tokens each, and how many miss differs a lot between layers (few in the middle ones).
+    cpu_share: Vec<std::cell::Cell<f32>>,
     /// Loaded with `MTP` on, and dropped when a draft cannot be rolled back.
     mtp: Option<Mtp<'a>>,
     /// MTP drafts checked and accepted.
@@ -193,6 +195,9 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 
 impl<'a> GigaChat4Model<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
+        // More of the expert cache in VRAM: 95% of free VRAM on a card with 8 GB or more free (decode +10% on a
+        // 12 GB card), the 80% default below that so a smaller card keeps room to stage experts.
+        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let cfg = GigaChat4Config::from_gguf(g)?;
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
         let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();
@@ -253,7 +258,7 @@ impl<'a> GigaChat4Model<'a> {
             out_w: Mat::load(g, "output.weight")?,
             state: vec![State::default(); layers.len()],
             rope,
-            cpu_share: std::cell::Cell::new(0.5),
+            cpu_share: vec![std::cell::Cell::new(0.5); 1 + layers.len()],
             mtp,
             drafts: (0, 0),
             layers,
@@ -393,7 +398,12 @@ impl<'a> GigaChat4Model<'a> {
         let alpha_kv = (c.n_embd as f32 / kl as f32).sqrt();
         let qr: Vec<f32> = p[1].par_chunks_exact(c.q_lora).flat_map_iter(|x| w.q_a_norm.apply(x, eps).into_iter().map(|v| v * alpha_q)).collect();
         let qrs: Vec<&[f32]> = qr.chunks_exact(c.q_lora).collect();
-        let mut q = matvec_rows(&w.q_b, &qrs);
+        // one decode token past the indexer's window: its indexer query rides with q (one round trip)
+        let long: Vec<usize> = (0..nt).filter(|&t| w.ix.is_some() && p0 + t >= c.idx_top_k).collect();
+        let (mut q, mut iq) = match &w.ix {
+            Some(ix) if nt == 1 && long.len() == 1 => { let mut r = rows(&[w.q_b, ix.q_b], &qrs); let iq = r.pop(); (r.pop().unwrap(), iq) }
+            _ => (matvec_rows(&w.q_b, &qrs), None),
+        };
         if nt == 1 { self.tr("q", il as i32, &q); }
         let rope = &self.rope;
         let kvs: Vec<f16> = p[2].par_chunks_exact(row).enumerate().flat_map_iter(|(t, kv)| {
@@ -417,12 +427,10 @@ impl<'a> GigaChat4Model<'a> {
                 rope_neox(&self.rope, &mut ik, p0 + t);
                 self.state[il].ik.extend_from_slice(&ik);
             }
-            let long: Vec<usize> = (0..nt).filter(|&t| p0 + t >= c.idx_top_k).collect();
             if !long.is_empty() {
-                let iq = matvec_rows(&ix.q_b, &long.iter().map(|&t| qrs[t]).collect::<Vec<_>>());
+                let mut iq = iq.take().unwrap_or_else(|| matvec_rows(&ix.q_b, &long.iter().map(|&t| qrs[t]).collect::<Vec<_>>()));
                 let sc = 1.0 / ((hd * c.idx_n_head) as f32).sqrt();
                 let nq = c.idx_n_head * hd;
-                let mut iq = iq;
                 let rope = &self.rope;
                 iq.par_chunks_exact_mut(nq).zip(&long).for_each(|(q, &t)| {
                     for h in q.chunks_exact_mut(hd) { rope_neox(rope, h, p0 + t); }
@@ -475,7 +483,7 @@ impl<'a> GigaChat4Model<'a> {
             None => self.mla_heads(il, &q, &sels, p0, scale, gpu, &lists, &causal),
         };
         if nt == 1 { self.tr("attn_pregate", il as i32, &heads); }
-        for (x, g) in heads.iter_mut().zip(&p[0]) { *x *= sigmoid(*g); }
+        heads.par_chunks_mut(4096).zip(p[0].par_chunks(4096)).for_each(|(h, g)| for (x, g) in h.iter_mut().zip(g) { *x *= sigmoid(*g); });
         matvec_rows(&w.out, &heads.chunks_exact(nh * vd).collect::<Vec<_>>())
     }
 
@@ -591,7 +599,7 @@ impl<'a> GigaChat4Model<'a> {
                 let nl = dexps.rows / ne;
                 // Experts resident in VRAM run on the GPU; of the others the CPU computes `cpu_share` while the GPU
                 // uploads and runs the rest (as in `kolibri::forward`).
-                let (share, fixed) = self.share();
+                let (share, fixed) = self.share(0);
                 let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
                 // An expert is a hit only when its three matrices are in VRAM (each has its own slot).
                 let mats: Vec<[Mat; 3]> = ex.iter().map(|&e| [gexps, uexps, dexps].map(|m| m.expert_opt(e, ne, share == 0.0))).collect();
@@ -653,7 +661,7 @@ impl<'a> GigaChat4Model<'a> {
                     (per_token(&list), t.elapsed().as_secs_f32())
                 };
                 let ((a, tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed && n_miss > 0 { self.balance(0, tg, tc); }
                 let mut mix: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
                 if !apart { return mix; }
                 if nt == 1 { self.tr("ffn_moe_out", il as i32, &mix); }
@@ -671,18 +679,19 @@ impl<'a> GigaChat4Model<'a> {
     }
 
     /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or set by the user).
-    fn share(&self) -> (f32, bool) {
+    fn share(&self, i: usize) -> (f32, bool) {
         static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let fixed = *FIXED.get_or_init(|| {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
         if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
-        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
+        (fixed.unwrap_or(self.cpu_share[i].get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
-    fn balance(&self, tg: f32, tc: f32) {
-        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+    fn balance(&self, i: usize, tg: f32, tc: f32) {
+        let c = &self.cpu_share[i];
+        if tg + tc > 0.0 { c.set((c.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
     }
 
     /// `ffn` for the tokens of a prefill chunk, token-major. A routed expert is read once and applied to every token
@@ -705,18 +714,23 @@ impl<'a> GigaChat4Model<'a> {
                 }
                 if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
                     by_e.keys().collect::<Vec<_>>().par_iter().for_each(|&&e| {
-                        for m in [gexps, uexps, dexps] { m.prefetch_expert(e, ne); }
+                        for m in [gexps, uexps, dexps] { m.prefetch_expert_whole(e, ne); }
                     });
                 }
-                let (share, fixed) = self.share();
-                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, share == 0.0))).collect();
-                let n_miss = gates.iter().filter(|g| g.1.gpu.is_none()).count();
-                let mut left = (share * n_miss as f32).round() as usize;
+                let (share, fixed) = self.share(1 + il);
+                // A chunk never evicts: its misses stream through `swiglu_chunk`'s slots or run on the CPU, and
+                // admitting each would thrash the cache the decode needs (hits fell to 0 with the share at 0).
+                let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, false); if x.gpu.is_some() { x } else { x.staged() } };
+                let gates: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, gexps.expert_opt(e, ne, false))).collect();
+                // The CPU takes the misses with the fewest tokens: its time grows with the tokens, while a staged
+                // expert costs the GPU mostly its copy.
+                let mut misses: Vec<usize> = gates.iter().filter(|g| g.1.gpu.is_none()).map(|g| g.0).collect();
+                let n_miss = misses.len();
+                misses.sort_by_key(|e| by_e[e].len());
+                misses.truncate((share * n_miss as f32).round() as usize);
                 let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
                 for (e, g) in gates {
-                    if g.gpu.is_none() && left > 0 {
-                        left -= 1;
+                    if g.gpu.is_none() && misses.contains(&e) {
                         on_cpu.push((e, g, uexps.expert_host(e, ne), dexps.expert_host(e, ne)));
                     } else {
                         on_gpu.push((e, if g.gpu.is_some() { g } else { g.staged() }, on(uexps, e), on(dexps, e)));
@@ -760,14 +774,14 @@ impl<'a> GigaChat4Model<'a> {
                     (out, t.elapsed().as_secs_f32())
                 };
                 let ((a, gsum, tg), (b, tc)) = rayon::join(gpu, cpu);
-                if !fixed && n_miss > 0 { self.balance(tg, tc); }
+                if !fixed && n_miss > 0 { self.balance(1 + il, tg, tc); }
                 // Each token sums its experts in its own selection order, as `ffn` does; the shared expert is added last.
                 let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
                 for (e, dy) in a.iter().chain(&b) {
                     for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
                 }
                 let mut mix = if gsum.as_ref().is_some_and(|g| g.1) { vec![0f32; xs.len() * nl] } else { swiglu(gate_sh, up_sh, down_sh, &xs, lim_sh) };
-                for (t, m) in mix.chunks_exact_mut(nl).enumerate() {
+                mix.par_chunks_exact_mut(nl).enumerate().for_each(|(t, m)| {
                     let mut sum = vec![0f32; nl];
                     // An expert of the device's chunk has no row here: its weighted output is in `gsum`.
                     for (d, &(_, w)) in ds[t].iter().zip(&sels[t]).filter(|(d, _)| !d.is_empty()) {
@@ -775,7 +789,7 @@ impl<'a> GigaChat4Model<'a> {
                     }
                     if let Some((g, _)) = &gsum { for j in 0..nl { sum[j] += g[t * nl + j]; } }
                     for j in 0..nl { m[j] += sum[j]; }
-                }
+                });
                 mix
             }
         }
@@ -829,8 +843,8 @@ impl<'a> GigaChat4Model<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
-            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
+            eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2} (prefill: mean of the layers)",
+                t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), if nt > 1 { self.cpu_share[1..].iter().map(|c| c.get()).sum::<f32>() / (self.cpu_share.len() - 1) as f32 } else { self.cpu_share[0].get() });
         }
         xs
     }
@@ -846,8 +860,9 @@ impl<'a> GigaChat4Model<'a> {
         let hr: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
         let att = if matches!(self.layers[il].mixer, Mixer::Gdn(_)) { self.gdn(il, &hr) } else { let t = std::time::Instant::now(); let a = self.mla(il, &hr, p0); t_mla = t.elapsed().as_secs_f64(); a };
         if nt == 1 { self.tr("attn_out", il as i32, &att); }
-        let post: Vec<Vec<f32>> = att.par_chunks_exact(n).map(|a| self.layers[il].post_attn_norm.apply(a, eps)).collect();
-        for (x, a) in xs.iter_mut().zip(&post) { for j in 0..n { x[j] += a[j]; } }
+        xs.par_iter_mut().zip(att.par_chunks_exact(n)).for_each(|(x, a)| {
+            for (x, a) in x.iter_mut().zip(self.layers[il].post_attn_norm.apply(a, eps)) { *x += a; }
+        });
         if nt == 1 { self.tr("attn_residual", il as i32, &xs[0]); }
         let t_attn = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
@@ -856,8 +871,9 @@ impl<'a> GigaChat4Model<'a> {
         // A few tokens with MTP (a draft check) go the decode way: each picked expert once for all of them.
         let f = if nt == 1 || (nt <= 4 && self.mtp.is_some()) { self.ffn(il, &hs) } else { self.ffn_batch(il, &hs) };
         if nt == 1 { self.tr("ffn_out", il as i32, &f); }
-        let post: Vec<Vec<f32>> = f.par_chunks_exact(n).map(|a| self.layers[il].post_ffw_norm.apply(a, eps)).collect();
-        for (x, a) in xs.iter_mut().zip(&post) { for j in 0..n { x[j] += a[j]; } }
+        xs.par_iter_mut().zip(f.par_chunks_exact(n)).for_each(|(x, a)| {
+            for (x, a) in x.iter_mut().zip(self.layers[il].post_ffw_norm.apply(a, eps)) { *x += a; }
+        });
         if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
         [t_attn, t_mla, t.elapsed().as_secs_f64()]
     }

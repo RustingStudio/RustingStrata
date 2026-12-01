@@ -724,9 +724,11 @@ fn gpu_image_prefill_matches_cpu() {
     assert_eq!(st.pos, p.ids.len());
     assert_eq!(st.rope_pos, [p.next_position; 4]);
 
-    for (bk, gpu) in common::backends() {
+    // Chunk 0: one token per forward; 16: text runs and image rows in batched forwards.
+    for ((bk, gpu), chunk) in [0, 16].into_iter().flat_map(|c| common::backends().into_iter().map(move |b| (b, c))) {
+        let bk = format!("{bk} chunk {chunk}");
         eprintln!("backend {bk}");
-        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let mut gm = GpuModel::load(&m, gpu, 256, chunk, 512 << 20, 0).unwrap();
         gm.adapt_every = 0;
         let got = gm.prefill_image(&p, &[feats.clone()]).unwrap();
         assert_eq!(gm.pos, p.ids.len(), "backend {bk}: KV rows");

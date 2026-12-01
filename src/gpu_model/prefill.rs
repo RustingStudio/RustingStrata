@@ -256,10 +256,6 @@ impl GpuModel<'_> {
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
-        // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing. The reset
-        // is `STRATA_NO_RESET_COUNTS`-gated: the first measured serve reply decoded at 20.8 tok/s (hit 31.8%) with the
-        // reset, against 29.9-31.1 (hit 60-62%) on the bench path that never resets, so the flag drops it for the A/B.
-        if self.reset_counts_after_prefill && std::env::var_os("STRATA_NO_RESET_COUNTS").is_none() { self.reset_counts(); }
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -274,6 +270,39 @@ impl GpuModel<'_> {
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
+    /// Image rows of a prompt in one batched forward, up to a chunk. Returns how many rows it ran: 0 when this model
+    /// has no batched prefill for them, and never `ids`' last row (the caller takes that row's logits from
+    /// `step_embed`).
+    pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
+        let c = &self.m.cfg;
+        let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
+        if c.mrope_sections.is_none() || self.qsa.is_some() || self.ple_ring.is_some() { return Ok(0); }
+        let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
+        if n < 2 { return Ok(0); }
+        let segs = crate::backend::mrope_segments(&pos[..n]);
+        let first = segs.iter().flat_map(|&(a, ..)| pos[a].map(|p| [p, 0]).concat()).collect();
+        anyhow::ensure!(self.pos + n <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        self.kv_need(self.cur, self.pos + n)?;
+        let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
+        self.pf_mrope = Some((segs, first));
+        let r = self.prefill_chunk(&ids[..n], Some((&emb, &[])), None);
+        self.pf_mrope = None;
+        r?;
+        crate::term::prefilled(n);
+        Ok(n)
+    }
+
+    /// `rope_neox` of `t` tokens' heads at `x` (`per` a token, `stride` floats apart). Image rows (`pf_mrope`) turn
+    /// each M-RoPE section by its own position: in each segment a section that moves turns token by token, one that
+    /// stays turns the segment's rows as one token.
+    fn rope_chunk(&self, x: u64, stride: usize, t: usize, per: usize, rope: u64) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let (Some((segs, _)), Some(sec), Some(buf)) = (&self.pf_mrope, c.mrope_sections, &self.pf_mrope_buf) else {
+            return self.gpu.rope_neox(x, stride, t * per, per, c.n_rot, rope, c.rope_base);
+        };
+        crate::backend::rope_mrope_segments(&*self.gpu, x, stride, per, segs, buf.addr(), c.n_rot, c.rope_base, sec)
+    }
+
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
     fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
         if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
@@ -285,11 +314,11 @@ impl GpuModel<'_> {
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
     /// expert to place: skip the scan over all its entries (issue #34 R2).
     fn adapt_experts(&mut self) -> anyhow::Result<()> {
-        let adapt = self.adapt_every > 0;
+        let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu)?; }
+                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -335,7 +364,7 @@ impl GpuModel<'_> {
 
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
-    fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+    pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
@@ -465,6 +494,10 @@ impl GpuModel<'_> {
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
+        if let Some((_, first)) = &self.pf_mrope {
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
+            self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
+        }
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = self.cache.is_some().then(Prefetch::start);
         let owned: (Vec<f32>, Vec<f32>);
@@ -679,11 +712,11 @@ impl GpuModel<'_> {
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    if use_rope { g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, c.rope_base)?; }
+                    if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    if use_rope { g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, c.rope_base)?; }
+                    if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
@@ -1152,8 +1185,11 @@ impl GpuModel<'_> {
         }
         self.pos += toks.len();
         let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
+        (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
-        nx.prefill_chunk(toks, Some((&xs, pe)), None)
+        let r = nx.prefill_chunk(toks, Some((&xs, pe)), None);
+        nx.pf_mrope = None;
+        r
     }
 
     /// `step_rows` for up to `batch_cap` distinct slots, on the GEMM kernels of prefill: one decode step a row, each

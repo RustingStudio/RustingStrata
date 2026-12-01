@@ -10,7 +10,7 @@ Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Recursive 
 GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The architectures, the GGUF types and the notes for each model are in
 [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.4.4.
+Version 1.4.5.
 
 ## Numbers
 
@@ -72,6 +72,24 @@ asks a few questions in the terminal. `rustingstrata update` replaces the binary
 only says whether one is out); `serve` prints a line at start when a newer release is out. A binary installed by a
 package manager (the AUR package) is updated with that package manager.
 
+To uninstall, delete the binary and the data folders. The models folder can be large; keep it if other tools use
+the files.
+
+- Linux: `rm ~/.local/bin/rustingstrata` (AUR: `yay -R rustingstrata-bin`), then `rm -r ~/.cache/rusting_strata`
+  (kernels, calibration, expert profiles) and `~/.local/share/rusting_strata` (downloaded models, usage stats).
+- Windows (PowerShell): delete `%LOCALAPPDATA%\Programs\RustingStrata`, `%LOCALAPPDATA%\rusting_strata` and the
+  Start menu entry, then remove the first folder from the user PATH:
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
+Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
+$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
+[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
+```
+
+`XDG_CACHE_HOME`/`XDG_DATA_HOME` or `--models` move these folders; delete them where you pointed them. Models that
+the chat page found in the Hugging Face or llama.cpp cache stay there.
+
 A GPU run needs one of:
 
 - an NVIDIA driver with the CUDA NVRTC library (loaded at run time). Volta (sm_70), Turing (sm_75) and Ampere or newer
@@ -96,7 +114,7 @@ your models folder. Any app that takes an OpenAI-compatible address (Open WebUI,
 use `http://127.0.0.1:8080/v1`.
 
 `rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server, speed test), GPU or CPU,
-the context length and the address, prints the command these make and runs it.
+which GPUs (every NVIDIA card by default), the context length and the address, prints the command these make and runs it.
 
 With flags:
 
@@ -111,8 +129,9 @@ rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. DeepSeek, GLM, Hy4 and
-Inkling 2 open the GPU by themselves.
+Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking; `--fast-cpu` runs the
+CPU with integer kernels instead, the mode for a machine without a usable GPU (see
+[USAGE.md](docs/USAGE.md#flags)). DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 
 ## Docs
 

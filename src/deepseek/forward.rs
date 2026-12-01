@@ -1,7 +1,7 @@
 //! Slow single-token CPU reference forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_many_opt, vec_f32};
+use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
 use super::{AttnKind, DsConfig};
 use crate::gguf::Gguf;
@@ -53,6 +53,32 @@ struct Cache {
     pend_s: Vec<Vec<f32>>,
 }
 
+/// Every layer's attention keys as f16 rows for `mla_attn` (GPU attention): a sink row a layer, then the raw and
+/// compressed rows as they come. A row is the key (`head_dim` values, zero-padded to `vd`) and `n_head` more dims,
+/// zero but in a layer's sink row, where dim vd + h holds head h's sink logit: head h's query has 1 at dim vd + h,
+/// so the sink row scores the sink and adds nothing to V (its first vd dims are zero).
+struct Gkv {
+    rows: Vec<u16>,
+    w: usize,
+    vd: usize,
+    /// Rows already on the card.
+    sent: usize,
+    sink: Vec<u32>,
+    /// Row of each raw key [layer][position] (u32::MAX: left out, outside every window).
+    raw: Vec<Vec<u32>>,
+    /// Row of each compressed key [layer][index].
+    comp: Vec<Vec<u32>>,
+}
+
+impl Gkv {
+    fn push(&mut self, k: &[f32]) -> u32 {
+        let n = self.rows.len() / self.w;
+        self.rows.extend(k.iter().map(|v| half::f16::from_f32(*v).to_bits()));
+        self.rows.resize((n + 1) * self.w, 0);
+        n as u32
+    }
+}
+
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
     tok_embd: Mat<'a>,
@@ -61,9 +87,15 @@ pub struct DsModel<'a> {
     engram_tab: Option<Mat<'a>>,
     layers: Vec<Layer<'a>>,
     cache: Vec<Cache>,
-    pre_prev: [f32; 4],
+    /// The keys on each GPU (`mla_attn`), a layer's on the GPU of its matrices; empty: attention on the CPU (no
+    /// GPU, or `STRATA_DS_CPU_ATTN`).
+    gkv: Vec<Box<Gkv>>,
+    /// The GPU of each layer's attention.
+    card: Vec<usize>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
+    cpu_share: std::cell::Cell<f32>,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -79,6 +111,9 @@ impl<'a> DsModel<'a> {
         };
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
+            // A layer's plain weights on one GPU: its attention then runs there.
+            let pre = format!("blk.{il}.");
+            super::mat::dev_pick(g.tensors.iter().filter(|(n, t)| n.starts_with(&pre) && !n.contains("_exps") && t.dims.len() == 2).map(|(_, t)| g.bytes(t).len()).sum());
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             let hcw = |s: &str| -> Result<Hcw> { Ok(Hcw { f: m(&format!("hc_{s}_fn.weight"))?, base: v(&format!("hc_{s}_base.weight"))?, scale: v(&format!("hc_{s}_scale.weight"))? }) };
@@ -100,17 +135,63 @@ impl<'a> DsModel<'a> {
             });
         }
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
+        // 80% default below that so a smaller card keeps room to stage experts.
+        if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let n = cfg.n_layer;
-        Ok(DsModel {
+        let vd = cfg.head_dim.next_multiple_of(64);
+        let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
+        let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
+        let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
+            .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
+        let mut m = DsModel {
             tok_embd: Mat::load(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
-            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), pre_prev: [1.0, 0.0, 0.0, 0.0], toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-        })
+            engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
+            cpu_share: std::cell::Cell::new(0.5), gkv, card,
+        };
+        m.gkv_build();
+        Ok(m)
     }
+
+    /// (Re)build the GPU key rows from the caches, leaving out raw rows outside every window; all go up again.
+    /// A GPU's key rows: the sinks of every layer, the raw rows of its layers, the compressed rows its layers read.
+    fn gkv_build(&mut self) {
+        for d in 0..self.gkv.len() {
+            let uses = self.uses(d);
+            let g = &mut self.gkv[d];
+            g.rows.clear();
+            g.sent = 0;
+            g.sink.clear();
+            for l in &self.layers {
+                let mut r = vec![0f32; g.vd + l.sinks.len()];
+                r[g.vd..].copy_from_slice(&l.sinks);
+                let at = g.push(&r);
+                g.sink.push(at);
+            }
+            for (il, c) in self.cache.iter().enumerate() {
+                g.comp[il] = if uses[il] { c.comp.iter().map(|k| g.push(k)).collect() } else { vec![] };
+                let w0 = c.raw.len().saturating_sub(self.cfg.window);
+                g.raw[il] = if self.card[il] != d { vec![] } else {
+                    c.raw.iter().enumerate().map(|(p, k)| if p < w0 { u32::MAX } else { g.push(k) }).collect()
+                };
+            }
+        }
+    }
+
+    /// Per source layer: whether a layer on GPU `d` reads its compressed rows.
+    fn uses(&self, d: usize) -> Vec<bool> {
+        let mut u = vec![false; self.layers.len()];
+        for (il, &c) in self.card.iter().enumerate() { if c == d { u[self.cfg.kv_src[il].max(0) as usize] = true; } }
+        u
+    }
+
+    /// The GPU of each layer's attention (its key rows live there).
+    pub fn attn_cards(&self) -> &[usize] { &self.card }
 
     /// Forget the whole sequence (new conversation).
     pub fn reset(&mut self) {
         self.cache.iter_mut().for_each(|c| *c = Cache::default());
-        self.pre_prev = [1.0, 0.0, 0.0, 0.0];
+        self.gkv_build();
         self.toks.clear();
     }
 
@@ -128,9 +209,9 @@ impl<'a> DsModel<'a> {
         }
     }
 
-    fn engram(&self, e: usize, il: usize, pos: usize, x: &mut [f32]) {
+    /// The hashed Engram table rows of the token at `pos` (layer slot `e`): the input of `engram_kv`.
+    fn engram_rows(&self, e: usize, pos: usize) -> Vec<f32> {
         let en = self.cfg.engram.as_ref().unwrap();
-        let (kvw, gatew) = self.layers[il].engram.as_ref().unwrap();
         let tab = self.engram_tab.unwrap();
         let (ng, nh) = (en.ngram, en.heads_per_ngram);
         let ncol = (ng - 1) * nh;
@@ -156,9 +237,13 @@ impl<'a> DsModel<'a> {
                 tab.row_into(id as usize, &mut rows[col * en.head_dim..(col + 1) * en.head_dim]);
             }
         }
+        rows
+    }
+
+    /// Add the gated Engram value `kv` (`engram_kv` of the token's rows) to the streams `x`.
+    fn engram_apply(&self, il: usize, kv: &[f32], x: &mut [f32]) {
+        let gatew = &self.layers[il].engram.as_ref().unwrap().1;
         let n = self.cfg.n_embd;
-        let mut kv = vec![0f32; kvw.rows];
-        kvw.matvec(&rows, &mut kv);
         let (mut xn, mut kn) = (vec![0f32; n], vec![0f32; n]);
         for s in 0..4 {
             rms_norm(&x[s * n..(s + 1) * n], self.cfg.eps, &mut xn);
@@ -171,79 +256,118 @@ impl<'a> DsModel<'a> {
         }
     }
 
-    fn hc_mix(&self, h: &Hcw, x: &[f32]) -> Hc {
-        let mut xn = vec![0f32; x.len()];
-        rms_norm(x, self.cfg.eps, &mut xn);
-        let mut mixes = vec![0f32; 24];
-        h.f.matvec(&xn, &mut mixes);
-        hc_coeffs(&mixes, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)
+    /// The hyper-connection coefficients of each stream set in `xs`, and the matrices `extra` on the rows `nrms`
+    /// ([matrix][token][rows], as `rows`). The rows do not depend on the coefficients, so a decode step runs both in
+    /// one GPU round trip.
+    fn hc_mix(&self, h: &Hcw<'a>, xs: &[Vec<f32>], extra: &[Mat<'a>], nrms: &[Vec<f32>]) -> (Vec<Hc>, Vec<Vec<f32>>) {
+        let xn: Vec<Vec<f32>> = xs.iter().map(|x| { let mut xn = vec![0f32; x.len()]; rms_norm(x, self.cfg.eps, &mut xn); xn }).collect();
+        let (mixes, ys) = if xs.len() == 1 {
+            // Job i reads x[i * w..]: the normed streams, then a padded copy of the row for each extra matrix.
+            let w = xn[0].len();
+            let mut x = xn[0].clone();
+            for _ in extra { x.extend(&nrms[0]); x.resize(x.len() + w - nrms[0].len(), 0.0); }
+            let ms: Vec<Mat<'a>> = std::iter::once(h.f).chain(extra.iter().copied()).collect();
+            let y = matvec_many(&ms, &x, w);
+            let mut at = 0;
+            let mut ys: Vec<Vec<f32>> = ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
+            (ys.remove(0), ys)
+        } else {
+            let mixes = rows(&[h.f], &xn.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).swap_remove(0);
+            (mixes, rows(extra, &nrms.iter().map(|x| x.as_slice()).collect::<Vec<_>>()))
+        };
+        (mixes.chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, self.cfg.hc_eps, self.cfg.hc_iters)).collect(), ys)
     }
 
-    fn attention(&mut self, il: usize, pos: usize, cur: &[f32]) -> Vec<f32> {
-        let cfg = &self.cfg;
-        let (nh, hd, nr) = (cfg.n_head, cfg.head_dim, cfg.n_rot);
+    /// The matrices that read attention's normed row: wq_a, wkv and the compressor's kv and gate.
+    fn first(&self, il: usize) -> Vec<Mat<'a>> {
         let l = &self.layers[il];
-        // wq_a, wkv and the compressor's kv/gate all read `cur`: one GPU round trip.
         let mut first = vec![l.wq_a, l.wkv];
         if let Some(cw) = &l.comp { first.push(cw.kv); first.extend(cw.gate); }
-        let y0 = matvec_many(&first, cur, 0);
-        let (qa, kv0_pre) = (y0[..cfg.q_lora].to_vec(), &y0[cfg.q_lora..]);
-        let mut qr = vec![0f32; cfg.q_lora];
-        rms_norm_w(&qa, &l.q_a_norm, cfg.eps, &mut qr);
-        self.tr("qr_norm", il as i32, &qr);
-        let mut q = vec![0f32; nh * hd];
-        l.wq_b.matvec(&qr, &mut q);
-        for h in 0..nh {
-            l.rope.apply(&mut q[h * hd..(h + 1) * hd], pos, false);
-        }
-        let kv0 = &kv0_pre[..hd];
-        let mut kv = vec![0f32; hd];
-        rms_norm_w(kv0, &l.kv_a_norm, cfg.eps, &mut kv);
-        l.rope.apply(&mut kv, pos, false);
-        self.tr("q", il as i32, &q);
-        self.tr("kv", il as i32, &kv);
+        first
+    }
 
-        // compressor on source layers
+    /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
+    /// their outputs, token after token.
+    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>) -> Vec<f32> {
+        use rayon::prelude::*;
+        let first = self.first(il);
+        let cfg = &self.cfg;
+        let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
+        let l = &self.layers[il];
+        // Each token's outputs of `first`, concatenated as one `matvec_many` gives them.
+        let y0: Vec<Vec<f32>> = (0..nt).map(|t| first.iter().zip(&ys).flat_map(|(m, y)| y[t * m.rows..(t + 1) * m.rows].iter().copied()).collect()).collect();
+        let qr: Vec<f32> = y0.iter().flat_map(|y| { let mut r = vec![0f32; ql]; rms_norm_w(&y[..ql], &l.q_a_norm, cfg.eps, &mut r); r }).collect();
+        if nt == 1 { self.tr("qr_norm", il as i32, &qr); }
+
+        // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
-        if let Some(cw) = &self.layers[il].comp {
-            let v = kv0_pre[hd..2 * hd].to_vec();
-            let s = if cw.gate.is_some() { kv0_pre[2 * hd..3 * hd].to_vec() } else { vec![0f32; hd] };
-            let c = &mut self.cache[il];
-            c.pend_v.push(v);
-            c.pend_s.push(s);
-            if c.pend_v.len() == ratio {
-                let mut comp = vec![0f32; hd];
-                for j in 0..hd {
-                    let mx = c.pend_s.iter().map(|s| s[j]).fold(f32::NEG_INFINITY, f32::max);
-                    let ws: Vec<f32> = c.pend_s.iter().map(|s| (s[j] - mx).exp()).collect();
-                    let z: f32 = ws.iter().sum();
-                    comp[j] = ws.iter().zip(&c.pend_v).map(|(w, v)| w / z * v[j]).sum();
+        for (t, y) in y0.iter().enumerate() {
+            let pos = p0 + t;
+            let kv0_pre = &y[ql..];
+            let mut kv = vec![0f32; hd];
+            rms_norm_w(&kv0_pre[..hd], &self.layers[il].kv_a_norm, self.cfg.eps, &mut kv);
+            self.layers[il].rope.apply(&mut kv, pos, false);
+            if nt == 1 { self.tr("kv", il as i32, &kv); }
+            if let Some(cw) = &self.layers[il].comp {
+                let v = kv0_pre[hd..2 * hd].to_vec();
+                let s = if cw.gate.is_some() { kv0_pre[2 * hd..3 * hd].to_vec() } else { vec![0f32; hd] };
+                let c = &mut self.cache[il];
+                c.pend_v.push(v);
+                c.pend_s.push(s);
+                if c.pend_v.len() == ratio {
+                    let mut comp = vec![0f32; hd];
+                    for j in 0..hd {
+                        let mx = c.pend_s.iter().map(|s| s[j]).fold(f32::NEG_INFINITY, f32::max);
+                        let ws: Vec<f32> = c.pend_s.iter().map(|s| (s[j] - mx).exp()).collect();
+                        let z: f32 = ws.iter().sum();
+                        comp[j] = ws.iter().zip(&c.pend_v).map(|(w, v)| w / z * v[j]).sum();
+                    }
+                    c.pend_v.clear();
+                    c.pend_s.clear();
+                    let g = c.comp.len();
+                    let mut row = vec![0f32; hd];
+                    rms_norm_w(&comp, &cw.norm, self.cfg.eps, &mut row);
+                    if nt == 1 { self.tr("comp_latent", il as i32, &row); }
+                    self.layers[il].rope.apply(&mut row, g * ratio, false);
+                    for d in 0..self.gkv.len() {
+                        if self.uses(d)[il] { let g = &mut self.gkv[d]; let r = g.push(&row); g.comp[il].push(r); }
+                    }
+                    self.cache[il].comp.push(row);
                 }
-                c.pend_v.clear();
-                c.pend_s.clear();
-                let g = c.comp.len();
-                let mut row = vec![0f32; hd];
-                rms_norm_w(&comp, &cw.norm, cfg.eps, &mut row);
-                self.tr("comp_latent", il as i32, &row);
-                self.layers[il].rope.apply(&mut row, g * ratio, false);
-                self.cache[il].comp.push(row);
             }
+            if let Some(g) = self.gkv.get_mut(self.card[il]) { let r = g.push(&kv); g.raw[il].push(r); }
+            self.cache[il].raw.push(kv);
         }
-        self.cache[il].raw.push(kv);
-
+        // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
+        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
         let l = &self.layers[il];
-        let raw = &self.cache[il].raw;
-        let w0 = (pos + 1).saturating_sub(cfg.window);
-        let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(self.cache[src].comp.len()) };
-        let comp = &self.cache[src].comp;
+        let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
+        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
+            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+        }
+        if nt == 1 { self.tr("q", il as i32, &q); }
+        let gpu = self.attn_gpu(il, p0, &q);
+
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        let (raw, comp) = (&self.cache[il].raw, &self.cache[src].comp);
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut out = vec![0f32; nh * hd];
-        let keys: Vec<&[f32]> = raw[w0..=pos].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
-        // heads are independent: same math per head, spread over the cores
-        use rayon::prelude::*;
-        out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
-            let qh = &q[h * hd..(h + 1) * hd];
+        // Token t sees the raw rows of its window and the compressed rows complete by its position (src <= il, so
+        // the source layer has already run this chunk). Every (token, head) is independent: spread over the cores.
+        let mut out = vec![0f32; nt * nh * hd];
+        if let Some(y) = gpu {
+            out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
+                o.copy_from_slice(&y[i * (y.len() / (nt * nh))..][..hd]);
+                l.rope.apply(o, p0 + i / nh, true);
+            });
+        } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
+            let (t, h) = (i / nh, i % nh);
+            let pos = p0 + t;
+            let w0 = (pos + 1).saturating_sub(cfg.window);
+            let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(comp.len()) };
+            let keys: Vec<&[f32]> = raw[w0..=pos].iter().map(|k| &k[..]).chain(comp[..ncomp].iter().map(|k| &k[..hd])).collect();
+            let qh = &q[i * hd..(i + 1) * hd];
             let mut sc: Vec<f32> = keys.iter().map(|k| k.iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
             let mx = sc.iter().cloned().fold(l.sinks[h], f32::max);
             let mut z = (l.sinks[h] - mx).exp();
@@ -252,24 +376,85 @@ impl<'a> DsModel<'a> {
                 for j in 0..hd { o[j] += s / z * k[j]; }
             }
             l.rope.apply(o, pos, true);
-        });
-        let _ = nr;
-        self.tr("attn_derope", il as i32, &out);
-        let gsz = nh * hd / cfg.o_groups;
-        let subs: Vec<_> = (0..cfg.o_groups).map(|g| l.wo_a.group(g, cfg.o_groups)).collect();
-        let oa = matvec_many(&subs, &out, gsz);
-        self.tr("attn_wo_a", il as i32, &oa);
-        let mut res = vec![0f32; cfg.n_embd];
-        l.wo_b.matvec(&oa, &mut res);
-        res
+        }); }
+        if nt == 1 { self.tr("attn_derope", il as i32, &out); }
+        let og = cfg.o_groups;
+        let gsz = nh * hd / og;
+        let subs: Vec<_> = (0..og).map(|g| l.wo_a.group(g, og)).collect();
+        let oa = if nt == 1 {
+            matvec_many(&subs, &out, gsz)
+        } else {
+            // Group g reads its slice of every token's heads; the outputs come back group-major.
+            let x: Vec<f32> = (0..og).flat_map(|g| out.chunks_exact(nh * hd).flat_map(move |o| o[g * gsz..(g + 1) * gsz].iter().copied())).collect();
+            let y = matvec_rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x);
+            let r = subs[0].rows;
+            (0..nt).flat_map(|t| (0..og).flat_map(move |g| (g * nt + t) * r..(g * nt + t + 1) * r)).map(|i| y[i]).collect()
+        };
+        if nt == 1 { self.tr("attn_wo_a", il as i32, &oa); }
+        rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0)
     }
 
-    fn ffn(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+    /// Attention of layer `il` on the GPU (`mla_attn`) for the roped queries `q` of the tokens at `p0..`, their keys
+    /// already in the caches: [token][head][vd], before the de-rope. None without GPU attention or on failure.
+    fn attn_gpu(&mut self, il: usize, p0: usize, q: &[f32]) -> Option<Vec<f32>> {
+        let cfg = &self.cfg;
+        let d = self.card[il];
+        let (nh, hd) = (cfg.n_head, cfg.head_dim);
+        let nt = q.len() / (nh * hd);
+        let (idx, ns, cnt) = self.key_lists(il, p0, nt)?;
+        let g = self.gkv.get_mut(d)?;
+        let (w, vd) = (g.w, g.vd);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut qg = vec![0f32; nt * nh * w];
+        for (i, d) in qg.chunks_exact_mut(w).enumerate() {
+            for (d, v) in d.iter_mut().zip(&q[i * hd..(i + 1) * hd]) { *d = v * scale; }
+            d[vd + i % nh] = 1.0;
+        }
+        let n = g.rows.len() / w;
+        let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
+        g.sent = n;
+        Some(y)
+    }
+
+    /// `attention`'s wq_b, GPU attention, de-rope, wo_a and wo_b for one decode token at `p0` in one round trip
+    /// (`ds_attn_on`), its keys already in the caches. None where that does not apply.
+    fn attn_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+        let (idx, ..) = self.key_lists(il, p0, 1)?;
+        let (d, nh, hd) = (self.card[il], self.cfg.n_head, self.cfg.head_dim);
+        let l = &self.layers[il];
+        let cs: Vec<f32> = (0..l.rope.n_dims / 2).flat_map(|i| { let (c, s) = l.rope.cs(p0 as f32, i); [c, s] }).collect();
+        let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
+        let g = &mut self.gkv[d];
+        let n = g.rows.len() / g.w;
+        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        g.sent = n;
+        Some(y)
+    }
+
+    /// Each of the `nt` tokens at `p0..` its key rows in layer `il`'s GPU rows (as in `attention`: the sink, its
+    /// window's raw rows, the compressed rows complete by its position), padded to `ns` each, and their counts.
+    fn key_lists(&self, il: usize, p0: usize, nt: usize) -> Option<(Vec<u32>, usize, Vec<i32>)> {
+        let cfg = &self.cfg;
+        let g = self.gkv.get(self.card[il])?;
+        let src = cfg.kv_src[il].max(0) as usize;
+        let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let lists: Vec<Vec<u32>> = (0..nt).map(|t| {
+            let pos = p0 + t;
+            let w0 = (pos + 1).saturating_sub(cfg.window);
+            let ncomp = if ratio == 0 { 0 } else { ((pos + 1) / ratio).min(g.comp[src].len()) };
+            std::iter::once(g.sink[il]).chain(g.raw[il][w0..=pos].iter().copied()).chain(g.comp[src][..ncomp].iter().copied()).collect()
+        }).collect();
+        let ns = lists.iter().map(|l| l.len()).max()?;
+        let idx: Vec<u32> = lists.iter().flat_map(|l| l.iter().copied().chain(std::iter::repeat(0)).take(ns)).collect();
+        let cnt: Vec<i32> = lists.iter().map(|l| l.len() as i32).collect();
+        Some((idx, ns, cnt))
+    }
+
+    /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
+    fn ffn(&self, il: usize, cur: &[f32], logits: &[f32]) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
-        let mut logits = vec![0f32; cfg.n_expert];
-        l.gate_inp.matvec(cur, &mut logits);
         self.tr("ffn_moe_logits", il as i32, &logits);
         let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
@@ -288,118 +473,320 @@ impl<'a> DsModel<'a> {
         self.tr("ffn_moe_topk", il as i32, &ids);
         let n = cfg.n_embd;
         let mut out = vec![0f32; n];
-        let (mut g, mut u, mut d) = (vec![0f32; cfg.n_ff_exp], vec![0f32; cfg.n_ff_exp], vec![0f32; n]);
         if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
             for &(e, _) in &sel {
                 for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, cfg.n_expert); }
             }
         }
         let t1 = std::time::Instant::now();
-        // Every selected expert has a GPU slot (resident or staged): 2 GPU round trips per layer instead of 3 per expert.
-        let gu: Vec<_> = sel.iter().map(|s| l.gexps.expert(s.0, cfg.n_expert)).chain(sel.iter().map(|s| l.uexps.expert(s.0, cfg.n_expert))).collect();
-        let nf = cfg.n_ff_exp;
-        let fast = gu.iter().all(|m| m.gpu.is_some()).then(|| {
-            let gu_y = matvec_many_opt(&gu, cur, 0)?;
-            let k = sel.len();
-            let a: Vec<f32> = (0..k * nf).map(|i| act(gu_y[i], gu_y[k * nf + i], cfg.clamp_exp[il])).collect();
-            let dm: Vec<_> = sel.iter().map(|s| l.dexps.expert(s.0, cfg.n_expert)).collect();
-            matvec_many_opt(&dm, &a, nf)
-        }).flatten();
-        if let Some(dy) = &fast {
-            PROF[3].fetch_add(1000 * gu.iter().filter(|m| m.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
-            for (i, &(_, w)) in sel.iter().enumerate() { for j in 0..n { out[j] += w * dy[i * n + j]; } }
+        let (ne, lim) = (cfg.n_expert, cfg.clamp_exp[il]);
+        // A layer's gate, up and down experts share one GPU (picked per layer, keyed on the gate tensor), so a batch
+        // runs on one card with one readback.
+        let extra = l.uexps.data.len() + l.dexps.data.len();
+        let ex = |m: &Mat<'a>, e: usize, evict: bool| m.expert_opt_in(e, ne, evict, &l.gexps, extra);
+        // Experts resident in VRAM run on the GPU. Of the others the CPU computes `cpu_share` from the mapped file
+        // (integer Q8_K dots) while the GPU uploads and runs the rest, both at once, as in `gigachat4::forward`.
+        let (share, fixed) = self.share();
+        let mats: Vec<[Mat<'a>; 3]> = sel.iter().map(|&(e, _)| [&l.gexps, &l.uexps, &l.dexps].map(|m| ex(m, e, share == 0.0))).collect();
+        let miss = |m: &[Mat<'a>; 3]| m.iter().any(|x| x.gpu.is_none());
+        let n_miss = mats.iter().filter(|m| miss(m)).count();
+        let mut left = (share * n_miss as f32).round() as usize;
+        let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
+        for (m, &(e, w)) in mats.into_iter().zip(&sel) {
+            if miss(&m) && left > 0 {
+                left -= 1;
+                on_cpu.push((l.gexps.expert_host(e, ne), l.uexps.expert_host(e, ne), l.dexps.expert_host(e, ne), w));
+                continue;
+            }
+            // A miss the GPU takes: a free or evicted slot, else a copy staged for this use.
+            let tens = [&l.gexps, &l.uexps, &l.dexps];
+            let [g, u, d]: [Mat<'a>; 3] = std::array::from_fn(|i| {
+                if m[i].gpu.is_some() { return m[i]; }
+                let x = ex(tens[i], e, true);
+                if x.gpu.is_some() { x } else { x.staged() }
+            });
+            on_gpu.push((g, u, d, w));
         }
-        for (e, w) in sel.into_iter().filter(|_| fast.is_none()) {
-            let ge = l.gexps.expert(e, cfg.n_expert);
-            PROF[3].fetch_add((ge.gpu.is_some_and(|i| i != u32::MAX)) as u64 * 1000, std::sync::atomic::Ordering::Relaxed);
-            ge.matvec(cur, &mut g);
-            l.uexps.expert(e, cfg.n_expert).matvec(cur, &mut u);
-            for j in 0..g.len() { g[j] = act(g[j], u[j], cfg.clamp_exp[il]); }
-            l.dexps.expert(e, cfg.n_expert).matvec(&g, &mut d);
-            for j in 0..n { out[j] += w * d[j]; }
-        }
+        PROF[3].fetch_add(1000 * on_gpu.iter().filter(|x| x.0.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+        // The shared expert rides with the routed ones on the GPU (weight 1) when it has their shape and clamp: no
+        // round trips of its own. A trace keeps it apart, for its own dump.
+        let apart = self.trace || super::mat::dev_info().is_none() || cfg.n_shared != 1 || lim != cfg.clamp_shexp[il]
+            || !l.gsh.gpu.is_some_and(|i| i != u32::MAX);
+        if !apart { on_gpu.push((l.gsh, l.ush, l.dsh, 1.0)); }
+        let gpu_side = || {
+            let t = std::time::Instant::now();
+            if on_gpu.is_empty() { return (vec![0f32; n], 0.0); }
+            // One round trip with the clamp on the device, else two (gates and ups, then downs).
+            let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|x| [x.0, x.1, x.2][i]).collect() };
+            let mix = match super::mat::swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim) {
+                Some(dy) => {
+                    let mut mix = vec![0f32; n];
+                    for (x, d) in on_gpu.iter().zip(dy.chunks_exact(n)) {
+                        for (m, v) in mix.iter_mut().zip(d) { *m += x.3 * v; }
+                    }
+                    mix
+                }
+                None => crate::hy4::forward::run_experts(&on_gpu, cur, lim, n),
+            };
+            (mix, t.elapsed().as_secs_f32())
+        };
+        let cpu_side = || {
+            let t = std::time::Instant::now();
+            (crate::hy4::forward::run_experts(&on_cpu, cur, lim, n), t.elapsed().as_secs_f32())
+        };
+        let ((a, tg), (b, tc)) = if on_cpu.is_empty() || on_gpu.is_empty() { (gpu_side(), cpu_side()) } else { rayon::join(gpu_side, cpu_side) };
+        if !fixed && n_miss > 0 { self.balance(tg, tc); }
+        for j in 0..n { out[j] += a[j] + b[j]; }
         PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !apart { return out; }
         self.tr("ffn_moe_out", il as i32, &out);
+        let ts = std::time::Instant::now();
         let fs = cfg.n_ff_exp * cfg.n_shared;
         let (mut g, mut u, mut d) = (vec![0f32; fs], vec![0f32; fs], vec![0f32; n]);
         l.gsh.matvec(cur, &mut g);
         l.ush.matvec(cur, &mut u);
         for j in 0..fs { g[j] = act(g[j], u[j], cfg.clamp_shexp[il]); }
         l.dsh.matvec(&g, &mut d);
+        prof(4, ts);
         self.tr("ffn_shexp", il as i32, &d);
         for j in 0..n { out[j] += d[j]; }
         out
     }
 
-    /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.step_opt(tok, true) }
-
-    /// Feed prompt tokens; only the last one computes logits (the vocab matvec is wasted on the rest).
-    pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let mut logits = vec![];
-        for (i, &t) in toks.iter().enumerate() { logits = self.step_opt(t, i + 1 == toks.len()); crate::term::prefilled(1); }
-        logits
+    /// The CPU's share of a layer's VRAM-cache misses, and whether it is fixed (no GPU, or `STRATA_DS_CPU_SHARE`;
+    /// `--fixed-experts` is 0: every expert on the GPU).
+    fn share(&self) -> (f32, bool) {
+        static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let fixed = *FIXED.get_or_init(|| {
+            let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
+            share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
+        });
+        if super::mat::dev_info().is_none() { return (1.0, true); }
+        (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
-    fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
-        let t_all = std::time::Instant::now();
-        let pos = self.toks.len();
-        self.toks.push(tok);
-        let n = self.cfg.n_embd;
-        let mut emb = vec![0f32; n];
-        self.tok_embd.row_into(tok as usize, &mut emb);
-        let mut x: Vec<f32> = (0..4).flat_map(|_| emb.iter().cloned()).collect();
-        self.tr("hc_init", -1, &x);
-        self.pre_prev = [1.0, 0.0, 0.0, 0.0];
-        let (mut cur, mut nrm) = (vec![0f32; n], vec![0f32; n]);
-        for il in 0..self.cfg.n_layer {
-            if let Some(e) = self.cfg.engram_index(il) {
-                self.engram(e, il, pos, &mut x);
-                self.tr("engram_out", il as i32, &x);
+    /// Move the CPU share toward the side that finished first (GPU time `tg`, CPU time `tc`).
+    fn balance(&self, tg: f32, tc: f32) {
+        if tg + tc > 0.0 { self.cpu_share.set((self.cpu_share.get() + 0.1 * (tg - tc) / (tg + tc)).clamp(0.0, 1.0)); }
+    }
+
+    /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
+    /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
+    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        let (ne, n, lim, lim_sh) = (cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il], cfg.clamp_shexp[il]);
+        let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
+        let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).map(|lg| route(lg, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale)).collect();
+        let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+        for (t, sel) in sels.iter().enumerate() {
+            for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
+        }
+        if std::env::var_os("STRATA_DS_NOPREFETCH").is_none() {
+            by_e.keys().collect::<Vec<_>>().par_iter().for_each(|&&e| {
+                for m in [&l.gexps, &l.uexps, &l.dexps] { m.prefetch_expert(e, ne); }
+            });
+        }
+        let t1 = std::time::Instant::now();
+        let extra = l.uexps.data.len() + l.dexps.data.len();
+        let ex = |m: &Mat<'a>, e: usize, evict: bool| m.expert_opt_in(e, ne, evict, &l.gexps, extra);
+        let tens = [&l.gexps, &l.uexps, &l.dexps];
+        let (share, fixed) = self.share();
+        let mats: Vec<(usize, [Mat<'a>; 3])> = by_e.keys().map(|&e| (e, tens.map(|m| ex(m, e, share == 0.0)))).collect();
+        let miss = |m: &[Mat<'a>; 3]| m.iter().any(|x| x.gpu.is_none());
+        let n_miss = mats.iter().filter(|m| miss(&m.1)).count();
+        let mut left = (share * n_miss as f32).round() as usize;
+        let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
+        for (e, m) in mats {
+            if miss(&m) && left > 0 {
+                left -= 1;
+                on_cpu.push((e, tens.map(|t| t.expert_host(e, ne))));
+                continue;
             }
-            self.tr("layer_inp", il as i32, &x);
-            let a = self.hc_mix(&self.layers[il].hc_attn, &x);
-            hc_collapse(&x, &self.pre_prev, &mut cur);
-            self.tr("hc_attn_pre", il as i32, &cur);
-            rms_norm_w(&cur, &self.layers[il].attn_norm, self.cfg.eps, &mut nrm);
-            self.tr("attn_norm", il as i32, &nrm);
-            let ta = std::time::Instant::now();
-            let att = self.attention(il, pos, &nrm);
-            PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.tr("attn_out", il as i32, &att);
-            let mut x2 = vec![0f32; 4 * n];
-            hc_post(&att, &x, &a, &mut x2);
-            x = x2;
-            self.tr("hc_attn_post", il as i32, &x);
-            let f = self.hc_mix(&self.layers[il].hc_ffn, &x);
-            hc_collapse(&x, &a.pre, &mut cur);
-            self.tr("hc_ffn_pre", il as i32, &cur);
-            rms_norm_w(&cur, &self.layers[il].ffn_norm, self.cfg.eps, &mut nrm);
-            self.tr("ffn_norm", il as i32, &nrm);
-            let ff = self.ffn(il, &nrm);
-            self.tr("ffn_out", il as i32, &ff);
-            let mut x2 = vec![0f32; 4 * n];
-            hc_post(&ff, &x, &f, &mut x2);
-            x = x2;
-            self.pre_prev = f.pre;
-            self.tr("l_out", il as i32, &x);
+            on_gpu.push((e, std::array::from_fn::<Mat<'a>, 3, _>(|i| {
+                if m[i].gpu.is_some() { return m[i]; }
+                let x = ex(tens[i], e, true);
+                if x.gpu.is_some() { x } else { x.staged() }
+            })));
         }
-        if std::env::var_os("STRATA_DS_PROF").is_some() {
-            let g = |i: usize| PROF[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3;
-            let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
-            eprintln!("disk_read_MB {} prof ms: route {:.0} experts {:.0} attn {:.0} vram-expert-lookups hit {} miss {} total {:.0}", rb >> 20, g(0), g(1), g(2), super::mat::EX_LOOKUPS[0].swap(0, std::sync::atomic::Ordering::Relaxed), super::mat::EX_LOOKUPS[1].swap(0, std::sync::atomic::Ordering::Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
+        // The shared expert rides with the routed ones on the GPU (slot `n_used`, weight 1), as in `ffn`.
+        let sh = (super::mat::dev_info().is_some() && cfg.n_shared == 1 && lim == lim_sh && l.gsh.gpu.is_some_and(|i| i != u32::MAX))
+            .then_some([l.gsh, l.ush, l.dsh]);
+        let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| xs[t]).collect() };
+        let gpu = || {
+            let t = std::time::Instant::now();
+            if on_gpu.is_empty() { return (vec![], None, 0.0); }
+            let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|g| g.1[i]).chain(sh.map(|s| s[i])).collect() };
+            let mut pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, _)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
+            if sh.is_some() { pairs.push((0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect()); }
+            if let Some(sum) = super::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
+                return (vec![], Some((sum, sh.is_some())), t.elapsed().as_secs_f32());
+            }
+            let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+            (out, None, t.elapsed().as_secs_f32())
+        };
+        let cpu = || {
+            let t = std::time::Instant::now();
+            let out: Vec<(usize, Vec<f32>)> = on_cpu.par_iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+            (out, t.elapsed().as_secs_f32())
+        };
+        let ((a, gsum, tg), (b, tc)) = rayon::join(gpu, cpu);
+        if !fixed && n_miss > 0 { self.balance(tg, tc); }
+        // Each token sums its experts in its own selection order, as `ffn` does; the shared expert comes last.
+        let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
+        for (e, dy) in a.iter().chain(&b) {
+            for (&(t, k), d) in by_e[e].iter().zip(dy.chunks_exact(n)) { ds[t][k] = d; }
         }
-        if !want { return vec![]; }
-        hc_collapse(&x, &self.pre_prev, &mut cur);
-        self.tr("hc_out", -1, &cur);
-        rms_norm_w(&cur, &self.out_norm, self.cfg.eps, &mut nrm);
-        self.tr("result_norm", -1, &nrm);
-        let mut logits = vec![0f32; self.cfg.n_vocab];
-        self.out_w.matvec(&nrm, &mut logits);
-        self.tr("result_output", -1, &logits);
+        let mut out = vec![0f32; xs.len() * n];
+        out.par_chunks_exact_mut(n).enumerate().for_each(|(t, o)| {
+            // An expert of the device's chunk has no row here: its weighted output is in `gsum`.
+            for (d, &(_, w)) in ds[t].iter().zip(&sels[t]).filter(|(d, _)| !d.is_empty()) {
+                for j in 0..n { o[j] += w * d[j]; }
+            }
+            if let Some((g, _)) = &gsum { for j in 0..n { o[j] += g[t * n + j]; } }
+        });
+        PROF[1].fetch_add(t1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        if gsum.as_ref().is_none_or(|g| !g.1) {
+            let ts = std::time::Instant::now();
+            let d = swiglu_rows(&l.gsh, &l.ush, &l.dsh, &xs, lim_sh);
+            for (o, d) in out.iter_mut().zip(&d) { *o += d; }
+            prof(4, ts);
+        }
+        out
+    }
+
+    /// Feed one token at the next position; returns logits.
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+
+    /// Feed prompt tokens; logits of the last one. All but the last run layer-major in chunks of `STRATA_DS_CHUNK`
+    /// tokens (default 512, or 1 with a trace or tensor dump).
+    pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        let Some((&last, head)) = toks.split_last() else { return vec![] };
+        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
+        for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
+        let logits = self.step(last);
+        crate::term::prefilled(1);
         logits
     }
+
+    /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
+    fn forward(&mut self, toks: &[u32], want: bool) -> Vec<f32> {
+        let t_all = std::time::Instant::now();
+        let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
+        self.toks.extend_from_slice(toks);
+        let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
+        if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
+        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
+            let mut emb = vec![0f32; n];
+            self.tok_embd.row_into(t as usize, &mut emb);
+            (0..4).flat_map(|_| emb.iter().cloned()).collect()
+        }).collect();
+        if nt == 1 { self.tr("hc_init", -1, &xs[0]); }
+        // Each token's collapse weights of the previous sublayer.
+        let mut pre = vec![[1.0f32, 0.0, 0.0, 0.0]; nt];
+        let norm = |x: &[f32], w: &[f32], eps: f32| { let mut o = vec![0f32; x.len()]; rms_norm_w(x, w, eps, &mut o); o };
+        let collapse = |x: &[f32], w: &[f32; 4]| { let mut o = vec![0f32; n]; hc_collapse(x, w, &mut o); o };
+        for il in 0..self.cfg.n_layer {
+            let eps = self.cfg.eps;
+            if let Some(e) = self.cfg.engram_index(il) {
+                let t = std::time::Instant::now();
+                let rs: Vec<Vec<f32>> = (0..nt).map(|i| self.engram_rows(e, p0 + i)).collect();
+                let kvw = self.layers[il].engram.as_ref().unwrap().0;
+                let kv = rows(&[kvw], &rs.iter().map(|r| r.as_slice()).collect::<Vec<_>>()).swap_remove(0);
+                for (x, kv) in xs.iter_mut().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, x); }
+                prof(6, t);
+                if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
+            }
+            if nt == 1 { self.tr("layer_inp", il as i32, &xs[0]); }
+            let th = std::time::Instant::now();
+            let curs: Vec<Vec<f32>> = xs.iter().zip(&pre).map(|(x, p)| collapse(x, p)).collect();
+            if nt == 1 { self.tr("hc_attn_pre", il as i32, &curs[0]); }
+            let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].attn_norm, eps)).collect();
+            if nt == 1 { self.tr("attn_norm", il as i32, &nrms[0]); }
+            let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, &xs, &self.first(il), &nrms);
+            prof(5, th);
+            let ta = std::time::Instant::now();
+            let att = self.attention(il, p0, nt, ys);
+            PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            if nt == 1 { self.tr("attn_out", il as i32, &att); }
+            let th = std::time::Instant::now();
+            for ((x, at), a) in xs.iter_mut().zip(att.chunks_exact(n)).zip(&a) {
+                let mut x2 = vec![0f32; 4 * n];
+                hc_post(at, x, a, &mut x2);
+                *x = x2;
+            }
+            if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
+            let curs: Vec<Vec<f32>> = xs.iter().zip(&a).map(|(x, a)| collapse(x, &a.pre)).collect();
+            if nt == 1 { self.tr("hc_ffn_pre", il as i32, &curs[0]); }
+            let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].ffn_norm, eps)).collect();
+            if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
+            // The router reads the normed row with the hyper-connection mix: one round trip.
+            let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
+            prof(5, th);
+            let lg = lg.swap_remove(0);
+            let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
+            if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
+            let th = std::time::Instant::now();
+            for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
+                let mut x2 = vec![0f32; 4 * n];
+                hc_post(ff, x, f, &mut x2);
+                *x = x2;
+                *p = f.pre;
+            }
+            prof(5, th);
+            if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
+        }
+        let th = std::time::Instant::now();
+        let logits = if want {
+            let cur = collapse(&xs[nt - 1], &pre[nt - 1]);
+            if nt == 1 { self.tr("hc_out", -1, &cur); }
+            let nrm = norm(&cur, &self.out_norm, self.cfg.eps);
+            if nt == 1 { self.tr("result_norm", -1, &nrm); }
+            let mut logits = vec![0f32; self.cfg.n_vocab];
+            self.out_w.matvec(&nrm, &mut logits);
+            if nt == 1 { self.tr("result_output", -1, &logits); }
+            logits
+        } else { vec![] };
+        prof(7, th);
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let g = |i: usize| PROF[i].swap(0, Relaxed) as f64 / 1e3;
+            let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
+            eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
+                rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
+                super::mat::EX_LOOKUPS[0].swap(0, Relaxed), super::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
+        }
+        logits
+    }
+
 }
 
-static PROF: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Each matrix of `ms` on every row of `xs`: [matrix][token][rows]. One token is one `matvec_many` (one GPU round
+/// trip, the decode kernels); more go through `matvec_rows`.
+fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+    if xs.len() == 1 {
+        let y = matvec_many(ms, xs[0], 0);
+        let mut at = 0;
+        return ms.iter().map(|m| { at += m.rows; y[at - m.rows..at].to_vec() }).collect();
+    }
+    ms.iter().map(|m| matvec_rows(m, xs)).collect()
+}
+
+/// A (clamped) SwiGLU FFN on each row of `x`: [token][down rows].
+fn swiglu_rows(gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]], lim: f32) -> Vec<f32> {
+    let (gy, uy) = (matvec_rows(gate, x), matvec_rows(up, x));
+    let a: Vec<f32> = gy.iter().zip(&uy).map(|(g, u)| act(*g, *u, lim)).collect();
+    matvec_rows(down, &a.chunks_exact(gate.rows).collect::<Vec<_>>())
+}
+
+
+/// Add the microseconds since `t` to timer `i` of STRATA_DS_PROF.
+fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
+
+/// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
+static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];

@@ -92,6 +92,10 @@ void main() {
         [[unroll]] for (uint q = 0; q < XM / 16; q++) {
             uint r = (tid >> 4) + 16 * q;
             vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4] : vec4(0.0);
+#if !COOP
+            // gemm_f_dp: x past the f16 range is clamped, not made inf (inf * 0 in the products would be NaN).
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));
+#endif
             xs[r * PW + xc / 2] = h2(v.x, v.y); xs[r * PW + xc / 2 + 1] = h2(v.z, v.w);
         }
         barrier();

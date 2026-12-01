@@ -121,6 +121,33 @@ pub struct Inkling2Model<'a> {
     pub spec_draft_max: usize,
     /// Speculative decoding stats: `(drafts_proposed, drafts_accepted)`.
     pub drafts: (usize, usize),
+    /// DSpark's draft length, following its acceptance.
+    ds_gate: DraftGate,
+}
+
+/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
+/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
+/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DraftGate { len: usize, pause: usize }
+
+impl DraftGate {
+    const PAUSE: usize = 16;
+
+    /// Tokens to draft this step, at most `max` (0: step without a draft).
+    fn take(&mut self, max: usize) -> usize {
+        if self.pause > 0 { self.pause -= 1; return 0; }
+        if self.len == 0 { self.len = max; }
+        self.len.min(max)
+    }
+
+    /// `accepted` of `drafted` draft tokens were taken.
+    fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
+        if drafted == 0 { return; }
+        if accepted == drafted { self.len = (drafted + 1).min(max); }
+        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
+        else if accepted == 0 { self.len = drafted - 1; }
+    }
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
@@ -567,6 +594,7 @@ impl<'a> Inkling2Model<'a> {
             dspark: None,
             spec_draft_max: 3,
             drafts: (0, 0),
+            ds_gate: DraftGate::default(),
             cfg,
         };
         if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
@@ -582,6 +610,7 @@ impl<'a> Inkling2Model<'a> {
         if let Some(d) = &mut self.device { d.forget(); }
         if let Some(ng) = &mut self.ngram { ng.reset(); }
         if let Some(ds) = &mut self.dspark { ds.reset(); }
+        self.ds_gate = DraftGate::default();
     }
 
     /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
@@ -1199,25 +1228,30 @@ impl<'a> Inkling2Model<'a> {
         }
     }
 
-    fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
+    /// Drafts for the next verify, and whether DSpark made them (its acceptance then steers `ds_gate`).
+    fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, bool) {
         // Drafts are verified in one batch on the GPU; without a device there is nothing to gain from them.
-        if self.device.is_none() && self.no_device { return Vec::new(); }
+        if self.device.is_none() && self.no_device { return (Vec::new(), false); }
         let cap_ng = max_draft.min(device::VERIFY_MAX - 1);
         let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1);
         let mut draft = Vec::new();
         if cap_ng > 0 && let Some(ng) = &mut self.ngram && ng.cfg.is_enabled() {
             draft = ng.draft(anchor_tok, cap_ng);
         }
-        if draft.is_empty() && cap_ds > 0 && self.dspark.is_some() {
-            let pos0 = self.toks.len();
-            let ds = self.dspark.take().unwrap();
-            draft = ds.draft(self, anchor_tok, pos0, cap_ds);
-            self.dspark = Some(ds);
+        let ds = draft.is_empty() && cap_ds > 0 && self.dspark.is_some();
+        if ds {
+            let n = self.ds_gate.take(cap_ds);
+            if n > 0 {
+                let pos0 = self.toks.len();
+                let ds = self.dspark.take().unwrap();
+                draft = ds.draft(self, anchor_tok, pos0, n);
+                self.dspark = Some(ds);
+            }
         }
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) {
             draft.truncate(p + 1);
         }
-        draft
+        (draft, ds)
     }
 
     /// Greedy speculative step from `anchor_tok`: proposes up to `max_draft` draft tokens, verifies `[anchor_tok, drafts..]`
@@ -1225,7 +1259,7 @@ impl<'a> Inkling2Model<'a> {
     /// tokens `[accepted_drafts.., bonus]` (where `bonus` is the next anchor token, not yet in `self.toks`, unless an
     /// accepted draft was EOS).
     pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
-        let draft = self.propose_drafts(anchor_tok, max_draft, eos);
+        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
             return vec![self.step_argmax(anchor_tok)];
         }
@@ -1262,6 +1296,7 @@ impl<'a> Inkling2Model<'a> {
         let keep = 1 + accepted;
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
+        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
         self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
         out
     }
@@ -1278,7 +1313,7 @@ impl<'a> Inkling2Model<'a> {
         if pure_greedy {
             return self.spec_step_argmax(anchor_tok, max_draft, eos);
         }
-        let draft = self.propose_drafts(anchor_tok, max_draft, eos);
+        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
             let l = self.step(anchor_tok);
             let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
@@ -1338,6 +1373,7 @@ impl<'a> Inkling2Model<'a> {
         let keep = 1 + accepted;
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
+        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
         self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
         out
     }
@@ -1534,6 +1570,27 @@ impl<'a> Inkling2Model<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::DraftGate;
+
+    /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
+    #[test]
+    fn draft_gate_follows_acceptance() {
+        let mut g = DraftGate::default();
+        assert_eq!(g.take(3), 3, "starts at the cap");
+        g.feedback(3, 0, 3);
+        assert_eq!(g.take(3), 2);
+        g.feedback(2, 1, 3);
+        assert_eq!(g.take(3), 2, "a partly taken draft keeps its length");
+        g.feedback(2, 0, 3);
+        assert_eq!(g.take(3), 1);
+        g.feedback(1, 0, 3);
+        for _ in 0..DraftGate::PAUSE { assert_eq!(g.take(3), 0, "paused"); }
+        assert_eq!(g.take(3), 1, "tries one again after the pause");
+        g.feedback(1, 1, 3);
+        g.feedback(2, 2, 3);
+        g.feedback(3, 3, 3);
+        assert_eq!(g.take(3), 3, "full acceptance grows back to the cap, not past it");
+    }
     use super::*;
 
     #[test]
