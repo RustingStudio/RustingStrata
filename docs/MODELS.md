@@ -185,7 +185,33 @@ gives the CPU the misses with the fewest tokens: `bench --gpu --pp 512 --tg 32 -
 422.6 to 532.3 tok/s (median 525.6) before and 509.8 to 572.9 (median 569.2) after, decode median 45.0 and 45.7
 tok/s; the FFN took 530 to 546 ms of a prefill instead of 650 to 724. A prompt chunk also asks the drive for its
 experts' whole matrices (one madvise read only the first 256 KB of each): from a cold page cache the first 512-token
-prefill took 12.3 to 13.4 s instead of 18.8 to 19.7 (5 runs each); warm it changed nothing measurable. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+prefill took 12.3 to 13.4 s instead of 18.8 to 19.7 (5 runs each); warm it changed nothing measurable.
+The CPU experts of a prefill take about twice as long as alone because they share the memory bus with the staged
+experts' copies. Measured with temporary timers, `bench --gpu --pp 512 --tg 4 --reps 3`, `STRATA_DS_CPU_SHARE=0.5`,
+warm page cache, one run per setting:
+- Run at the same time, the CPU experts (1090 experts, 6692 tokens) took 225 to 266 ms of a prefill. The GPU side took
+  410 to 423 ms: 4.87 GB of staged experts copied into the pinned ring in 263 to 278 ms on one thread, then about
+  100 ms of GEMMs and readback.
+- Run one after the other, the CPU experts took 112 to 132 ms, and the GPU side took 340 to 344 ms (copy 210 to 214 ms).
+  A thread that only spins, or a thread that sleeps in a loop, beside the CPU experts left them at 118 to 121 ms. So a
+  busy core (like the CUDA wait loop) is not the cause.
+- With the copies skipped (wrong output, timing only), the CPU experts took about 183 ms.
+
+The CPU experts alone read about 5 GB in 115 ms (about 44 GB/s), so the bus is near its limit. Each staged byte is read
+from the page cache, written to the ring and read again by the DMA. Moving work between the two sides does not help:
+fixed shares 0.5 to 0.8 all gave 524 to 555 tok/s, with the GPU side 296 to 423 ms and the CPU 246 to 324 ms.
+These tries did not help (prefill within noise, 3-run medians):
+- Non-temporal AVX2 stores for the ring copy (copy 264 against 275 ms).
+- A ring of 4, 8 or 16 MB instead of 64.
+- No wait for the main stream before a copy.
+- The copy split over the rayon pool in 256 or 512 KB pieces: the CPU experts went to 186 to 200 ms, but the copy
+  went to 282 to 294 ms (prefill 540 to 544 against 531 tok/s).
+- `RAYON_NUM_THREADS=6` or `11`: slower.
+- Pinning the mapped file with `cuMemHostRegister`, so the DMA reads it directly: read-only registration gives
+  `CUDA_ERROR_NOT_SUPPORTED`. Other flags often give `CUDA_ERROR_INVALID_VALUE` and cost about 130 ms a prefill to
+  register (120 to 150 tok/s).
+
+A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
 the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
 attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens
