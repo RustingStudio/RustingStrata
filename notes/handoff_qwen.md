@@ -9,7 +9,7 @@ Qwen3.8-Flash-Next UD-IQ4_XS v3.1 (`~/models/UD-IQ4_XS-v3.1/...-00001-of-00004.g
 50.7 GB `per_layer_token_embd` n-gram table, ~3.9 GiB dense). Both engines: HIP, ctx 131072, int8/q8 KV, VRAM margin
 2048, greedy, thinking off, no drafts. Strata no-draft config: `Strata/strata-ud-iq4_xs-nodraft-128k.json`, which
 needs `--spec 2` even without a drafter. RustingStrata: `serve --gpu --backend hip --ctx 131072 --kv q8 --mtp 0
---vram-margin 2048 --think false`. Client: `handoff_qwen/harness.py PORT LABEL 500 8000 32000 64000 120000`
+--vram-margin 2048 --think false`. Client: `handoff_qwen/harness.py OUTDIR PORT LABEL 500 8000 32000 64000 120000`
 (streams, times on the client; the first size is the warm-up). Run only on an idle CPU: CPU load changed
 RustingStrata's numbers by 10-50%.
 

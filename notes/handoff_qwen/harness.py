@@ -1,11 +1,15 @@
 """Same prompts for both engines: strata-128k-test's build() text, streamed, timed on the client.
-usage: harness.py PORT LABEL SIZES...   (first size is the warm-up)"""
-import json, sys, time, urllib.request
-port, label, sizes = sys.argv[1], sys.argv[2], [int(s) for s in sys.argv[3:]]
+usage: harness.py OUTDIR PORT LABEL SIZES...   (first size is the warm-up)"""
+import json, os, sys, time, urllib.request
+outdir, port, label, sizes = sys.argv[1], sys.argv[2], sys.argv[3], [int(s) for s in sys.argv[4:]]
+url = f"http://127.0.0.1:{port}/v1/chat/completions"
+if not url.startswith("http://127.0.0.1:"):
+    sys.exit(f"harness.py: refusing {url}, only the loopback server is read")
 para = ("Strata runs a mixture-of-experts model on one graphics card plus system RAM, keeping the "
         "most-used experts in RAM and reading the rest from the model files. This paragraph exists "
         "only to make a prompt long enough to measure prefill speed on this machine. ")
-out = open(f"/tmp/claude/strata-compare/out/{label}.jsonl", "a")
+os.makedirs(outdir, exist_ok=True)
+out = open(os.path.join(outdir, f"{label}.jsonl"), "a")
 for i, t in enumerate(sizes):
     need = int(t * 4.886)
     body = (para * (need // len(para) + 1))[:need]
@@ -13,8 +17,7 @@ for i, t in enumerate(sizes):
     req = {"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": 64,
            "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
            "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(req).encode(),
-                               {"Content-Type": "application/json"})
+    r = urllib.request.Request(url, json.dumps(req).encode(), {"Content-Type": "application/json"})
     t0 = time.time(); tf = tl = None; n = 0; usage = None; reply = ""
     with urllib.request.urlopen(r, timeout=3600) as resp:
         for line in resp:
