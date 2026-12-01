@@ -1699,10 +1699,12 @@ impl<'a> GpuModel<'a> {
                     let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
                     if let Some(c) = self.cache.as_mut() {
                         // A table sync that fails leaves the cache's host and device views disagreeing: no retry
-                        // against that cache is sound, so the growth fails with the slot restored as it was.
-                        let (_, r) = c.release(g, short);
+                        // against that cache is sound, so the growth fails. The slots it released are gone and the
+                        // cache is left smaller (and possibly with stale tables), so the error says so rather than
+                        // reporting a VRAM shortage that lowering --ctx would not fix.
+                        let (freed, r) = c.release(g, short);
                         if let Err(e) = r {
-                            let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                            let msg = format!("growing a slot's KV cache to {new} positions released {freed} bytes of expert                                 slots, then a table sync failed: the expert cache is now smaller and its tables may be stale,                                 so this growth is abandoned (raise --vram-margin before the next run): {e:#}");
                             return Err(self.kv_restore_impl(s, &grown, msg));
                         }
                     }
