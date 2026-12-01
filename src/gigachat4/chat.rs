@@ -319,7 +319,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
 }
 
 /// The chat of `rustingstrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only, no stop strings; thinking arrives as `reasoning_content`; the
+/// ponytail: greedy only; thinking arrives as `reasoning_content`; the
 /// cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
@@ -342,7 +342,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL);
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL);
         let mut alive = std::time::Instant::now();
         // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
         let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
@@ -356,10 +356,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             }
             if lead { p = p.trim_start(); lead = p.is_empty(); }
             let t = hold.push(p);
-            !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
+            (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
         let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped { "stop" } else { "length" };
+        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});

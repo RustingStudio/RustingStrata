@@ -114,7 +114,7 @@ fn ctx_limit(g: &Gguf) -> usize {
 
 /// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
-/// ponytail: greedy only, no tools/stop strings; the KV cache is reused only when the new prompt extends the last sequence.
+/// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
@@ -135,7 +135,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(Template::Ds.call_tag());
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Ds.call_tag());
         let (mut out, mut shown, mut done) = (vec![], 0, "length");
         let mut alive = std::time::Instant::now();
         for i in 0..n {
@@ -148,13 +148,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
                 let t = hold.push(&s[shown..]);
                 shown = s.len();
                 if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
+                if hold.stopped { break; }
             }
             if i + 1 < n { logits = m.step(next); }
         }
         let s = tok.decode(&out).unwrap_or_default();
         if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
         let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else { done };
+        let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
