@@ -1202,7 +1202,8 @@ mod tests {
     fn dense_lora_is_baked() {
         let Some(m) = std::env::var_os("STRATA_MODEL").filter(|m| Path::new(m).exists()) else { return };
         let g = Gguf::open(Path::new(&m)).unwrap();
-        let name = "blk.0.attn_output.weight";
+        // blk.3: the default model's first full-attention block (blk.0 is DeltaNet, which has ssm_out instead).
+        let name = "blk.3.attn_output.weight";
         let (base, out_dim, in_dim) = { let m0 = Model::load(&g).unwrap(); let t = m0.w.get(name).unwrap(); (t.to_f32(), t.rows, t.cols) };
         let rank = 3;
         let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 1e-3).collect();
