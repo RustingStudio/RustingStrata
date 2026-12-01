@@ -141,6 +141,19 @@ pub(crate) fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], clamp: f32, 
             }
         }
         None => {
+            // Host experts: every gate and up row in one parallel pass, then every down row in another (the dots of
+            // `Mat::matvec`, so the same bits): two pool wake-ups a layer instead of three an expert.
+            let gu: Vec<Mat> = list.iter().flat_map(|e| [e.0, e.1]).collect();
+            if let Some(y) = crate::deepseek::mat::matvec_many_cpu_shared(&gu, x) {
+                let a: Vec<Vec<f32>> = y.chunks_exact(2 * nf).map(|c| c[..nf].iter().zip(&c[nf..]).map(|(g, u)| act(*g, *u, clamp)).collect()).collect();
+                let downs: Vec<Mat> = list.iter().map(|e| e.2).collect();
+                if let Some(dy) = crate::deepseek::mat::matvec_many_cpu(&downs, &a.iter().map(|a| a.as_slice()).collect::<Vec<_>>()) {
+                    for (e, d) in list.iter().zip(dy.chunks_exact(nl)) {
+                        for j in 0..nl { mix[j] += e.3 * d[j]; }
+                    }
+                    return mix;
+                }
+            }
             let (mut gy, mut uy, mut dy) = (vec![0f32; nf], vec![0f32; nf], vec![0f32; nl]);
             for (g, u, d, w) in list {
                 g.matvec(x, &mut gy);
