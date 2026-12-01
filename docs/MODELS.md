@@ -133,7 +133,7 @@ Caveats: the file is larger than the RAM and VRAM of the reference machine toget
 the card are read from the drive through the page cache, and the first request after a start is slower. The Vulkan
 path was run on the RTX 3060 only (no AMD or Intel card); its kernel for the attention over picked keys needs about
 35 KB of workgroup shared memory, and on a card with a smaller limit those layers' attention runs on the CPU.
-Decoding is greedy, there are no stop strings, and the model's thinking arrives inside `content`.
+Decoding is greedy, and the model's thinking arrives inside `content`.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 
@@ -163,8 +163,8 @@ tokens, 32 tokens each, `STRATA_FIXED_EXPERTS=1`) give the same top token at 625
 attention on the CPU it is 627 of 640, with the misses on other prompts. Most misses are at steps where llama.cpp's
 two best tokens are close. Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#gigachat-4-37b-a4b-q4_k_m).
 
-Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, there are no stop strings and
-no tool calls, and the model's thinking arrives inside `content`. MTP drafts need the GPU and no grammar; at a near
+Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, and the model's thinking
+arrives as `reasoning_content`. MTP drafts need the GPU and no grammar; at a near
 tie the greedy output with `--mtp 1` can differ from a run without it. The indexer scores every earlier key, so its
 cost grows with the context.
 
