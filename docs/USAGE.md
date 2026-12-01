@@ -82,8 +82,11 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
 - `--fast-cpu` (without `--gpu`) runs the CPU path with integer kernels instead of the F32 reference: activations
   are quantized to 8 bits (Q8_K) and dotted with the quantized weights directly, AVX2 where the machine has it.
-  Weight types with a decoder and no dedicated kernel use a vectorized F32 dot. Batched prefill shares each
-  decoded row across tokens without storing an expanded copy of the model. Logits can differ slightly from the reference, so greedy
+  Compatible formats can share a Q8_K dot using integer codes and a scale and offset per weight group. Q1_0,
+  PQ2_0, Q8_1, Q8_K, MXFP4 and TQ2_0 use the shared CPU path by default. Set `STRATA_CPU_SHARED_INT=1` to select it for
+  the Q and IQ variants that also have dedicated kernels. The newly supported Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 formats are CPU-only.
+  Formats without an integer kernel use a vectorized F32 dot. Batched prefill reuses unpacked
+  weights across tokens without storing an expanded copy of the model. Logits can differ slightly from the reference, so greedy
   text can differ at a near tie. It is the mode to use on a machine without a usable GPU, including laptops whose
   integrated GPU is slower than their cores (on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s on
   `--fast-cpu` and 2.5 tok/s on Vulkan). The prompt is prefilled 32 tokens at a time per layer, with the same

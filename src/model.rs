@@ -108,7 +108,7 @@ impl Default for Mtp {
 
 impl<'a> Model<'a> {
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
-        let block = if t.ty == crate::quant::GgmlType::PTQ1_0 { 128 } else { 256 };
+        let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
         if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
     }
 
