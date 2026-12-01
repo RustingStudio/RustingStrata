@@ -54,4 +54,4 @@ for i, t in enumerate(sizes):
     record({"label": label, "target": t, "warmup": i == 0, "prompt_tokens": pt, "completion_tokens": ct,
             "chunks": n, "ttft_s": round(tf - t0, 3), "decode_s": round(tl - tf, 3),
             "prefill_tps": round(pt / (tf - t0), 1) if pt else None,
-            "decode_tps": round((ct - 1) / (tl - tf), 2) if tl > tf else None, "reply": reply[:200]})
+            "decode_tps": round((ct - 1) / (tl - tf), 2) if ct > 1 and tl > tf else None, "reply": reply[:200]})

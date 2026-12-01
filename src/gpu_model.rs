@@ -1235,8 +1235,13 @@ impl<'a> GpuModel<'a> {
         } else { None };
         // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
         // non-MoE model or STRATA_EXPERT_MB — its own slab as before.
+        // A failed loan is not a failed load: the scratch allocates its own slab instead (the cache budget was sized
+        // with the loan in mind, so this is the fallback the code had before the loan existed).
         let lent = match (cache.as_mut(), lend) {
-            (Some(c), Some(b)) => c.lend(&*gpu, b)?,
+            (Some(c), Some(b)) => match c.lend(&*gpu, b) {
+                Ok(l) => l,
+                Err(e) => { crate::say!("prefill scratch: no loan from the expert pools ({e:#}); it takes its own slab"); None }
+            },
             _ => None,
         };
         let pf = match lent {

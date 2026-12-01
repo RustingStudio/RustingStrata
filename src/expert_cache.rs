@@ -331,19 +331,30 @@ impl ExpertCache {
     /// `lend`); each one's table entry is set to -1 and the layers are synced.
     fn lend_pool(&mut self, gpu: &dyn Backend, p: usize, n: usize) -> anyhow::Result<()> {
         let cnt = self.pools[p].owner.len();
-        let mut touched = Vec::with_capacity(n);
-        for slot in cnt - n..cnt {
-            let (il, e) = self.pools[p].owner[slot];
-            self.layers[il].as_mut().unwrap().table[e] = -1;
-            touched.push(il);
+        let tail: Vec<(usize, usize)> = self.pools[p].owner[cnt - n..].to_vec();
+        // The slot each expert's table held, so a failed sync can put everything back: the caller gets no handle on an
+        // error, so a loan it never hears of must not stay out (`release` would then skip the pool for good).
+        let mut old: Vec<(usize, usize, i32)> = Vec::with_capacity(n);
+        for &(il, e) in &tail {
+            let t = &mut self.layers[il].as_mut().unwrap().table;
+            old.push((il, e, t[e]));
+            t[e] = -1;
         }
-        self.pools[p].owner.truncate(cnt - n);
         self.pools[p].lent += n;
+        // A table that still points at a lent slot reads scratch bytes as expert weights: report the failure rather
+        // than leave it to the next forward, after putting the tables and the loan back.
+        let mut touched: Vec<usize> = tail.iter().map(|&(il, _)| il).collect();
         touched.sort();
         touched.dedup();
-        // A table that still points at a lent slot reads scratch bytes as expert weights: report the failure rather
-        // than leave it to the next forward.
-        for il in touched { self.sync_table(gpu, il)?; }
+        for &il in &touched {
+            if let Err(e) = self.sync_table(gpu, il) {
+                for &(il, e, t) in &old { self.layers[il].as_mut().unwrap().table[e] = t; }
+                self.pools[p].lent -= n;
+                for il in touched { let _ = self.sync_table(gpu, il); }
+                return Err(e);
+            }
+        }
+        self.pools[p].owner.truncate(cnt - n);
         Ok(())
     }
 
@@ -352,20 +363,26 @@ impl ExpertCache {
     ///
     /// Not called in this tree: the loan is held for the session (see `lend`). Kept for a serve loop that lends to
     /// a prompt and gives the range back after it.
-    pub fn refill(&mut self, loaned: (u64, usize)) {
+    pub fn refill(&mut self, loaned: (u64, usize)) -> anyhow::Result<()> {
         let (addr, bytes) = loaned;
         let Some(p) = (0..self.pools.len()).find(|&p| {
             let pool = &self.pools[p];
-            let end = pool.buf.addr() + pool.buf.len() as u64;
-            addr + bytes as u64 == end && bytes % pool.slot_bytes == 0 && bytes > 0
-        }) else { return };
+            bytes % pool.slot_bytes == 0 && bytes > 0
+                && addr >= pool.buf.addr()
+                && addr + bytes as u64 <= pool.buf.addr() + pool.buf.len() as u64
+        }) else { anyhow::bail!("refill: {bytes} bytes at {addr:#x} are not a slot range of any pool") };
         let n = bytes / self.pools[p].slot_bytes;
+        // Loans are given out in order and must come back in the reverse one: a loan returned while a later one is
+        // still out would grow `owner` over that loan's bytes, which are still the caller's.
+        let own_end = self.pools[p].buf.addr() + (self.pools[p].owner.len() * self.pools[p].slot_bytes) as u64;
+        anyhow::ensure!(addr == own_end, "refill: the loan at {addr:#x} is not the pool's last one out (owner ends at {own_end:#x})");
         // The slots were truncated off `owner`; re-add them unowned, which is `owner`'s "empty" state (a swap writes
         // the (layer, expert) pair before `place` copies anything there). The next `adapt` or `settle` fills them
         // hot-first through the existing swap path — no new code.
         let len = self.pools[p].owner.len();
         self.pools[p].owner.resize(len + n, (0, 0));
-        self.pools[p].lent = self.pools[p].lent.saturating_sub(n);
+        self.pools[p].lent -= n;
+        Ok(())
     }
 
     /// Whether a pool the budget will create can hold `bytes` at its tail while keeping [`LEND_KEEP`] slots in it:
@@ -457,6 +474,10 @@ impl ExpertCache {
         gpu.sync()?;
         let n = self.n_expert;
         let (mut freed, mut dropped, mut left) = (0, 0, bytes);
+        // A table sync that fails after a pool has already shrunk leaves the device table stale. The slots are gone
+        // either way, so `freed` must still reach the caller that is retrying an allocation: collect the first error
+        // and report it with the count at the end.
+        let mut err: Option<anyhow::Error> = None;
         for p in 0..self.pools.len() {
             if left == 0 { break; }
             // A pool with a loan outstanding is not ours to move: `lend` hands the prefill slab a view of these bytes
@@ -509,7 +530,7 @@ impl ExpertCache {
                 for t in lx.table.iter_mut() {
                     *t = if *t >= 0 { map.get(*t as usize).copied().filter(|&j| j != usize::MAX).map_or(-1, |j| j as i32) } else { -1 };
                 }
-                self.sync_table(gpu, il)?;
+                if let Err(e) = self.sync_table(gpu, il) { err.get_or_insert(e); }
             }
             self.pools[p].owner = keep.iter().take(kept).map(|&s| old_owner[s]).collect();
             freed += got;
@@ -522,7 +543,10 @@ impl ExpertCache {
         if freed > 0 {
             crate::say!("expert slots: released {} MB ({dropped} slots) for a KV growth", freed >> 20);
         }
-        Ok(freed)
+        match err {
+            None => Ok(freed),
+            Some(e) => Err(e.context(format!("expert slots: released {freed} bytes, then a table sync failed"))),
+        }
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -574,10 +598,12 @@ mod tests {
         next: std::sync::atomic::AtomicU64,
         /// When set, `dtoh` fails, as it does on a card that has lost the device.
         fail_dtoh: bool,
+        /// When set, `put` fails, as a device does when a table copy cannot be made.
+        fail_put: bool,
     }
 
     impl Mem {
-        fn new() -> Mem { Mem { data: Default::default(), next: 0x1000.into(), fail_dtoh: false } }
+        fn new() -> Mem { Mem { data: Default::default(), next: 0x1000.into(), fail_dtoh: false, fail_put: false } }
         fn store(&self, b: &Buf, f: impl FnOnce(&mut Vec<u8>)) {
             let mut g = self.data.lock().unwrap();
             f(g.entry(b.addr()).or_insert_with(|| vec![0; b.len()]));
@@ -595,6 +621,7 @@ mod tests {
             Ok(b)
         }
         fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_put, "htod failed");
             anyhow::ensure!(off + src.len() <= dst.len(), "htod out of range");
             self.store(dst, |v| v[off..off + src.len()].copy_from_slice(src));
             Ok(())
@@ -850,6 +877,51 @@ mod tests {
         let (a2, l2, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
         assert!(a2 + l2 as u64 <= a1, "the second loan lies below the first, not over it");
         assert_eq!(c.pools[0].lent, 20, "the pool knows both loans are out");
+    }
+
+    /// A loan whose table sync fails is put back: the caller never gets the handle, so nothing could ever refill it,
+    /// and a pool stuck at `lent > 0` is skipped by `release` for the rest of the process.
+    #[test]
+    fn a_failed_lend_puts_the_pool_back() {
+        let mut g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        let before: Vec<(usize, usize)> = c.pools[0].owner.clone();
+        let tables: Vec<Vec<i32>> = c.layers.iter().map(|l| l.as_ref().unwrap().table.clone()).collect();
+        g.fail_put = true;
+        assert!(c.lend(&g, 3 * 128).is_err(), "the sync failure reaches the caller");
+        g.fail_put = false;
+        assert_eq!(c.pools[0].owner, before, "the slots are owner again");
+        assert_eq!(c.pools[0].lent, 0, "no loan is out");
+        for (il, l) in c.layers.iter().enumerate() { assert_eq!(l.as_ref().unwrap().table, tables[il], "layer {il}'s table is back"); }
+    }
+
+    /// `refill` only takes back the last loan out: returning one while a later one is still out would grow `owner`
+    /// over that loan's bytes.
+    #[test]
+    fn refill_takes_the_loans_back_in_order() {
+        let g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        let first = c.lend(&g, 5 * 128).unwrap().unwrap();
+        let second = c.lend(&g, 5 * 128).unwrap().unwrap();
+        assert!(c.refill((first.0, first.1)).is_err(), "the first loan cannot come back before the second");
+        assert_eq!(c.pools[0].lent, 10, "nothing came back");
+        c.refill((second.0, second.1)).unwrap();
+        assert_eq!(c.pools[0].lent, 5);
+        c.refill((first.0, first.1)).unwrap();
+        assert_eq!(c.pools[0].lent, 0);
+        assert_eq!(c.pools[0].owner.len(), 300, "every slot is owner again");
+    }
+
+    /// `release` that shrinks a pool and then fails a table sync still reports the bytes it freed: the caller is
+    /// retrying an allocation with them.
+    #[test]
+    fn release_reports_what_it_freed_before_a_sync_failure() {
+        let mut g = Mem::new();
+        let mut c = fake_pools(&[300], 4);
+        g.fail_put = true;
+        let e = c.release(&g, 4 * 128).expect_err("the table sync fails");
+        assert!(format!("{e:#}").contains("released"), "{e:#}");
+        assert!(c.pools[0].buf.len() < 300 * 128, "the pool shrank before the failure");
     }
 
     /// `release` leaves a pool with a loan outstanding alone: the prefill scratch holds a view of those bytes for the
