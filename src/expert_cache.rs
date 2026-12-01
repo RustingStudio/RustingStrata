@@ -147,18 +147,23 @@ impl ExpertCache {
             for name in MATS { let t = m.w.layer(i / n, name)?.expert(i % n, n); rs.push((t.data.as_ptr() as usize, t.data.len())); }
         }
         pre.send(rs);
-        for i in order {
+        // The hottest two thirds leave the page cache once on the card (`drop_cached`): loading a model larger than
+        // RAM otherwise pushes out the experts the last prompt read, and the next prompt reads them from disk again.
+        // The coldest third stays cached, since `swap` moves those off the card and decode then misses on them.
+        // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
+        let hot = order.len() * 2 / 3;
+        for (k, i) in order.into_iter().enumerate() {
             let p = cache.layers[i / n].as_ref().unwrap().pool;
             let slot = cache.pools[p].owner.len();
             cache.pools[p].owner.push((i / n, i % n));
-            cache.place(m, gpu, i / n, i % n, slot, false)?;
+            cache.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
         }
         for il in 0..cache.layers.len() { cache.sync_table(gpu, il)?; }
         Ok(cache)
     }
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
-    fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool) -> anyhow::Result<()> {
+    fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, drop: bool) -> anyhow::Result<()> {
         let lx = self.layers[il].as_mut().unwrap();
         let pool = &mut self.pools[lx.pool];
         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -166,7 +171,7 @@ impl ExpertCache {
             let o = slot * pool.slot_bytes + mat.off;
             debug_assert_eq!(t.data.len(), mat.bytes);
             gpu.htod(t.data, &pool.buf, o)?;
-            crate::weights::cold(t.data);
+            if drop { crate::weights::drop_cached(t.data) } else { crate::weights::cold(t.data) }
         }
         lx.table[e] = slot as i32;
         if sync { self.sync_table(gpu, il)?; }
@@ -313,7 +318,7 @@ impl ExpertCache {
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
-                self.place(m, gpu, h / n, h % n, slot, false)?;
+                self.place(m, gpu, h / n, h % n, slot, false, false)?;
                 touched.extend([oil, h / n]);
                 self.swaps += 1;
             }

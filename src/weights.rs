@@ -553,6 +553,14 @@ pub fn cold(b: &[u8]) {
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
 }
 
+/// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
+/// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
+pub fn drop_cached(b: &[u8]) {
+    if fits_ram() || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 21); }
+}
+
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so
 /// a cold read keeps many drive reads in flight instead of one page fault at a time. Dropping it joins the thread.
 pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, th: Option<std::thread::JoinHandle<()>> }

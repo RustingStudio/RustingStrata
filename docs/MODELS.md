@@ -67,6 +67,23 @@ What a miss costs: about 89% of the worker's requests find their experts in the 
 this DRAM-less PCIe 3 NVMe drive). A warm expert costs about 0.14 ms on 6 threads, and the TQK dot scales only 4.4x
 from 1 to 12 threads, so neither part has much left on this machine. Pinning the threads, 8 to 12 threads, other row
 chunk sizes (8 to 64) gave no gain, and 12 spinning threads lost.
+Prefill of 512 tokens (one chunk) stages about 9.4 GB of missed experts (about 9400 experts of 1 MB) to the card beside
+the 5700 resident ones. From a cold page cache that takes 6.3 to 6.6 s (77 to 81 tok/s): the drive delivers about
+1.45 GB/s of the 1.6 to 1.8 GB/s it reads at 128 KB to 4 MB (direct reads), so it is close to the disk floor
+of about 5.2 s. With the experts in the page cache it takes 1.3 s (about 390 tok/s): 345 ms of mixers and 940 ms of MoE,
+most of that the single-thread copy into the pinned ring (about 14 GB/s, three trips over the memory bus).
+Loading the model reads the 6 GB of resident experts and used to push the previous prompt's experts out of the page
+cache, so the first prompt of every new process was read from disk again. The hottest two thirds of the resident
+experts now leave the page cache once uploaded (MADV_PAGEOUT; `STRATA_NO_PAGEOUT=1` turns it off); the coldest third
+stays, since the cache moves those off the card and decode then misses on them. Second process after a cold one
+(`bench --gpu --pp 512 --tg 128 --reps 2`, page cache dropped before the first): first prefill 94 -> 334 tok/s
+(medians of 6 alternated pairs, all won), decode 34.2 -> 34.2 tok/s. The first process after a dropped cache is
+unchanged in prefill (77 to 81 tok/s) and its decode is 32.4 to 32.7 against 33.3 to 33.5 tok/s (3 pairs).
+Tried without gain: MADV_COLD in place of DONTNEED for staged experts (warm prefill 1.31 -> 1.39 s); MADV_COLD for
+resident experts (no change, the pages stayed cached); paging out all resident experts (decode 34.0 -> 32.5 tok/s, 5
+pairs); a parallel copy into the pinned ring (648 -> 560 ms of copy, 1.31 -> 1.29 s, one run); the CPU taking a fixed
+share of the missed experts with the fewest tokens (0.3: warm 1.23 to 1.33 s, cold unchanged; 0.5: warm 1.6 to 1.7 s,
+the CPU bound; 0.15: unstable).
 Gyro-L (TQP5 to TQP7) is not supported yet.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
