@@ -591,10 +591,18 @@ impl Engine {
         let gpu_threads = bk.is_some().then(physical_cores).flatten();
         let threads = self.threads.or(get("threads")).or(gpu_threads);
         // Every tuning value and where it came from, so a run says what it uses.
-        let settings = |e: &Self, chunk: usize, mtp: usize| say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, e.kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+        let settings = |e: &Self, chunk: usize, mtp: usize| {
+            // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
+            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+                Ok((k, v)) if k == v => k,
+                Ok((k, v)) => format!("{k}/{v}"),
+                Err(_) => e.kv.clone(),
+            };
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+        };
         if let Some(n) = threads {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
         }
