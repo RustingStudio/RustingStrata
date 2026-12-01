@@ -474,7 +474,19 @@ pub fn preload(b: &[u8], read: bool) {
     // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
     if read && fits_ram() {
         PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::thread::spawn(move || { will_need(p, n); PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); });
+        std::thread::spawn(move || {
+            // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
+            // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
+            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let k = std::thread::available_parallelism().map_or(1, |k| k.get());
+            std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
+                let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
+                if a >= n { break; }
+                will_need(p + a, (2 << 20).min(n - a));
+            }); });
+            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
 

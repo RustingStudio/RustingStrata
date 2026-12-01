@@ -146,6 +146,26 @@ These numbers check whether the CPU expert step is the cause of the 4x lead that
   12 threads gives about 0.92 TFLOPS for Q4_K and 0.82 TFLOPS for IQ2_XS. llama.cpp is about 1.35x faster on Q4_K,
   probably from its 8x8 repacked q4_K layout, and about equal on IQ2_XS. Its n = 1 rows run on weights that stay in
   the CPU caches, so they do not compare with decode.
+- **Q4_K prefill, 8 rows at a time** (since this measurement). `matvec_rows` now copies each 8 Q4_K rows into an
+  interleaved tile in L1 (the idea of llama.cpp's `block_q4_Kx8`, our own layout) and computes those 8 rows for all
+  the tokens of an expert: one 32-byte weight load serves 8 rows, the activations are broadcast 4 bytes at a time,
+  and each i32 lane collects one row (VNNI `vpdpbusd` where the build has AVX-512 VNNI, `maddubs` otherwise). The
+  tile is rebuilt on every call, so it costs no resident memory and nothing to drop. The results have the same bits
+  as the one-row kernel; the AVX2 one-row Q4_K kernel now adds each block in the scalar kernel's order to make that
+  so. `STRATA_Q4K_X8=0` turns it off. `ds_cpu_bench Q4_K 12 <tokens>`, best of 3, two runs each, desktop idle but
+  not quiet:
+
+| Tokens per expert | Before | 8-row tile | Speed-up |
+|---|---|---|---|
+| 8 | 29.9-32.9 ms | 16.1-17.3 ms | 1.8-1.9x |
+| 32 | 116.0-116.3 ms | 42.2-50.4 ms | 2.3-2.7x |
+
+  At 32 tokens that is 30,500-36,400 expert-tokens per second, 1.5-1.8 TFLOPS at 50.3 MFLOP per expert-token. The
+  same day `test-backend-ops perf -o MUL_MAT_ID -b CPU` (b12191) gave 1.20 TFLOPS for q4_K at n = 512 with 128
+  experts, 8 used (other shapes than ours). The pre-change rate measured that day was 0.70 TFLOPS, lower than the
+  0.92 above. A build for x86-64-v3 (no VNNI) gives 19.1 ms and 56.9 ms. Decode (6 threads, fused) stayed at
+  1.53-1.67 ms against 1.53-1.58 ms before, within the noise of this desktop; the one-thread Q4_K dot in L2 fell from 28 to 24 GB/s,
+  which decode does not reach at 6 threads.
 - **Thread pool.** llama.cpp's CPU threads spin on an atomic between ops and take chunks from one counter; rayon
   parks idle threads and wakes them as work splits. A ggml-style spinning pool was built and timed with a 300 us idle
   gap before each pass (`STRATA_BENCH_GAP_US=300`, as the GPU part of a layer leaves the CPU idle), mean of 20 passes:
@@ -161,7 +181,7 @@ These numbers check whether the CPU expert step is the cause of the 4x lead that
   noise. With 64 to 192 threads the wake-up chain is longer; that is not measured.
 
 What this means: on this machine the CPU expert kernels read weights at 87-90% of the memory bandwidth for the
-k-quants, and the prefill kernels are within 1.35x of llama.cpp. A 4x gap on the L40S host must come from something
+k-quants, and the Q4_K prefill kernel is now faster than llama.cpp's here (IQ2_XS about equal). A 4x gap on the L40S host must come from something
 that this 6-core, one-node machine cannot show: the thread count (64 to 192), the two NUMA nodes, the GPU part of
 each layer, or the CPU/GPU split. To find it, send the output of:
 
@@ -176,9 +196,13 @@ tokens per second, so both run the same quant and the same expert split.
 
 ### Advice that is not measured
 
-- **NUMA.** At load, one background thread reads the whole GGUF into the page cache (`weights::preload`). Under the
-  default memory policy the kernel puts those pages on that thread's node until the node is full, so most expert
-  reads by the other socket's threads cross the socket link, and the other socket's memory bandwidth stays unused. Try `numactl --interleave=all rustingstrata serve ...` against
+- **NUMA.** At load, `weights::preload` reads the whole GGUF into the page cache with one reader thread per CPU,
+  each taking the next 2 MB of the file. Under the default memory policy a page lands on the node of the thread that
+  reads it, so the pages should spread over both sockets instead of filling the first node (where most expert reads
+  by the other socket's threads would cross the socket link). This is not tested on two nodes: the scheduler decides
+  where the reader threads run. On the one-node development machine an 8 GB file (NVMe, evicted first) loaded in
+  1.85-1.94 s with the parallel readers against 1.88-2.92 s with one, so it costs nothing there.
+  `numactl --interleave=all` remains the reliable way to spread the pages. Try `numactl --interleave=all rustingstrata serve ...` against
   `numactl --cpunodebind=0 --membind=0 ... --threads <cores of node 0>`. Choose the second only if the model fits in
   the RAM of one node. Drop the page cache (`echo 3 > /proc/sys/vm/drop_caches`) between the two runs so the second
   run reads the file again under its own policy.
