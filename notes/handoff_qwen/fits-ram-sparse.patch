@@ -1,0 +1,80 @@
+diff --git a/src/gguf.rs b/src/gguf.rs
+index a98284d..f619e24 100644
+--- a/src/gguf.rs
++++ b/src/gguf.rs
+@@ -38,6 +38,12 @@ pub struct Gguf {
+     pub tensors: BTreeMap<String, TensorInfo>,
+     /// Each shard's map and data offset (one entry unless the model is split).
+     files: Vec<(Map, usize)>,
++    /// Bytes of this model's row-lookup tables counted in `weights::sparse`.
++    sparse: usize,
++}
++
++impl Drop for Gguf {
++    fn drop(&mut self) { crate::weights::sparse(self.sparse, false); }
+ }
+ 
+ /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
+@@ -105,12 +111,19 @@ impl Gguf {
+                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
+             }
+         }
++        // A per-layer token embedding table is read a few rows a token: it need not fit in RAM with the rest, so the
++        // model is not "larger than RAM" because of it (which would drop each prompt's streamed experts from the page
++        // cache, see `weights::cold`).
++        if let Some(t) = g.tensors.get("per_layer_token_embd.weight") {
++            g.sparse = g.bytes(t).len();
++            crate::weights::sparse(g.sparse, true);
++        }
+         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
+         // pages are not mapped into the process, so its resident size does not grow.
+         #[cfg(target_os = "linux")]
+         if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
+             crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
+-                g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
++                (g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() - g.sparse) >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+         }
+         Ok(g)
+     }
+@@ -161,7 +174,7 @@ impl Gguf {
+                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
+             }
+         }
+-        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
++        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)], sparse: 0 })
+     }
+ 
+     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
+diff --git a/src/weights.rs b/src/weights.rs
+index 75b65a9..aaa6cc9 100644
+--- a/src/weights.rs
++++ b/src/weights.rs
+@@ -309,14 +309,26 @@ pub fn will_need(p: usize, n: usize) {
+ /// Bytes of the GGUF files this process has mapped now.
+ static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+-/// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
++/// Bytes of mapped tensors that are only ever read a few rows at a time (a per-layer token embedding table, 50 GB in
++/// Qwen3.8-Flash-Next): their pages never need to be in RAM together, so `fits_ram` leaves them out.
++static SPARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Count (`add`) or uncount `n` bytes of a row-lookup table, see `SPARSE`.
++pub fn sparse(n: usize, add: bool) {
++    if add { SPARSE.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed); } else { SPARSE.fetch_sub(n as u64, std::sync::atomic::Ordering::Relaxed); }
++}
++
++/// Whether the mapped model files, less their row-lookup tables (`SPARSE`), fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
+ /// a no-op) and `preload` reads them. `STRATA_PRELOAD=0`/`1` overrides.
+ // ponytail: MemTotal, not what other programs left free; use MemAvailable if that decides wrongly.
+ pub fn fits_ram() -> bool {
+     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
+         Some("0") => false,
+         Some(_) => true,
+-        None => { static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new(); *RAM.get_or_init(crate::memory::total_ram) }.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t),
++        None => { static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new(); *RAM.get_or_init(crate::memory::total_ram) }.is_some_and(|t| {
++            let o = std::sync::atomic::Ordering::Relaxed;
++            MAPPED.load(o).saturating_sub(SPARSE.load(o)) + (4 << 30) <= t
++        }),
+     }
+ }
+ 
