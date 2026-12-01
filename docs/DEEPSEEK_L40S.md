@@ -126,10 +126,59 @@ What these numbers show:
   the newer instructions. Neither is measured on Intel Xeon, where the result can differ.
 - **MXFP4 experts are not supported.** Use an IQ2_XXS, Q2_K, Q4_K or other GGML k-quant or i-quant GGUF.
 
+### Weight bandwidth against llama.cpp (development machine)
+
+These numbers check whether the CPU expert step is the cause of the 4x lead that a user reported for llama.cpp on
+2x L40S with most experts on the CPU. All of them come from the Ryzen 5 7600X above, not from the L40S host.
+
+- **Memory bandwidth.** A plain AVX2 read of a 2 GB buffer (OpenMP, best of 8) gives 64.9 GB/s with 1 thread and
+  60.0-60.9 GB/s with 2, 6 or 12 threads.
+- **Decode expert step** (`ds_cpu_bench`, 6 threads, fused path, 6 experts from RAM):
+
+| Quant | Time | Weight bytes read per second | Share of the read test |
+|---|---|---|---|
+| Q4_K | 1.53 ms | 55.5 GB/s | about 90% |
+| Q2_K | 0.94 ms | 52.8 GB/s | about 87% |
+| IQ2_XXS | 1.19 ms | 32.8 GB/s | compute-bound: one thread dots 6.2 GB/s |
+
+- **Prefill against llama.cpp's CPU `MUL_MAT_ID`.** `test-backend-ops perf -b CPU` (llama.cpp b12191, 12 threads) at
+  n = 512 tokens gives 1.24 TFLOPS for q4_K and 0.90 TFLOPS for iq2_xs. `ds_cpu_bench` with 32 tokens per expert and
+  12 threads gives about 0.92 TFLOPS for Q4_K and 0.82 TFLOPS for IQ2_XS. llama.cpp is about 1.35x faster on Q4_K,
+  probably from its 8x8 repacked q4_K layout, and about equal on IQ2_XS. Its n = 1 rows run on weights that stay in
+  the CPU caches, so they do not compare with decode.
+- **Thread pool.** llama.cpp's CPU threads spin on an atomic between ops and take chunks from one counter; rayon
+  parks idle threads and wakes them as work splits. A ggml-style spinning pool was built and timed with a 300 us idle
+  gap before each pass (`STRATA_BENCH_GAP_US=300`, as the GPU part of a layer leaves the CPU idle), mean of 20 passes:
+
+| Threads, quant | Rayon | Spinning pool |
+|---|---|---|
+| 6, Q4_K | 1.574 ms | 1.598 ms |
+| 6, IQ2_XXS | 1.213 ms | 1.397 ms |
+| 12, Q4_K | 1.621 ms | 1.562 ms |
+| 12, IQ2_XXS | 1.181 ms | 1.286 ms |
+
+  It was not faster, so it is not in the engine. With 6 to 12 threads, the rayon wake-up costs less than the
+  noise. With 64 to 192 threads the wake-up chain is longer; that is not measured.
+
+What this means: on this machine the CPU expert kernels read weights at 87-90% of the memory bandwidth for the
+k-quants, and the prefill kernels are within 1.35x of llama.cpp. A 4x gap on the L40S host must come from something
+that this 6-core, one-node machine cannot show: the thread count (64 to 192), the two NUMA nodes, the GPU part of
+each layer, or the CPU/GPU split. To find it, send the output of:
+
+```sh
+STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512 --tg 64 --threads <N>
+cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <N> 8
+```
+
+with N = the physical cores of one socket, of both sockets, and the logical count. Compare the decode GB/s of
+`ds_cpu_bench` with the bandwidth of one socket (from `mlc` or STREAM). Also send the llama.cpp command line and its
+tokens per second, so both run the same quant and the same expert split.
+
 ### Advice that is not measured
 
-- **NUMA.** On a two-socket host, the page cache spreads the GGUF over both nodes as it reads the file, and each expert
-  read can cross the socket link. Try `numactl --interleave=all rustingstrata serve ...` against
+- **NUMA.** At load, one background thread reads the whole GGUF into the page cache (`weights::preload`). Under the
+  default memory policy the kernel puts those pages on that thread's node until the node is full, so most expert
+  reads by the other socket's threads cross the socket link, and the other socket's memory bandwidth stays unused. Try `numactl --interleave=all rustingstrata serve ...` against
   `numactl --cpunodebind=0 --membind=0 ... --threads <cores of node 0>`. Choose the second only if the model fits in
   the RAM of one node. Drop the page cache (`echo 3 > /proc/sys/vm/drop_caches`) between the two runs so the second
   run reads the file again under its own policy.

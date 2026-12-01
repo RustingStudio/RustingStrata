@@ -5,6 +5,7 @@
 //! Prints, per quant type: one-thread dot rate, the decode expert step (6 experts on one token) as three separate
 //! matvecs per expert and as two fused passes, and the prefill step (every expert of a chunk on its tokens).
 //! Set STRATA_AVX512=1 to time the AVX-512 kernels of a binary built with them.
+//! Set STRATA_BENCH_GAP_US=300 to idle 300 us before each timed run (the GPU part of a layer) and print the mean.
 use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
 use rusting_strata::quant::GgmlType;
 use std::time::Instant;
@@ -18,9 +19,17 @@ fn mat(data: &[u8], ty: GgmlType, rows: usize, cols: usize) -> Mat<'_> {
     Mat { data, ty, rows, cols, cpu: true, gpu: None, scale: 1.0 }
 }
 
+/// Best of `reps` timed runs. STRATA_BENCH_GAP_US=N idles the calling thread N us before each run, as the GPU part
+/// of a layer does in the engine, so the pool threads go to sleep in between; the mean is then the number to read.
 fn best(reps: usize, mut f: impl FnMut()) -> f64 {
+    let gap = std::env::var("STRATA_BENCH_GAP_US").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_micros);
     f();
-    (0..reps).map(|_| { let t = Instant::now(); f(); t.elapsed().as_secs_f64() }).fold(f64::MAX, f64::min)
+    let ts: Vec<f64> = (0..reps).map(|_| {
+        if let Some(g) = gap { std::thread::sleep(g); }
+        let t = Instant::now(); f(); t.elapsed().as_secs_f64()
+    }).collect();
+    if gap.is_some() { println!("  (gap {gap:?}: mean {:.3} ms of {reps})", ts.iter().sum::<f64>() / reps as f64 * 1e3); }
+    ts.into_iter().fold(f64::MAX, f64::min)
 }
 
 fn main() {
