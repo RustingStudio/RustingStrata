@@ -308,15 +308,21 @@ template <> __device__ __forceinline__ void deq8<35>(const u8* b, int sub, float
 // of the step's 15-bit state s names two points of the codebook tq_lut (two values each), x >> 21 and (x >> 10) & 2047.
 // TQ2_T: s is byte t under byte t - 1. TQK: s is the K * 32 bit ring of qs from bit (31 - t) K.
 // The codebook is not on an int8 grid, so these types run as float types (FTYPES).
-template <int T> __device__ __forceinline__ void tq_points(const u8* qs, int t, u32& pa, u32& pb) {
+// The states of steps t and t + 1 (t even): one read of the 4 bytes that hold both (s1 sits K bits below s0).
+template <int T> __device__ __forceinline__ void tq_states2(const u8* qs, int t, u32& s0, u32& s1) {
     constexpr int K = T == 144 ? 8 : T == 145 ? 6 : 7, N = 4 * K;
-    u32 s;
     if (K == 8) {
-        s = (u32)qs[(t + 31) & 31] << 8 | qs[t];
+        s0 = (u32)qs[(t + 31) & 31] << 8 | qs[t];
+        s1 = (u32)qs[t] << 8 | qs[t + 1];
     } else {
-        int off = (31 - t) * K, b = off >> 3, b1 = b + 1 < N ? b + 1 : b + 1 - N, b2 = b + 2 < N ? b + 2 : b + 2 - N;
-        s = ((u32)qs[b] | (u32)qs[b1] << 8 | (u32)qs[b2] << 16) >> (off & 7);
+        int lo = (30 - t) * K, b = lo >> 3;
+        u32 w = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) w |= (u32)qs[b + i < N ? b + i : b + i - N] << (8 * i);
+        s1 = w >> (lo & 7); s0 = w >> ((lo & 7) + K);
     }
+}
+__device__ __forceinline__ void tq_hash(u32 s, u32& pa, u32& pb) {
     u32 x = (s & 0x7fff) * 0x9e3779b1u;
     pa = x >> 21; pb = (x >> 10) & 2047;
 }
@@ -328,17 +334,20 @@ template <int T> __device__ __forceinline__ const u8* tq_blk(const u8* b, int su
 // The GEMV and GEMM kernels read the codebook from shared memory (SH): its gathers are random, which shared memory
 // serves in fewer passes than L1. A kernel that passes SH loads it first (tq_lut_load, then __syncthreads).
 // Same values either way, so the results are the same bits.
-__shared__ float2 s_tq_lut[2048];
+// The codebook is f16 (ggml-common-tq.h), so the shared copy holds it as f16 pairs, exactly: half the bytes of
+// float2, and a 32-bit gather meets fewer bank conflicts than a 64-bit one.
+__shared__ u32 s_tq_lut[2048];
 __device__ __forceinline__ void tq_lut_load() {
-    for (int i = threadIdx.x; i < 2048; i += blockDim.x) s_tq_lut[i] = make_float2(tq_lut[2 * i], tq_lut[2 * i + 1]);
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) s_tq_lut[i] = f2h(tq_lut[2 * i]) | (u32)f2h(tq_lut[2 * i + 1]) << 16;
 }
 template <int T> __device__ constexpr bool is_tq() { return T >= 144 && T <= 146; }
 template <int T, bool SH = false> __device__ __forceinline__ void tq_deq8(const u8* b, int sub, float* o) {
     int t; const u8* p = tq_blk<T>(b, sub, t); float d = ldh(p);
+    u32 st[2]; tq_states2<T>(p + 2, t, st[0], st[1]);
     for (int i = 0; i < 2; i++) {
-        u32 pa, pb; tq_points<T>(p + 2, t + i, pa, pb);
+        u32 pa, pb; tq_hash(st[i], pa, pb);
         if constexpr (SH) {
-            float2 a = s_tq_lut[pa], c = s_tq_lut[pb];
+            float2 a = ink_h2f2(s_tq_lut[pa]), c = ink_h2f2(s_tq_lut[pb]);
             o[4 * i] = a.x * d; o[4 * i + 1] = a.y * d; o[4 * i + 2] = c.x * d; o[4 * i + 3] = c.y * d;
         } else {
             o[4 * i] = tq_lut[2 * pa] * d; o[4 * i + 1] = tq_lut[2 * pa + 1] * d;
