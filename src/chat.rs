@@ -54,7 +54,7 @@ impl Json {
     }
     /// A tool-call parameter value as the Qwen3.6 template prints it: lists and objects as JSON, other values
     /// through Jinja's `string` filter (Python spelling for booleans and null).
-    fn param(&self) -> String {
+    pub(crate) fn param(&self) -> String {
         match self {
             Json::Str(s) => s.clone(),
             Json::Bool(b) => (if *b { "True" } else { "False" }).into(),
@@ -211,8 +211,9 @@ pub enum Template {
     /// Qwen3.6: `<function=name><parameter=key>` calls, contents trimmed, an empty think block when thinking is off.
     Xml,
     /// Qwen3 2507 and Qwen3-Next: `{"name": .., "arguments": ..}` calls. `reasoning` (2507) puts the turns after the
-    /// last user query in a think block.
-    Json { reasoning: bool },
+    /// last user query in a think block; `hybrid` (Qwen3, which has `enable_thinking`) closes an empty think block
+    /// when thinking is off.
+    Json { reasoning: bool, hybrid: bool },
     /// DeepSeek-V4.1: `<｜User｜>`/`<｜Assistant｜>` turns, think mode with a reasoning-effort line. Plain chat only;
     // ponytail: no DSML tool calls, add when serving DeepSeek tools matters.
     Ds,
@@ -424,7 +425,7 @@ impl Template {
         match src {
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
-            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content") },
+            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
     }
@@ -486,7 +487,7 @@ impl Template {
                 }
                 if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
             }
-            Template::Json { reasoning } => {
+            Template::Json { reasoning, hybrid } => {
                 let sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n";
@@ -524,7 +525,7 @@ impl Template {
                         _ => {}
                     }
                 }
-                if generate { s += "<|im_start|>assistant\n"; }
+                if generate { s += if hybrid && !think { "<|im_start|>assistant\n<think>\n\n</think>\n\n" } else { "<|im_start|>assistant\n" }; }
             }
         }
         s
@@ -584,29 +585,34 @@ impl Template {
     }
 }
 
-/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`. A
-/// parameter is a string when the model says so, else JSON (a string if it does not parse). The reply's thinking part
-/// is skipped, so a tag inside it is not taken for a call.
+/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`.
 // ponytail: not run against the real model (the weights are deleted); the format is the template's own.
-fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
+fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { markup_calls(text, "｜DSML｜ ", "calls") }
+
+/// A `<{p}{block}>` block of `<{p}invoke name="..">` items with `<{p}parameter name=".." string="true|false">`
+/// (DeepSeek DSML, GigaChat 4 GCML). A parameter is a string when the model says so, else JSON (a string if it does
+/// not parse). The reply's thinking part is skipped, so a tag inside it is not taken for a call.
+pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (open, close) = (format!("<{p}{block}>"), format!("</{p}{block}>"));
+    let (inv, inv_end, par, par_end) = (format!("<{p}invoke name=\""), format!("</{p}invoke>"), format!("<{p}parameter name=\""), format!("</{p}parameter>"));
     let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find(DS_CALLS)?;
-    let mut rest = text[start..].strip_prefix(DS_CALLS)?;
+    let start = from + text[from..].find(&open)?;
+    let mut rest = &text[start + open.len()..];
     let mut calls = Vec::new();
     loop {
         rest = rest.trim_start();
-        if let Some(x) = rest.strip_prefix("</｜DSML｜ calls>") {
+        if let Some(x) = rest.strip_prefix(close.as_str()) {
             if !x.trim().is_empty() || calls.is_empty() { return None; }
             break;
         }
-        let (name, mut r) = rest.strip_prefix("<｜DSML｜ invoke name=\"")?.split_once("\">")?;
+        let (name, mut r) = rest.strip_prefix(inv.as_str())?.split_once("\">")?;
         let mut args = Vec::new();
         loop {
             r = r.trim_start();
-            if let Some(x) = r.strip_prefix("</｜DSML｜ invoke>") { rest = x; break; }
-            let (head, x) = r.strip_prefix("<｜DSML｜ parameter name=\"")?.split_once("\">")?;
+            if let Some(x) = r.strip_prefix(inv_end.as_str()) { rest = x; break; }
+            let (head, x) = r.strip_prefix(par.as_str())?.split_once("\">")?;
             let (k, string) = head.split_once("\" string=\"")?;
-            let (v, x) = x.split_once("</｜DSML｜ parameter>")?;
+            let (v, x) = x.split_once(par_end.as_str())?;
             r = x;
             args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
         }
@@ -722,14 +728,27 @@ impl Hold {
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, buf: String }
+pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String }
 
 impl Think {
     const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, buf: String::new() } }
+    pub fn new(open: bool) -> Think { Think { open, lead: false, start: !open, rlead: false, buf: String::new() } }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
         self.buf += piece;
+        // A template that does not open the block (Qwen3-0.6B) leaves the model to write `<think>` itself.
+        if self.start {
+            let t = self.buf.trim_start();
+            if t.len() < 7 && "<think>".starts_with(t) { return (String::new(), String::new()); }
+            self.start = false;
+            if let Some(r) = t.strip_prefix("<think>") { (self.buf, self.open, self.rlead) = (r.to_string(), true, true); }
+        }
+        // The newlines after a model-written `<think>`, which may come in later pieces.
+        if self.rlead {
+            let t = self.buf.trim_start_matches('\n');
+            if t.is_empty() { self.buf.clear(); return (String::new(), String::new()); }
+            (self.buf, self.rlead) = (t.to_string(), false);
+        }
         if !self.open { let b = std::mem::take(&mut self.buf); return (String::new(), self.answer(b)); }
         if let Some(p) = self.buf.find(Self::TAG) {
             self.open = false;
@@ -805,6 +824,20 @@ mod think_tests {
         for p in ["hm", " ok\n</th", "ink>", "\n\nHi", "!"] { let (x, y) = t.feed(p); r += &x; a += &y; }
         let (x, y) = t.finish(); r += &x; a += &y;
         assert_eq!((r.trim_end(), a.as_str()), ("hm ok", "Hi!"));
+    }
+    /// The model opens the block itself when the template did not: it is still reasoning; other text is not.
+    #[test]
+    fn model_written_think_tag_opens_the_block() {
+        let run = |ps: &[&str]| {
+            let (mut t, mut r, mut a) = (Think::new(false), String::new(), String::new());
+            for p in ps { let (x, y) = t.feed(p); r += &x; a += &y; }
+            let (x, y) = t.finish(); r += &x; a += &y;
+            (r.trim_end().to_string(), a)
+        };
+        assert_eq!(run(&["<th", "ink>\nhm", "</think>\n\n4"]), ("hm".into(), "4".into()));
+        assert_eq!(run(&["<think>", "\n", "hm</think>", "4"]), ("hm".into(), "4".into()));
+        assert_eq!(run(&["<b>", "4"]), ("".into(), "<b>4".into()));
+        assert_eq!(run(&["<"]), ("".into(), "<".into()));
     }
 }
 

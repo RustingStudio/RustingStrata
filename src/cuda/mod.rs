@@ -13,17 +13,17 @@ use std::sync::Arc;
 
 mod nvrtc;
 
-pub(crate) const QTYPES: [GgmlType; 29] = {
+pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
-    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
+    [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 76] = [
+pub(crate) const KERNELS: [&str; 79] = [
     "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
-    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_merge",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "vit_attn",
+    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "vit_attn",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -32,17 +32,18 @@ use crate::backend::ATT_SPLITS_1;
 /// Kernel-choice flags read from the environment once, when the `Gpu` is made: they sit on the token path, so a
 /// lookup per launch is not worth it.
 #[derive(Clone, Copy)]
-struct InkFlags {
-    /// `STRATA_DS_FAST_KERNELS=auto` (default) uses the tiled controllers, `ink_attn_128` and `kp16` only when
-    /// the run has more than one device; `1` forces them on, `0` forces the old kernels. One card keeps the
-    /// `main` kernels (the greedy output must not change).
-    fast: bool,
+pub(crate) struct InkFlags {
+    /// `STRATA_DS_FAST_KERNELS=auto` (default) uses the tiled controllers, the 128-key decode attention
+    /// (`ink_attn_128`, on a q4 cache `ink_attn_128_q4`) and `kp16` only when the run has more than one device;
+    /// `1` forces them on, `0` forces the old kernels. One card keeps the `main` kernels (the greedy output must not
+    /// change). The HIP backend passes its own default here (see `hip::ink_flags_from`).
+    pub(crate) fast: bool,
     /// `STRATA_CTRL_TILE=0` forces the per-token `ink_ctrl_*` pair; unset follows `fast`.
-    ctrl_tile: bool,
+    pub(crate) ctrl_tile: bool,
     /// `STRATA_DS_ATTN_OLD=1` keeps the scalar/one-query-a-warp attention kernels for a measurement window.
-    attn_old: bool,
+    pub(crate) attn_old: bool,
     /// `STRATA_DS_ATTN_KP4=1` selects the four-query 128-key tile prefill kernel.
-    attn_kp4: bool,
+    pub(crate) attn_kp4: bool,
     /// `STRATA_DS_ATTN_Q8_SHARED=1` enables shared Q8 prefill.
     attn_q8_shared: bool,
     /// `STRATA_DS_ATTN_Q8_HD128=1` enables specialized Q8 decode.
@@ -50,7 +51,7 @@ struct InkFlags {
 }
 
 impl InkFlags {
-    fn from_parts(fast: Option<&str>, multi: bool, ctrl: Option<&str>, attn_old: Option<&str>, attn_kp4: Option<&str>) -> Self {
+    pub(crate) fn from_parts(fast: Option<&str>, multi: bool, ctrl: Option<&str>, attn_old: Option<&str>, attn_kp4: Option<&str>) -> Self {
         let on = |v: Option<&str>, default: bool| v.map_or(default, |v| v != "0");
         let fast = match fast {
             None | Some("auto") => multi,
@@ -88,10 +89,8 @@ impl InkFlags {
     fn decode_kernel(self, kv_mode: u32, hd: usize, nr: usize) -> (&'static str, usize) {
         if hd == 128 && kv_mode == 1 && self.attn_q8_hd128 && !self.attn_old {
             ("ink_attn_q8_hd128", 64)
-        } else if hd == 128 && nr <= 32 && kv_mode == 0 && self.fast && !self.attn_old {
-            ("ink_attn_128", 128)
         } else {
-            ("ink_attn", 64)
+            ink_attn_pick(kv_mode, self.fast && !self.attn_old, hd, nr)
         }
     }
 
@@ -256,7 +255,8 @@ pub fn kv_q8() -> bool { kv_mode() == 1 }
 pub fn kv_legacy_symmetric(k: u32, v: u32) -> bool { k == v && k <= 3 }
 
 /// `STRATA_GEMM_FMA`: force the CUDA-core FMA fallback in the f16 prefill kernels instead of the sm_70 tensor-core
-/// path (`GEMM_TC` in kernels.cu). It covers both the f16 prefill GEMM and the prefill attention (`attn_prefill_t`):
+/// path (`GEMM_TC` in kernels.cu), and on sm_75 instead of `m16n8k8` (`MMA_FMA`, see `turing_fma`; Turing cards without
+/// tensor cores take it by default). It covers both the f16 prefill GEMM and the prefill attention (`attn_prefill_t`):
 /// the attention's P staging tile is part of every request, so the shared-memory size does not depend on it.
 /// Ignored on sm_80+, which always uses `mma.m16n8k16`.
 pub fn gemm_fma() -> bool { std::env::var_os("STRATA_GEMM_FMA").is_some() }
@@ -291,7 +291,7 @@ impl Tune {
     const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0 } }
 
     /// The window-selected candidates: `STRATA_GEMM_BK` (M2-T3 C3, a multiple of 8), `STRATA_GEMM_MIN_BLOCKS`
-    /// (M2-T3 C2, `__launch_bounds__(·, n)` on `gemm_*`/`gemms_*`) and `STRATA_GEMV_LOADW` (M2-T5, 0 or 1).
+    /// (M2-T3 C2, `__launch_bounds__(В·, n)` on `gemm_*`/`gemms_*`) and `STRATA_GEMV_LOADW` (M2-T5, 0 or 1).
     /// Invalid values fall back to the defaults.
     fn from_env() -> Tune {
         let gemm_bk = tuned(std::env::var("STRATA_GEMM_BK").ok().as_deref(), GEMM_BK, |v| v > 0 && v % 8 == 0);
@@ -405,10 +405,34 @@ fn device_log(device: usize, name: &str, arch: &str, cc: (i32, i32), gemm_fma: b
         (c, _) if c < (7, 0) => " (pre-Volta, not supported)",  // not reached from `Gpu::new`: `min_arch_error`
         (c, false) if c < (7, 5) => " (Volta, m8n8k4)",
         (c, true) if c < (7, 5) => " (Volta fallback)",
+        (c, true) if c < (8, 0) => " (Turing, CUDA-core FMA)",
         (c, _) if c < (8, 0) => " (Turing, m16n8k8)",
         _ => "",  // sm_80+ always uses mma.m16n8k16
     };
     format!("cuda device {device}: {name}, {arch}{path}")
+}
+
+/// The Turing chips without tensor cores, TU116 and TU117: the GTX 16 series, MX450/MX550, the T400-T2000 workstation
+/// and laptop cards and the CMP 30HX. CUDA does not report tensor cores, so the product name decides.
+fn no_tensor_cores(name: &str) -> bool {
+    const TU11X: [&str; 10] = ["MX450", "MX550", "T400", "T500", "T550", "T600", "T1000", "T1200", "T2000", "30HX"];
+    name.contains("GTX 16") || name.split_whitespace().any(|w| TU11X.contains(&w))
+}
+
+/// Turing cards without tensor cores still execute `mma.sync` m16n8k8, but far slower than CUDA-core FMA: on a GTX
+/// 1660 SUPER the f16 prefill ran ~3.5x slower than llama.cpp's. On sm_75 such a card, or `gemm_fma`
+/// (`STRATA_GEMM_FMA`) on any sm_75 card, compiles the CUDA-core branch of `mma16816` instead (`MMA_FMA` in
+/// kernels.cu, covering the f16 prefill GEMM and the prefill attention); `keep_tc` (`STRATA_GEMM_TC=1`) keeps the
+/// tensor cores.
+fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool {
+    cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name))
+}
+
+/// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
+/// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
+fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
+    let src = source(k_mode, v_mode, gemm_tc);
+    if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
 }
 
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
@@ -656,9 +680,13 @@ impl Gpu {
             .unwrap_or(48 << 10).max(48 << 10) as u32;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
         let gemm_fma = gemm_fma();
-        crate::say!("{}", device_log(device, &ctx.name().unwrap_or_default(), arch, (maj, min), gemm_fma));
+        let name = ctx.name().unwrap_or_default();
+        let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
+        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
+        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
-        let module = ctx.load_module(ptx(&source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5)), arch, (maj, min))?).context("load cubin")?;
+        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
@@ -1040,11 +1068,22 @@ impl Gpu {
     }
 }
 
+/// The decode attention entry point and its key positions per block, for the cache mode `kv_mode` (0 = f16, 2 = q4,
+/// 10 = K and V in different formats): at head_dim 128 an f16 and a q4 cache each have a kernel that scores a 128-key
+/// tile a block (`tile`: the fast kernels are on and `STRATA_DS_ATTN_OLD` is not set), the scalar one takes 64 keys
+/// and every format. A 128-key kernel keeps the relative-bias row in 32 shared floats, so a wider `nr` uses the
+/// scalar kernel. Pure so a CPU test can pin the choice.
+fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
+    match kv_mode {
+        0 if tile && hd == 128 && nr <= 32 => ("ink_attn_128", 128),
+        2 if tile && hd == 128 && nr <= 32 => ("ink_attn_128_q4", 128),
+        _ => ("ink_attn", 64),
+    }
+}
+
 impl Gpu {
-    /// The decode attention entry point and its key positions per block: the f16 head_dim 128 kernel scores a
-    /// 128-key tile a block, the scalar one 64 keys (`STRATA_DS_ATTN_OLD=1` keeps it for a measurement window;
-    /// the flag is cached in `flags` at `Gpu` creation). The 128-key kernel keeps the relative-bias row in 32
-    /// shared floats, so a wider `nr` uses the scalar kernel.
+    /// `ink_attn_pick` for this device (`STRATA_DS_ATTN_OLD=1` keeps the scalar kernel for a measurement window; the
+    /// flags are cached in `flags` at `Gpu` creation).
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
         self.flags.decode_kernel(self.kv_mode, hd, nr)
     }
@@ -1581,14 +1620,24 @@ impl Backend for Gpu {
         launch!(self, "ink_ffn_sum", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), acc, d, wts, ne as i32, n as i32, cpu);
         Ok(())
     }
+    fn ink_pool(&self) -> bool { true }
+    fn ink_slots(&self, ids: u64, wts: u64, table: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, k: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(k <= 32, "ink_slots: k={k}");
+        launch!(self, "ink_slots", cfg((1, 1), 256, 0), ids, wts, table, slots, wh, h, mb, nh as i32, h_off as i32, step, k as i32);
+        Ok(())
+    }
+    fn ink_ffn_sum_mb(&self, acc: u64, d: u64, wh: u64, k: usize, n: usize, mb: u64, y_off: usize, step: u64, slots: u64) -> anyhow::Result<()> {
+        launch!(self, "ink_ffn_sum_mb", cfg((n.div_ceil(256) as u32, 1), 256, 0), acc, d, wh, k as i32, n as i32, mb, y_off as i32, step, slots);
+        Ok(())
+    }
     fn ink_route(&self, logits: u64, bias: u64, ids: u64, wts: u64, gu_sc: u64, dn_sc: u64, gsc_out: u64, n_expert: usize, k: usize, exp_scale: f32, rows: usize) -> anyhow::Result<()> {
         anyhow::ensure!(n_expert <= 512 && k <= 32, "ink_route: n_expert={n_expert} k={k}");
         launch!(self, "ink_route", cfg((rows as u32, 1), 32, 0), logits, bias, ids, wts, gu_sc, dn_sc, gsc_out, n_expert as i32, k as i32, exp_scale);
         Ok(())
     }
-    fn hadamard(&self, x: u64, u: u64, s: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(block <= 1024, "prism.hadamard.block_size {block}: at most 1024 on the GPU");
-        launch!(self, "hadamard", cfg(((rows * n / block) as u32, 1), block as u32, 0), x, u, s, out, n as i32, block as i32, 1.0 / (block as f32).sqrt());
+    fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((2..=4096).contains(&block), "prism.hadamard.block_size {block}: 2 to 4096 on the GPU");
+        launch!(self, "hadamard", cfg(((rows * n / block) as u32, 1), block.min(1024) as u32, 0), x, u, s, perm, out, n as i32, block as i32, 1.0 / (block as f32).sqrt());
         Ok(())
     }
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
@@ -1683,7 +1732,7 @@ impl Backend for Gpu {
 
     fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
-        launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(4) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(16) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
         Ok(())
     }
 
@@ -1872,7 +1921,7 @@ mod tests {
         super::nvrtc::cubin(&src, "sm_80").expect("the sm_80 path must keep compiling (cubin for sm_80)");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
         super::nvrtc::cubin(&super::source(0, 0, false), "sm_70").expect("the STRATA_GEMM_FMA sm_70 source must compile");
-        // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
+        // M2-T3 candidates C2 (`__launch_bounds__(В·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
         let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
         super::nvrtc::cubin(&c23, "sm_70").expect("the C2/C3 candidate tiles must compile for sm_70");
         // M2-T5 load-width candidate: one 16-byte Q4_K header load in the GEMV path must compile for both arches.
@@ -1890,6 +1939,9 @@ mod tests {
         super::nvrtc::cubin(&super::source(2, 2, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
+        // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
+        let fma = super::device_source(0, 0, false, true);
+        super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
     }
 
     #[test]
@@ -1904,6 +1956,39 @@ mod tests {
         for cc in [(7, 5), (8, 0), (8, 6), (9, 0)] {
             assert_eq!(super::arch_support_error(cc, (13, 1)), None, "sm_{}{}", cc.0, cc.1);
         }
+    }
+
+    #[test]
+    fn turing_fma_only_for_turing_without_tensor_cores() {
+        // TU116/TU117 cards, at sm_75 only; `gemm_fma` (STRATA_GEMM_FMA) turns it on for any sm_75 card and `keep_tc`
+        // (STRATA_GEMM_TC) off. Flags are passed in, so the caller's environment does not matter.
+        for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce GTX 1650", "NVIDIA GeForce GTX 1650 Ti with Max-Q Design",
+            "NVIDIA GeForce MX450", "NVIDIA T600 Laptop GPU", "Quadro T1000", "NVIDIA T1000 8GB", "NVIDIA CMP 30HX"] {
+            assert!(super::turing_fma(name, (7, 5), false, false), "{name}");
+            assert!(!super::turing_fma(name, (7, 5), false, true), "{name} with STRATA_GEMM_TC");
+        }
+        for name in ["NVIDIA GeForce RTX 2070", "Tesla T4", "Quadro RTX 4000", "NVIDIA TITAN RTX", "NVIDIA RTX A2000"] {
+            assert!(!super::turing_fma(name, (7, 5), false, false), "{name}");
+        }
+        assert!(super::turing_fma("NVIDIA GeForce RTX 2070", (7, 5), true, false));  // STRATA_GEMM_FMA
+        assert!(!super::turing_fma("NVIDIA GeForce GTX 1660 SUPER", (8, 6), false, false));
+        assert!(!super::turing_fma("Tesla V100-SXM2-32GB", (7, 0), true, false));
+        assert!(super::device_log(0, "x", "sm_75", (7, 5), true).contains("CUDA-core FMA"));
+        assert!(super::device_log(0, "x", "sm_75", (7, 5), false).contains("m16n8k8"));
+    }
+
+    #[test]
+    fn cubin_cache_key_changes_with_mma_fma() {
+        // The chain `Gpu::new` follows: a GTX 16 name picks the CUDA-core branch, the source it compiles carries the
+        // define (and differs only by it from an RTX 20 card's), and its cubin gets its own cache key, so a GTX 16 card
+        // can't load the tensor-core cubin.
+        let (fma, tc) = (super::turing_fma("NVIDIA GeForce GTX 1660 SUPER", (7, 5), false, false),
+            super::turing_fma("NVIDIA GeForce RTX 2070", (7, 5), false, false));
+        let (a, b) = (super::device_source(0, 0, false, fma), super::device_source(0, 0, false, tc));
+        assert!(a.starts_with("#define MMA_FMA 1\n"), "the GTX 16 source must carry the define");
+        assert!(!b.contains("#define MMA_FMA"), "an RTX 20 card's source must not");
+        assert_eq!(&a["#define MMA_FMA 1\n".len()..], b, "the define is the only difference");
+        assert_ne!(super::cache_key(&a, "sm_75", "12.4"), super::cache_key(&b, "sm_75", "12.4"));
     }
 
     #[test]
@@ -1996,12 +2081,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 439 names today (sm_80), 370 on sm_70.
+    /// them out. 460 names today (sm_80), 388 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 444);
-        assert_eq!(sm70.len(), 375);
+        assert_eq!(sm80.len(), 460);
+        assert_eq!(sm70.len(), 388);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2230,6 +2315,7 @@ mod tests {
         }
         assert_eq!(flags.prefill_kernel(0, 64, 4, 1, 0), P::Shared);
         flags.fast = true;
+        assert_eq!(flags.decode_kernel(2, 128, 32), ("ink_attn_128_q4", 128));
         assert_eq!(flags.decode_kernel(0, 128, 32), ("ink_attn_128", 128));
         assert_eq!(flags.decode_kernel(0, 128, 40), ("ink_attn", 64));
         assert_eq!(flags.prefill_kernel(0, 128, 4, 1, 0), P::KeyParallel16);
@@ -2242,4 +2328,20 @@ mod tests {
         assert_eq!(flags.prefill_kernel(0, 64, 4, 1, 0), P::Shared);
     }
 
+
+    /// The 128-key decode attention is for head_dim 128, a relative-bias row of at most 32 and an f16 or a q4 cache
+    /// (K and V both); every other cache format, a mixed one included, and the old-kernel settings keep `ink_attn`.
+    #[test]
+    fn ink_attn_pick_by_cache_format() {
+        let scalar = ("ink_attn", 64);
+        assert_eq!(super::ink_attn_pick(0, true, 128, 16), ("ink_attn_128", 128));
+        assert_eq!(super::ink_attn_pick(2, true, 128, 16), ("ink_attn_128_q4", 128));
+        assert_eq!(super::ink_attn_pick(2, true, 128, 32), ("ink_attn_128_q4", 128));
+        for kv in [1, 3, 4, 5, 6, 10] { assert_eq!(super::ink_attn_pick(kv, true, 128, 16), scalar, "kv mode {kv}"); }
+        for kv in [0, 2] {
+            assert_eq!(super::ink_attn_pick(kv, false, 128, 16), scalar, "kv mode {kv}: one card, or STRATA_DS_ATTN_OLD");
+            assert_eq!(super::ink_attn_pick(kv, true, 64, 16), scalar, "kv mode {kv}: head_dim 64");
+            assert_eq!(super::ink_attn_pick(kv, true, 128, 40), scalar, "kv mode {kv}: nr 40");
+        }
+    }
 }

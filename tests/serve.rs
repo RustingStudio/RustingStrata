@@ -39,8 +39,8 @@ fn detects_template_family() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let t = |f: &str| Template::detect(Some(&std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap()));
     assert_eq!(t("qwen36"), Template::Xml);
-    assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true });
-    assert_eq!(t("qwen3next"), Template::Json { reasoning: false });
+    assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true, hybrid: false });
+    assert_eq!(t("qwen3next"), Template::Json { reasoning: false, hybrid: false });
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn parses_tool_calls() {
     assert_eq!(Template::Xml.parse_calls(xml, &tools), Some(("Checking.".into(), vec![
         ("get_weather".into(), r#"{"city": "Paris", "days": 3, "code": "12"}"#.into()),
         ("other".into(), r#"{"x": [1, "a"], "y": "not json", "z": false}"#.into())])));
-    let js = Template::Json { reasoning: true };
+    let js = Template::Json { reasoning: true, hybrid: false };
     assert_eq!(js.parse_calls("<tool_call>\n{\"name\": \"f\", \"arguments\": {\"b\": 1, \"a\": \"é\"}}\n</tool_call>", &[]),
         Some((String::new(), vec![("f".into(), r#"{"b": 1, "a": "é"}"#.into())])));
     assert_eq!(js.parse_calls(r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1}"}</tool_call>"#, &[]),
@@ -639,7 +639,7 @@ fn assistant_last_message_is_continued() {
     let m = vec![Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
     let xml = Template::Xml.render_open(&m, &[], false, false).unwrap();
     assert!(xml.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\nOne, two,"), "{xml}");
-    let js = Template::Json { reasoning: false }.render_open(&m, &[], false, false).unwrap();
+    let js = Template::Json { reasoning: false, hybrid: false }.render_open(&m, &[], false, false).unwrap();
     assert!(js.ends_with("<|im_start|>assistant\nOne, two,"), "{js}");
     let ds = Template::Ds.render_open(&m, &[], false, false).unwrap();
     assert!(ds.ends_with("One, two,"), "{ds}");

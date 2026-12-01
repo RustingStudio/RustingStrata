@@ -242,3 +242,24 @@ fn matvec_many_cpu_matches_matvec() {
     assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     assert!(want.iter().any(|&v| v != 0.0));
 }
+
+/// Ternary Bonsai is published as PTQ1_0 and as Q2_0 with the same ternary weights and one scale per 128: every row of
+/// the two files decodes to the same floats. Set STRATA_BONSAI_DIR to the folder with both 2B files.
+#[test]
+fn ptq1_0_decodes_as_the_q2_0_file() {
+    let dir = std::env::var("STRATA_BONSAI_DIR").unwrap_or_else(|_| "/mnt/ollama/models/bonsai".into());
+    let (a, b) = (format!("{dir}/Ternary-Bonsai-2-2B-PTQ1_0.gguf"), format!("{dir}/Ternary-Bonsai-2-2B-Q2_0.gguf"));
+    if !std::path::Path::new(&a).exists() || !std::path::Path::new(&b).exists() { return eprintln!("SKIP: no Bonsai 2B files in {dir}") }
+    let (ga, gb) = (rusting_strata::gguf::Gguf::open(a.as_ref()).unwrap(), rusting_strata::gguf::Gguf::open(b.as_ref()).unwrap());
+    let (wa, wb) = (rusting_strata::weights::Weights::new(&ga).unwrap(), rusting_strata::weights::Weights::new(&gb).unwrap());
+    for name in ["blk.0.attn_qkv.weight", "blk.3.attn_q.weight", "blk.5.ffn_down.weight", "token_embd.weight"] {
+        let (ta, tb) = (wa.get(name).unwrap(), wb.get(name).unwrap());
+        assert_eq!((ta.ty, tb.ty, ta.rows, ta.cols), (GgmlType::PTQ1_0, GgmlType::Q2_0, tb.rows, tb.cols), "{name}");
+        let (mut ra, mut rb) = (vec![0f32; ta.cols], vec![0f32; tb.cols]);
+        for r in [0, 1, ta.rows / 2, ta.rows - 1] {
+            ta.row(r, &mut ra);
+            tb.row(r, &mut rb);
+            assert_eq!(ra, rb, "{name} row {r}");
+        }
+    }
+}

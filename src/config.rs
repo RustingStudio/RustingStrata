@@ -86,16 +86,19 @@ fn arch(name: &str) -> Option<Arch> {
     })
 }
 
-/// `prism.hadamard.*` of agentionai's Gyro files. Every routed expert matrix is stored as `W diag(s) H^T` over blocks
-/// of `block` input columns (H the normalized Sylvester-Walsh-Hadamard matrix, s a vector of +1 and -1), so its input
-/// x has to become `H (s x)` first: the layer input before gate and up, the SwiGLU output before down. The router and
-/// the shared expert see the unrotated values.
+/// `prism.hadamard.*`: matrices stored as `W diag(s) H^T` over blocks of `block` input columns (H the normalized
+/// Sylvester-Walsh-Hadamard matrix, s a vector of +1 and -1), so their input x has to become `H (s x)` first.
+/// agentionai's Gyro files rotate only the routed experts: the layer input before gate and up, the SwiGLU output
+/// before down; the router and the shared expert see the unrotated values. PrismML's Ternary Bonsai files (`dense`)
+/// rotate every matrix but `ssm_alpha` / `ssm_beta` and the output head (tied or not), and store the token embedding
+/// rotated (a looked-up row z becomes `s (H z)`); with `gdn_v_grouped` the input of `ssm_out` is first reordered from
+/// the tiled value-head order [hd, nk, rep] to the grouped one [hd, rep, nk].
 #[derive(Clone)]
-pub struct Hadamard { pub block: usize, signs: Vec<Vec<f32>> }
+pub struct Hadamard { pub block: usize, signs: Vec<Vec<f32>>, pub dense: bool, gdn_v_grouped: bool }
 
 impl std::fmt::Debug for Hadamard {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "Hadamard {{ block: {}, widths: {:?} }}", self.block, self.signs.iter().map(|s| s.len()).collect::<Vec<_>>())
+        write!(f, "Hadamard {{ block: {}, widths: {:?}, dense: {} }}", self.block, self.signs.iter().map(|s| s.len()).collect::<Vec<_>>(), self.dense)
     }
 }
 
@@ -106,22 +109,38 @@ impl Hadamard {
         let Some(version) = key("version") else { return Ok(None) };
         let text = |k: &str| key(k).and_then(|v| v.as_str()).unwrap_or("");
         let arr = |k: &str| key(k).and_then(|v| v.as_arr()).unwrap_or(&[]);
+        let flag = |k: &str| key(k).is_some_and(|v| matches!(v, Value::Bool(true)));
         let block = key("block_size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        anyhow::ensure!(version.as_u64() == Some(1) && text("transform") == "normalized-sylvester-walsh-hadamard" && text("axis") == "input-last-dimension"
-            && block > 1 && block.is_power_of_two() && arr("inverse_weight_names").is_empty(),
-            "unsupported prism.hadamard metadata (version {version:?}, transform {:?}, axis {:?}, block_size {block})", text("transform"), text("axis"));
-        // ponytail: all routed experts rotated or none (true for the Gyro files); a table per layer if a file ever
-        // rotates only some of them.
+        let tied = flag("tied_output");
+        anyhow::ensure!(matches!(version.as_u64(), Some(1 | 2)) && (version.as_u64() == Some(2)) == tied
+            && text("transform") == "normalized-sylvester-walsh-hadamard" && text("axis") == "input-last-dimension"
+            && block > 1 && block.is_power_of_two(),
+            "unsupported prism.hadamard metadata (version {version:?}, tied_output {tied}, transform {:?}, axis {:?}, block_size {block})", text("transform"), text("axis"));
         let mut named: Vec<&str> = arr("weight_names").iter().filter_map(|v| v.as_str()).collect();
-        let mut routed: Vec<&str> = g.tensors.keys().map(|n| n.as_str())
-            .filter(|n| n.starts_with("blk.") && ["gate", "up", "down"].iter().any(|r| n.ends_with(&format!(".ffn_{r}_exps.weight")))).collect();
         named.sort_unstable();
-        routed.sort_unstable();
-        anyhow::ensure!(named == routed, "prism.hadamard.weight_names lists {} tensors, the file has {} routed expert tensors: only files with every routed expert rotated are supported", named.len(), routed.len());
-        let mut widths: Vec<usize> = routed.iter().map(|n| g.tensors[*n].dims[0] as usize).collect();
+        let inverse: Vec<&str> = arr("inverse_weight_names").iter().filter_map(|v| v.as_str()).collect();
+        let routed = |n: &str| ["gate", "up", "down"].iter().any(|r| n.ends_with(&format!(".ffn_{r}_exps.weight")));
+        // Every matrix that llama.cpp's loader lets a file rotate (it only rotates inputs of the plain matmul path).
+        const KINDS: [&str; 10] = ["attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "ssm_out"];
+        let foldable = |n: &str| n == "output.weight" || n.starts_with("blk.") && KINDS.iter().any(|k| n.ends_with(&format!(".{k}.weight")));
+        let mut want: Vec<&str> = g.tensors.keys().map(|n| n.as_str()).filter(|n| routed(n)).collect();
+        let dense = !inverse.is_empty();
+        if dense {
+            // ponytail: all of a dense file rotated or none (true for the Bonsai files); a per-tensor table if a file
+            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts.
+            anyhow::ensure!(inverse == ["token_embd.weight"] && want.is_empty(), "unsupported prism.hadamard.inverse_weight_names {inverse:?} (only token_embd.weight of a dense model)");
+            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n)).collect();
+        } else {
+            anyhow::ensure!(!tied, "prism.hadamard.tied_output needs a rotated token_embd.weight");
+        }
+        want.sort_unstable();
+        anyhow::ensure!(named == want, "prism.hadamard.weight_names lists {} tensors, the file has {} {}: only files with all of them rotated are supported",
+            named.len(), want.len(), if dense { "rotatable matrices" } else { "routed expert tensors" });
+        anyhow::ensure!(!tied || !g.tensors.contains_key("output.weight"), "prism.hadamard.tied_output with an output.weight");
+        let mut widths: Vec<usize> = want.iter().chain(&inverse).map(|n| g.tensors[*n].dims[0] as usize).collect();
         widths.sort_unstable();
         widths.dedup();
-        anyhow::ensure!(widths.iter().all(|w| w % block == 0), "prism.hadamard.block_size {block} does not divide the expert widths {widths:?}");
+        anyhow::ensure!(widths.iter().all(|w| w % block == 0), "prism.hadamard.block_size {block} does not divide the input widths {widths:?}");
         let signs = match text("sign_mode") {
             "identity" => widths.iter().map(|&w| vec![1f32; w]).collect(),
             "explicit" => {
@@ -138,7 +157,26 @@ impl Hadamard {
             }
             mode => bail!("unsupported prism.hadamard.sign_mode {mode:?}"),
         };
-        Ok(Some(Hadamard { block, signs }))
+        Ok(Some(Hadamard { block, signs, dense, gdn_v_grouped: flag("gdn_v_grouped") }))
+    }
+
+    /// The input of `ssm_out` (value heads in the tiled order of `nk` key heads, `nv` value heads of `hd` values)
+    /// becomes `H (s x)`, first regrouped when the file says so.
+    pub fn rotate_ssm_out(&self, x: &mut [f32], nk: usize, nv: usize) {
+        if let Some(p) = self.ssm_out_perm(x.len(), nk, nv) {
+            let y = x.to_vec();
+            for (o, &i) in x.iter_mut().zip(&p) { *o = y[i as usize]; }
+        }
+        self.rotate(x);
+    }
+
+    /// Where entry j of the regrouped `ssm_out` input comes from (`None`: no reorder). The tiled order has entry
+    /// h + hd (k + nk r), the grouped one h + hd (r + rep k).
+    pub fn ssm_out_perm(&self, n: usize, nk: usize, nv: usize) -> Option<Vec<u32>> {
+        let rep = nv / nk;
+        if !self.gdn_v_grouped || rep <= 1 { return None; }
+        let hd = n / nv;
+        Some((0..n).map(|j| { let (h, r, k) = (j % hd, j / hd % rep, j / hd / rep); (h + hd * (k + nk * r)) as u32 }).collect())
     }
 
     /// The signs for an input of `n` values.
@@ -181,7 +219,7 @@ impl Hadamard {
 
 #[test]
 fn hadamard_rotation_is_the_matrix_product() {
-    let h = Hadamard { block: 8, signs: vec![(0..16).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect()] };
+    let h = Hadamard { block: 8, signs: vec![(0..16).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect()], dense: true, gdn_v_grouped: true };
     let x: Vec<f32> = (0..16).map(|i| (i * i) as f32 - 20.0).collect();
     let y = h.rotated(&x);
     for r in 0..16 {
@@ -191,6 +229,14 @@ fn hadamard_rotation_is_the_matrix_product() {
     let mut back = y;
     h.unrotate(&mut back);
     assert!(back.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-4), "unrotate: {back:?} vs {x:?}");
+}
+
+#[test]
+fn hadamard_ssm_out_regroups_the_value_heads() {
+    // 2 key heads, 4 value heads of 2 values: tiled order is (k, r) = (0,0) (1,0) (0,1) (1,1), grouped (0,0) (0,1) (1,0) (1,1).
+    let h = Hadamard { block: 8, signs: vec![vec![1.0; 8]], dense: true, gdn_v_grouped: true };
+    assert_eq!(h.ssm_out_perm(8, 2, 4).unwrap(), [0, 1, 4, 5, 2, 3, 6, 7]);
+    assert!(h.ssm_out_perm(8, 4, 4).is_none());
 }
 
 #[derive(Clone, Debug)]

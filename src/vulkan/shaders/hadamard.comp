@@ -1,27 +1,33 @@
 #version 460
-// Gyro files (config::Hadamard; CUDA hadamard): row gl_WorkGroupID.y of n floats at x (times silu(x) * u first when u
-// is not null) becomes H (s x) / sqrt(BS) per BS values, written to o, which may be x. s: the n signs of a row as
-// floats. One workgroup per block of BS values (specialization constant 1, a power of two).
+// config::Hadamard (CUDA hadamard): row gl_WorkGroupID.y of n floats at x (times silu(x) * u first when u is not
+// null) becomes H (s x) / sqrt(BS) per BS values, written to o. s: the n signs of a row as floats. With perm (n
+// indices), value c of a row is x[perm[c]] of that row and o must not be x; otherwise o may be x. One workgroup of WG
+// invocations per block of BS values (specialization constants 1 and 2; BS a power of two, at most 4096).
 layout(constant_id = 1) const uint BS = 128;
-layout(local_size_x_id = 1) in;
+layout(constant_id = 2) const uint WG = 128;
+layout(local_size_x_id = 2) in;
 #include "common.glsl"
-layout(push_constant) uniform P { F32 x; F32 u; F32 s; F32 o; uint n; float scale; } p;
-shared float sh[2 * BS];
+layout(push_constant) uniform P { F32 x; F32 u; F32 s; U32 perm; F32 o; uint n; float scale; } p;
+shared float sh[BS];
 
 void main() {
-    uint j = gl_LocalInvocationID.x, c = gl_WorkGroupID.x * BS + j, i = gl_WorkGroupID.y * p.n + c;
-    float v = p.x.v[i];
-    if (uint64_t(p.u) != 0) v = silu(v) * p.u.v[i];
-    v *= p.s.v[c];
-    // The fast Walsh-Hadamard transform in natural order; the two halves of sh alternate, so a step never reads
-    // what the same step writes.
-    uint b = 0;
-    for (uint len = 1; len < BS; len <<= 1) {
-        sh[b + j] = v;
-        barrier();
-        float w = sh[b + (j ^ len)];
-        v = (j & len) != 0 ? w - v : v + w;
-        b ^= BS;
+    uint r = gl_WorkGroupID.y * p.n, c0 = gl_WorkGroupID.x * BS;
+    for (uint j = gl_LocalInvocationID.x; j < BS; j += WG) {
+        uint c = c0 + j;
+        float v = p.x.v[r + (uint64_t(p.perm) != 0 ? p.perm.v[c] : c)];
+        if (uint64_t(p.u) != 0) v = silu(v) * p.u.v[r + c];
+        sh[j] = v * p.s.v[c];
     }
-    p.o.v[i] = v * p.scale;
+    barrier();
+    // The fast Walsh-Hadamard transform in natural order, in place: a stage's pairs are disjoint.
+    for (uint len = 1; len < BS; len <<= 1) {
+        for (uint q = gl_LocalInvocationID.x; q < BS / 2; q += WG) {
+            uint a = q / len * 2 * len + q % len;
+            float va = sh[a], vb = sh[a + len];
+            sh[a] = va + vb;
+            sh[a + len] = va - vb;
+        }
+        barrier();
+    }
+    for (uint j = gl_LocalInvocationID.x; j < BS; j += WG) p.o.v[r + c0 + j] = sh[j] * p.scale;
 }
