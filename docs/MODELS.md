@@ -154,7 +154,12 @@ rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
 ```
 
 The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
-time. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+time. In this file the experts' gate and up matrices are Q4_K and the down matrix is Q4_K in 16 layers and Q6_K in 15;
+the CPU runs a prompt's Q4_K and Q6_K experts 8 rows at a time (`STRATA_Q4K_X8=0` turns both off). On the RTX 3060
+desktop, `bench --gpu --pp 512 --tg 4 --reps 3` with `STRATA_DS_CPU_SHARE=0.7` gave 200.5 to 263.3 tok/s of prefill
+(4 runs, median 257.1) before the Q6_K kernel and 260.9 to 265.5 (median 262.5) with it, runs alternated, 12 to 14 GB
+of the 22 GB file in the page cache; the CPU experts there wait mostly on the drive. `ds_cpu_bench Q6_K 12 24` went
+from 82.9 to 84.3 ms to 55.0 to 58.9 ms (3 runs each). A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
 the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
 attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens
