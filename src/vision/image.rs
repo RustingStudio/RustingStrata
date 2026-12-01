@@ -80,7 +80,11 @@ fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(body)
 }
 
-fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
+/// One agent for every image download, so its connections are pooled; the proxy variables are read once.
+fn agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| agent_with(ureq::Proxy::try_from_env())).clone()
+}
 
 fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
@@ -133,9 +137,10 @@ fn url_host(url: &str) -> Option<String> {
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
-        // 192.0.0.0/24 holds IETF protocol assignments and 240.0.0.0/4 is reserved.
+        // 0.0.0.0/8 is "this network" (a connection to it can reach the local host), 192.0.0.0/24 holds IETF protocol
+        // assignments and 240.0.0.0/4 is reserved.
         // 198.18.0.0/15 stays allowed: fake-IP DNS proxies (Clash, Surge, sing-box in TUN mode) answer every name with one.
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
         std::net::IpAddr::V6(v6) => match v6.octets() {
             // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 host they carry, so they are judged as that host.
             [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] | [0x20, 0x02, a, b, c, d, ..] => is_public_ip([a, b, c, d].into()),
@@ -311,7 +316,7 @@ mod tests {
     fn guard_refuses_non_public_hosts() {
         // IP literals resolve without DNS, so no network is used.
         let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png",
-            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png"]
+            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png", "http://0.1.2.3/a.png"]
             .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
         assert!(allowed.is_empty(), "allowed {allowed:?}");
         // 198.18.0.1 on purpose: fake-IP DNS proxies answer every name with an address in 198.18.0.0/15.
