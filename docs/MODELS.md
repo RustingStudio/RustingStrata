@@ -159,7 +159,17 @@ the CPU runs a prompt's Q4_K and Q6_K experts 8 rows at a time (`STRATA_Q4K_X8=0
 desktop, `bench --gpu --pp 512 --tg 4 --reps 3` with `STRATA_DS_CPU_SHARE=0.7` gave 200.5 to 263.3 tok/s of prefill
 (4 runs, median 257.1) before the Q6_K kernel and 260.9 to 265.5 (median 262.5) with it, runs alternated, 12 to 14 GB
 of the 22 GB file in the page cache; the CPU experts there wait mostly on the drive. `ds_cpu_bench Q6_K 12 24` went
-from 82.9 to 84.3 ms to 55.0 to 58.9 ms (3 runs each). A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+from 82.9 to 84.3 ms to 55.0 to 58.9 ms (3 runs each). On the card, a prompt's experts run as one tile-list GEMM a matrix
+(int8 `gemmi_*` for experts with more than 32 positions, `gemmis_*` for the rest). `gemmis_q6_k` (only that
+kernel; every other one compiles to the same SASS as before) runs a loop form (`gemmi_qs`) that gets 64 registers
+instead of 48: `gemm_expert_throughput` (ignored test in `tests/kernels.rs`, `STRATA_BENCH_LAYER=1` and `4`, RTX 3060 at
+1972 to 1987 MHz, 3 alternated rounds) gave the Q6_K down matrix 3.21 -> 2.02 to 2.03 ms with 8 positions an expert,
+3.55 to 3.60 -> 2.50 to 2.53 ms with 21 and 3.78 to 3.82 -> 2.66 to 2.69 ms with 32. The Q4_K matrices stay on the old
+form (the new one made them 3 to 5% slower) and measured the same as before (1.36 to 1.71 ms at 8 and 21 positions, within 0.03 ms), and
+64 positions an expert (`gemmi_*`) did not change. In `bench --pp 512` under nsys (4 prefills) `gemmis_q6_k`
+took 168 ms instead of 246 (with the loop form on every type then), but prefill stayed at 467 to 510 tok/s
+against 487 to 513 (5 alternated runs each): the experts on the CPU (about 3500 of 11700 expert calls a prompt miss
+the card) set the FFN time, about 650 ms of a 1020 ms prefill (`STRATA_DS_PROF=1`). A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
 the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
 attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens

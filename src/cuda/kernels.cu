@@ -1918,6 +1918,248 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
             }
 }
 
+// gemmi_q in steps of S (64-deep K steps per barrier), taken only by gemmis_q6_k on sm_80+. Its loop shape makes ptxas
+// give gemmis_q6_k 64-76 registers instead of 48: RTX 3060, gemm_expert_throughput, GigaChat4 Q6_K down 3.58 -> 2.54 ms
+// at 21 positions an expert (8: 3.21 -> 2.06). Q4_K and the other types stay on gemmi_q: this form made gemmis_q4_k
+// 3-5% slower (91 registers, or 76 with __launch_bounds__(256, 3)). S = 2 and 4 were slower than S = 1 for both types
+// (21 an expert: Q4_K gate 1.65 -> 1.72 / 1.96 ms, Q6_K down 2.53 -> 2.82 / 2.74 ms).
+template <int T, int SBB, int BM, bool SM, int S = 1>
+__device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
+                                        const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
+    constexpr int P = 64 * S + 16, XM = SM ? 32 : BM;  // smem pitch in bytes: S * 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
+#if MMA_FMA
+    constexpr int NB = 1;
+    static_assert(S == 1, "the dp4a path steps 64 deep");
+#else
+    constexpr int NB = 2;
+#endif
+    static_assert(BM == 128, "one X row half per thread");
+    __shared__ __align__(16) signed char xq[NB][XM * P], wq[64 * P];
+    __shared__ __align__(16) float xd[NB][XM][2 * S], xsum[NB][XM][4 * S];
+    __shared__ __align__(16) float2 wdm[4 * S][64];  // W scale and min per 16 weights: [16-group][row]
+    GemmTile tl = tiles ? tiles[blockIdx.y] : GemmTile{wd, (int)blockIdx.y * XM, min(XM, nd - (int)blockIdx.y * XM)};
+    if (tiles && (tl.cnt <= 32) != SM) return;
+    int n0 = blockIdx.x * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int wm = SM ? 16 * (warp & 1) : (warp >> 1) * 32, wn = SM ? 16 * (warp >> 1) : (warp & 1) * 32, cols = n64 * 64;
+    const int nk = n64;
+    // X: per step, thread copies 32 int8 (half of the row's 64) of row xr_, plus the row's scales (xh = 0) or sums
+    // (xh = 1). Steps past the last (a partial group of S) read zeros.
+    int xr_ = tid >> 1, xh = tid & 1;
+    bool xok = xr_ < tl.cnt;
+    const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
+    auto ldx = [&](int kb) {
+#if MMA_FMA
+        int b = 0;
+#else
+        int b = (kb / S) & 1;
+#endif
+        if (SM && xr_ >= XM) { cp_async_commit(); return; }
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+            bool ok = xok && kb + s < nk;
+            cp_async16(&xq[b][xr_ * P + s * 64 + xh * 32], xp + (kb + s) * 64 + xh * 32, ok);
+            cp_async16(&xq[b][xr_ * P + s * 64 + xh * 32 + 16], xp + (kb + s) * 64 + xh * 32 + 16, ok);
+            if (xh) cp_async16(&xsum[b][xr_][4 * s], xp + cols + cols / 8 + (kb + s) * 16, ok);
+            else cp_async8(&xd[b][xr_][2 * s], xp + cols + (kb + s) * 8, ok);
+        }
+        cp_async_commit();
+    };
+    // W: per step, thread decodes the 16 weights (subs 2 wi, 2 wi + 1 of the step) of row wr_.
+    int wr_ = tid >> 2, wi = tid & 3;
+    const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
+    const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
+    float acc[2][4][4] = {};
+    // W steps kb .. kb + S - 1 are decoded into registers during the previous group's mma and stored after it.
+    int lo0[S], hi0[S], lo1[S], hi1[S]; float wd0[S], wm0[S];
+    auto ldw = [&](int kb) {
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+            lo0[s] = hi0[s] = lo1[s] = hi1[s] = 0; wd0[s] = wm0[s] = 0.f;
+            float d1, m1;
+            if (wp && kb + s < nk) {
+                const u8* sbp = wp + (size_t)((kb + s) >> 2) * SBB;
+                int sub = ((kb + s) & 3) * 8 + 2 * wi;
+                if constexpr (T == 12) {
+                    if (v16) { QI<12>::get2(sbp, sub, lo0[s], hi0[s], lo1[s], hi1[s], wd0[s], wm0[s]); continue; }
+                }
+                QI<T>::get(sbp, sub, lo0[s], hi0[s], wd0[s], wm0[s]);
+                QI<T>::get(sbp, sub + 1, lo1[s], hi1[s], d1, m1);
+            }
+        }
+    };
+    auto stw = [&]() {
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+            *(int4*)(wq + wr_ * P + s * 64 + wi * 16) = make_int4(lo0[s], hi0[s], lo1[s], hi1[s]);
+            wdm[4 * s + wi][wr_] = make_float2(wd0[s], wm0[s]);
+        }
+    };
+    ldx(0);
+    ldw(0);
+    stw();
+    for (int kb = 0; kb < nk; kb += S) {
+#if !MMA_FMA
+        if (kb + S < nk) ldx(kb + S);
+        if (kb + S < nk) cp_async_wait<1>(); else cp_async_wait<0>();
+#endif
+        __syncthreads();
+        if (kb + S < nk) ldw(kb + S);
+#if MMA_FMA
+        const int b = 0;
+#else
+        const int b = (kb / S) & 1;
+#endif
+        constexpr int KS = scale32<T>() ? 32 : 16;  // depth of one mma (one weight scale)
+        constexpr int MT = SM ? 1 : 2, NT8 = SM ? 2 : 4;
+        #pragma unroll
+        for (int s = 0; s < S; s++) {
+        // X scales and sums of the step for this thread's rows (g, g + 8 of each mt), one vector load each.
+        float2 xdv[2][2]; float4 xsv[2][2];
+        #pragma unroll
+        for (int mt = 0; mt < MT; mt++)
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                int r = wm + mt * 16 + g + 8 * i;
+                xdv[mt][i] = *(const float2*)&xd[b][r][2 * s];
+                if (QI<T>::MIN) xsv[mt][i] = *(const float4*)&xsum[b][r][4 * s];
+            }
+#if MMA_FMA
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const float* xs = (const float*)&xsv[mt][i];
+                    da[mt][i] = h * KS / 32 ? xdv[mt][i].y : xdv[mt][i].x;
+                    if (QI<T>::MIN) sa[mt][i] = KS == 32 ? xs[2 * h] + xs[2 * h + 1] : xs[h];
+                }
+            #pragma unroll
+            for (int nt = 0; nt < NT8; nt++) {
+                int n = wn + nt * 8;
+                float4 q = *(const float4*)&wdm[h * KS / 16][n + 2 * t];
+                dbv[nt][0] = q.x; mb[nt][0] = q.y; dbv[nt][1] = q.z; mb[nt][1] = q.w;
+            }
+            int sum[MT][NT8][4] = {};
+            #pragma unroll
+            for (int kk = 0; kk < KS; kk += 16) {
+                int4 av[MT][2], bv[NT8][2];
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    int r = wm + mt * 16 + g;
+                    av[mt][0] = *(const int4*)&xq[0][r * P + h * KS + kk];
+                    av[mt][1] = *(const int4*)&xq[0][(r + 8) * P + h * KS + kk];
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NT8; nt++) {
+                    int n = wn + nt * 8 + 2 * t;
+                    bv[nt][0] = *(const int4*)&wq[n * P + h * KS + kk];
+                    bv[nt][1] = *(const int4*)&wq[(n + 1) * P + h * KS + kk];
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NT8; nt++)
+                        #pragma unroll
+                        for (int ri = 0; ri < 2; ri++)
+                            #pragma unroll
+                            for (int ci = 0; ci < 2; ci++) {
+                                int v = sum[mt][nt][2 * ri + ci];
+                                v = __dp4a(av[mt][ri].x, bv[nt][ci].x, v);
+                                v = __dp4a(av[mt][ri].y, bv[nt][ci].y, v);
+                                v = __dp4a(av[mt][ri].z, bv[nt][ci].z, v);
+                                v = __dp4a(av[mt][ri].w, bv[nt][ci].w, v);
+                                sum[mt][nt][2 * ri + ci] = v;
+                            }
+            }
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+                #pragma unroll
+                for (int nt = 0; nt < NT8; nt++)
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        float f = (float)sum[mt][nt][i] * (da[mt][i >> 1] * dbv[nt][i & 1]);
+                        if (QI<T>::MIN) f -= sa[mt][i >> 1] * mb[nt][i & 1];
+                        acc[mt][nt][i] += f;
+                    }
+        }
+#else
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            u32 a[2][4], bw[4][2];
+            float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
+            const int k0 = s * 64 + h * KS;
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                int r = wm + mt * 16 + g;
+                const signed char* p = &xq[b][r * P + k0 + 4 * t];
+                a[mt][0] = *(const u32*)p; a[mt][1] = *(const u32*)(p + 8 * P);
+                if (KS == 32) { a[mt][2] = *(const u32*)(p + 16); a[mt][3] = *(const u32*)(p + 8 * P + 16); }
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const float* xs = (const float*)&xsv[mt][i];
+                    da[mt][i] = h * KS / 32 ? xdv[mt][i].y : xdv[mt][i].x;
+                    if (QI<T>::MIN) sa[mt][i] = KS == 32 ? xs[2 * h] + xs[2 * h + 1] : xs[h];
+                }
+            }
+            #pragma unroll
+            for (int nt = 0; nt < NT8; nt++) {
+                int n = wn + nt * 8;
+                const signed char* p = wq + (n + g) * P + k0 + 4 * t;
+                bw[nt][0] = *(const u32*)p;
+                if (KS == 32) bw[nt][1] = *(const u32*)(p + 16);
+                float4 q = *(const float4*)&wdm[k0 / 16][n + 2 * t];
+                dbv[nt][0] = q.x; mb[nt][0] = q.y; dbv[nt][1] = q.z; mb[nt][1] = q.w;
+            }
+            #pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+                #pragma unroll
+                for (int nt = 0; nt < NT8; nt++) {
+                    int c[4];
+                    if (KS == 32) mma_s8_16832_b(c, a[mt][0], a[mt][1], a[mt][2], a[mt][3], bw[nt][0], bw[nt][1]);
+                    else mma_s8_16816_b(c, a[mt][0], a[mt][1], bw[nt][0]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        float f = (__int_as_float(c[i]) - 12582912.0f) * (da[mt][i >> 1] * dbv[nt][i & 1]);  // i2f_small
+                        if (QI<T>::MIN) f -= sa[mt][i >> 1] * mb[nt][i & 1];
+                        acc[mt][nt][i] += f;
+                    }
+                }
+        }
+#endif
+        }
+        __syncthreads();
+#if MMA_FMA
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#else
+        if (kb + S < nk) stw();
+#endif
+    }
+    #pragma unroll
+    for (int mt = 0; mt < (SM ? 1 : 2); mt++)
+        #pragma unroll
+        for (int nt = 0; nt < (SM ? 2 : 4); nt++)
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                int r = wm + mt * 16 + g + 8 * h, n = n0 + wn + nt * 8 + 2 * t;
+                if (r >= tl.cnt) continue;
+                float* yr = y + (size_t)(tl.m0 + r) * y_stride;
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    if (n + e >= rows) break;
+                    float v = acc[mt][nt][2 * h + e] * sc;
+                    yr[n + e] = act == 0 ? v : act == 1 ? silu(yr[n + e]) * v : yr[n + e] + v;
+                }
+            }
+}
+
+#if MMA_FMA
+#define GEMMIS_S 0
+#else
+#define GEMMIS_S 1  // gemmis_q6_k takes gemmi_qs (not measured on the dp4a path)
+#endif
+
 #define DEF_GEMMI(T, NAME, SBB)                                                                                   \
     extern "C" __global__ void __launch_bounds__(256, 2) gemmi_##NAME(const GemmTile* tiles, const u8* wd, int nd,    \
             const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {          \
@@ -1925,7 +2167,8 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     }                                                                                                             \
     extern "C" __global__ void __launch_bounds__(256) gemmis_##NAME(const GemmTile* tiles, const u8* wd, int nd,   \
             const u8* x, const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {          \
-        gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);                    \
+        if constexpr (T == 14 && GEMMIS_S) gemmi_qs<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc); \
+        else gemmi_q<T, SBB, 128, true>(tiles, wd, nd, x, xrow, y, y_stride, rows, n64, act, sc);               \
     }
 ITYPES(DEF_GEMMI)
 #endif
