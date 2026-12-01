@@ -298,9 +298,11 @@ impl Gpu {
     }
 
     fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        if src.len() <= RING_MIN {
-            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
-            // event is recorded on the stream its copy went to, so this waits on the right queue.
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
+        if src.len() <= RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _)| a <= s0 && s1 <= b) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -309,6 +311,8 @@ impl Gpu {
         for (i, c) in src.chunks(RING).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
             let (a, b) = (g.head, g.head + c.len());
+            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
+            // event is recorded on the stream its copy went to, so this waits on the right queue.
             while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
