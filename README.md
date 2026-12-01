@@ -129,8 +129,9 @@ rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. DeepSeek, GLM, Hy4 and
-Inkling 2 open the GPU by themselves.
+Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking; `--fast-cpu` runs the
+CPU with integer kernels instead, the mode for a machine without a usable GPU (see
+[USAGE.md](docs/USAGE.md#flags)). DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 
 ## Docs
 
