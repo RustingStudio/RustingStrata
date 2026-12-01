@@ -1561,8 +1561,22 @@ pub fn mla_attn_on(d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel:
     dev::get().and_then(|g| g.lock().unwrap().mla_attn_on(d, key, new, q, kc, sel, cnt, nh, hd, vd))
 }
 /// `Dev::ds_attn_on` on the open GPU path.
-pub fn ds_attn_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+/// The shapes come from the GGUF: launch only when they agree (`chain_ok`), else None and the CPU path runs.
+pub fn ds_attn_on(d: usize, key: usize, new: usize, kc: &[u16], idx: &[u32], qr: &[f32], wq_b: &Mat, wo_a: &[Mat], wo_b: &Mat, cs: &[f32], nh: usize, hd: usize, w: usize, vd: usize, scale: f32) -> Option<Vec<f32>> {
+    let sh = |m: &Mat| (m.rows, m.cols);
+    if !chain_ok(nh, hd, w, vd, cs.len(), qr.len(), sh(wq_b), &wo_a.iter().map(sh).collect::<Vec<_>>(), sh(wo_b), kc.len(), idx) { return None; }
     dev::get().and_then(|g| g.lock().unwrap().ds_attn_on(d, key, new, kc, idx, qr, wq_b, wo_a, wo_b, cs, nh, w, vd, scale))
+}
+/// Whether the shapes of `ds_attn_on` are ones its kernels index safely: (rows, cols) of wq_b, each wo_a group and
+/// wo_b; `n_rot` rope dims (even, at most `hd`); key rows of `w` = at least `vd` + `nh` halves, `vd` >= `hd`; every
+/// `idx` a row of `kc_len` halves.
+pub fn chain_ok(nh: usize, hd: usize, w: usize, vd: usize, n_rot: usize, qr: usize, wq_b: (usize, usize), wo_a: &[(usize, usize)],
+                wo_b: (usize, usize), kc_len: usize, idx: &[u32]) -> bool {
+    let og = wo_a.len();
+    if nh == 0 || hd == 0 || og == 0 || n_rot > hd || n_rot % 2 != 0 || hd > vd || vd + nh > w || (nh * hd) % og != 0 { return false; }
+    let (gsz, r) = (nh * hd / og, wo_a[0].0);
+    wq_b == (nh * hd, qr) && wo_a.iter().all(|&g| g == (r, gsz)) && wo_b.1 == og * r && !idx.is_empty()
+        && kc_len % w == 0 && idx.iter().all(|&i| (i as usize) < kc_len / w)
 }
 /// `Dev::pick`: move the plain weights on to the next GPU unless `len` more bytes fit on the current one (a whole
 /// layer before loading it, so its matrices share a GPU).

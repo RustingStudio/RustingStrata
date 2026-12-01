@@ -2230,7 +2230,7 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
 extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int rows, int nh, int hd, int ow, int n_rot,
                                    const float* cs, int inverse, float scale, int sink) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * ow) return;
+    if (i >= rows * ow || n_rot < 0 || n_rot > hd) return;  // no negative offsets
     int r = i / ow, j = i % ow, off = hd - n_rot;
     const float* xr = x + (size_t)r * xs;
     float v;

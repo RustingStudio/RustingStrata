@@ -426,7 +426,7 @@ impl<'a> DsModel<'a> {
         let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
         let g = &mut self.gkv[d];
         let n = g.rows.len() / g.w;
-        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
         g.sent = n;
         Some(y)
     }
