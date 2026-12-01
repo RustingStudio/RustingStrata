@@ -3685,14 +3685,23 @@ impl<'a> GpuModel<'a> {
                         g.batch(&mut || {
                             if let Some(s) = shared {
                                 if let Some(gi) = &s.gate_inp { mv2(router, gi, "rl", "sg")?; } else { mv(router, "h", ne, "rl", c.n_expert)?; }
-                                mv2(&s.gate, &s.up, "shg", "shu")?;
+                                // With a CPU part the shared expert waits for the route below.
+                                if fast { mv2(&s.gate, &s.up, "shg", "shu")?; }
                             } else { mv(router, "h", ne, "rl", c.n_expert)?; }
                             Ok(())
                         })?;
                     }
+                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid);
+                    // With a CPU part the route (which raises the worker's request) goes right after the router, so the
+                    // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
+                    // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
+                    if !fast {
+                        route()?;
+                        if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
+                    }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
-                    g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid)?;
+                    if fast { route()?; }
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (mu.off as i64 - mg.off as i64, p("ue") as i64 - p("ge") as i64);
