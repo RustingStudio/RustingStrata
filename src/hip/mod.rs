@@ -40,8 +40,9 @@ pub struct Gpu {
     side: ffi::Stream,
     marks: Vec<Event>,
     next_mark: std::sync::atomic::AtomicUsize,
-    /// Host ranges `pin_host` registered (start, end, the address registered): `htod` copies from them directly.
-    pinned: std::sync::RwLock<Vec<(usize, usize, usize)>>,
+    /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
+    /// directly, and `host_ptr` hands kernels the device address.
+    pinned: std::sync::RwLock<Vec<(usize, usize, u64)>>,
     /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
     beside: std::sync::atomic::AtomicBool,
     /// Beside-mark events, created once and reused round robin: a `hipStreamWaitEvent` already queued keeps the
@@ -542,7 +543,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
-        for &(_, _, p) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(p as *mut c_void) }; }
+        for &(s, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
     }
 }
 
@@ -654,11 +655,18 @@ impl Backend for Gpu {
         for flags in [ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE, ffi::HOST_REGISTER_PORTABLE] {
             last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, flags) };
             if last == ffi::HIP_SUCCESS {
-                self.pinned.write().unwrap().push((pa, pb, pa));
+                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                let ok = unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } == ffi::HIP_SUCCESS;
+                self.pinned.write().unwrap().push((pa, pb, if ok { dev as u64 } else { 0 }));
                 return Ok(true);
             }
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+    fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().find(|&&(s, e, d)| s <= a && b <= e && d != 0).map(|&(s, _, d)| d + (a - s) as u64)
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(self.side) }
     fn main_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.stream, m) }

@@ -150,6 +150,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
+    /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
+    fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
