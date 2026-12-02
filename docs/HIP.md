@@ -156,9 +156,8 @@ temporary timer per layer measured about 4 GB/s for those copies, and the CPU's 
 too, because no copy competes with them. The registered pages stay locked in RAM for the life of the process, so the
 switch is off by default: it suits a machine with RAM to spare beside the file. Greedy output does not change.
 
-A larger prompt chunk (`STRATA_DS_CHUNK`, default 1024) copies each missed expert once for more tokens. Up to 1953
-tokens the chunk's activations fit the fused expert path's scratch buffer; above that the experts fall back to one
-round trip each. At pp 4096, `--ctx 5120`, one run each:
+A larger prompt chunk (`STRATA_DS_CHUNK`, default 1024) copies each missed expert once for more tokens. At pp 4096,
+`--ctx 5120`, one run each:
 
 | | prefill (tok/s) | decode (tok/s) | peak VRAM |
 |---|---|---|---|
@@ -170,6 +169,12 @@ round trip each. At pp 4096, `--ctx 5120`, one run each:
 
 A larger cache moves fewer experts to the card than its size suggests: with budget 6 the hits rose from about 2,070 to
 3,550 a chunk, and the timing split gave the CPU a larger share of the remaining misses.
+
+With `STRATA_DS_PIN=1` and budget 4 the chunk helps up to 1536 tokens and not beyond: 422.7 tok/s at 1024, 445.8 and
+452.0 at 1536, 447.2 at 2048, 448.1 at 3072 and 411.8 at 4096 (peak VRAM 7.9 to 9.1 GiB). The CPU's share of the
+misses stays at 0.56 to 0.59, and its experts' cost grows with the tokens, so fewer copies per token do not shorten
+the chunk. A share fixed at 0.3 was no faster (452.1 at 1536, 403.5 at 4096). A chunk of more than about 1950 tokens
+gives the fused expert path a buffer of its own for the activations, because they no longer fit the shared scratch.
 
 ## How it works
 
