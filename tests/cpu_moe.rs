@@ -77,7 +77,7 @@ fn expert_rows_speed() {
     if m.cfg.n_expert == 0 { return eprintln!("SKIP: dense model"); }
     let il = 5;
     for nt in [16usize, 32, 64] {
-        let hs: Vec<Vec<f32>> = (0..nt).map(|t| (0..m.cfg.n_embd).map(|i| (((i * 13 + t * 7919) % 1009) as f32 / 504.0 - 1.0)).collect()).collect();
+        let hs: Vec<Vec<f32>> = (0..nt).map(|t| (0..m.cfg.n_embd).map(|i| ((i * 13 + t * 7919) % 1009) as f32 / 504.0 - 1.0).collect()).collect();
         let pairs: Vec<(usize, usize, f32)> = hs.iter().enumerate().flat_map(|(t, h)| m.route(il, h).into_iter().map(move |(e, w)| (t, e, w))).collect();
         let mut out = [Vec::new(), Vec::new()];
         for (k, mode) in ["group", "pair"].iter().enumerate() {

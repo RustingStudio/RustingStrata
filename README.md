@@ -87,7 +87,7 @@ $d = "$env:LOCALAPPDATA\Programs\RustingStrata"
 [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
 ```
 
-`XDG_CACHE_HOME`/`XDG_DATA_HOME` or `--models` move these folders; delete them where you pointed them. Models that
+`XDG_CACHE_HOME`/`XDG_DATA_HOME` or `--models-dir` move these folders; delete them where you pointed them. Models that
 the chat page found in the Hugging Face or llama.cpp cache stay there.
 
 A GPU run needs one of:
