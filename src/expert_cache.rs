@@ -402,9 +402,11 @@ impl ExpertCache {
 
     /// Whether a pool the budget will create can hold `bytes` at its tail while keeping [`LEND_KEEP`] slots in it:
     /// the test `lend` applies once the pools exist. Pure, so the load sizes its budget before allocating anything.
+    /// False when every expert fits in `budget` beside a private slab of `bytes`: a loan would only evict experts.
     pub fn can_lend(m: &Model, range: std::ops::Range<usize>, budget: usize, bytes: usize) -> bool {
         let specs = pool_specs(m, range);
         let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+        if total + bytes <= budget { return false; }
         let frac = (budget as f64 / total.max(1) as f64).min(1.0);
         specs.iter().any(|&(b, k)| {
             let slots = (frac * k as f64) as usize;

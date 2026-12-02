@@ -1212,31 +1212,25 @@ impl<'a> GpuModel<'a> {
         let root = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
         let slab = pf_chunk.filter(|_| c.is_moe()).map(|n| prefill::Scratch::slab_bytes(m, n));
         let mb = |b: usize| b as f64 / 1048576.0;
-        // A scratch built beside the cache takes its own small buffers; with a loan the cache's pool holds only the
-        // slab, and the scratch's small buffers come out of the free VRAM the cache leaves.
+        // Everything the load allocates after the cache comes out of `free1 - vram_margin` too, so the pools' budget
+        // leaves room for it: the scratch's small buffers always, and its slab unless a pool lends it. A lent slab
+        // sits inside the pools' budget, so the experts get the same bytes either way, as many as when the scratch
+        // was allocated before `free1`; the margin stays free for the check below.
         let small = pf_chunk.map_or(0, |n| prefill::Scratch::small_bytes(m, n));
-        let base = free1.saturating_sub(vram_margin);
-        // The slab is lent only when a pool will have room for it at its tail; sizing the cache with the slab's bytes
-        // on top is then free — the loan IS the scratch. Otherwise the scratch allocates its slab as before and the
-        // cache keeps it out of its budget (and its small buffers too).
-        let lend = slab.filter(|&b| base >= b && ExpertCache::can_lend(m, root.clone(), base + b, b));
+        let avail = free1.saturating_sub(vram_margin).saturating_sub(small);
+        // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
+        // split test relies on); the scratch then keeps its own slab, so the override is what the experts get.
+        let expert_mb = std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|_| c.is_moe());
+        let lend = slab.filter(|&b| expert_mb.is_none() && ExpertCache::can_lend(m, root.clone(), avail, b));
         let mut cache = if c.is_moe() {
-            // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
-            // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
+            let budget = match expert_mb {
                 Some(mb) => {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => base + lend.unwrap_or(0),
+                None if lend.is_some() => avail,
+                None => avail.saturating_sub(slab.unwrap_or(0)),
             };
-            // Without a lend the scratch is built beside the cache (its slab before the pools' budget, as it always
-            // was); leave room for its small buffers. With a lend the pool holds the slab and the small buffers come
-            // out of the free VRAM around it.
-            let budget = budget.saturating_sub(if lend.is_some() { 0 } else { small });
             Some(ExpertCache::new(m, &*gpu, budget, root.clone())?)
         } else { None };
         // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
@@ -1296,10 +1290,12 @@ impl<'a> GpuModel<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         crate::say!(
             "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            // The scratch is allocated after `free1` now; it is counted here and not in the expert slots, a lent slab
+            // included, so the line reads the same as before the loan.
+            mb(free0.saturating_sub(free1) + pf.as_ref().map_or(0, |p| p.bytes())), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
-            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.own_bytes())),
-            mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
+            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
+            mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total()) - pf.as_ref().map_or(0, |p| p.bytes() - p.own_bytes())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
