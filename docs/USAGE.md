@@ -82,12 +82,20 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
 - `--fast-cpu` (without `--gpu`) runs the CPU path with integer kernels instead of the F32 reference: activations
   are quantized to 8 bits (Q8_K) and dotted with the quantized weights directly, AVX2 where the machine has it.
-  Weight types without an integer kernel fall back to F32. Logits differ slightly from the reference, so greedy
+  Compatible formats can share a Q8_K dot using integer codes and a scale and offset per weight group. Q1_0,
+  PQ2_0, Q8_1, Q8_K, MXFP4 and TQ2_0 use the shared CPU path by default. Set `STRATA_CPU_SHARED_INT=1` to select it for
+  the Q and IQ variants that also have dedicated kernels. The newly supported Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 formats are CPU-only.
+  Formats without an integer kernel use a vectorized F32 dot. Batched prefill reuses unpacked
+  weights across tokens without storing an expanded copy of the model. Logits can differ slightly from the reference, so greedy
   text can differ at a near tie. It is the mode to use on a machine without a usable GPU, including laptops whose
   integrated GPU is slower than their cores (on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s on
   `--fast-cpu` and 2.5 tok/s on Vulkan). The prompt is prefilled 32 tokens at a time per layer, with the same
   result as feeding it token by token; Ternary Bonsai 2B Q2_0 on that CPU: prefill about 15 tok/s, decode about
-  7.5 tok/s (`STRATA_CPU_PREFILL_CHUNK` sets the chunk). Models with hyper-connections or sparse attention
+  7.5 tok/s (`STRATA_CPU_PREFILL_CHUNK` sets the chunk). PTQ1_0 weights (Ternary Bonsai from PrismML) are copied at
+  load to a 2-bit layout whose codes unpack with a shift and a mask, read in tiles of 8 rows when decoding and of 2 rows
+  by 4 tokens when prefilling: Ternary Bonsai 2.5 27B on that CPU decodes 1.7 tok/s instead of 0.7 and prefills 2.5
+  tok/s instead of 1.8. The copy is 34/28 of the file's size in RAM (6.3 GB for the 27B); `STRATA_PTQ1_REPACK=0` keeps
+  the file's layout. Models with hyper-connections or sparse attention
   (`qwen4exp`, `sensenova_loop`) prefill token by token. A `--lora` adapter stays a run-time correction on this path, see
   [LORA.md](LORA.md). Applies to the Qwen-family forward; DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore it.
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
