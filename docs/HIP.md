@@ -70,6 +70,52 @@ much of the prefill used to wait on the CPU-side copies; and a prompt's depth co
 not either point. A 128k prompt costs more VRAM in
 the KV cache than a 16 GB card has left over for experts, so the run above streams most of them from host memory.
 
+## Run GigaChat 4 on a 16 GB card
+
+GigaChat 4 37B-A4B Q4_K_M (23 GB) does not fit in VRAM: the plain weights and part of the experts sit on the card, and
+the rest of the experts are streamed to it or run on the CPU. On HIP the expert cache has to be capped by hand, because
+the default budget (95% of free VRAM) fills the card:
+
+```bash
+STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
+```
+
+The default overfills the card for two reasons. `hipMalloc` rounds to 2 MiB on this card, and the cache allocates each
+expert matrix separately, so a 1.05 MiB Q4_K gate or up matrix takes 2 MiB (1.90x) and a 1.54 MiB Q6_K down matrix
+1.28x (measured with ctypes `hipMalloc` against `mem_info_vram_used`; 4 MiB and larger allocations cost 1.0x). The
+cache therefore occupies about 1.6x the bytes it counts. In addition, about 1.6 GiB of scratch and state is allocated
+outside the budget. `STRATA_DS_GPU_EXPERTS=8` reached 14.5 GiB of the 16 GiB within the first prompt chunk;
+`STRATA_DS_GPU_EXPERTS=4` peaks at 7.9 GiB including 1.1 GiB held by the desktop. A pooled allocator for expert-sized
+buffers and a VRAM margin that applies to this model are separate changes.
+
+RX 9070 XT, `bench --backend hip --ctx 8192 --mtp 0 --pp 4096 --tg 4 --reps 1`, `STRATA_DS_GPU_EXPERTS=4` unless
+noted, one run each:
+
+| | pp 4096 (tok/s) | decode after it (tok/s) |
+|---|---|---|
+| MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
+| fused MLA (`mla_qpack`, this build) | 198.4, 200.5 | 18.9 |
+
+Without the cap, with the same kernels and the fallback, a 512-token prompt ran at 29.6 tok/s and decode at 15.5
+(`STRATA_DS_PROF`: 17.2 s for the chunk, 14.2 s of it in the experts, 96% of the missed experts on the CPU).
+
+The fallback row is the cost of the old dispatch: HIP's `mla_attn` refused the split, scaled queries that the fused
+`mla_prompt` path passes, so every prompt chunk computed the absorbed queries, scaled them on the host and read the
+heads back separately. `mla_qpack` now builds the scaled query rows on the card and the fused path runs in one round
+trip. A `rocprofv3 --kernel-trace` of two 2048-token prompts on the fallback showed 6.4 s of kernel time in 26 s of
+wall time, 5.2 s of it in `mla_attn`.
+
+At pp 4096 MLA attention still takes 1.1 to 3.9 s of each 1024-token chunk (it grows with the keys a query reads, up
+to the indexer's 2048) against about 1.8 s for the experts. The kernel is the one-warp-a-head `mla_attn` on the CUDA
+cores, because CUDA's `mla_attn_tc` uses `m16n8k16` and needs more shared memory than a 64 KiB block has. Porting it
+to WMMA is the next step.
+
+Greedy output matches `STRATA_GIGA_CPU_ATTN=1` (MLA attention on the CPU) until the first near-tie: on a 0.8k-token
+prompt the first token's two best candidates are 0.024 logits apart on the GPU and 0.037 on the CPU, and the order
+flips; a 3k-token prompt agrees for about 30 tokens. Runs are repeatable with `STRATA_DS_CPU_SHARE` fixed; the default
+adapts the CPU's share of the missed experts to timing, and the CPU computes them at a different precision, so two
+default runs can differ after a near-tie.
+
 ## How it works
 
 - `src/hip/compat.h` is prepended to `kernels.cu`: it supplies the CUDA intrinsics the source uses (`__shfl_*_sync`,
@@ -186,8 +232,10 @@ FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
 ## Next
 
 1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
-   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to).
-2. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
+   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to). A version
+   modelled on CUDA's made no difference on GigaChat 4 with `STRATA_DS_GPU_EXPERTS=4` (pp 512 156.8 vs 156.6 tok/s).
+2. MLA prompt attention on the matrix cores (see "Run GigaChat 4 on a 16 GB card").
+3. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
    numbers from Strata in the handoff).
 
 ## Inkling 2 decode

@@ -187,6 +187,9 @@ rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
 ```
 
+On an AMD card (`--backend hip`) the expert cache needs a cap such as `STRATA_DS_GPU_EXPERTS=4`, or it fills a 16 GB
+card; the reason and the measured speed are in [HIP.md](HIP.md#run-gigachat-4-on-a-16-gb-card).
+
 The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
 time. In this file the experts' gate and up matrices are Q4_K and the down matrix is Q4_K in 16 layers and Q6_K in 15;
 the CPU runs a prompt's Q4_K and Q6_K experts 8 rows at a time (`STRATA_Q4K_X8=0` turns both off). On the RTX 3060

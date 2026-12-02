@@ -1129,12 +1129,17 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// Absorbed MLA attention. A prompt or scaled queries take the tensor-core kernel, which needs m16n8k16: Wave32
-    /// cards (gfx11/12) have no such instruction and `compat.h` defines `mma16816` only as the sm_75 two-step
-    /// m16n8k8 for CUDA, so they take the one-warp-a-head kernel for every query count. Key splitting is like CUDA's.
-    fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, _qps: usize, qsc: f32) -> anyhow::Result<()> {
-        let tc = false;
-        anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
+    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16: Wave32 cards (gfx11/12) have no
+    /// such instruction and `compat.h` defines `mma16816` only as the sm_75 two-step m16n8k8 for CUDA, so they take the
+    /// one-warp-a-head kernel for every query count. Split or scaled queries (`mla_prompt`) are first packed into
+    /// whole scaled rows by `mla_qpack`. Key splitting is like CUDA's.
+    fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
+        let packed = if qp != 0 || qsc != 1.0 {
+            let b = self.alloc(4 * nt * nh * hd)?;
+            launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
+            Some(b)
+        } else { None };
+        let q = packed.as_ref().map_or(q, |b| b.addr());
         let hb = 4;
         let smem = 4 * hb * hd + 128 * (hd / 2 + 1);
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
