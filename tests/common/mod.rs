@@ -57,7 +57,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: cuda (filtered)");
     }
     if wanted("vulkan") {
-        match rusting_strata::vulkan::Vk::new(0) {
+        match vk_new() {
             Ok(g) => v.push(("vulkan", Box::new(g))),
             Err(e) if format!("{e}") == "Vulkan init" => eprintln!("SKIP: vulkan: {e:#}"),
             Err(e) => panic!("{e:#}"),
@@ -81,6 +81,14 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         }
     }
     v
+}
+
+/// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
+/// of them with "Initialization of an object has failed".
+pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rusting_strata::vulkan::Vk::new(0)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.
