@@ -2576,9 +2576,11 @@ pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
     }
 }
 
+/// Read once: `int_dot` and `int_dot4` ask per matrix, on every token and layer.
 fn prefer_shared_int() -> bool {
-    std::env::var("STRATA_CPU_SHARED_INT").as_deref() == Ok("1")
-        || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none())
+    static PREFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREFER.get_or_init(|| std::env::var("STRATA_CPU_SHARED_INT").as_deref() == Ok("1")
+        || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
 }
 
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
@@ -3337,6 +3339,32 @@ mod tests {
             for got in [scalar(&row, &xq), int_dot(ty).unwrap()(&row, &xq)] {
                 assert!(((got as f64 - want) / want.abs().max(1e-3)).abs() < 1e-5, "{}: {got} vs {want}", ty.name());
             }
+        }
+    }
+
+    /// The shared-kernel mode is read once, so a later change of the environment does not reach the hot path.
+    #[test]
+    fn prefer_shared_int_is_read_once() {
+        let first = prefer_shared_int();
+        let flipped = if first { "0" } else { "1" };
+        unsafe { std::env::set_var("STRATA_CPU_SHARED_INT", flipped); }
+        let later = prefer_shared_int();
+        unsafe { std::env::remove_var("STRATA_CPU_SHARED_INT"); }
+        assert_eq!(first, later);
+    }
+
+    /// Q8_K activations stay in -127..=127 (the scale maps the largest magnitude to 127), which the kernels that negate
+    /// an activation with `_mm256_sign_epi8` (PTQ1_0, IQ2/IQ3) rely on: -128 would not negate.
+    #[test]
+    fn q8k_never_holds_minus_128() {
+        let mut r = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r >> 40) as f32 / (1u64 << 24) as f32 - 0.5 };
+        for amax in [1e-30f32, 1e-3, 1.0, 3.7, 1e30] {
+            let mut x: Vec<f32> = (0..1024).map(|_| rnd() * 2.0 * amax).collect();
+            x[7] = -amax;
+            x[300] = amax;
+            x[600] = -amax;
+            for b in quantize_q8k(&x) { assert!(b.qs.iter().all(|&q| q >= -127), "amax {amax}"); }
         }
     }
 
