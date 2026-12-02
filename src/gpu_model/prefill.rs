@@ -156,8 +156,6 @@ impl GpuModel<'_> {
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
-        // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing.
-        if self.reset_counts_after_prefill { self.reset_counts(); }
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -216,11 +214,11 @@ impl GpuModel<'_> {
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
     /// expert to place: skip the scan over all its entries (issue #34 R2).
     fn adapt_experts(&mut self) -> anyhow::Result<()> {
-        let adapt = self.adapt_every > 0;
+        let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu)?; }
+                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -266,7 +264,7 @@ impl GpuModel<'_> {
 
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
-    fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+    pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);

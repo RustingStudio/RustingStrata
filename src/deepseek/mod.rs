@@ -179,7 +179,8 @@ impl DsConfig {
         };
         ensure!(c.hc_n == 4, "only 4 hyper-connection streams are supported");
         ensure!(c.clamp_exp.len() >= n_layer && c.clamp_shexp.len() >= n_layer, "swiglu clamp arrays too short");
-        ensure!(c.n_head % c.o_groups == 0 && c.idx_top_k > 0, "bad attention dimensions");
+        ensure!(c.n_head > 0 && c.o_groups > 0 && c.n_head % c.o_groups == 0 && c.idx_top_k > 0, "bad attention dimensions");
+        ensure!(c.head_dim > 0 && c.n_rot <= c.head_dim && c.n_rot % 2 == 0, "rope dims must be even and at most the head width");
         Ok(c)
     }
 

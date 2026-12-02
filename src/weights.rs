@@ -145,8 +145,46 @@ impl<'a> Weights<'a> {
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
         }
+        // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
+        if let Some(ag) = aux_g.filter(|ag| {
+            !ag.tensors.contains_key("dflash.fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+        }) {
+            for (name, t) in &ag.tensors {
+                let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+                let dst = match name.as_str() {
+                    "fc.weight" => "dflash.fc.weight".to_string(),
+                    "enc.output_norm.weight" => "dflash.hidden_norm.weight".to_string(),
+                    "output_norm.weight" => "dflash.norm.weight".to_string(),
+                    "selector_hidden.weight" => "dflash.selector.hidden_proj.weight".to_string(),
+                    "selector_predecessor.weight" => "dflash.selector.pred_codebook.weight".to_string(),
+                    "selector_successor.weight" => "dflash.selector.succ_codebook.weight".to_string(),
+                    _ if name.starts_with("blk.") => {
+                        if let Some(s) = name.strip_suffix("_base") {
+                            format!("dflash.{}_base.weight", s.replace(".ffn_conv", ".mlp_conv"))
+                        } else if let Some(rest) = name.strip_prefix("blk.") {
+                            format!("dflash.blk.{}", rest.replace(".ffn_conv", ".mlp_conv"))
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                let Some(&cols) = t.dims.first() else { continue };
+                w.built.insert(dst, Tensor {
+                    ty,
+                    cols: cols as usize,
+                    rows: t.dims[1..].iter().product::<u64>() as usize,
+                    data: ag.bytes(t),
+                    scale: 1.0,
+                });
+            }
+        }
         // Standalone EAGLE3 draft GGUF: remap layer-0 draft weights onto blk.{n_layer}.* so they never shadow layer 0.
-        if let Some(ag) = aux_g.filter(|ag| ag.tensors.contains_key("fc.weight")) {
+        if let Some(ag) = aux_g.filter(|ag| {
+            ag.tensors.contains_key("fc.weight")
+                && ag.meta.get("general.architecture").and_then(|v| v.as_str()) != Some("dflash")
+        }) {
             let nl = c.n_layer;
             for (name, t) in &ag.tensors {
                 if matches!(name.as_str(), "d2t" | "t2d" | "token_embd.weight") { continue; }
@@ -474,7 +512,19 @@ pub fn preload(b: &[u8], read: bool) {
     // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
     if read && fits_ram() {
         PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::thread::spawn(move || { will_need(p, n); PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); });
+        std::thread::spawn(move || {
+            // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
+            // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
+            // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let k = std::thread::available_parallelism().map_or(1, |k| k.get());
+            std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
+                let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
+                if a >= n { break; }
+                will_need(p + a, (2 << 20).min(n - a));
+            }); });
+            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
 
@@ -501,6 +551,14 @@ pub fn cold(b: &[u8]) {
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
+}
+
+/// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
+/// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
+pub fn drop_cached(b: &[u8]) {
+    if fits_ram() || std::env::var_os("STRATA_NO_PAGEOUT").is_some() { return cold(b); }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 21); }
 }
 
 /// Reads ranges of mapped weights into the page cache from a background thread (`will_need`), in the order sent, so

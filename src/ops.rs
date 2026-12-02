@@ -231,14 +231,27 @@ impl Sampler {
     }
 
     pub fn pick(&mut self, logits: &[f32]) -> anyhow::Result<usize> {
-        let pen = self.adjusted(logits);
-        let logits = pen.as_deref().unwrap_or(logits);
         let i = if self.temp <= 0.0 {
+            let pen = self.adjusted(logits);
+            let logits = pen.as_deref().unwrap_or(logits);
             let i = argmax(logits);
             anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
             i
+        } else if let Some(c) = self.limit.take() {
+            // As llama.cpp: draw without the grammar, and mask the whole vocabulary and draw again only when the
+            // grammar refuses that token. The mask walks every token, so doing it each step costs ~100 ms (#162).
+            let mut l = self.penalized(logits).unwrap_or_else(|| logits.to_vec());
+            c.add_bias(&mut l);
+            let mut i = self.draw(&self.cands(&l));
+            if !matches!(i, Ok(t) if c.allows(t as u32)) {
+                c.mask(&mut l);
+                i = self.draw(&self.cands(&l));
+            }
+            self.limit = Some(c);
+            i?
         } else {
-            let c = self.cands(logits);
+            let pen = self.penalized(logits);
+            let c = self.cands(pen.as_deref().unwrap_or(logits));
             self.draw(&c)?
         };
         self.note(i);

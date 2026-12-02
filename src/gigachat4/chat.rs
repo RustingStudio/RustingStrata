@@ -319,7 +319,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
 }
 
 /// The chat of `rustingstrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// ponytail: greedy only, no stop strings; thinking arrives as `reasoning_content`; the
+/// ponytail: greedy only; thinking arrives as `reasoning_content`; the
 /// cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
@@ -327,6 +327,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     gpu_defaults();
     let mut m = GigaChat4Model::new(g)?;
     let max_ctx = m.cfg.n_ctx;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let think = q.think.unwrap_or(true) && q.reasoning_effort.as_deref() != Some("none");
@@ -335,13 +336,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL);
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL);
         let mut alive = std::time::Instant::now();
         // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
         let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
@@ -355,10 +356,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             }
             if lead { p = p.trim_start(); lead = p.is_empty(); }
             let t = hold.push(p);
-            !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
+            (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
         let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped { "stop" } else { "length" };
+        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});

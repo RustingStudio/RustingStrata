@@ -521,9 +521,9 @@ pub struct GpuModel<'a> {
     pub adapt_every: usize,
     /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
     pub adapt_swaps: usize,
-    /// Serve policy: after a prefill, forget the prompt's short-term routing counts so decode adapts to the reply
-    /// instead of the prompt (`STRATA_RESET_COUNTS`; `serve` turns it on).
-    pub reset_counts_after_prefill: bool,
+    /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
+    /// turn starts with the last reply's hot set (`ExpertCache::settle`; `STRATA_RESET_COUNTS`; `serve` turns it on).
+    pub keep_decode_set: bool,
     pub hits: usize,
     pub misses: usize,
     /// Forwards this part ran (decode tokens): the base of the per-token stats `Runner::finish` prints.
@@ -1015,7 +1015,8 @@ impl<'a> GpuModel<'a> {
                     hnorm: lt(il, "nextn.hnorm.weight")?,
                     head_norm: if c.hc_n > 0 { None } else { Some(lt(il, "nextn.shared_head_norm.weight")?) },
                     hc_head: if c.hc_n > 0 { Some(hc_read(&format!("blk.{il}.nextn.hc_head_"))?) } else { None },
-                    worker: Some(CpuWorker::new(m, &*gpu, vec![c.n_layer])?),
+                    // A dense head never raises the worker's mailbox: a worker there would wait on it forever (#141).
+                    worker: if c.is_moe_layer(c.n_layer) { Some(CpuWorker::new(m, &*gpu, vec![c.n_layer])?) } else { None },
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     eh: gpu.zeros::<f32>(TMAX * 2 * hcn * c.n_embd)?,
@@ -1208,10 +1209,10 @@ impl<'a> GpuModel<'a> {
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-        let reset_counts_after_prefill = std::env::var_os("STRATA_RESET_COUNTS").is_some();
+        let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1303,51 +1304,70 @@ impl<'a> GpuModel<'a> {
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
     /// through `step_embed` with their M-RoPE positions. `step` then uses the RoPE offset for text past the image.
     pub fn prefill_image(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        self.prefill_image_with(p, embs, &mut |_| Ok(()))
+        Ok(self.prefill_image_with(p, embs, &[], 0, &mut |_| Ok(()))?.0)
     }
 
-    /// `prefill_image` with `between` every 64 tokens (the other slots' decode steps, under `--parallel`); this slot
-    /// is made current again after it.
-    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<f32>> {
-        self.reset()?;
+    /// `prefill_image` with `prefill_cached`'s prefix cache and `between` every 64 tokens (the other slots' decode
+    /// steps, under `--parallel`; this slot is made current again after it). `hashes` name each image's source
+    /// (`Prompt::cache_keys`), so a cached prefix is reused across an image only when it is the same image; the
+    /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
+    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
-        self.parked.clear();
-        // The saved and stashed states of a model without recurrent state are positions in the KV just cleared.
-        (self.saved_ids, self.sys) = (vec![], None);
-        let cur = self.cur;
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
+        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        let keys = p.cache_keys(hashes);
+        let reused = self.cache_begin(&keys, keep)?;
+        if keep > reused {
+            self.prefill_image_range(p, embs, reused, keep, between)?;
+            self.save_state()?;
+            (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
+        }
+        let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
+        self.rope_offset = p.next_position - self.pos as i32;
+        Ok((logits, reused))
+    }
+
+    /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
+    fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        let cur = self.cur;
         let mut logits = Vec::new();
         // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
         // Image rows go in batched forwards of up to a chunk (`prefill_image_rows`).
-        let mut i = 0;
+        type Between<'a, M> = &'a mut dyn FnMut(&mut M) -> anyhow::Result<()>;
+        let text = |s: &mut Self, a: usize, b: usize, logits: &mut Vec<f32>, between: Between<Self>| -> anyhow::Result<()> {
+            if a >= b { return Ok(()) }
+            s.rope_offset = p.positions[a][0] - s.pos as i32;
+            *logits = s.prefill_with(&p.ids[a..b], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            Ok(())
+        };
+        let mut i = from;
         for (span, e) in p.images.iter().zip(embs) {
-            if span.start > i {
-                self.rope_offset = p.positions[i][0] - self.pos as i32;
-                logits = self.prefill_with(&p.ids[i..span.start], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
-            }
+            let end = span.start + e.len();
+            if end <= i { continue; }
+            if span.start >= to { break; }
+            text(self, i, span.start.min(to), &mut logits, between)?;
             // `between` after each batched run, or after 64 rows one per forward.
-            let (mut k, mut since) = (0, 0);
-            while k < e.len() {
+            let (mut k, mut since) = (i.max(span.start) - span.start, 0);
+            let stop = end.min(to) - span.start;
+            while k < stop {
                 if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
                 let j = span.start + k;
-                let n = self.prefill_image_rows(&e[k..], &p.positions[j..], &p.ids[j..])?;
+                let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;
                 if n > 0 { (k, since) = (k + n, 64); continue; }
                 logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
                 (k, since) = (k + 1, since + 1);
             }
-            i = span.start + e.len();
+            i = end.min(to);
         }
-        if i < p.ids.len() {
-            self.rope_offset = p.positions[i][0] - self.pos as i32;
-            logits = self.prefill_with(&p.ids[i..], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
-        }
-        self.rope_offset = p.next_position - self.pos as i32;
+        text(self, i, to, &mut logits, between)?;
         Ok(logits)
     }
 
@@ -1432,12 +1452,13 @@ impl<'a> GpuModel<'a> {
         self.kv_resize(s, upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
     }
 
-    /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows). Either all
-    /// of them change or, out of VRAM, none. The recorded graphs, which hold the old caches' addresses, go.
+    /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
+    /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
+    /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
         let mut fresh = vec![];
-        for l in &self.layers {
+        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                 for b in [&kc[s], &vc[s]] {
                     fresh.push(g.alloc(b.len() / cap * new).map_err(|e| anyhow::anyhow!(
@@ -1447,7 +1468,7 @@ impl<'a> GpuModel<'a> {
         }
         g.sync()?;
         let mut fresh = fresh.into_iter();
-        for l in &mut self.layers {
+        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
                     let nb = fresh.next().unwrap();
@@ -1489,7 +1510,7 @@ impl<'a> GpuModel<'a> {
         });
         let every = self.adapt_every;
         let swaps = self.adapt_swaps;
-        let reset = self.reset_counts_after_prefill;
+        let reset = self.keep_decode_set;
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             q.rows.clear();
@@ -1498,7 +1519,7 @@ impl<'a> GpuModel<'a> {
                 q.row_tokens += nt;
                 q.adapt_every = every;
                 q.adapt_swaps = swaps;
-                q.reset_counts_after_prefill = reset;
+                q.keep_decode_set = reset;
                 q.after_experts(nt, q.row_tokens)?;
             }
             p = q.next.as_deref_mut();
@@ -1729,7 +1750,7 @@ impl<'a> GpuModel<'a> {
     /// positions, each with the positions it holds.
     fn kv_bufs(&self) -> Vec<(&Buf, usize)> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
-        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, ctx)))
+        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
                 Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool, ctx))).collect(),
                 _ => vec![],
@@ -3158,12 +3179,15 @@ impl<'a> GpuModel<'a> {
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
+        // The head's KV grows with the slot's (#150).
+        let upto = self.mtp.as_ref().map_or(0, |h| h.pos) + nt;
+        self.kv_need(self.cur, upto)?;
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
         let short_on = head && allow_short && h.hc_head.is_none() && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
-        let seq = if fast { 0 } else { h.worker.as_mut().unwrap().begin() };
+        let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
         let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t)).collect();
         g.put(&emb, &h.emb, 0)?;
@@ -3187,9 +3211,9 @@ impl<'a> GpuModel<'a> {
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
             self.hits += c.n_expert_used * nt;
-        } else if let Some(cache) = self.cache.as_mut() {
+        } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
-            let r = h.worker.as_mut().unwrap().routing(c.n_layer);
+            let r = w.routing(c.n_layer);
             self.mailbox_reads.set(self.mailbox_reads.get() + 1);
             let (hits, misses) = tally(&r);
             self.hits += hits;
@@ -3661,14 +3685,23 @@ impl<'a> GpuModel<'a> {
                         g.batch(&mut || {
                             if let Some(s) = shared {
                                 if let Some(gi) = &s.gate_inp { mv2(router, gi, "rl", "sg")?; } else { mv(router, "h", ne, "rl", c.n_expert)?; }
-                                mv2(&s.gate, &s.up, "shg", "shu")?;
+                                // With a CPU part the shared expert waits for the route below.
+                                if fast { mv2(&s.gate, &s.up, "shg", "shu")?; }
                             } else { mv(router, "h", ne, "rl", c.n_expert)?; }
                             Ok(())
                         })?;
                     }
+                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid);
+                    // With a CPU part the route (which raises the worker's request) goes right after the router, so the
+                    // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
+                    // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
+                    if !fast {
+                        route()?;
+                        if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
+                    }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
-                    g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid)?;
+                    if fast { route()?; }
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (mu.off as i64 - mg.off as i64, p("ue") as i64 - p("ge") as i64);
@@ -3717,23 +3750,15 @@ impl<'a> GpuModel<'a> {
         self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional()
     }
 
-    /// Serve policy: follow the reply, not the prompt, in the expert placement after each prefill. `serve` turns it on;
+    /// Serve policy: keep the reply's hot experts and routing counts across prompts (see `keep_decode_set`). `serve` turns it on;
     /// a split model's other parts follow through `next`.
     pub fn set_decode_only(&mut self, on: bool) {
-        self.reset_counts_after_prefill = on;
+        self.keep_decode_set = on;
         // Fewer, larger swaps than a benchmark run: the reply's hot set is learned in a few steps, while 64 swaps
         // every 8 tokens spend more on uploads and page-cache churn than the extra hits return.
         if std::env::var_os("STRATA_ADAPT_EVERY").is_none() { self.adapt_every = 16; }
         if std::env::var_os("STRATA_ADAPT_SWAPS").is_none() { self.adapt_swaps = 16; }
         if let Some(n) = self.next.as_mut() { n.set_decode_only(on); }
-    }
-
-    fn reset_counts(&mut self) {
-        let mut p = Some(&mut *self);
-        while let Some(q) = p {
-            if let Some(c) = q.cache.as_mut() { c.reset_counts(); }
-            p = q.next.as_deref_mut();
-        }
     }
 
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
@@ -3849,7 +3874,7 @@ impl<'a> GpuModel<'a> {
         if let Some(n) = self.next.as_mut() {
             n.adapt_every = self.adapt_every;
             n.adapt_swaps = self.adapt_swaps;
-            n.reset_counts_after_prefill = self.reset_counts_after_prefill;
+            n.keep_decode_set = self.keep_decode_set;
             n.after_forward(nt)?;
         }
         Ok(())

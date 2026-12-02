@@ -10,7 +10,7 @@ Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Recursive 
 GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The architectures, the GGUF types and the notes for each model are in
 [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.4.5.
+Version 1.4.6.
 
 ## Numbers
 
@@ -129,8 +129,9 @@ rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. DeepSeek, GLM, Hy4 and
-Inkling 2 open the GPU by themselves.
+Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking; `--fast-cpu` runs the
+CPU with integer kernels instead, the mode for a machine without a usable GPU (see
+[USAGE.md](docs/USAGE.md#flags)). DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 
 ## Docs
 

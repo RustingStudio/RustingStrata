@@ -42,13 +42,9 @@ impl Inkling2Opts {
         };
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
-        m.spec_draft_max = if self.ngram_cfg.is_enabled() {
-            self.ngram_cfg.draft_max
-        } else if self.ngram_cfg.draft_max != 16 {
-            self.ngram_cfg.draft_max
-        } else {
-            3
-        };
+        // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
+        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
+        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
             cfg.n_vocab = m.cfg.n_vocab;
@@ -511,6 +507,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
@@ -546,7 +543,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             (k, m.prefill_embds(&seq[k..]))

@@ -1,5 +1,5 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
-use rusting_strata::serve::{Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
 /// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
 /// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
@@ -765,6 +765,67 @@ fn reads_a_chunked_body() {
     assert!(bad("2\r\nabXX\r\n0\r\n\r\n"));
 }
 
+/// Headers that claim an 8 MB body (Content-Length, or a first chunk of 0x7a1200 bytes) and then nothing: the body
+/// is read as it arrives, so no read asks the socket for the claimed size (a `read_exact` into a buffer of that size,
+/// allocated and zeroed first, did) and the request fails.
+#[test]
+fn a_body_takes_memory_as_it_arrives() {
+    use std::io::Read;
+    /// Records the largest buffer it was asked to fill.
+    struct Peak(std::io::Cursor<Vec<u8>>, usize);
+    impl Read for Peak {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.1 = self.1.max(b.len()); self.0.read(b) }
+    }
+    let peak = |head: &str| {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{head}");
+        let mut r = std::io::BufReader::new(Peak(std::io::Cursor::new(raw.into_bytes()), 0));
+        assert!(read_request(&mut r).is_err(), "{head:?}");
+        r.get_ref().1
+    };
+    let peaks = [peak("Content-Length: 8000000\r\n\r\n"), peak("Transfer-Encoding: chunked\r\n\r\n7a1200\r\n")];
+    assert!(peaks.iter().all(|&p| p <= 64 << 10), "largest reads: {peaks:?}");
+}
+
+/// A body shorter than it claims fails as `read_exact` made it fail: an `io::Error` of kind `UnexpectedEof`, with a
+/// `Content-Length` and inside a chunk.
+#[test]
+fn a_cut_off_body_is_an_unexpected_eof() {
+    let kind = |raw: &str| read_request(&mut raw.as_bytes()).err().and_then(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
+    assert_eq!(kind("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"), Some(std::io::ErrorKind::UnexpectedEof));
+    assert_eq!(kind("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"), Some(std::io::ErrorKind::UnexpectedEof));
+}
+
+/// A whole request must arrive by its deadline, though each read may wait 30 s for the next byte: one body byte every
+/// 100 ms against a deadline of 400 ms fails at the deadline with `TimedOut`, long before the 100 bytes are in. The
+/// same request sent at once is read.
+#[test]
+fn a_request_that_trickles_in_fails_at_its_deadline() {
+    use std::{io::Write, time::{Duration, Instant}};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+    // The body one byte every `gap`; a zero gap sends the whole request in one write.
+    let read = |gap: Duration| {
+        std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            if gap.is_zero() { c.write_all(&[&head[..], &[b'x'; 100]].concat()).unwrap(); return; }
+            c.write_all(head).unwrap();
+            // Until the server closes the connection.
+            for _ in 0..100 { std::thread::sleep(gap); if c.write_all(b"x").is_err() { break; } }
+        });
+        let (s, _) = l.accept().unwrap();
+        let t = Instant::now();
+        let r = read_request(&mut std::io::BufReader::new(Deadline::new(&s, t + Duration::from_millis(400))));
+        (r, t.elapsed())
+    };
+    let (r, took) = read(Duration::from_millis(100));
+    let e = r.err().expect("the trickled request was read");
+    assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "{e:#}");
+    assert!(took < Duration::from_millis(1500), "failed after {took:?}");
+    assert_eq!(read(Duration::ZERO).0.unwrap().body, [b'x'; 100]);
+}
+
 /// One at a time for the tests that load the whole model on the GPU: two do not fit in 12 GB.
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -853,4 +914,53 @@ fn a_running_prompt_keeps_the_stream_alive() {
     let mut got = String::new();
     peer.read_to_string(&mut got).unwrap();
     assert_eq!(got, ": keep-alive\n\n".repeat(3));
+}
+
+/// An image the server cannot use is answered with a 400 that names the reason, not a dropped connection: a model
+/// served with `--mmproj none` gets an image in a chat request and in `/v1/messages/count_tokens`. Model-gated like
+/// `serve_parallel_smoke`, but on the CPU: the request fails before the model runs.
+#[test]
+fn serve_answers_an_image_it_cannot_use_with_a_400() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    use std::io::{Read, Write};
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--model"]).arg(&model)
+        .args(["--mmproj", "none", "--ctx", "512", "--addr", &addr])
+        .spawn().unwrap();
+    // The whole reply; empty when the server closes the connection without one.
+    let send = |raw: String| -> String {
+        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+        let _ = c.write_all(raw.as_bytes());
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        s
+    };
+    let result = (|| -> Result<(), String> {
+        // The listener opens before the model is loaded: wait until `/health` answers 200.
+        for i in 0.. {
+            if send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200") { break; }
+            if i == 3000 || p.try_wait().unwrap().is_some() { return Err("server exited, or not healthy within 300 s".into()) }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // A 1x1 PNG, as an OpenAI `image_url` part and as an Anthropic `image` block.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}], "max_tokens": 4});
+        let count = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
+            let body = body.to_string();
+            let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }
+        }
+        Ok(())
+    })();
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+    let _ = p.kill();
+    let _ = p.wait();
+    result.unwrap_or_else(|e| panic!("{e}"));
 }

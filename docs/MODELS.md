@@ -53,6 +53,44 @@ llama.cpp fork.
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types and read inputs rotated by a Hadamard transform (`prism.hadamard.*`). `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on
 CPU, CUDA and Vulkan. `Gyro-M-TQ2_0` (TQ2_T) has the same layout and only supported types, but was not run here.
+On the RTX 3060 (30 GB RAM, `--gpu`, 6 threads, about 6 GB of experts in VRAM, 88% hit rate), `bench --pp 512 --tg 128`
+of `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` gives 28.7 tok/s decode and 174 tok/s prefill (median of 5 runs). Most of a
+decode token is the CPU's experts (11 to 16 ms a token of worker time, the 58 GB file does not fit in the page
+cache) and the expert GEMVs on the GPU; the trellis codebook is read from shared memory as f16 pairs.
+Two decode changes for the CPU experts, each measured in alternated runs against the one before (19 GB free RAM, page
+cache mostly empty at the start of each run, 89% hit rate): the worker's rayon threads spin for up to 2 ms while it
+waits for a layer's request, instead of sleeping, so a miss starts without wake-up latency (32.0 -> 33.0 tok/s, worker
+time 9.6 -> 8.7 ms a token, median of 6 pairs, all won); and the route that raises the request runs right after the
+router, so the shared expert and the rotation overlap the worker (33.6 -> 33.9 tok/s, median of 6 pairs, all won).
+What a miss costs: about 89% of the worker's requests find their experts in the page cache and take about 0.26 ms
+(median); the other 11% read about 1 MB from disk and take about 1 ms, the read alone about 0.7 ms (about 1.4 GB/s from
+this DRAM-less PCIe 3 NVMe drive). A warm expert costs about 0.14 ms on 6 threads, and the TQK dot scales only 4.4x
+from 1 to 12 threads, so neither part has much left on this machine. Pinning the threads, 8 to 12 threads, other row
+chunk sizes (8 to 64) gave no gain, and 12 spinning threads lost.
+Prefill of 512 tokens (one chunk) stages about 9.4 GB of missed experts (about 9400 experts of 1 MB) to the card beside
+the 5700 resident ones. From a cold page cache that takes 6.3 to 6.6 s (77 to 81 tok/s): the drive delivers about
+1.45 GB/s of the 1.6 to 1.8 GB/s it reads at 128 KB to 4 MB (direct reads), so it is close to the disk floor
+of about 5.2 s. With the experts in the page cache it takes 1.3 s (about 390 tok/s): 345 ms of mixers and 940 ms of MoE,
+most of that the single-thread copy into the pinned ring (about 14 GB/s, three trips over the memory bus).
+Loading the model reads the 6 GB of resident experts and used to push the previous prompt's experts out of the page
+cache, so the first prompt of every new process was read from disk again. The hottest two thirds of the resident
+experts now leave the page cache once uploaded (MADV_PAGEOUT; `STRATA_NO_PAGEOUT=1` turns it off); the coldest third
+stays, since the cache moves those off the card and decode then misses on them. Second process after a cold one
+(`bench --gpu --pp 512 --tg 128 --reps 2`, page cache dropped before the first): first prefill 94 -> 334 tok/s
+(medians of 6 alternated pairs, all won), decode 34.2 -> 34.2 tok/s. The first process after a dropped cache is
+unchanged in prefill (77 to 81 tok/s) and its decode is 32.4 to 32.7 against 33.3 to 33.5 tok/s (3 pairs).
+Tried without gain: MADV_COLD in place of DONTNEED for staged experts (warm prefill 1.31 -> 1.39 s); MADV_COLD for
+resident experts (no change, the pages stayed cached); paging out all resident experts (decode 34.0 -> 32.5 tok/s, 5
+pairs); a parallel copy into the pinned ring (648 -> 560 ms of copy, 1.31 -> 1.29 s, one run); the CPU taking a fixed
+share of the missed experts with the fewest tokens (0.3: warm 1.23 to 1.33 s, cold unchanged; 0.5: warm 1.6 to 1.7 s,
+the CPU bound; 0.15: unstable).
+A pinned host-RAM tier for the staged experts was tried and reverted (`cuMemHostAlloc`, first come first kept, the
+kept experts' mapped pages paged out, the CPU and staged reads redirected to the tier). Same prompt on every rep
+(`bench --gpu --pp 512 --tg 32 --reps 3`, 2 pairs): with 8 GB the best rep was 470 to 473 tok/s against 384 to 388, the
+median 303 against 281 to 291, decode 31.9 to 32.4 against 32.0 to 33.4. With 8 different prompts of 778 to 1282
+tokens through `serve` (2 rounds), only 37 to 50% of the staged bytes came from the 8 GB tier, and prefill fell from
+163 to 320 tok/s to 106 to 237 (8 GB) and 108 to 270 (4 GB); decode was unchanged. The tier takes its RAM from the
+page cache of a model that already does not fit, so the misses are read from disk more often.
 Gyro-L (TQP5 to TQP7) is not supported yet.
 
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
@@ -133,7 +171,7 @@ Caveats: the file is larger than the RAM and VRAM of the reference machine toget
 the card are read from the drive through the page cache, and the first request after a start is slower. The Vulkan
 path was run on the RTX 3060 only (no AMD or Intel card); its kernel for the attention over picked keys needs about
 35 KB of workgroup shared memory, and on a card with a smaller limit those layers' attention runs on the CPU.
-Decoding is greedy, there are no stop strings, and the model's thinking arrives inside `content`.
+Decoding is greedy, and the model's thinking arrives inside `content`.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 
@@ -150,7 +188,62 @@ rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
 ```
 
 The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
-time. A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
+time. In this file the experts' gate and up matrices are Q4_K and the down matrix is Q4_K in 16 layers and Q6_K in 15;
+the CPU runs a prompt's Q4_K and Q6_K experts 8 rows at a time (`STRATA_Q4K_X8=0` turns both off). On the RTX 3060
+desktop, `bench --gpu --pp 512 --tg 4 --reps 3` with `STRATA_DS_CPU_SHARE=0.7` gave 200.5 to 263.3 tok/s of prefill
+(4 runs, median 257.1) before the Q6_K kernel and 260.9 to 265.5 (median 262.5) with it, runs alternated, 12 to 14 GB
+of the 22 GB file in the page cache; the CPU experts there wait mostly on the drive. `ds_cpu_bench Q6_K 12 24` went
+from 82.9 to 84.3 ms to 55.0 to 58.9 ms (3 runs each). On the card, a prompt's experts run as one tile-list GEMM a matrix
+(int8 `gemmi_*` for experts with more than 32 positions, `gemmis_*` for the rest). `gemmis_q6_k` (only that
+kernel; every other one compiles to the same SASS as before) runs a loop form (`gemmi_qs`) that gets 64 registers
+instead of 48: `gemm_expert_throughput` (ignored test in `tests/kernels.rs`, `STRATA_BENCH_LAYER=1` and `4`, RTX 3060 at
+1972 to 1987 MHz, 3 alternated rounds) gave the Q6_K down matrix 3.21 -> 2.02 to 2.03 ms with 8 positions an expert,
+3.55 to 3.60 -> 2.50 to 2.53 ms with 21 and 3.78 to 3.82 -> 2.66 to 2.69 ms with 32. The Q4_K matrices stay on the old
+form (the new one made them 3 to 5% slower) and measured the same as before (1.36 to 1.71 ms at 8 and 21 positions, within 0.03 ms), and
+64 positions an expert (`gemmi_*`) did not change. In `bench --pp 512` under nsys (4 prefills) `gemmis_q6_k`
+took 168 ms instead of 246 (with the loop form on every type then), but prefill stayed at 467 to 510 tok/s
+against 487 to 513 (5 alternated runs each): the experts on the CPU (about 3500 of 11700 expert calls a prompt miss
+the card) set the FFN time, about 650 ms of a 1020 ms prefill (`STRATA_DS_PROF=1`). A prompt chunk now balances the
+CPU's share of the misses in each layer apart (the middle layers have almost no misses, the last 13 most of them) and
+gives the CPU the misses with the fewest tokens: `bench --gpu --pp 512 --tg 32 --reps 3`, 5 alternated pairs, prefill
+422.6 to 532.3 tok/s (median 525.6) before and 509.8 to 572.9 (median 569.2) after, decode median 45.0 and 45.7
+tok/s; the FFN took 530 to 546 ms of a prefill instead of 650 to 724. A prompt chunk also asks the drive for its
+experts' whole matrices (one madvise read only the first 256 KB of each): from a cold page cache the first 512-token
+prefill took 12.3 to 13.4 s instead of 18.8 to 19.7 (5 runs each); warm it changed nothing measurable.
+The CPU experts of a prefill take about twice as long as alone because they share the memory bus with the staged
+experts' copies. Measured with temporary timers, `bench --gpu --pp 512 --tg 4 --reps 3`, `STRATA_DS_CPU_SHARE=0.5`,
+warm page cache, one run per setting:
+- Run at the same time, the CPU experts (1090 experts, 6692 tokens) took 225 to 266 ms of a prefill. The GPU side took
+  410 to 423 ms: 4.87 GB of staged experts copied into the pinned ring in 263 to 278 ms on one thread, then about
+  100 ms of GEMMs and readback.
+- Run one after the other, the CPU experts took 112 to 132 ms, and the GPU side took 340 to 344 ms (copy 210 to 214 ms).
+  A thread that only spins, or a thread that sleeps in a loop, beside the CPU experts left them at 118 to 121 ms. So a
+  busy core (like the CUDA wait loop) is not the cause.
+- With the copies skipped (wrong output, timing only), the CPU experts took about 183 ms.
+
+The CPU experts alone read about 5 GB in 115 ms (about 44 GB/s), so the bus is near its limit. Each staged byte is read
+from the page cache, written to the ring and read again by the DMA. Moving work between the two sides does not help:
+fixed shares 0.5 to 0.8 all gave 524 to 555 tok/s, with the GPU side 296 to 423 ms and the CPU 246 to 324 ms.
+These tries did not help (prefill within noise, 3-run medians):
+- Non-temporal AVX2 stores for the ring copy (copy 264 against 275 ms).
+- A ring of 4, 8 or 16 MB instead of 64.
+- No wait for the main stream before a copy.
+- The copy split over the rayon pool in 256 or 512 KB pieces: the CPU experts went to 186 to 200 ms, but the copy
+  went to 282 to 294 ms (prefill 540 to 544 against 531 tok/s).
+- `RAYON_NUM_THREADS=6` or `11`: slower.
+- Pinning the mapped file with `cuMemHostRegister`, so the DMA reads it directly: read-only registration gives
+  `CUDA_ERROR_NOT_SUPPORTED`. Other flags often give `CUDA_ERROR_INVALID_VALUE` and cost about 130 ms a prefill to
+  register (120 to 150 tok/s).
+- A pinned host-RAM tier for staged experts (`cuMemHostAlloc`, not write-combined; the first staged experts copied
+  in, their mapped pages paged out, and the CPU experts, staged copies and VRAM cache uploads read from the tier).
+  The bound first: `examples/pin_bench.rs` sends 5 GB of this file to the card in 4 MB pieces while 11 threads read
+  5 GB of it; through the ring it took 334 to 335 ms, from a pinned copy 203 to 204 ms (3 runs), so at most about
+  130 ms of a 920 ms prefill at a 100% hit rate. Measured, `bench --gpu --pp 512 --tg 32 --reps 3`: without the tier
+  prefill 538 to 543 tok/s and decode 44.4 to 45.9; with 6 GB 123 to 137 tok/s and decode 22.8 to 24.7 (3 pairs);
+  with 3 GB 134 tok/s and decode 25.0. The model (23 GB) does not fit the 20 GB of available RAM, and the pinned
+  memory comes out of the page cache, so more of the experts are read from disk. Reverted.
+
+A DeltaNet layer of a prompt runs on the card in one call (projections, convolution, recurrence, gated norm,
 output). The MLA attention runs on the card over a latent K/V cache kept in VRAM (tensor-core kernel for a prompt,
 the key and value up-projections fused with it), and so do the indexer scores; `STRATA_GIGA_CPU_ATTN=1` runs the
 attention and the indexer on the CPU instead. A prompt goes through the layers in chunks of 1024 tokens
@@ -158,13 +251,20 @@ attention and the indexer on the CPU instead. A prompt goes through the layers i
 turns); thinking is on by default, `--think false` (or `"think": false` / `"reasoning_effort": "none"` in a request)
 gives an empty think block.
 
+`serve` runs one untimed 512-token prefill when it loads the model (`warm-up: ... s` in the log), so the first
+request does not read its experts off the drive. On the RTX 3060 / 30 GB RAM desktop, where the 22 GB file does not
+stay in the page cache next to other programs, the first 483-token request 30 s after start (page cache emptied
+before each start) prefilled at 33 tok/s without it (3 runs: 32.9 to 33.0) and at 180 to 231 tok/s with it (5 runs);
+the requests after it ran at 320 to 520 tok/s either way, including after 2 minutes idle. The warm-up takes 10 to 17 s
+from a cold page cache, and a request that arrives during it waits for it. `STRATA_WARMUP=0` skips it.
+
 Quality: llama.cpp's greedy tokens fed through RustingStrata's forward (`tools/parity.py`, 20 prompts of 36 to 1381
 tokens, 32 tokens each, `STRATA_FIXED_EXPERTS=1`) give the same top token at 625 of 640 steps (97.7%); with the
 attention on the CPU it is 627 of 640, with the misses on other prompts. Most misses are at steps where llama.cpp's
 two best tokens are close. Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#gigachat-4-37b-a4b-q4_k_m).
 
-Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, there are no stop strings and
-no tool calls, and the model's thinking arrives inside `content`. MTP drafts need the GPU and no grammar; at a near
+Caveats: only CUDA was run (RTX 3060); the Vulkan path is untested. Decoding is greedy, and the model's thinking
+arrives as `reasoning_content`. MTP drafts need the GPU and no grammar; at a near
 tie the greedy output with `--mtp 1` can differ from a run without it. The indexer scores every earlier key, so its
 cost grows with the context.
 
