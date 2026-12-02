@@ -59,6 +59,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
+    ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
+    ("vit_norm", include_bytes!("spv/vit_norm.spv")),
+    ("vit_bias", include_bytes!("spv/vit_bias.spv")),
+    ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
@@ -190,8 +194,8 @@ struct Inner {
     dp_tile: bool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
-    /// The device has hardware 4 x int8 dot products: without int8 cooperative matrices, GEMMs of quantized
-    /// weights run as gemmi_dp, else as gemm_f_dp (`gemm_raw`).
+    /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
+    /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
     amd_coherent: bool,
@@ -445,14 +449,18 @@ impl Vk {
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
-        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it, and llama.cpp
-        // takes its float GEMM there; so does gemm_raw (issue #133). STRATA_VK_DP4=0 or 1 overrides the device's answer.
+        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
+        // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
+        // 340 tok/s on a Vega 56), so gemm_raw takes gemm_f_dp, as llama.cpp does. RADV keeps gemmi_dp there, as before
+        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
+        // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp)) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
         let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
-            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
         };
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
@@ -1097,6 +1105,8 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
+    // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -1555,8 +1565,22 @@ impl Backend for Vk {
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
     }
+    fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
+    }
+    fn vit_bias(&self, y: u64, stride: usize, bias: u64, rows: usize, cols: usize, act: i32) -> anyhow::Result<()> {
+        self.run("vit_bias", &[], [cols.div_ceil(256), rows, 1], &[&y, &bias, &(stride as u32), &(cols as u32), &act])
+    }
+    fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
+        let ts = base.powf(-2.0 / (hd / 2) as f32);
+        self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
+    }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
+        // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
+        if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
+            return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
+        }
         self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
     }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {

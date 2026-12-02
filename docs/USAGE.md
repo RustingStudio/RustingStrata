@@ -80,6 +80,16 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 ## Flags
 
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
+- `--fast-cpu` (without `--gpu`) runs the CPU path with integer kernels instead of the F32 reference: activations
+  are quantized to 8 bits (Q8_K) and dotted with the quantized weights directly, AVX2 where the machine has it.
+  Weight types without an integer kernel fall back to F32. Logits differ slightly from the reference, so greedy
+  text can differ at a near tie. It is the mode to use on a machine without a usable GPU, including laptops whose
+  integrated GPU is slower than their cores (on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s on
+  `--fast-cpu` and 2.5 tok/s on Vulkan). The prompt is prefilled 32 tokens at a time per layer, with the same
+  result as feeding it token by token; Ternary Bonsai 2B Q2_0 on that CPU: prefill about 15 tok/s, decode about
+  7.5 tok/s (`STRATA_CPU_PREFILL_CHUNK` sets the chunk). Models with hyper-connections or sparse attention
+  (`qwen4exp`, `sensenova_loop`) prefill token by token. A `--lora` adapter stays a run-time correction on this path, see
+  [LORA.md](LORA.md). Applies to the Qwen-family forward; DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore it.
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
@@ -192,6 +202,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
+- `--no-webui` (`serve`) serves only the API: `/` answers `404` instead of the chat page.
+- `--cors-origin http://127.0.0.1:9999` (`serve`, comma-separated, or `*` for any origin) lets a web UI served from
+  another origin call the server from a browser. The responses carry `Access-Control-Allow-Origin` (the request's
+  origin when it is listed, or `*`), `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization`,
+  `Content-Type`, `x-api-key` and what the preflight asks for) and `Vary: Origin`, and a preflight `OPTIONS` is
+  answered `204` before the key check. Every other request still needs the key. Without the flag no CORS headers
+  are sent and a browser on another origin cannot call the server. Set `--api-key` with it: without a key any page
+  the browser opens may then use the server.
 - `--auto-unload 600` (`serve`) frees the model after 600 seconds without a chat request: the VRAM and the memory of
   the process go back to the system, so an idle home server does not hold the GPU. The next chat request loads the
   model again with the same options and is answered after the load; the model stays in `/v1/models` meanwhile, and
@@ -266,8 +284,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
   Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on, because the grammar
   holds for the thinking text too. A grammar that does not parse is a `400` with the reason. With a grammar or a
-  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request, and each token checks the whole vocabulary
-  against the grammar (about 10 ms per token for a 150K vocabulary). `/v1/messages` takes neither field.
+  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
+  model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
+  that let free text through). `/v1/messages` takes neither field.
 - `response_format` (OpenAI) makes the reply JSON through the same grammar check: `{"type": "json_object"}` takes
   any JSON object, and `{"type": "json_schema", "json_schema": {"schema": {...}}}` (or llama.cpp's
   `{"type": "json_object", "schema": {...}}`) takes JSON that fits the schema. The schema may use `type` (one or a
@@ -416,6 +435,12 @@ that is lower than the machine's RAM (a container or a systemd unit with `Memory
 toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
 container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
 `STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
+A model that does not fit is not read ahead, so its first prompt waits for the drive. `serve` runs one untimed
+512-token prefill at load for that reason, for every model with routed experts (`warm-up: ... s` in the log;
+`STRATA_WARMUP=0` skips it; see [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb)). For
+`Qwen3.8-Flash-Next-Gyro-S-TQ1_0` (58 GB) on the RTX 3060 / 30 GB RAM desktop, with the page cache emptied before
+each start, the first 482-token request prefilled at 121 to 128 tok/s without it (3 runs, median 125) and at 132 to
+203 tok/s with it (3 runs, median 202); the warm-up took 6.5 s.
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 
@@ -427,4 +452,6 @@ does not fit in RAM and the table is on ZFS, its rows are read with `O_DIRECT` i
 Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`), so on a model close to the machine's
 RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
-`STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+`STRATA_ADAPT_SWAPS` override that. A prompt moves at most 10% of the expert slots there and leaves the counts decode
+learned, so each turn starts from the last reply's hot set (`STRATA_PREFILL_PROTECT=0` lets the prompt place freely);
+`STRATA_RESET_COUNTS=1` turns that on for other commands.

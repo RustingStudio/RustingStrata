@@ -133,3 +133,25 @@ fn qwen4exp_qsa_matches_llama() {
     }
     assert!(err < 0.04, "mean |dlogprob| {err}");
 }
+
+/// `Model::prefill` runs its tokens a chunk at a time (32: here a full chunk and one of 7, so the four-at-once dots
+/// and the single ones both run) and must equal `step` token by token: the same logits bits, and a state that gives
+/// the same next step. On the fast CPU path, whose integer dots it batches.
+#[test]
+fn batched_prefill_matches_steps() {
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+    let ids = &tok.encode(&text).unwrap()[..39];
+    let (mut a, mut b) = (State::new(&m.cfg), State::new(&m.cfg));
+    let want = ids.iter().map(|&t| m.step(&mut a, t)).last().unwrap();
+    let mut fed = 0;
+    let got = m.prefill(&mut b, ids, &mut |n| fed += n);
+    assert_eq!(fed, ids.len());
+    assert_eq!((a.pos, a.rope_pos), (b.pos, b.rope_pos));
+    assert!(want == got, "prefill logits differ from the steps'");
+    let next = ops::argmax(&want) as u32;
+    assert!(m.step(&mut a, next) == m.step(&mut b, next), "the step after prefill differs");
+}

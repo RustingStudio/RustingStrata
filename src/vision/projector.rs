@@ -188,7 +188,9 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     // 4. transformer blocks.
     let base = 10000.0f32;
     let scale = 1.0 / (c.d_head as f32).sqrt();
-    for il in 0..c.n_layer {
+    static BLOCKS_OFF: AtomicBool = AtomicBool::new(false);
+    let on = on_gpu(&BLOCKS_OFF, |b| qwen3vl_blocks_gpu(b, p, &mut x, n_patches, mx)).is_some();
+    for il in (0..c.n_layer).filter(|_| !on) {
         let ln1w = p.model.to_f32(&format!("v.blk.{il}.ln1.weight"))?;
         let ln1b = p.model.to_f32(&format!("v.blk.{il}.ln1.bias"))?;
         let ln2w = p.model.to_f32(&format!("v.blk.{il}.ln2.weight"))?;
@@ -792,6 +794,94 @@ fn get(b: &dyn Backend, buf: &crate::backend::Buf, out: &mut [f32]) -> anyhow::R
     b.dtoh(buf, 0, unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), 4 * out.len()) })
 }
 
+/// `w` on the GPU and the column count it has there. The GEMM takes columns in steps of 64; a weight with other widths
+/// (Qwen3-VL's ffn_down: 4304) goes up with zero columns added (BF16 and F32 as they are, other types as F32), and x
+/// needs them too.
+fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usize)> {
+    let cols = w.cols.next_multiple_of(64);
+    Ok(if w.cols % 64 == 0 { (b.upload(w)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
+        let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
+        let mut raw = vec![0u8; w.rows * pb];
+        for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }
+        let buf = b.alloc(raw.len())?;
+        b.htod(&raw, &buf, 0)?;
+        (GpuTensor::new(w.ty, w.rows, cols, buf).with_scale(w.scale), cols)
+    } else {
+        let mut f = vec![0f32; w.rows * cols];
+        for (r, row) in f.chunks_exact_mut(cols).enumerate() { w.row(r, &mut row[..w.cols]); }
+        (GpuTensor::new(GgmlType::F32, w.rows, cols, put(b, &f)?), cols)
+    })
+}
+
+/// Qwen3-VL transformer blocks on the GPU, as the CPU loop in `encode_qwen3vl` does them. x goes up once and comes
+/// back once: with each matmul and the attention on their own, the host copies took most of the time (#149).
+fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, mx: usize) -> anyhow::Result<()> {
+    let c = &p.model.cfg;
+    let e = c.n_embd;
+    anyhow::ensure!(n <= 65535 && x.len() == n * e && c.n_head * c.d_head == e, "vision: {n} patches or the head shape do not fit the GPU blocks");
+    let act = match c.ffn { FfnKind::Gelu => 1, FfnKind::GeluErf => 2, FfnKind::GeluQuick => 3, FfnKind::Silu => 4 };
+    // Five [n][e] buffers; the FFN runs `R` rows at a time, so its wide middle stays small (the text model has most of
+    // the VRAM). h holds the norms and the attention output, q the projections back to e.
+    const R: usize = 2048;
+    let ff = c.n_ff.next_multiple_of(64);
+    let xb = put(b, x)?;
+    let [h, q, k, v] = [(); 4].map(|_| b.alloc(4 * n * e));
+    let (h, q, k, v) = (h?, q?, k?, v?);
+    let up = b.alloc(4 * R.min(n) * ff)?;
+    b.memset(&up)?; // the padding columns stay 0
+    let vec = |name: String| p.model.to_f32(&name).and_then(|f| put(b, &f));
+    let f = |buf: &crate::backend::Buf, row: usize, width: usize| buf.addr() + (4 * row * width) as u64;
+    // y = act(W src + bias) for rows r..r + m; src rows `xs` floats apart, y rows `ys`.
+    let linear = |gw: &GpuTensor, bias: u64, m: usize, src: u64, xs: usize, y: u64, ys: usize, act: i32| -> anyhow::Result<()> {
+        b.gemm_dense(gw, m, src, xs, y, ys, 0)?;
+        b.vit_bias(y, ys, bias, m, gw.rows, act)
+    };
+    let scale = 1.0 / (c.d_head as f32).sqrt();
+    for il in 0..c.n_layer {
+        let name = |s: &str| format!("v.blk.{il}.{s}");
+        let w = |s: &str| p.model.tensor(&name(s)).and_then(|t| upload_weight(b, &t)).map(|(g, _)| g);
+        b.vit_norm(xb.addr(), h.addr(), vec(name("ln1.weight"))?.addr(), vec(name("ln1.bias"))?.addr(), n, e, c.eps)?;
+        // The kernels do not bound-check: a mmproj with other shapes must stop here (the CPU path then runs).
+        let shape = |s: &str, cols: usize, rows: usize| -> anyhow::Result<()> {
+            let t = p.model.tensor(&name(s))?;
+            anyhow::ensure!(t.cols == cols && t.rows == rows, "vision: {s} is {}x{}, not {cols}x{rows}", t.cols, t.rows);
+            Ok(())
+        };
+        for (s, cols, rows) in [("attn_qkv.weight", e, 3 * e), ("attn_out.weight", e, e), ("ffn_up.weight", e, c.n_ff), ("ffn_down.weight", c.n_ff, e)] {
+            shape(s, cols, rows)?;
+        }
+        for (s, len) in [("ln1.weight", e), ("ln1.bias", e), ("ln2.weight", e), ("ln2.bias", e), ("attn_qkv.bias", 3 * e), ("attn_out.bias", e), ("ffn_up.bias", c.n_ff), ("ffn_down.bias", e)] {
+            anyhow::ensure!(p.model.to_f32(&name(s))?.len() == len, "vision: {s} is not {len} long");
+        }
+        let qkv = p.model.tensor(&name("attn_qkv.weight"))?;
+        let qkv_b = vec(name("attn_qkv.bias"))?;
+        let rb = qkv.data.len() / qkv.rows;
+        let mut keep = Vec::new();
+        for (j, dst) in [&q, &k, &v].into_iter().enumerate() {
+            let wj = Tensor { ty: qkv.ty, cols: qkv.cols, rows: e, data: &qkv.data[j * e * rb..(j + 1) * e * rb], scale: qkv.scale };
+            keep.push(upload_weight(b, &wj)?.0);
+            linear(&keep[j], qkv_b.addr() + (4 * j * e) as u64, n, h.addr(), e, dst.addr(), e, 0)?;
+        }
+        b.vit_rope(q.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
+        b.vit_rope(k.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
+        b.vit_attn(q.addr(), k.addr(), v.addr(), h.addr(), n, c.n_head, c.d_head, scale)?;
+        let (wo, ob) = (w("attn_out.weight")?, vec(name("attn_out.bias"))?);
+        linear(&wo, ob.addr(), n, h.addr(), e, q.addr(), e, 0)?;
+        b.add(xb.addr(), q.addr(), n * e)?;
+        b.vit_norm(xb.addr(), h.addr(), vec(name("ln2.weight"))?.addr(), vec(name("ln2.bias"))?.addr(), n, e, c.eps)?;
+        let (wu, ub, wd, db) = (w("ffn_up.weight")?, vec(name("ffn_up.bias"))?, w("ffn_down.weight")?, vec(name("ffn_down.bias"))?);
+        for r in (0..n).step_by(R) {
+            let m = R.min(n - r);
+            linear(&wu, ub.addr(), m, f(&h, r, e), e, up.addr(), ff, act)?;
+            linear(&wd, db.addr(), m, up.addr(), ff, f(&q, r, e), e, 0)?;
+        }
+        b.add(xb.addr(), q.addr(), n * e)?;
+        // This layer's weights are freed at the end of the iteration: its kernels must be done by then.
+        b.sync()?;
+    }
+    get(b, &xb, x)
+}
+
 /// `out = w x` for `n` rows of x: on the GPU when there is one (the weight is uploaded for this call: each is used
 /// once an image), else `Tensor::matmul`.
 fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
@@ -799,24 +889,10 @@ fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
     assert!(x.len() == n * w.cols && out.len() == n * w.rows, "vision matmul: shape mismatch");
     static OFF: AtomicBool = AtomicBool::new(false);
     let done = on_gpu(&OFF, |b| {
-        // The GEMM takes columns in steps of 64; a weight with other widths (Qwen3-VL's ffn_down: 4304) goes up with
-        // zero columns added (BF16 and F32 as they are, other types as F32), x with them too.
-        let cols = w.cols.next_multiple_of(64);
-        let (gw, cols) = if w.cols % 64 == 0 { (b.upload(w)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
-            let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
-            let mut raw = vec![0u8; w.rows * pb];
-            for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }
-            let buf = b.alloc(raw.len())?;
-            b.htod(&raw, &buf, 0)?;
-            (GpuTensor::new(w.ty, w.rows, cols, buf).with_scale(w.scale), cols)
-        } else {
-            let mut f = vec![0f32; w.rows * cols];
-            for (r, row) in f.chunks_exact_mut(cols).enumerate() { w.row(r, &mut row[..w.cols]); }
-            (GpuTensor::new(GgmlType::F32, w.rows, cols, put(b, &f)?), cols)
-        };
+        let (gw, cols) = upload_weight(b, w)?;
         let xb = if cols == w.cols { put(b, x)? } else {
             let mut p = vec![0f32; n * cols];
-            for (d, s) in p.chunks_exact_mut(cols).zip(x.chunks_exact(w.cols)) { d[..w.cols].copy_from_slice(s); }
+            p.par_chunks_mut(cols).zip(x.par_chunks_exact(w.cols)).for_each(|(d, s)| d[..w.cols].copy_from_slice(s));
             put(b, &p)?
         };
         let y = b.alloc(4 * out.len())?;

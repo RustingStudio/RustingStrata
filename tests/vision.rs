@@ -107,6 +107,41 @@ fn qwen35_2b_red_image_predicts_red() {
 }
 
 
+/// A follow-up turn reuses the image prompt's cached prefix when it has the same image (#143), and gets the logits a
+/// fresh prefill gets; another image there reuses nothing.
+#[test]
+fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
+    let Some(p) = projector() else { return };
+    let Some(model_path) = text_model() else { return };
+    let _l = common::gpu_lock();
+    let g = Gguf::open(&model_path).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let img = image::RgbImage::from_fn(256, 192, |x, y| image::Rgb([x as u8, y as u8, 90]));
+    let pre = p.preprocess(&img).unwrap();
+    let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
+    let embs = [p.encode(&pre).unwrap()];
+    let id = |t| tok.token_id(t).unwrap();
+    let prompt = |s: &str| expand_images(&tok.encode(s).unwrap(), id("<|vision_start|>"), id("<|vision_end|>"), id("<|image_pad|>"), &[(nx, ny)]).unwrap();
+    let hist = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe.<|im_end|>\n";
+    let turn2 = format!("{hist}<|im_start|>assistant\nA gradient.<|im_end|>\n<|im_start|>user\nWhich colors?<|im_end|>\n");
+    let (a, b) = (prompt(&format!("{hist}<|im_start|>assistant\n")), prompt(&format!("{turn2}<|im_start|>assistant\n")));
+    let (keep_a, keep_b) = (prompt(hist).ids.len(), prompt(&turn2).ids.len());
+    for (name, gpu) in common::backends() {
+        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        let want = gm.prefill_image(&b, &embs).unwrap();
+        assert_eq!(gm.prefill_image_with(&a, &embs, &[7], keep_a, &mut |_| Ok(())).unwrap().1, 0, "{name}");
+        let (got, reused) = gm.prefill_image_with(&b, &embs, &[7], keep_b, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, keep_a, "{name}: the first turn's history is reused");
+        let d = want.iter().zip(&got).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+        eprintln!("{name}: reused {reused} of {} rows, max logit diff {d} (range {range})", b.ids.len());
+        assert_eq!(ops::argmax(&want), ops::argmax(&got), "{name}");
+        assert!(d <= 0.05 * range, "{name}: max logit diff {d} vs range {range}");
+        assert_eq!(gm.prefill_image_with(&b, &embs, &[8], keep_b, &mut |_| Ok(())).unwrap().1, 0, "{name}: another image");
+    }
+}
+
 /// GPU image prefill (embedding rows with M-RoPE positions) against the CPU forward, then one text token past the
 /// image (RoPE offset).
 #[test]
@@ -460,4 +495,35 @@ fn find_sibling_skips_unknown_projector() {
     let found = rusting_strata::vision::find_sibling(&dir.join("model.gguf"));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, None);
+}
+
+/// A text model GGUF with the vision tower embedded (`clip.vision.*` keys under its own architecture) is its own
+/// projector; a plain text model is not.
+#[test]
+fn embedded_vision_tower() {
+    fn s(b: &mut Vec<u8>, x: &str) { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); }
+    let dir = std::env::temp_dir().join(format!("strata-embedded-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, vision: bool| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((1 + vision as u64).to_le_bytes());
+        s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, "qwen35");
+        if vision {
+            s(&mut b, "clip.vision.embedding_length");
+            b.extend(4u32.to_le_bytes());
+            b.extend(1152u32.to_le_bytes());
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, &b).unwrap();
+        p
+    };
+    let (with, without) = (file("vl.gguf", true), file("text.gguf", false));
+    let (a, b) = (rusting_strata::vision::embedded(&with), rusting_strata::vision::embedded(&without));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(a, Some(with));
+    assert_eq!(b, None);
 }

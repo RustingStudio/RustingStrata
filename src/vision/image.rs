@@ -5,6 +5,8 @@ use base64::Engine as _;
 use image::{DynamicImage, RgbImage};
 use std::path::Path;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// A decoded RGB image with rows top-to-bottom and interleaved channels (`R G B R G B ...`).
 pub type Rgb = RgbImage;
@@ -70,14 +72,41 @@ fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
     check_public_url(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut r = agent.get(url).call().with_context(|| format!("fetch {url}"))?;
+    // Without a proxy, the agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
+    let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    // A 3xx comes back only through a proxy (see `agent_with`): say so, rather than fail to decode its body.
+    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); redirects are not followed through a proxy, give the address it redirects to", r.status());
     let body = r.body_mut().read_to_vec().context("read image body")?;
     Ok(body)
+}
+
+/// A new agent per image download, as before: downloads are rare next to inference, and the proxy variables are read
+/// each time (a cached agent would keep the first ones for the whole process).
+fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
+
+fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(30)))
+        // A proxy resolves the hosts it connects to, so the connect-time check cannot see a redirect target through it.
+        .max_redirects(if proxy.is_some() { 0 } else { 10 })
+        .proxy(proxy)
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::new(), PublicResolver::default())
+}
+
+/// ureq's resolver, refusing a host with any address `check_public_url` would refuse; it runs for every connection.
+#[derive(Debug, Default)]
+struct PublicResolver(DefaultResolver);
+
+impl Resolver for PublicResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        // The configured proxy is the operator's choice, so its own address is let through.
+        let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
+        if is_proxy || std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
+    }
 }
 
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
@@ -89,7 +118,8 @@ pub fn check_public_url(url: &str) -> anyhow::Result<()> {
     let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();
     anyhow::ensure!(!addrs.is_empty(), "{host} did not resolve");
     for a in addrs {
-        if !is_public_ip(a.ip()) { bail!("image URL {url} resolves to a private or loopback address"); }
+        // `::ffff:a.b.c.d` connects to the IPv4 host, so it is judged as that host.
+        if !is_public_ip(a.ip().to_canonical()) { bail!("image URL {url} resolves to a private or loopback address"); }
     }
     Ok(())
 }
@@ -104,8 +134,16 @@ fn url_host(url: &str) -> Option<String> {
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast()),
-        std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
+        // 0.0.0.0/8 is "this network" (a connection to it can reach the local host), 192.0.0.0/24 holds IETF protocol
+        // assignments and 240.0.0.0/4 is reserved.
+        // 198.18.0.0/15 stays allowed: fake-IP DNS proxies (Clash, Surge, sing-box in TUN mode) answer every name with one.
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
+        std::net::IpAddr::V6(v6) => match v6.octets() {
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 host they carry, so they are judged as that host.
+            [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] | [0x20, 0x02, a, b, c, d, ..] => is_public_ip([a, b, c, d].into()),
+            _ => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        },
     }
 }
 
@@ -270,5 +308,52 @@ mod tests {
         img.put_pixel(1, 1, image::Rgb([10, 11, 12]));
         let same = resize_bilinear(&img, 2, 2);
         assert_eq!(same.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    fn guard_refuses_non_public_hosts() {
+        // IP literals resolve without DNS, so no network is used.
+        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png",
+            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png", "http://0.1.2.3/a.png"]
+            .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
+        assert!(allowed.is_empty(), "allowed {allowed:?}");
+        // 198.18.0.1 on purpose: fake-IP DNS proxies answer every name with an address in 198.18.0.0/15.
+        for u in ["http://8.8.8.8/a.png", "http://[64:ff9b::808:808]/a.png", "http://198.18.0.1/a.png"] { check_public_url(u).unwrap(); }
+    }
+
+    #[test]
+    fn agent_checks_the_address_when_it_connects() {
+        // No `check_public_url` here: the agent's own lookup refuses 127.0.0.1, as it does for every connection and redirect hop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let e = agent_with(None).get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
+        assert!(e.to_string().contains("private or loopback"), "{e}");
+        assert_eq!(listener.accept().expect_err("the agent connected").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_proxy_is_used_and_its_redirect_is_not_followed() {
+        use std::io::{BufRead, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let (addr, target) = (proxy.local_addr().unwrap(), second.local_addr().unwrap());
+        // A fake CONNECT proxy that answers the tunneled request itself, so nothing leaves the machine.
+        let proxied = std::thread::spawn(move || {
+            let (s, _) = proxy.accept().unwrap();
+            let (mut lines, mut w) = (std::io::BufReader::new(&s).lines(), &s);
+            let connect = lines.next().unwrap().unwrap();
+            // Read each whole head: closing with unread bytes sends a reset that could hide the reply.
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
+            connect
+        });
+        let r = agent_with(Some(ureq::Proxy::new(&format!("http://{addr}")).unwrap())).get("http://8.8.8.8/a.png").call().unwrap();
+        // The proxy's own loopback address was let through, and it was asked for 8.8.8.8, which it never contacts.
+        assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
+        assert_eq!(r.status(), 302);
+        assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
     }
 }
