@@ -1137,7 +1137,8 @@ impl Backend for Gpu {
     /// Lightning-indexer scores: the kernel is plain f32 shared memory and float4 loads, no architecture guard.
     fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
-        launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(16) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in the kernel).
+        launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
         Ok(())
     }
 
