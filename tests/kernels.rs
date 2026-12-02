@@ -2,7 +2,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
-use rusting_strata::{cuda::Gpu, gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
+use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -513,7 +513,7 @@ fn same_x_inside_batch_falls_back_when_x_is_not_quantized() {
             let cols = info.dims[0] as usize;
             if !cols.is_multiple_of(128) { continue }
             let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-            if Gpu::mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
+            if gpu.mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
         }
         let Some((&cols, &(slow_name, _))) = slow.iter().find(|(c, _)| fast.contains_key(c)) else {
             eprintln!("{bk}: SKIP, no mixed-type pair with equal columns");
