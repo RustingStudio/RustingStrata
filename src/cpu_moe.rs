@@ -26,23 +26,25 @@ static SIGNS: [[i8; 8]; 128] = {
 
 /// Quantizes `x` in blocks of 256; a short last block is zero-padded (Q2_0 rows can hold 64 * k values).
 pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
-    x.chunks(256).map(|b| {
-        let mut pad = [0f32; 256];
-        let b = if b.len() == 256 { b } else { pad[..b.len()].copy_from_slice(b); &pad[..] };
-        // The first value of largest magnitude (a max over |v| first, which vectorizes).
-        let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
-        if amax == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
-        let max = *b.iter().find(|v| v.abs() == amax).unwrap();
-        let is = -127.0 / max;
-        let mut qs = [0i8; 256];
-        #[cfg(target_feature = "avx2")]
-        avx2::quant_block(is, b, &mut qs);
-        #[cfg(not(target_feature = "avx2"))]
-        for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
-        let mut bs = [0i16; 16];
-        for (s, c) in bs.iter_mut().zip(qs.chunks_exact(16)) { *s = c.iter().map(|&v| v as i16).sum(); }
-        Q8K { d: 1.0 / is, qs, bs }
-    }).collect()
+    x.chunks(256).map(quantize_q8k_block).collect()
+}
+
+fn quantize_q8k_block(b: &[f32]) -> Q8K {
+    let mut pad = [0f32; 256];
+    let b = if b.len() == 256 { b } else { pad[..b.len()].copy_from_slice(b); &pad[..] };
+    // The first value of largest magnitude (a max over |v| first, which vectorizes).
+    let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
+    if amax == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
+    let max = *b.iter().find(|v| v.abs() == amax).unwrap();
+    let is = -127.0 / max;
+    let mut qs = [0i8; 256];
+    #[cfg(target_feature = "avx2")]
+    avx2::quant_block(is, b, &mut qs);
+    #[cfg(not(target_feature = "avx2"))]
+    for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
+    let mut bs = [0i16; 16];
+    for (s, c) in bs.iter_mut().zip(qs.chunks_exact(16)) { *s = c.iter().map(|&v| v as i16).sum(); }
+    Q8K { d: 1.0 / is, qs, bs }
 }
 
 fn d16(b: &[u8]) -> f32 { f16::from_le_bytes([b[0], b[1]]).to_f32() }
@@ -3229,10 +3231,11 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
 /// Rows [n t / p, n (t + 1) / p) of `n`: thread t's share in `experts_static` and `prefetch_experts`.
 fn part(n: usize, t: usize, p: usize) -> std::ops::Range<usize> { n * t / p..n * (t + 1) / p }
 
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
+struct SendPtr<T>(*mut T);
+impl<T> Copy for SendPtr<T> {}
+impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
+unsafe impl<T: Send> Send for SendPtr<T> {}
+unsafe impl<T: Send> Sync for SendPtr<T> {}
 
 /// Whether `experts_static` runs layer `il` (integer kernels for gate, up and down, no rotation, no LoRA).
 pub fn static_ok(m: &Model, il: usize) -> bool {
@@ -3338,61 +3341,103 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
     }
 }
 
-/// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up chunks of 128 rows in
+/// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up row chunks in
 /// expert order from one counter; the thread that finishes an expert's last gate/up chunk makes its SwiGLU input
 /// and publishes its down chunks. Workers can take those chunks while other experts finish gate/up.
 /// The same dots, inputs and sums as `experts`: the same bits.
 pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
-    use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
-    let c = &m.cfg;
-    let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, sel.len());
-    let mut y = vec![0f32; ne];
-    if k == 0 { return y; }
-    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-    let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
-    let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
-    let xq = quantize_q8k(h);
-    // Rows a chunk: 128 measured ~4% faster than 64 and 256.
-    const CH: usize = 128;
-    let (ga, da) = ((2 * ff).div_ceil(CH), ne.div_ceil(CH));
-    let mut a = vec![0f32; 2 * k * ff];
-    let mut o = vec![0f32; k * ne];
-    let (ap, op) = (SendPtr(a.as_mut_ptr()), SendPtr(o.as_mut_ptr()));
-    let aq: Vec<std::sync::OnceLock<Vec<Q8K>>> = (0..k).map(|_| std::sync::OnceLock::new()).collect();
-    let left: Vec<AtomicUsize> = (0..k).map(|_| AtomicUsize::new(ga)).collect();
-    let down_chunks: Vec<AtomicUsize> = (0..k).map(|_| AtomicUsize::new(usize::MAX)).collect();
-    let next_a = AtomicUsize::new(0);
-    let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-    rayon::broadcast(|_| {
-        let (ap, op) = (ap, op);
-        loop {
-            let i = next_a.fetch_add(1, Relaxed);
-            if i >= k * ga { break; }
-            let (j, ch) = (i / ga, i % ga);
-            let e = sel[j].0;
-            let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-            for r in ch * CH..((ch + 1) * CH).min(2 * ff) {
-                // rows 0..ff are gate, ff..2ff up: a[2 j ff + r] as in `experts`
-                let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
-                unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], &xq) * t.scale; }
-            }
-            if left[j].fetch_sub(1, AcqRel) == 1 {
-                let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
-                let _ = aq[j].set(quantize_q8k(&(0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect::<Vec<f32>>()));
-                down_chunks[j].store(da, Release);
-            }
+    DecodeExpertScratch::new().run(m, il, h, sel).to_vec()
+}
+
+/// Buffers owned by one decode worker and reused across MoE layers.
+pub struct DecodeExpertScratch {
+    gate_up: Vec<f32>,
+    output: Vec<f32>,
+    combined: Vec<f32>,
+    input: Vec<Q8K>,
+    activation: Vec<Q8K>,
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    down_chunks: Vec<std::sync::atomic::AtomicUsize>,
+    gu_rows: usize,
+    down_rows: usize,
+}
+
+impl DecodeExpertScratch {
+    pub fn new() -> Self {
+        let rows = |var| std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(128);
+        Self {
+            gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
+            input: Vec::new(), activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            gu_rows: rows("STRATA_FUSED_GU_ROWS"), down_rows: rows("STRATA_FUSED_DOWN_ROWS"),
         }
-        let mut cursor = 0;
-        while let Some((j, ch)) = claim_down(&down_chunks, &mut cursor, da) {
-            let de = down.expert(sel[j].0, n);
-            let x = aq[j].get().unwrap();
-            for r in ch * CH..((ch + 1) * CH).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
-        }
-    });
-    for (oj, &(_, w)) in o.chunks_exact(ne).zip(sel) {
-        for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
     }
-    y
+
+    pub fn run(&mut self, m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> &[f32] {
+        use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
+        let c = &m.cfg;
+        let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, sel.len());
+        self.combined.resize(ne, 0.0);
+        self.combined.fill(0.0);
+        if k == 0 { return &self.combined; }
+        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+        let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
+        self.input.clear();
+        self.input.extend(h.chunks(256).map(quantize_q8k_block));
+        let xq = &self.input;
+        let (gu_rows, down_rows) = (self.gu_rows.min(2 * ff), self.down_rows.min(ne));
+        let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
+        let blocks = ff.div_ceil(256);
+        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
+        self.output.resize(self.output.len().max(k * ne), 0.0);
+        self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+        self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
+        self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
+        let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
+        for counter in left { counter.store(ga, Relaxed); }
+        for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
+        let (ap, op, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
+        let next_a = AtomicUsize::new(0);
+        let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
+        rayon::broadcast(|_| {
+            let (ap, op, aq) = (ap, op, aq);
+            loop {
+                let i = next_a.fetch_add(1, Relaxed);
+                if i >= k * ga { break; }
+                let (j, ch) = (i / ga, i % ga);
+                let e = sel[j].0;
+                let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
+                for r in ch * gu_rows..((ch + 1) * gu_rows).min(2 * ff) {
+                    // rows 0..ff are gate, ff..2ff up: a[2 j ff + r] as in `experts`
+                    let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                    unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
+                }
+                if left[j].fetch_sub(1, AcqRel) == 1 {
+                    let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
+                    // Only the last gate/up task writes this expert's activation. The release
+                    // below publishes the complete slice to all its down tasks.
+                    let act = unsafe { std::slice::from_raw_parts_mut(aq.0.add(j * blocks), blocks) };
+                    let (gate, up) = g.split_at(ff);
+                    for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
+                        let mut values = [0.0; 256];
+                        for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
+                        *dst = quantize_q8k_block(&values[..gate.len()]);
+                    }
+                    down_chunks[j].store(da, Release);
+                }
+            }
+            let mut cursor = 0;
+            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                let de = down.expert(sel[j].0, n);
+                let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
+                for r in ch * down_rows..((ch + 1) * down_rows).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
+            }
+        });
+        for (oj, &(_, w)) in self.output.chunks_exact(ne).zip(sel) {
+            for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
+        }
+        &self.combined
+    }
 }
 
 /// Dot one weight row with the group's activations, preserving each individual dot's bits.

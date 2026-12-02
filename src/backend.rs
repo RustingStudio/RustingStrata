@@ -111,6 +111,8 @@ pub const SAME_X: i32 = 4;
 /// that sums the products in another order than the prefill GEMM. Paths of a single request leave it clear: their bits
 /// do not change.
 pub const BATCHED: i32 = 8;
+/// Cache a MoE layer's gate/up input separately from the staged down projections on CUDA.
+pub const MOE_GATE_X: i32 = 16;
 
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
@@ -147,6 +149,15 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
+pub trait PrefillRead {
+    fn rows(&self) -> anyhow::Result<&[f32]>;
+}
+
+pub trait DeviceTimer {
+    fn stop(&mut self) -> anyhow::Result<()>;
+    fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -166,6 +177,10 @@ pub trait Backend: Send {
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
+    /// Queue a read of immutable prefill activations beside routing, when supported.
+    fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
+        Ok(None)
+    }
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()>;
     /// Zero all of `dst`.
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
@@ -173,6 +188,8 @@ pub trait Backend: Send {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
+    /// Time work queued on the main stream. Record a stop after joining any dependent streams.
+    fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }
     /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).
     /// `htod_side` queues a copy there; `side_mark`/`main_mark` record the point each queue has reached, and
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
@@ -205,7 +222,9 @@ pub trait Backend: Send {
     /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
     /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
-    /// Ops after this see the copies of the last `copy_beside`.
+    /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
@@ -680,8 +699,11 @@ pub trait Backend: Send {
     /// Whether `moe_route` takes a host share and `host_register` can make host memory readable by kernels.
     fn host_share(&self) -> bool { false }
 
-    /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA). False where the
-    /// backend cannot. Unpinned when the backend is dropped.
+    /// Whether this range is already registered for direct host-to-device DMA.
+    fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
+
+    /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA).
+    /// The backend releases the registration on drop.
     fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
 
     fn moe_mailbox_optional(&self) -> bool { false }

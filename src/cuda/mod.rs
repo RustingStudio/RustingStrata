@@ -3,7 +3,7 @@
 
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
-use crate::backend::{BATCHED, Backend, Buf, SAME_X};
+use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -89,6 +89,8 @@ pub struct Gpu {
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
+    prefill_input: std::sync::Mutex<Option<PrefillInput>>,
+    moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
     /// allocated by the first such GEMM.
     gd: std::sync::OnceLock<CudaSlice<u8>>,
@@ -710,7 +712,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -796,6 +798,7 @@ impl Gpu {
         // So does one of at most 32 positions (batched decode): the same blocks, a quarter of the positions in each.
         let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
+        let moe_gate = act & MOE_GATE_X != 0;
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         // Inside `batch` each launch takes the next stream (`st`). An op of several launches (split K and its sum,
         // x_to_f16 and gemmm) must keep them all on its first launch's stream, with that stream's scratch slot: else
@@ -804,7 +807,18 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
+        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
         let mut q8 = self.q8.lock().unwrap();
+        let mut gate = moe_gate.then(|| self.moe_gate_q8.lock().unwrap());
+        let q8 = if let Some(gate) = gate.as_deref_mut() {
+            if !same {
+                if let Some(cache) = gate.as_mut() { cache.1 = None; }
+            }
+            if int8 {
+                if gate.is_none() { *gate = Some((self.stream.alloc_zeros::<u8>(1)?, None)); }
+                gate.as_mut().unwrap()
+            } else { &mut *q8 }
+        } else { &mut *q8 };
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
         // Without SAME_X x may hold new rows: the f16 copy of an earlier gemmm_* must not serve a later SAME_X GEMM
@@ -814,7 +828,6 @@ impl Gpu {
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
         // kernels are not loaded (`i8_gemm`), so this gate must dominate `STRATA_MMQ`; they take the f16 gemm_*/gemms_*.
-        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
         if !int8 || (!reuse && self.nb.load(Relaxed) < BESIDE) {
             if !same { q8.1 = None; }
             // A batched decode step of few blocks (an f16-path type such as BF16: k_proj is 16 blocks of 64 rows,
@@ -882,7 +895,7 @@ impl Gpu {
         }
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
-        let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
@@ -1085,6 +1098,51 @@ impl Gpu {
     }
 }
 
+struct PrefillInput {
+    stream: Arc<CudaStream>,
+    data: PinnedHostSlice<f32>,
+    done: CudaEvent,
+}
+
+struct CudaPrefillRead<'a> {
+    input: std::sync::MutexGuard<'a, Option<PrefillInput>>,
+    len: usize,
+    _source: Buf,
+    completed: std::cell::Cell<bool>,
+}
+
+impl PrefillRead for CudaPrefillRead<'_> {
+    fn rows(&self) -> anyhow::Result<&[f32]> {
+        let input = self.input.as_ref().unwrap();
+        input.done.synchronize()?;
+        self.completed.set(true);
+        Ok(&input.data.as_slice()?[..self.len])
+    }
+}
+
+impl Drop for CudaPrefillRead<'_> {
+    fn drop(&mut self) {
+        // Also complete an unused or failed layer's read before the slab or host buffer can be reused.
+        if !self.completed.get() {
+            let _ = self.input.as_ref().unwrap().done.synchronize();
+        }
+    }
+}
+
+struct CudaTimer {
+    stream: Arc<CudaStream>,
+    start: CudaEvent,
+    end: CudaEvent,
+}
+
+impl DeviceTimer for CudaTimer {
+    fn stop(&mut self) -> anyhow::Result<()> { Ok(self.end.record(&self.stream)?) }
+
+    fn elapsed(&self) -> anyhow::Result<std::time::Duration> {
+        Ok(std::time::Duration::from_secs_f64(f64::from(self.start.elapsed_ms(&self.end)?).max(0.0) / 1000.0))
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -1105,6 +1163,8 @@ impl Backend for Gpu {
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
+            prefill_input: Default::default(),
+            moe_gate_q8: Default::default(),
             gd: Default::default(),
             sk: Default::default(),
             xh: Default::default(),
@@ -1145,13 +1205,13 @@ impl Backend for Gpu {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         self.ctx.bind_to_thread()?;
         // Inside `batch` or `beside` a copy goes to the side stream, beside the next launch on the main stream.
-        let st = if self.in_copy.load(Relaxed) { &self.copy } else if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
-        // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
-        if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
+        let copy_stream = self.in_copy.load(Relaxed);
+        let st = if copy_stream { &self.copy } else if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
+        // Independent copies use the pinned ring even for small transfers to avoid pageable staging on this stream.
+        if src.len() < RING_MIN && !copy_stream { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
         // Pinned host memory (the model arena, `host_register`): one DMA straight from it, no staging through the ring.
         // Only model weights are pinned, and they do not change, so the copy may still read them after the return.
-        let a = src.as_ptr() as usize;
-        if self.pinned.lock().unwrap().iter().any(|&(p, n)| a >= p && a + src.len() <= p + n) {
+        if self.host_is_pinned(src) {
             return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?);
         }
         let mut g = self.ring.lock().unwrap();
@@ -1183,6 +1243,27 @@ impl Backend for Gpu {
         Ok(self.stream.synchronize()?)
     }
 
+    fn begin_prefill_read(&self, src: &Buf, offset: usize, count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
+        let bytes = 4 * count;
+        anyhow::ensure!(offset + bytes <= src.len(), "prefill activation read exceeds scratch");
+        let mut input = self.prefill_input.lock().unwrap();
+        if input.as_ref().is_none_or(|input| input.data.len() < count) {
+            let flags = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+            // Allocation is optional. The ordinary activation read still works under host memory pressure.
+            let Ok(data) = (unsafe { self.ctx.alloc_pinned_with_flags::<f32>(count, 0) }) else { return Ok(None); };
+            *input = Some(PrefillInput { stream: self.stream.fork()?, data, done: self.ctx.new_event(flags)? });
+        }
+        let state = input.as_mut().unwrap();
+        state.stream.join(&self.stream)?;
+        let ptr = state.data.as_mut_ptr()?;
+        unsafe { result::memcpy_dtoh_async(std::slice::from_raw_parts_mut(ptr, count), src.addr() + offset as u64, state.stream.cu_stream())?; }
+        if let Err(e) = state.done.record(&state.stream) {
+            state.stream.synchronize()?;
+            return Err(e.into());
+        }
+        Ok(Some(Box::new(CudaPrefillRead { input, len: count, _source: src.clone(), completed: Default::default() })))
+    }
+
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
         anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         self.ctx.bind_to_thread()?;
@@ -1197,6 +1278,15 @@ impl Backend for Gpu {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.ctx.mem_get_info()?) }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+
+    fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
+        let flags = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+        Ok(Some(Box::new(CudaTimer {
+            stream: self.stream.clone(),
+            start: self.stream.record_event(flags)?,
+            end: self.ctx.new_event(flags)?,
+        })))
+    }
 
     // Every op batched on CUDA is one launch, so alternating launches never splits an op over the two streams. Copies
     // do not count: they all go to the side stream.
@@ -1223,6 +1313,10 @@ impl Backend for Gpu {
 
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
+        self.copy_independent(f)
+    }
+
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.in_copy.store(true, Relaxed);
         let r = f();
         self.in_copy.store(false, Relaxed);
@@ -1941,6 +2035,11 @@ impl Backend for Gpu {
     fn moe_mailbox_optional(&self) -> bool { true }
 
     fn host_share(&self) -> bool { true }
+
+    fn host_is_pinned(&self, data: &[u8]) -> bool {
+        let start = data.as_ptr() as usize;
+        self.pinned.lock().unwrap().iter().any(|&(p, n)| start >= p && start + data.len() <= p + n)
+    }
 
     fn host_register(&self, p: usize, len: usize) -> anyhow::Result<bool> {
         self.ctx.bind_to_thread()?;

@@ -90,6 +90,11 @@ impl CpuWorker {
             let fixed: Vec<bool> = fits.iter().map(|&f| fixed_on && f).collect();
             // One dispatch a layer, no barrier between gate/up and down (`experts_fused`); STRATA_FUSED=0 for two.
             let fused: Vec<bool> = fits.iter().map(|&f| f && std::env::var("STRATA_FUSED").ok().as_deref() != Some("0")).collect();
+            let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
+            let mut route_words = Vec::new();
+            let mut selected = Vec::new();
+            let mut hidden_words = vec![0; m.cfg.n_embd];
+            let mut hidden = vec![0.0; m.cfg.n_embd];
             let mut next_pf = NextPrefetch::new(m, &moe_layers);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
@@ -111,18 +116,19 @@ impl CpuWorker {
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
                     // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
                     // uncached read (~130 us for one activation).
-                    let mut v = vec![0u32; (3 * kt).next_multiple_of(4)];
-                    unsafe { read_wc(at(IDS), &mut v) };
+                    route_words.resize((3 * kt).next_multiple_of(4), 0);
+                    unsafe { read_wc(at(IDS), &mut route_words) };
+                    let v = &route_words;
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
-                    let missed: Vec<usize> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1).map(|j| v[j] as usize).collect();
                     next_pf.learn(il, &v[..kt], &v[2 * kt..3 * kt]);
-                    let mut last_h = None;
-                    if let (false, Some(pre)) = (missed.is_empty(), &pre) {
+                    let mut have_hidden = false;
+                    if let Some(pre) = &pre {
+                        let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1).map(|j| v[j] as usize).collect();
                         // Gate and up first: they are read first.
-                        pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                        if !missed.is_empty() { pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
                             .filter_map(|s| m.w.layer(il, s).ok())
                             .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect());
+                            .collect()); }
                     }
                     if nt > 1 {
                         // A verify batch: one pass over each missed expert's weights for all of its tokens.
@@ -144,17 +150,22 @@ impl CpuWorker {
                             }
                         }
                     } else {
-                        let sel: Vec<(usize, f32)> = (0..k).filter(|&j| v[2 * kt + j] as i32 == -1)
-                            .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                        if !sel.is_empty() {
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h), &mut h) };
-                            let h: Vec<f32> = h.into_iter().map(f32::from_bits).collect();
-                            let y = if fixed[il] { crate::cpu_moe::experts_static(m, il, &h, &sel) }
-                                else if fused[il] { crate::cpu_moe::experts_fused(m, il, &h, &sel) }
-                                else { crate::cpu_moe::experts(m, il, &h, &sel) };
+                        selected.clear();
+                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1)
+                            .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))));
+                        if !selected.is_empty() {
+                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            let owned;
+                            let y = if fused[il] && !fixed[il] {
+                                decode_scratch.run(m, il, &hidden, &selected)
+                            } else {
+                                owned = if fixed[il] { crate::cpu_moe::experts_static(m, il, &hidden, &selected) }
+                                    else { crate::cpu_moe::experts(m, il, &hidden, &selected) };
+                                &owned
+                            };
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
-                            last_h = Some(h);
+                            have_hidden = true;
                         }
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
@@ -166,13 +177,13 @@ impl CpuWorker {
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     // While the GPU runs the next layer up to its routing, read the experts its router picks for this
                     // layer's input and that are not in VRAM (`NextPrefetch`).
-                    if let (Some(h), Some(&nl)) = (last_h, moe_layers.get(li + 1)) {
+                    if let (true, Some(&nl)) = (have_hidden, moe_layers.get(li + 1)) {
                         if (fixed[nl] || fused[nl]) && next_pf.top > 0 {
                             // The next layer's request (or skip) flag: its words are read by every pool thread.
                             let nb = nl * lay.stride;
                             let (rq, sk) = (w(nb + REQ) as usize, w(nb + SKIP) as usize);
                             let came = move || unsafe { (rq as *const u32).read_volatile() == seq || (sk as *const u32).read_volatile() == seq };
-                            next_pf.run(m, nl, &h, &came);
+                            next_pf.run(m, nl, &hidden, &came);
                         }
                     }
                 }
