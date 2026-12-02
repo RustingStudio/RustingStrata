@@ -4789,10 +4789,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text.
-            let calls = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
+            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
+            // drops the rest. One cut by max_tokens still says "length".
+            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            let whole = full.is_some();
+            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
-            last.finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
             log(&last, &experts);
             s.stats.lock().unwrap().record(last);
@@ -4814,7 +4819,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             };
             if anth {
-                let reason = if calls.is_some() { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
+                let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
@@ -4837,7 +4842,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
-            let finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" };
+            let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
