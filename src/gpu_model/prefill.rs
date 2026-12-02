@@ -466,15 +466,24 @@ impl GpuModel<'_> {
             Ok(at(l.hr))
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
+        let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || std::env::var_os("STRATA_PREFILL_CPU").is_some());
+        let fixed_cpu_frac = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        let early_enabled = rows.is_none() && g.beside_overlaps()
+            && std::env::var("STRATA_EARLY_STAGE").ok().as_deref() != Some("0");
+        let mut early_utilization = 1.0f64;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
-            // Early staging: a prompt chunk long enough to route to nearly every expert stages its first groups of
-            // experts outside VRAM (lowest ids first, the order the MoE below stages them in) now, so the copies run
-            // beside this layer's mixer instead of after its routing. The MoE skips a group that came out the same.
-            let early: Option<Vec<Vec<usize>>> = if rows.is_none() && il < c.n_layer && t * c.n_expert_used >= 4 * c.n_expert
-                && matches!(ly.ffn, Ffn::Moe { .. }) && g.beside_overlaps() && std::env::var("STRATA_EARLY_STAGE").ok().as_deref() != Some("0") {
-                self.cache.as_ref().filter(|ca| ca.layer(il).is_some()).map(|ca| {
-                    let cand: Vec<usize> = (0..c.n_expert).filter(|&e| ca.slot(il, e) < 0).take(stage_groups() * STAGE).collect();
-                    cand.chunks(STAGE).map(<[usize]>::to_vec).collect()
+            let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+            // Speculate on the lowest cold IDs. Scale the window by how much of the previous
+            // copies the GPU used, and leave room for the planned CPU share.
+            let early: Option<Vec<Vec<usize>>> = if early_enabled && il < c.n_layer
+                && t * c.n_expert_used >= 4 * c.n_expert && matches!(ly.ffn, Ffn::Moe { .. }) {
+                self.cache.as_ref().filter(|ca| ca.layer(il).is_some()).and_then(|ca| {
+                    let mut cold: Vec<_> = (0..c.n_expert).filter(|&e| ca.slot(il, e) < 0).collect();
+                    let window = (stage_groups() * STAGE) as f64 * early_utilization;
+                    let gpu_share = cold.len() - (cold.len() as f64 * cpu_frac).round() as usize;
+                    cold.truncate(gpu_share.min(window.round() as usize));
+                    (!cold.is_empty()).then(|| cold.chunks(STAGE).map(<[usize]>::to_vec).collect())
                 })
             } else { None };
             if let (Some(gr), Some(lx)) = (&early, self.cache.as_ref().and_then(|ca| ca.layer(il))) {
@@ -769,21 +778,28 @@ impl GpuModel<'_> {
                     let (pool, stride) = cache.base(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                    // The groups the layer start staged (`early`) stay where they are, each expert in its slot (an expert
-                    // the routing left out keeps an unused one); the GPU runs those that missed, the rest are grouped below.
-                    let early_runs: Vec<Vec<(usize, usize)>> = early.as_ref().map(|gr| gr.iter().map(|grp| grp.iter().enumerate()
-                        .filter(|&(_, e)| missed.binary_search(e).is_ok()).map(|(i, &e)| (e, i)).collect()).collect()).unwrap_or_default();
-                    if early.is_some() { missed.retain(|e| !early_runs.iter().flatten().any(|&(x, _)| x == *e)); }
-                    // A batch step: the CPU runs a share of the missed experts (each read once for all rows, in RAM)
-                    // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
-                    // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
-                    // RTX 3060, 28 clients with --fixed-experts: all on the CPU 96-100 tok/s, the balanced share 167-168.
-                    let cpu = if (rows.is_some() || std::env::var_os("STRATA_PREFILL_CPU").is_some()) && c.hadamard.is_none() && !missed.is_empty() {
+                    // Budget CPU work over all routed misses. The high IDs go to the CPU first,
+                    // retaining as many of the early copies (the low IDs) for the GPU as the split allows.
+                    let cpu_count = (missed.len() as f64 * cpu_frac).round() as usize;
+                    let cpu = if cpu_count > 0 {
+                        let cm = missed.split_off(missed.len() - cpu_count);
                         let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
-                        let frac: f64 = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cpu_frac);
-                        let keep = missed.len() - (missed.len() as f64 * frac).round() as usize;
-                        Some((missed.split_off(keep), hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                        Some((cm, hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
                     } else { None };
+                    let mut early_runs = Vec::new();
+                    if let Some(groups) = &early {
+                        early_runs = groups.iter().map(|grp| grp.iter().enumerate()
+                            .filter(|&(_, e)| missed.binary_search(e).is_ok())
+                            .map(|(i, &e)| (e, i)).collect::<Vec<_>>()).collect();
+                        let used = early_runs.iter().map(Vec::len).sum::<usize>();
+                        let copied = groups.iter().map(Vec::len).sum::<usize>();
+                        early_utilization = (0.5 * early_utilization + 0.5 * used as f64 / copied as f64).max(0.25);
+                        let last_staged = groups.last().unwrap().last().unwrap();
+                        let already_staged = missed.partition_point(|e| e <= last_staged);
+                        missed.drain(..already_staged);
+                        // Trailing empty groups have no GEMMs and their slots can be reused after copy_join.
+                        early_runs.truncate(early_runs.iter().rposition(|grp| !grp.is_empty()).map_or(0, |j| j + 1));
+                    }
                     if let Some(pre) = &pre {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
                         let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
@@ -799,7 +815,7 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % stage_groups() * pf.staging.len() / stage_groups();  // section j's offset
-                    let ne0 = early.as_ref().map_or(0, Vec::len);
+                    let ne0 = early_runs.len();
                     let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
                     let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
                         .map(|(j, run)| run.iter().map(|&(e, i)| (e, slot_at(j, i))).collect())
@@ -867,7 +883,7 @@ impl GpuModel<'_> {
                     // Groups the layer start staged already (`early`): their copies are not repeated.
                     let pre_staged = |j: usize| j < ne0;
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    if ne0 > 0 { g.copy_join()?; }
+                    if early.is_some() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         let grp = &staged[j];
                         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -888,13 +904,17 @@ impl GpuModel<'_> {
                     // wait for the host to stage them.
                     // The CPU experts run on their own thread, beside the host side of the staging copies below.
                     let m = self.m;
+                    let balance = cpu.is_some() && fixed_cpu_frac.is_none();
                     let cpu_out = std::thread::scope(|sc| -> anyhow::Result<_> {
+                        let start = std::time::Instant::now();
                         let job = cpu.as_ref().map(|(cm, hs)| {
                             // Slot s of expert e holds the pair of token xrow[s]; the rows go to `ye` in slot order.
                             let pairs: Vec<(usize, usize, f32)> = { let (xr, of) = (&xrow, &off); cm.iter().flat_map(|&e| (of[e]..of[e + 1]).map(move |s| (xr[s] as usize, e, 0.0))).collect() };
-                            sc.spawn(move || { let t0 = std::time::Instant::now(); let o = crate::cpu_moe::expert_rows(m, il, hs, &pairs); (o, t0.elapsed()) })
+                            sc.spawn(move || {
+                                let o = crate::cpu_moe::expert_rows(m, il, hs, &pairs);
+                                (o, start.elapsed())
+                            })
                         });
-                        let t0 = std::time::Instant::now();
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
                                 if gu[0].1 > 0 {
@@ -910,26 +930,29 @@ impl GpuModel<'_> {
                                 Ok(())
                             })?;
                         }
-                        let tl = t0.elapsed();
-                        Ok(job.map(|j| (j.join().expect("CPU expert thread"), tl)))
+                        // Both timers start before CPU submission. A CUDA stream join only enqueues
+                        // a dependency, so wait for completion while the CPU job is still running.
+                        let gpu_time = if balance {
+                            g.beside_join()?;
+                            g.sync()?;
+                            Some(start.elapsed())
+                        } else { None };
+                        Ok((job.map(|j| j.join().expect("CPU expert thread")), gpu_time))
                     })?;
-                    let bal = cpu_out.as_ref().map(|((_, tc), tl)| (*tc, *tl));
-                    if let (Some((cm, _)), Some(((o, _), _))) = (&cpu, cpu_out) {
+                    if let (Some((cm, _)), (Some((o, cpu_time)), gpu_time)) = (&cpu, cpu_out) {
                         let mut j = 0;
                         for &e in cm {
                             let len = (off[e + 1] - off[e]) * ne;
                             g.put(&o[j..j + len], &pf.slab, l.ye + off[e] * ne)?;
                             j += len;
                         }
+                        if let Some(gpu_time) = gpu_time {
+                            const STEP: f64 = 0.02;
+                            let adjustment = if cpu_time > gpu_time { -STEP } else { STEP };
+                            self.cpu_frac = (self.cpu_frac + adjustment).clamp(STEP, 1.0);
+                        }
                     }
-                    let tj = std::time::Instant::now();
-                    g.beside_join()?;
-                    let tj = tj.elapsed();
-                    // Balance the CPU against the host's staging loop plus the GPU's wait: move a little of the share
-                    // toward the side that finished first.
-                    if let Some((tc, tl)) = bal {
-                        self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 }).clamp(0.0, 1.0);
-                    }
+                    if !balance { g.beside_join()?; }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
                     if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
                     // Expert rows are slots (token, j) sorted by expert, not tokens.

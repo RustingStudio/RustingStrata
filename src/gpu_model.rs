@@ -635,7 +635,7 @@ pub struct GpuModel<'a> {
     rows: Vec<(usize, usize)>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
-    /// Share of a batch step's missed experts that the CPU runs; the rest are staged over PCIe (`prefill_chunk`).
+    /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
     cpu_frac: f64,
 }
 

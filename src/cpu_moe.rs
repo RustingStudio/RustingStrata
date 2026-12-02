@@ -3314,13 +3314,36 @@ pub fn prefetch_experts(m: &Model, il: usize, es: &[usize], stop: &(dyn Fn() -> 
     });
 }
 
+/// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
+fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per_expert: usize) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    loop {
+        let mut pending = false;
+        for expert in (*cursor..chunks.len()).chain(0..*cursor) {
+            let count = &chunks[expert];
+            let mut left = count.load(Acquire);
+            while left != 0 && left != usize::MAX {
+                match count.compare_exchange_weak(left, left - 1, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        *cursor = expert;
+                        return Some((expert, per_expert - left));
+                    }
+                    Err(actual) => left = actual,
+                }
+            }
+            pending |= left == usize::MAX;
+        }
+        if !pending { return None; }
+        std::hint::spin_loop();
+    }
+}
+
 /// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up chunks of 128 rows in
-/// expert order from one counter; the thread that finishes an expert's last gate/up chunk makes its SwiGLU input,
-/// which opens that expert's down chunks, taken from a second counter. So threads start on the first experts' downs
-/// while others finish the last experts' gate/up, and wait only at the end of the layer (two barriers a layer left
-/// ~40% of the pool idle on Qwen3.8-Flash-Next). The same dots, inputs and sums as `experts`: the same bits.
+/// expert order from one counter; the thread that finishes an expert's last gate/up chunk makes its SwiGLU input
+/// and publishes its down chunks. Workers can take those chunks while other experts finish gate/up.
+/// The same dots, inputs and sums as `experts`: the same bits.
 pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
-    use std::sync::atomic::{AtomicUsize, AtomicBool, Ordering::{Relaxed, Acquire, Release, AcqRel}};
+    use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
     let c = &m.cfg;
     let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, sel.len());
     let mut y = vec![0f32; ne];
@@ -3337,8 +3360,8 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
     let (ap, op) = (SendPtr(a.as_mut_ptr()), SendPtr(o.as_mut_ptr()));
     let aq: Vec<std::sync::OnceLock<Vec<Q8K>>> = (0..k).map(|_| std::sync::OnceLock::new()).collect();
     let left: Vec<AtomicUsize> = (0..k).map(|_| AtomicUsize::new(ga)).collect();
-    let ready: Vec<AtomicBool> = (0..k).map(|_| AtomicBool::new(false)).collect();
-    let (next_a, next_d) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let down_chunks: Vec<AtomicUsize> = (0..k).map(|_| AtomicUsize::new(usize::MAX)).collect();
+    let next_a = AtomicUsize::new(0);
     let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
     rayon::broadcast(|_| {
         let (ap, op) = (ap, op);
@@ -3356,14 +3379,11 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
             if left[j].fetch_sub(1, AcqRel) == 1 {
                 let g = unsafe { std::slice::from_raw_parts(ap.0.add(2 * j * ff), 2 * ff) };
                 let _ = aq[j].set(quantize_q8k(&(0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect::<Vec<f32>>()));
-                ready[j].store(true, Release);
+                down_chunks[j].store(da, Release);
             }
         }
-        loop {
-            let i = next_d.fetch_add(1, Relaxed);
-            if i >= k * da { break; }
-            let (j, ch) = (i / da, i % da);
-            while !ready[j].load(Acquire) { std::hint::spin_loop(); }
+        let mut cursor = 0;
+        while let Some((j, ch)) = claim_down(&down_chunks, &mut cursor, da) {
             let de = down.expert(sel[j].0, n);
             let x = aq[j].get().unwrap();
             for r in ch * CH..((ch + 1) * CH).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
@@ -3375,8 +3395,7 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
     y
 }
 
-/// The rows of one weight row `w` times activations `xs[g[j]]` into `o[j]`, in `group_rows`'s order of kernels
-/// (eight at a time, then four, then one), so with its bits.
+/// Dot one weight row with the group's activations, preserving each individual dot's bits.
 #[inline]
 fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
              dot: fn(&[u8], &[Q8K]) -> f32, dot4: Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]>, dot8: Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]>,
@@ -3389,13 +3408,20 @@ fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
             for i in 0..16 { o[j + i] = v[i] * scale; }
             j += 16;
         }
-        // The rest in one call of eight, the last activation repeated in the unused places (one block decode
-        // instead of a single-activation call each, which decodes it again).
-        while j < g.len() {
-            let v = d8o(w, std::array::from_fn(|i| &xf[g[(j + i).min(g.len() - 1)]][..]));
-            for i in 0..8.min(g.len() - j) { o[j + i] = v[i] * scale; }
-            j += 8;
+        // A single dot is cheaper for one token. For 10–15, one padded sixteen-token call
+        // decodes the weights once. Nine tokens use eight and one.
+        let tail = g.len() - j;
+        if tail >= 10 {
+            let v = d16o(w, std::array::from_fn(|i| &xf[g[j + i.min(tail - 1)]][..]));
+            for i in 0..tail { o[j + i] = v[i] * scale; }
+        } else if tail >= 2 {
+            let used = tail.min(8);
+            let v = d8o(w, std::array::from_fn(|i| &xf[g[j + i.min(used - 1)]][..]));
+            for i in 0..used { o[j + i] = v[i] * scale; }
+            j += used;
         }
+        if g.len() - j == 1 { o[j] = dot(w, &xq[g[j]]) * scale; }
+        return;
     }
     if let Some(dot16) = d16 {
         while j + 16 <= g.len() {
@@ -3426,7 +3452,7 @@ fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
 /// last chunk makes the SwiGLU inputs of its tokens, which opens that expert's down chunks. The same kernels in the
 /// same order per row as `group_rows`: the bits of `expert_rows`. None where it does not apply.
 pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Option<Vec<f32>> {
-    use std::sync::atomic::{AtomicUsize, AtomicBool, Ordering::{Relaxed, Acquire, Release, AcqRel}};
+    use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
     let c = &m.cfg;
     if pairs.is_empty() || !static_ok(m, il) || std::env::var_os("STRATA_PAIR_ROWS").is_some() || std::env::var_os("STRATA_ROWS_FUSED_OFF").is_some() { return None; }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
@@ -3452,8 +3478,8 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let (tp, dp) = (SendPtr(tmp.as_mut_ptr()), SendPtr(dtmp.as_mut_ptr()));
     let aq: Vec<std::sync::OnceLock<Vec<Vec<Q8K>>>> = (0..ng).map(|_| std::sync::OnceLock::new()).collect();
     let left: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(ga)).collect();
-    let ready: Vec<AtomicBool> = (0..ng).map(|_| AtomicBool::new(false)).collect();
-    let (next_a, next_d) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let down_chunks: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(usize::MAX)).collect();
+    let next_a = AtomicUsize::new(0);
     let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
     rayon::broadcast(|_| {
         let (tp, dp) = (tp, dp);
@@ -3472,14 +3498,11 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
                 let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
                 let acts: Vec<Vec<Q8K>> = (0..gl).map(|j| quantize_q8k(&(0..ff).map(|i| ops::silu(b[i * gl + j]) * b[ff * gl + i * gl + j]).collect::<Vec<f32>>())).collect();
                 let _ = aq[gi].set(acts);
-                ready[gi].store(true, Release);
+                down_chunks[gi].store(da, Release);
             }
         }
-        loop {
-            let i = next_d.fetch_add(1, Relaxed);
-            if i >= ng * da { break; }
-            let (gi, ch) = (i / da, i % da);
-            while !ready[gi].load(Acquire) { std::hint::spin_loop(); }
+        let mut cursor = 0;
+        while let Some((gi, ch)) = claim_down(&down_chunks, &mut cursor, da) {
             let (e, gl, at) = (pairs[groups[gi][0]].1, groups[gi].len(), starts[gi]);
             let de = down.expert(e, n);
             let xs = aq[gi].get().unwrap();
@@ -4005,19 +4028,41 @@ mod tests {
         }
     }
 
-    /// `int_dot8_off` on flipped activations gives `int_dot`'s bits.
     #[test]
-    fn dot8_off_matches_single_dots() {
+    fn ready_down_chunks_skip_pending_experts() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Release};
+
+        let chunks = [AtomicUsize::new(usize::MAX), AtomicUsize::new(2)];
+        let mut cursor = 0;
+        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((1, 0)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((1, 1)));
+
+        chunks[0].store(2, Release);
+        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((0, 0)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((0, 1)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2), None);
+    }
+
+    /// The full offset batches and each tail length give the bits of individual dots.
+    #[test]
+    fn offset_row_group_matches_single_dots() {
         let mut r = 0x5851F42D4C957F2Du64;
         let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        let xs: Vec<Vec<Q8K>> = (0..32).map(|t| quantize_q8k(&(0..2560).map(|i| ((i as f32 * 0.7548777 + t as f32 * 0.37).fract() - 0.5) * (1.0 + t as f32)).collect::<Vec<f32>>())).collect();
+        let xf: Vec<Vec<Q8K>> = xs.iter().map(|x| x.iter().map(flip).collect()).collect();
+        let group: Vec<_> = (0..xs.len()).rev().collect();
         for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
-            let (Some(d8), Some(d1)) = (int_dot8_off(ty), int_dot(ty)) else { continue };
-            let xs: Vec<Vec<Q8K>> = (0..8).map(|t| quantize_q8k(&(0..2560).map(|i| ((i as f32 * 0.7548777 + t as f32 * 0.37).fract() - 0.5) * (1.0 + t as f32)).collect::<Vec<f32>>())).collect();
-            let xf: Vec<Vec<Q8K>> = xs.iter().map(|x| x.iter().map(flip).collect()).collect();
+            let (Some(d16), Some(d8), Some(dot)) = (int_dot16_off(ty), int_dot8_off(ty), int_dot(ty)) else { continue };
             let mut row: Vec<u8> = (0..2560 / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
             for b in row.chunks_exact_mut(ty.block_bytes()) { b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); }
-            let v = d8(&row, std::array::from_fn(|i| &xf[i][..]));
-            for t in 0..8 { assert_eq!(v[t].to_bits(), d1(&row, &xs[t]).to_bits(), "{} activation {t}", ty.name()); }
+            let scale = 0.75;
+            for len in 0..=group.len() {
+                let mut out = vec![f32::NAN; len];
+                row_group(&row, &group[..len], &xs, &mut out, scale, dot, None, None, Some((d16, d8, &xf)), None);
+                for (j, (&v, &t)) in out.iter().zip(&group).enumerate() {
+                    assert_eq!(v.to_bits(), (dot(&row, &xs[t]) * scale).to_bits(), "{} group of {len}, output {j}", ty.name());
+                }
+            }
         }
     }
 

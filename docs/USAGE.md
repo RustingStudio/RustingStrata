@@ -204,13 +204,12 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   the GPU computes the last of them from the pinned host copy over PCIe, beside the CPU's. Off by default (0): with
   the pinned CPU pool it was slower in every measurement.
 - `STRATA_PREFILL_CPU=1`: prompt chunks run a share of the experts that missed VRAM on the CPU, beside the staging
-  copies (the share follows whichever side finishes first, as batch steps already did). Prompt output can differ
-  slightly from the GPU-only path. +4% prompt speed in the measurement above.
-- A prompt chunk that routes to nearly every expert (tokens x experts used >= 4 x experts) copies its first staging
-  groups of experts outside VRAM at the start of each layer, on a copy stream of their own, so the copies run beside
-  the layer's attention or DeltaNet instead of after its routing; the routed experts then skip those copies (an expert
-  the routing left out was copied for nothing). `STRATA_EARLY_STAGE=0` turns it off. `STRATA_STAGE_GROUPS=N` (at
-  least 3, default 3; 16 experts a group) makes the staging area hold more groups, so more copies hide behind the
+  copies. The split adapts to CPU and GPU completion times. `STRATA_CPU_FRAC` fixes the share to a value from 0 to 1.
+  Prompt output can differ slightly from the GPU-only path. +4% prompt speed in the measurement above.
+- A sufficiently long prompt chunk (tokens x experts used >= 4 x experts) stages some experts outside VRAM at the
+  start of each layer so the copies overlap attention or DeltaNet. The window adapts to how many of the early
+  copies the GPU uses and leaves room for the planned CPU share. `STRATA_EARLY_STAGE=0` turns it off.
+  `STRATA_STAGE_GROUPS=N` (at least 3, default 3, 16 experts a group) lets more copies overlap the
   layers' first halves, and takes the VRAM from the expert cache: with `STRATA_ARENA=1` on Qwen3.8-Flash-Next IQ3_XXS,
   6 groups made the prompt ~4% faster and decode ~2% slower (fewer experts in VRAM). Without the arena the copies
   stage through host memory first and gain less.
