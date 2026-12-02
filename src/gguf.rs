@@ -42,10 +42,19 @@ pub struct Gguf {
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
 /// opened only to read its metadata, or the model before a switch, does not make the next one look too large for RAM.
-struct Map(Mmap, PathBuf);
+/// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
+struct Map(Bytes, PathBuf, bool);
+
+/// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`).
+enum Bytes { File(Mmap), Anon(memmap2::MmapMut) }
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { match self { Bytes::File(m) => m, Bytes::Anon(m) => m } }
+}
 
 impl Drop for Map {
-    fn drop(&mut self) { crate::weights::unmapped(self.0.len()); }
+    fn drop(&mut self) { if self.2 { crate::weights::unmapped(self.0.len()); } }
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -111,7 +120,7 @@ impl Gguf {
         #[cfg(target_os = "linux")]
         if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
             crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
-                g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+                g.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
         }
         Ok(g)
     }
@@ -156,6 +165,11 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// (address, length) of the files held in anonymous memory (`arena`): memory a backend may pin for its kernels.
+    pub fn anon_spans(&self) -> Vec<(usize, usize)> {
+        self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()
+    }
+
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {
@@ -171,9 +185,7 @@ impl Gguf {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
         crate::weights::preload(&mmap, read && !crate::weights::net_fs(path));
-        #[cfg(target_os = "linux")]
-        if read { crate::weights::warn_compressed_fs(path); }
-        let mmap = Map(mmap, path.to_path_buf());
+        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), true);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
@@ -203,6 +215,19 @@ impl Gguf {
             if n.and_then(|n| n.checked_add(t.offset)).is_none_or(|e| e > (mmap.0.len() as u64).saturating_sub(data_offset as u64)) {
                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
             }
+        }
+        // A file that holds only the Qwen3.8 Flash-Next n-gram table (27 GB, a few rows read a token, by `pread`) does
+        // not count toward the model's size in RAM: with it, a model whose weights fit was taken for one that does
+        // not, and the experts placed on the GPU were dropped from the page cache, so a later miss on one read it
+        // from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
+        if !tensors.is_empty() && tensors.keys().all(|n| n == "per_layer_token_embd.weight") {
+            crate::weights::unmapped(mmap.0.len());
+            mmap.2 = false;
+        }
+        #[cfg(target_os = "linux")]
+        if read { crate::weights::warn_compressed_fs(path); }
+        if read && mmap.2 && arena_wanted(mmap.0.len()) {
+            mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
         Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
     }
@@ -666,4 +691,52 @@ pub fn convert_safetensors_dflash_to_gguf(
         std::fs::metadata(out_gguf).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0),
     );
     Ok(())
+}
+
+/// Whether a model file of `len` bytes is read into anonymous memory instead of mapped: `STRATA_ARENA=1` (and the
+/// RAM to hold it with 6 GB to spare). Anonymous memory can be pinned for the GPU, which then reads some missed
+/// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
+fn arena_wanted(len: usize) -> bool {
+    if std::env::var("STRATA_ARENA").ok().as_deref() != Some("1") { return false; }
+    let free = crate::memory::available_ram().unwrap_or(0) as usize;
+    if free < len + (6 << 30) {
+        crate::say!("arena: {} MB do not fit in the {} MB of free RAM with 6 GB to spare: the file stays mapped", len >> 20, free >> 20);
+        return false;
+    }
+    true
+}
+
+/// The file in anonymous memory, read by one thread a CPU in 64 MB pieces; each piece then leaves the page cache, so
+/// the file is not held twice.
+fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memmap2::MmapMut> {
+    let t = std::time::Instant::now();
+    let mut m = memmap2::MmapMut::map_anon(len)?;
+    #[cfg(target_os = "linux")]
+    let _ = m.advise(memmap2::Advice::HugePage);
+    const PIECE: usize = 64 << 20;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let base = m.as_mut_ptr() as usize;
+    let k = std::thread::available_parallelism().map_or(4, |k| k.get()).min(16);
+    std::thread::scope(|s| -> anyhow::Result<()> {
+        let hs: Vec<_> = (0..k).map(|_| s.spawn(|| -> anyhow::Result<()> {
+            use std::os::unix::fs::FileExt;
+            loop {
+                let a = next.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed);
+                if a >= len { return Ok(()); }
+                let n = PIECE.min(len - a);
+                let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, n) };
+                f.read_exact_at(dst, a as u64)?;
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+                    use std::os::fd::AsRawFd;
+                    posix_fadvise(f.as_raw_fd(), a as i64, n as i64, 4);
+                }
+            }
+        })).collect();
+        for h in hs { h.join().map_err(|_| anyhow::anyhow!("arena reader panicked"))??; }
+        Ok(())
+    })?;
+    crate::say!("arena: {} MB of {} in anonymous memory in {:.1} s", len >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"), t.elapsed().as_secs_f64());
+    Ok(m)
 }

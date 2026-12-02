@@ -17,9 +17,9 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 86] = [
+pub(crate) const KERNELS: [&str; 88] = [
     "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
-    "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
+    "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
@@ -127,6 +127,8 @@ pub struct Gpu {
     cs: std::sync::OnceLock<CudaSlice<f32>>,
     /// `mla_attn`'s split partials, grow-only (not for a graph capture: a grown buffer frees the old one).
     mla_part: std::sync::Mutex<Option<Buf>>,
+    /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
+    pinned: std::sync::Mutex<Vec<(usize, usize)>>,
 }
 
 const RING: usize = 64 << 20;
@@ -703,7 +705,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1116,6 +1118,7 @@ impl Backend for Gpu {
             fr: Default::default(),
             cs: Default::default(),
             mla_part: Default::default(),
+            pinned: Default::default(),
         }))
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
@@ -1137,6 +1140,12 @@ impl Backend for Gpu {
         let st = if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
         // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
         if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
+        // Pinned host memory (the model arena, `host_register`): one DMA straight from it, no staging through the ring.
+        // Only model weights are pinned, and they do not change, so the copy may still read them after the return.
+        let a = src.as_ptr() as usize;
+        if self.pinned.lock().unwrap().iter().any(|&(p, n)| a >= p && a + src.len() <= p + n) {
+            return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?);
+        }
         let mut g = self.ring.lock().unwrap();
         let (pin, head, busy) = &mut *g;
         let base = pin.as_mut_ptr()?;
@@ -1363,6 +1372,16 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
+        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
+        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
+        let (mut c, rpw) = Self::gemv_cfg(a.ty, a.rows, a.cols, 1);
+        c.grid_dim.2 = 2;
+        launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        Ok(true)
+    }
+
     // One launch for both matrices.
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols {
@@ -1386,6 +1405,19 @@ impl Backend for Gpu {
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        Ok(())
+    }
+
+    fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
+        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (mut c, _) = Self::gemv_cfg(ty, rows, cols, k);
+        let wpb = c.block_dim.0 as usize / 32;
+        let rpw = rows.div_ceil(wpb * blocks.max(1)).max(1);
+        c.grid_dim.0 = rows.div_ceil(wpb * rpw) as u32;
+        let (w2, y2) = pair.unwrap_or((0, 0));
+        c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
+        if xq != 0 { c.shared_mem_bytes = 0; }
+        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
         Ok(())
     }
 
@@ -1813,6 +1845,21 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+        if cnt == 0 {
+            self.hc_write(r, out, inj, n, hc, nt, clear)?;
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps);
+        }
+                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt);
+        Ok(())
+    }
+
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
+        launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
+        Ok(())
+    }
+
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         launch!(self, "hc_write", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), r, out, inj, n as i32, hc as i32, clear as i32);
         Ok(())
@@ -1863,13 +1910,34 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32);
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin);
         Ok(())
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+
+    fn host_share(&self) -> bool { true }
+
+    fn host_register(&self, p: usize, len: usize) -> anyhow::Result<bool> {
+        self.ctx.bind_to_thread()?;
+        let flags = sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE;
+        let r = unsafe { sys::cuMemHostRegister_v2(p as *mut _, len, flags) };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::say!("host share: pinning {} MB failed ({r:?}); every missed expert stays on the CPU", len >> 20);
+            return Ok(false);
+        }
+        let mut dev = 0;
+        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, p as *mut _, 0) };
+        // The kernels take the host address as it is: the device must see the pages at the same address (UVA).
+        if r != sys::CUresult::CUDA_SUCCESS || dev as usize != p {
+            unsafe { sys::cuMemHostUnregister(p as *mut _) };
+            return Ok(false);
+        }
+        self.pinned.lock().unwrap().push((p, len));
+        Ok(true)
+    }
 
     fn moe_prefetch_supported(&self) -> bool { true }
 
@@ -2106,12 +2174,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 467 names today (sm_80), 395 on sm_70.
+    /// them out. 469 names today (sm_80), 397 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 467);
-        assert_eq!(sm70.len(), 395);
+        assert_eq!(sm80.len(), 469);
+        assert_eq!(sm70.len(), 397);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2122,7 +2190,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 443);
+        assert_eq!(tu11x.len(), 445);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -2451,5 +2519,14 @@ mod tests {
             assert!(rel < 2e-3, "precision drift too high for hd={hd} outlier={outlier}: max_abs={max_abs}, rel={rel}");
         }
         Ok(())
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
+        if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
+            for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+        }
     }
 }

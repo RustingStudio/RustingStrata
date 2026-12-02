@@ -162,7 +162,7 @@ impl GpuModel<'_> {
         // `prefill_chunk` leaves the last hidden state in row 0 of `x`, as after `step` (the MTP draft reads it).
         match (&s.output_norm, &s.output_hc) {
             (Some(on), _) => g.rms_norm(s.x.addr(), 0, on.ptr, h, 0, ne, 1, s.m.cfg.eps)?,
-            (None, Some(hr)) => s.hc_read(hr, s.x.addr(), 1, &s.hc_at())?,
+            (None, Some(hr)) => s.hc_read(hr, s.x.addr(), 1, &s.hc_at(), None)?,
             _ => unreachable!(),
         }
         let h = s.dense_head(h, 1)?;
@@ -509,7 +509,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.attn_norm, &ly.hc) {
                     (Some(an), _) => g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha)?,
+                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, None)?,
                     _ => unreachable!(),
                 }
             }
@@ -664,7 +664,7 @@ impl GpuModel<'_> {
                     (Some(pn), _) => g.rms_norm(x, ne, pn.ptr, h, ne, ne, t, eps)?,
                     (None, Some(hr)) => {
                         g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
-                        self.hc_read(&hr[1], x, t, &ha)?;
+                        self.hc_read(&hr[1], x, t, &ha, None)?;
                     }
                     _ => unreachable!(),
                 }
@@ -738,7 +738,7 @@ impl GpuModel<'_> {
                     // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
                     // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
                     // RTX 3060, 28 clients with --fixed-experts: all on the CPU 96-100 tok/s, the balanced share 167-168.
-                    let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
+                    let cpu = if (rows.is_some() || std::env::var_os("STRATA_PREFILL_CPU").is_some()) && c.hadamard.is_none() && !missed.is_empty() {
                         let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
                         let frac: f64 = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cpu_frac);
                         let keep = missed.len() - (missed.len() as f64 * frac).round() as usize;

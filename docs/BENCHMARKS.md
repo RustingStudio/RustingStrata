@@ -19,6 +19,7 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
 | Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, 1.8k-token prompt (RTX 2080 SUPER) | 38.5 tok/s default, 42.6 opt-in | - | Strata 43.2 | [below](#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata) |
 | GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
 | Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
@@ -136,6 +137,47 @@ llama-perplexity -m M1 -f CORPUS -c 512 --chunks 36 --kl-divergence --kl-diverge
 | Correlation of log-PPL | 99.58% |
 
 Raw logs, server logs and commands: `.posts/data/qwen38-*.{log,txt,err}`, `speed_rs*.jsonl`, `speed_llama*.jsonl`.
+
+## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS vs Strata
+
+Not the reference machine: RTX 2080 SUPER 8 GB, Ryzen 9 7945HX (16 cores), 61 GB RAM, model on btrfs with compression.
+Two-shard GGUF from ISTA-DASLab (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`, 44.9 + 28.8 GB). Strata
+0.2.24 (engine 0.1.72, source commit `03bb4f4`) built from source for sm_75 by its own `setup.sh --build --gguf-dir`,
+`--mtp off --low-ram off --context 8192`, its server with drafting off (`--spec 2 --suffix-draft 0 --lookup-max-t 0`;
+its native pack refuses `--spec` below 2; the log shows 0 of 0 drafts accepted). RustingStrata: `serve --gpu --ctx 8192
+--mtp 0` at `d235116` plus the uncommitted CPU-expert, AVX-512 and fused-kernel changes of this entry.
+
+One script for both servers: a 1,801-token prompt (README text plus one instruction, a unique prefix per request so
+every request is a cold prefill), chat template with thinking off, greedy, 128 generated tokens, streaming. One
+warm-up request, then 6 to 8 measured requests per server start; decode is the steady state (the last requests), the
+first measured request is slower on both while the expert cache settles. Both engines measured the same afternoon, the
+page cache holding all of shard 1 before each RustingStrata run (an arena run drops it; see `STRATA_ARENA` in
+[USAGE.md](USAGE.md)), and nothing else on the GPU.
+
+| | Decode | Prefill |
+|---|---:|---:|
+| RustingStrata `d235116` (before) | ~35.5 tok/s | ~440 tok/s |
+| RustingStrata, default settings | ~38.5 tok/s | ~450 tok/s |
+| RustingStrata `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 42.5-42.6 tok/s | 466-472 tok/s |
+| Strata 0.2.24 | 43.1-43.3 tok/s | 536-549 tok/s |
+
+Where the time goes, per token, decode (Strata's from its own `STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1`, which
+slows it a little; RustingStrata's from the CPU worker's busy time and a CUPTI kernel trace):
+
+- Both run about 6 of the 10 routed experts of a layer on the CPU (cache hit rate ~40% for Strata, ~43% for
+  RustingStrata).
+- CPU experts: Strata ~8.3 ms (about the machine's ~61 GB/s RAM read rate), RustingStrata ~9.8 ms (13.7 ms before).
+- GPU up to each layer's routing: Strata ~14 ms, RustingStrata ~11.9 ms.
+- Prefill is bound by staging the experts that miss VRAM over PCIe (~41 GB a 1.8k prompt at ~13 GB/s); both run a
+  share of them on the CPU. In RustingStrata the copies are busy ~1.9 s and the kernels ~2 s of a ~3.7 s prompt:
+  the link idles while the GPU runs the layers' attention and DeltaNet parts before the routing.
+
+Not equal:
+
+- The opt-in row needs 45 GB of RAM for the arena and pins threads; it was measured on this machine only.
+- Strata keeps its own expert arena in RAM; RustingStrata's default reads the mapped file.
+- Prompt token counts differ by 2 (1,803 for Strata, 1,801 for RustingStrata; different tokenizer files).
+- llama.cpp was not run on this machine.
 
 ## GLM-5.3-Flash UD-Q2_K_XL (119 GB)
 

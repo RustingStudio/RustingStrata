@@ -177,6 +177,36 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `STRATA_AVX512=1` uses the AVX-512 kernels for experts that run on the CPU, in a build for a CPU that has
   AVX-512 VNNI and VBMI (a `target-cpu=native` build on such a machine; the release binaries do not have them). Their
   results differ from the default kernels in the last bits, so greedy output can change at a near tie.
+- On a CPU with AVX-512 VNNI and BMI2 (checked at run time, so the release binaries use them too), IQ2_XXS, IQ2_XS
+  and IQ3_XXS experts on the CPU use AVX-512 kernels: two sub-blocks a step, the signs as a byte mask instead of a
+  table load per 8 weights. They give the bits of the AVX2 kernels and run 1.3-1.5x faster on one thread; prompts
+  that run experts on the CPU (`STRATA_PREFILL_CPU`, batch steps) read each weight row once for eight tokens in these
+  three and in IQ2_S, IQ3_S, Q2_0 and IQ4_NL. `STRATA_NO_Z=1` turns the AVX-512 grid kernels off.
+- A decode step's CPU experts run in one dispatch a layer: the threads take gate/up rows from one counter, and the
+  thread that finishes an expert's gate/up opens its down rows, so threads start on the first experts' downs while
+  others finish the last experts' gate/up instead of waiting at a barrier between the two. Same bits as before; the
+  CPU expert time a token went down 13-15% on Qwen3.8-Flash-Next IQ3_XXS (16 threads). `STRATA_FUSED=0` runs the
+  two passes. Prompt experts on the CPU take the same scheme (`STRATA_ROWS_FUSED_OFF=1` for the old one).
+- `STRATA_PIN=1` pins the CPU expert pool to one logical CPU on each physical core but the first (one thread a core,
+  so one fewer than the cores), and the thread that drives the GPU to the first core and its SMT sibling. With
+  `STRATA_ARENA=1` it was the fastest decode measured on Qwen3.8-Flash-Next IQ3_XXS (see
+  [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)); off by default, measured on one
+  machine only.
+- `STRATA_ARENA=1` reads the first model file into anonymous memory at load instead of mapping it (64 MB pieces on one
+  thread a CPU, ~11 s for 45 GB from the page cache), if it fits with 6 GB of RAM to spare, and pins it for the GPU.
+  The CPU experts then read anonymous memory (about 3% less CPU expert time a token in the measurement above). The
+  copy takes the RAM of the file and drops the file from the page cache as it goes, so a later run of a mapped model
+  reads it from the drive again (`cat` the file to `/dev/null` first). Prompt staging copies from it with one DMA each.
+- `STRATA_HOST_SHARE=N` (needs `STRATA_ARENA=1`, CUDA): in a layer where a token misses at least N experts in VRAM,
+  the GPU computes the last of them from the pinned host copy over PCIe, beside the CPU's. Off by default (0): with
+  the pinned CPU pool it was slower in every measurement.
+- `STRATA_PREFILL_CPU=1`: prompt chunks run a share of the experts that missed VRAM on the CPU, beside the staging
+  copies (the share follows whichever side finishes first, as batch steps already did). Prompt output can differ
+  slightly from the GPU-only path. +4% prompt speed in the measurement above.
+- `STRATA_STATIC=1` gives each CPU expert thread a fixed share of every expert's rows, and `STRATA_NEXT_PREFETCH=N`
+  (with it) has the pool read the top N experts of the next layer's router, run on this layer's input, while the GPU
+  runs that layer (61% of the next layer's CPU experts are in the top 10 on Qwen3.8-Flash-Next). Experimental, off:
+  slower than the one-dispatch pass in every server measurement.
 - `STRATA_TQ_F32=1` runs the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7) with the f32 kernel. By default
   they use an int16 codebook against int8 activations, as the original Strata does. On a Ryzen 5 7600X with the
   RTX 3060 at `--vram-margin 4096` (about 8 GB free) and `--fixed-experts`, Gyro-S decodes at 12.3-12.6 tok/s with the
@@ -442,7 +472,11 @@ folder marked `chattr +m` (no compression) before copying the file in, or onto a
 against 115 tok/s, many more major faults in the same report), so leave it off there.
 
 When the model files fit in RAM with 4 GiB to spare, they are read into the page cache in the background from the
-start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
+start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use. A file that
+holds only the Qwen3.8 Flash-Next n-gram table (`per_layer_token_embd`, 27 GB, a few rows read a token) does not count
+toward that size: with it, a model whose weights fit was taken for one that does not, and the experts placed in VRAM
+were dropped from the page cache (CPU expert time ~8% higher on IQ3_XXS). When the model fits, the CPU expert worker
+also starts no read-ahead thread: its `madvise` calls then only took CPU time from the expert threads.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
 toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
