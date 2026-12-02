@@ -95,7 +95,7 @@ noted, one run each:
 |---|---|---|
 | MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
 | fused MLA, one-wave-a-head kernel (`mla_qpack`) | 198.4, 200.5 | 18.9 |
-| fused MLA on the matrix cores (`mla_attn_wmma`, this build) | 338.7 | 19.9 |
+| fused MLA on the matrix cores (`mla_attn_wmma`) | 338.7 | 19.9 |
 
 Without the cap, with the same kernels and the fallback, a 512-token prompt ran at 29.6 tok/s and decode at 15.5
 (`STRATA_DS_PROF`: 17.2 s for the chunk, 14.2 s of it in the experts, 96% of the missed experts on the CPU).
@@ -121,8 +121,8 @@ Long prompts, same settings with `--ctx` set to fit:
 | prefill, one-wave-a-head kernel | 162.3 tok/s | - |
 | prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
 | decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
-| prefill, indexer grid fixed (this build) | 319.4 tok/s | 274.8 tok/s |
-| decode, `idx_score_dec` (this build) | 17.4 tok/s | 16.1 tok/s |
+| prefill, indexer grid fixed | 319.4 tok/s | 274.8 tok/s |
+| decode, `idx_score_dec` | 17.4 tok/s | 16.1 tok/s |
 | prefill, `STRATA_IDX_WMMA=1` | 372.1 tok/s | - |
 | peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
 
