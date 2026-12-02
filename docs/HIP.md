@@ -82,7 +82,8 @@ STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.ggu
 
 The default overfills the card for two reasons. `hipMalloc` rounds to 2 MiB on this card, and the cache allocates each
 expert matrix separately, so a 1.05 MiB Q4_K gate or up matrix takes 2 MiB (1.90x) and a 1.54 MiB Q6_K down matrix
-1.28x (measured with ctypes `hipMalloc` against `mem_info_vram_used`; 4 MiB and larger allocations cost 1.0x). The
+1.28x (2 MiB / 1.54 MiB is 1.30x; measured with ctypes `hipMalloc` against `mem_info_vram_used`; 4 MiB and larger
+allocations cost 1.0x). The
 cache therefore occupies about 1.6x the bytes it counts. In addition, about 1.6 GiB of scratch and state is allocated
 outside the budget. `STRATA_DS_GPU_EXPERTS=8` reached 14.5 GiB of the 16 GiB within the first prompt chunk;
 `STRATA_DS_GPU_EXPERTS=4` peaks at 7.9 GiB including 1.1 GiB held by the desktop. A pooled allocator for expert-sized

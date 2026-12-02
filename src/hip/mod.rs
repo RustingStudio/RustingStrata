@@ -58,6 +58,10 @@ pub struct Gpu {
     max_smem: usize,
     /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
     sms: usize,
+    /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
+    /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
+    mla_wmma: bool,
+    idx_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
@@ -115,7 +119,7 @@ macro_rules! launch {
 }
 
 /// `kernels.cu` assembled for hiprtc: the compatibility layer, the quant tables, the compile-time switches, the file.
-fn source(k_mode: u32, v_mode: u32) -> String {
+fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     use crate::quant::tables::*;
     let join = |v: Vec<String>| v.join(",");
     format!(
@@ -148,9 +152,7 @@ fn source(k_mode: u32, v_mode: u32) -> String {
         v_mode as u8,
         crate::cuda::tq_bits(k_mode),
         crate::cuda::tq_bits(v_mode),
-        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
-        // card's matrix cores misbehave).
-        (std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)) as u8,
+        hip_wmma as u8,
         GEMM_BM,
         crate::cuda::GEMM_BK,
         tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1),
@@ -197,7 +199,10 @@ impl Gpu {
         let tag = format!("{maj}.{min}");
         crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
-        let src = source(kv_k_mode, kv_v_mode);
+        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
+        // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
+        let hip_wmma = std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true);
+        let src = source(kv_k_mode, kv_v_mode, hip_wmma);
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
@@ -237,7 +242,9 @@ impl Gpu {
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, am: am_buf,
+        let wm = hip_wmma && wmma_arch(&arch);
+        let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -614,15 +621,11 @@ fn kernel_names() -> Vec<String> {
     v
 }
 
-/// `STRATA_IDX_WMMA=1`: the indexer's prompt scores on the matrix cores (off by default, see `Gpu::idx_score`).
-fn idx_wmma() -> bool { std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1") }
-
-/// Whether `kernels.cu` compiles its WMMA paths for `arch` (`GEMM_WMMA`: `STRATA_WMMA` in `compat.h` and
-/// `STRATA_HIP_WMMA` not 0). Kernels that only exist on the matrix cores are launched only then.
-fn wmma(arch: &str) -> bool {
+/// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
+/// `STRATA_HIP_WMMA` is not 0 (`GEMM_WMMA`).
+fn wmma_arch(arch: &str) -> bool {
     const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
-    let base = arch.split(':').next().unwrap_or(arch);
-    ARCHS.contains(&base) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
+    ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
 }
 
 impl Backend for Gpu {
@@ -1147,7 +1150,7 @@ impl Backend for Gpu {
             launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
         } else {
             // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
-            let name = if idx_wmma() && nh <= 64 && wmma(&self.arch) { "idx_score_wmma" } else { "idx_score" };
+            let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };
             launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
         }
         Ok(())
@@ -1160,8 +1163,8 @@ impl Backend for Gpu {
     /// splitting is like CUDA's.
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
         // A prompt or split queries: 32 heads a block on the matrix cores (`mla_attn_wmma`), else 4 (one wave a head).
-        let wm = (nt > 1 || qp != 0) && wmma(&self.arch) && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
-            && vd <= hd && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let wm = (nt > 1 || qp != 0) && self.mla_wmma && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
+            && vd <= hd;
         let packed = if !wm && (qp != 0 || qsc != 1.0) {
             let b = self.alloc(4 * nt * nh * hd)?;
             launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
@@ -1595,7 +1598,7 @@ mod tests {
         let (nh, hd) = (64usize, 128usize);
         let mut st = 11u32;
         let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
-        for (nt, nk, tol) in [(70usize, 300usize, if idx_wmma() { 3e-3f64 } else { 1e-5 }), (2, 333, 1e-5)] {
+        for (nt, nk, tol) in [(70usize, 300usize, if gpu.idx_wmma { 3e-3f64 } else { 1e-5 }), (2, 333, 1e-5)] {
             let q: Vec<f32> = (0..nt * nh * hd).map(|_| 2.0 * rnd()).collect();
             let w: Vec<f32> = (0..nt * nh).map(|_| rnd() / 8.0).collect();
             let k: Vec<f32> = (0..nk * hd).map(|_| 2.0 * rnd()).collect();
@@ -1654,7 +1657,7 @@ mod tests {
             return;
         };
         let arch = hip.arch(0).unwrap();
-        rtc.compile(&source(0, 0), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
+        rtc.compile(&source(0, 0, true), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
     }
 
     /// The gfx11 (RDNA3) WMMA branch compiles, whatever card is present: its intrinsics, operand width and
@@ -1665,6 +1668,6 @@ mod tests {
             eprintln!("skipping: no hiprtc");
             return;
         };
-        rtc.compile(&source(0, 0), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
+        rtc.compile(&source(0, 0, true), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
     }
 }
