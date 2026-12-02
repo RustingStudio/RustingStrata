@@ -139,6 +139,13 @@ struct Engine {
     /// repeat exactly.
     #[arg(long)]
     fixed_experts: bool,
+    /// Decode faster on a card that holds few experts by not running some of them: an expert outside VRAM that a token
+    /// ranks at R or lower among its picks (0-based, by routed weight; in a verify window, every token that picked
+    /// it) is neither read nor computed, and its weight is dropped. Experts in VRAM and prompts are unchanged, but the
+    /// answers differ from the model's (PolyStrata's route tail skip). 0 is off; main engine and Inkling 2 (there not
+    /// with `--fixed-experts`), not with `--parallel`.
+    #[arg(long, default_value_t = 0, value_name = "R")]
+    tail_skip: usize,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
     /// it whose name has "PLE" in it (`STRATA_PLE`).
@@ -477,10 +484,12 @@ impl Engine {
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
     /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
     /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
-    /// this and keep the budget their fraction of free VRAM gives.
+    /// this and keep the budget their fraction of free VRAM gives. Also sets `--tail-skip`, which Inkling 2's CPU
+    /// worker reads (it answers one request at a time).
     fn inkling_margin(&self) -> anyhow::Result<()> {
         let mb = vram_margins(&self.vram_margin, &self.device)?;
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
+        rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
         Ok(())
     }
 
@@ -632,6 +641,11 @@ impl Engine {
         let (notes, parallel, mtp) = resolve_flags(true, self.parallel, self.mtp(), aux_heads)?;
         for n in notes { say!("{n}"); }
         (self.parallel, self.mtp) = (parallel, Some(mtp));
+        // Under --parallel the slots share a step's experts, so one request's skips would depend on the others'.
+        if self.tail_skip > 0 && parallel > 1 {
+            say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
+        }
+        rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
@@ -1402,7 +1416,9 @@ enum CalibrateSub {
 
 fn main() {
     no_power_throttling();
-    if let Err(e) = start() {
+    let r = start();
+    if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
+    if let Err(e) = r {
         say!("error: {e:#}");
         std::process::exit(1);
     }
