@@ -46,7 +46,10 @@ pub struct Gpu {
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
     /// `--kv q8` (the kernels were compiled with `KV_MODE` 0 or 1; HIP has no q4/q2 cache rows).
-    pub kv_q8: bool,
+    /// (0 = f16, 1 = q8, 2 = q4, 3 = q2, 4 = turbo4, 5 = turbo3, 6 = turbo2).
+    pub kv_mode: u32,
+    pub kv_k_mode: u32,
+    pub kv_v_mode: u32,
     /// The Inkling 2 kernel-choice flags (`STRATA_DS_FAST_KERNELS` and friends), read once at creation.
     flags: crate::cuda::InkFlags,
     /// The card's PCI address ("0000:0c:00.0"), read once: `mem_info` finds the card's sysfs entry by it.
@@ -110,7 +113,7 @@ macro_rules! launch {
 }
 
 /// `kernels.cu` assembled for hiprtc: the compatibility layer, the quant tables, the compile-time switches, the file.
-fn source(kv_q8: bool) -> String {
+fn source(k_mode: u32, v_mode: u32) -> String {
     use crate::quant::tables::*;
     let join = |v: Vec<String>| v.join(",");
     format!(
@@ -124,7 +127,7 @@ fn source(kv_q8: bool) -> String {
          __device__ const unsigned char ksigns_iq2xs[128] = {{{}}};\n\
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
-         #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE KV_MODE\n#define V_MODE KV_MODE\n#define TQ_KBITS 4\n#define TQ_VBITS 4\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
+         #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         include_str!("compat.h"),
@@ -138,7 +141,11 @@ fn source(kv_q8: bool) -> String {
         join(KVALUES_IQ4NL.iter().map(|v| v.to_string()).collect()),
         join(crate::quant::TQ_LUT.iter().flatten().map(|v| format!("{v:e}f")).collect()),
         crate::cuda::llama_numerics() as u8,
-        kv_q8 as u8,
+        k_mode as u8,
+        k_mode as u8,
+        v_mode as u8,
+        match k_mode { 0..=4 => 4, 5 => 3, 6 => 2, _ => 4 },
+        match v_mode { 0..=4 => 4, 5 => 3, 6 => 2, _ => 4 },
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
         // card's matrix cores misbehave).
         (std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)) as u8,
@@ -161,6 +168,8 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
+        let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
         let hip = Arc::new(ffi::Hip::open()?);
         hip.check(unsafe { (hip.init)(0) }, "hipInit")
             .map_err(|e| anyhow::anyhow!("{e} (check that `rocminfo` lists the card and that this user can open /dev/kfd)"))?;
@@ -181,15 +190,12 @@ impl Gpu {
             max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK, device as i32).unwrap_or(16 << 10) as usize;
         }
         anyhow::ensure!(max_smem >= (16 << 10), "HIP device reports {max_smem} B of shared memory a block");
-        // The HIP kernels hold an f16 or q8 cache (KV_MODE 0 or 1): refuse q4 and q2 rather than run f16 unasked.
-        anyhow::ensure!(crate::cuda::kv_mode() <= 1, "--kv q4 and q2 are not available on the HIP backend (f16 or q8)");
-        let kv_q8 = crate::cuda::kv_q8();
         let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
         let (maj, min) = rtc.version();
         let tag = format!("{maj}.{min}");
         crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
-        let src = source(kv_q8);
+        let src = source(kv_k_mode, kv_v_mode);
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
@@ -228,7 +234,7 @@ impl Gpu {
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_q8, flags: ink_flags(), pci, max_smem, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode: kv_k_mode, kv_v_mode: kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -464,7 +470,13 @@ impl Gpu {
 
     /// The decode attention kernel and its key positions per block, chosen as on CUDA (`cuda::Gpu::ink_attn_kernel`).
     fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
-        if hd == 128 && nr <= 32 && !self.kv_q8 && self.flags.fast && !self.flags.attn_old { ("ink_attn_128", 128) } else { ("ink_attn", 64) }
+        if hd == 128 && nr <= 32 && self.kv_mode == 0 && self.flags.fast && !self.flags.attn_old {
+            ("ink_attn_128", 128)
+        } else if hd == 128 && nr <= 32 && self.kv_mode == 2 && self.flags.fast {
+            ("ink_attn_128_q4", 128)
+        } else {
+            ("ink_attn", 64)
+        }
     }
 }
 
@@ -726,7 +738,24 @@ impl Backend for Gpu {
         Ok((Buf::new(dev as u64, 4 * n, owner), host.cast()))
     }
 
-    fn kv_words(&self, n: usize) -> usize { if self.kv_q8 { n * 17 / 32 } else { n } }
+    fn kv_words(&self, n: usize) -> usize {
+        match self.kv_k_mode {
+            1 => n * 17 / 32,
+            2 | 4..=6  => n * 9 / 32,
+            3 => n * 3 / 16,
+            _ => n,
+        }
+    }
+
+    fn kv_words_v(&self, n: usize) -> usize {
+        match self.kv_v_mode {
+            1 => n * 17 / 32,
+            2 | 4..=6  => n * 9 / 32,
+            3 => n * 3 / 16,
+            _ => n,
+        }
+    }
+    //{ if self.kv_q8 { n * 17 / 32 } else { n } }
 
     // ---- kernels -------------------------------------------------------------------------------------------------
 
@@ -1010,7 +1039,7 @@ impl Backend for Gpu {
                         pos: usize, nt: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize) -> anyhow::Result<()> {
         // The key-parallel kernels are the same choice as CUDA's; they need the f16 cache (kp16/kp are compiled
         // for KV_MODE 0 only). `win` rides in the kernel's `ring` argument as on CUDA's old path.
-        if hd == 128 && !self.kv_q8 && (self.flags.fast || self.flags.attn_kp4) && !self.flags.attn_old {
+        if hd == 128 && self.kv_mode == 0 && (self.flags.fast || self.flags.attn_kp4) && !self.flags.attn_old {
             let (kn, qb) = if self.flags.attn_kp4 { ("ink_attn_prefill_128_kp", 4) } else { ("ink_attn_prefill_128_kp16", 16) };
             launch!(self, kn, cfg((nt.div_ceil(qb) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
@@ -1071,7 +1100,12 @@ impl Backend for Gpu {
         // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
         // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
         let smem = (attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)) as u32;
-        anyhow::ensure!(smem as usize <= self.max_smem, "attn_prefill_{hd}: {smem} B of shared memory, {} allowed", self.max_smem);
+        // The V-turbo inverse-rotation tile is static shared memory in the compiled kernel (`__shared__ float
+        // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
+        // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
+        // dispatch as HSA_STATUS_ERROR_INVALID_ALLOCATION).
+        let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
+        anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
         Ok(())
@@ -1135,8 +1169,13 @@ impl Backend for Gpu {
     }
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.kv_q8 || (hd % 32 == 0 && n % hd == 0), "q8 KV cache: head_dim {hd} is not a multiple of 32");
-        launch!(self, "kv_store", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+        anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+            anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
+            launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+        } else {
+            launch!(self, "kv_store", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+        }
         Ok(())
     }
 
@@ -1451,7 +1490,7 @@ mod tests {
             return;
         };
         let arch = hip.arch(0).unwrap();
-        rtc.compile(&source(false), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
+        rtc.compile(&source(0, 0), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
     }
 
     /// The gfx11 (RDNA3) WMMA branch compiles, whatever card is present: its intrinsics, operand width and
@@ -1462,6 +1501,6 @@ mod tests {
             eprintln!("skipping: no hiprtc");
             return;
         };
-        rtc.compile(&source(false), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
+        rtc.compile(&source(0, 0), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
     }
 }
