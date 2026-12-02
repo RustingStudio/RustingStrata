@@ -202,6 +202,11 @@ pub trait Backend: Send {
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of every `beside` so far.
     fn beside_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
+    /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Ops after this see the copies of the last `copy_beside`.
+    fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }

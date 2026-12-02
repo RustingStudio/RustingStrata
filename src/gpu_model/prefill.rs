@@ -12,6 +12,14 @@ use crate::weights::Prefetch;
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
+/// Groups the staging area holds (`STRATA_STAGE_GROUPS`, at least 3, default 3): the copies of group j go to section
+/// j % groups, and a prompt chunk stages that many groups at the start of a layer, beside its mixer (`early`). More
+/// groups hide more of a long prompt's expert copies behind the mixers, and take their VRAM from the expert cache.
+fn stage_groups() -> usize {
+    static G: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("STRATA_STAGE_GROUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).max(3))
+}
+
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
@@ -92,7 +100,7 @@ impl Scratch {
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+            staging: gpu.zeros::<u8>(if c.is_moe() { stage_groups() * STAGE * stage_bytes } else { 0 })?,
         })
     }
 
@@ -459,6 +467,33 @@ impl GpuModel<'_> {
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            // Early staging: a prompt chunk long enough to route to nearly every expert stages its first groups of
+            // experts outside VRAM (lowest ids first, the order the MoE below stages them in) now, so the copies run
+            // beside this layer's mixer instead of after its routing. The MoE skips a group that came out the same.
+            let early: Option<Vec<Vec<usize>>> = if rows.is_none() && il < c.n_layer && t * c.n_expert_used >= 4 * c.n_expert
+                && matches!(ly.ffn, Ffn::Moe { .. }) && g.beside_overlaps() && std::env::var("STRATA_EARLY_STAGE").ok().as_deref() != Some("0") {
+                self.cache.as_ref().filter(|ca| ca.layer(il).is_some()).map(|ca| {
+                    let cand: Vec<usize> = (0..c.n_expert).filter(|&e| ca.slot(il, e) < 0).take(stage_groups() * STAGE).collect();
+                    cand.chunks(STAGE).map(<[usize]>::to_vec).collect()
+                })
+            } else { None };
+            if let (Some(gr), Some(lx)) = (&early, self.cache.as_ref().and_then(|ca| ca.layer(il))) {
+                g.copy_beside(&mut || {
+                    for (j, grp) in gr.iter().enumerate() {
+                        for (name, mat) in MATS.iter().zip(&lx.mats) {
+                            let w = self.m.w.layer(il, name)?;
+                            let mut i = 0;
+                            for run in grp.chunk_by(|a, b| *b == a + 1) {
+                                let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
+                                g.htod(slice, &pf.staging, j % stage_groups() * pf.staging.len() / stage_groups() + STAGE * mat.off + i * mat.bytes)?;
+                                crate::weights::cold(slice);
+                                i += run.len();
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
             if il < c.n_layer {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -734,6 +769,11 @@ impl GpuModel<'_> {
                     let (pool, stride) = cache.base(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
+                    // The groups the layer start staged (`early`) stay where they are, each expert in its slot (an expert
+                    // the routing left out keeps an unused one); the GPU runs those that missed, the rest are grouped below.
+                    let early_runs: Vec<Vec<(usize, usize)>> = early.as_ref().map(|gr| gr.iter().map(|grp| grp.iter().enumerate()
+                        .filter(|&(_, e)| missed.binary_search(e).is_ok()).map(|(i, &e)| (e, i)).collect()).collect()).unwrap_or_default();
+                    if early.is_some() { missed.retain(|e| !early_runs.iter().flatten().any(|&(x, _)| x == *e)); }
                     // A batch step: the CPU runs a share of the missed experts (each read once for all rows, in RAM)
                     // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
                     // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
@@ -754,17 +794,20 @@ impl GpuModel<'_> {
                         }
                         pre.send(rs);
                     }
-                    // Staged groups of at most STAGE missed experts, group j in staging third j % 3. Staging holds
+                    // Staged groups of at most STAGE missed experts, group j in staging section j % stage_groups(). Staging holds
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
-                    let half = |j: usize| j % 3 * pf.staging.len() / 3;
-                    let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(STAGE).enumerate()
-                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64))).collect())
+                    let half = |j: usize| j % stage_groups() * pf.staging.len() / stage_groups();  // section j's offset
+                    let ne0 = early.as_ref().map_or(0, Vec::len);
+                    let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
+                        .map(|(j, run)| run.iter().map(|&(e, i)| (e, slot_at(j, i))).collect())
+                        .chain(missed.chunks(STAGE).enumerate().map(|(jj, grp)| grp.iter().enumerate().map(|(i, &e)| (e, slot_at(ne0 + jj, i))).collect()))
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
-                    // (into the third group s - 3 used, done in step s - 1). A step waits only for the copies of the
+                    // (into the section group s - stage_groups() used, done by step s - 1). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
@@ -821,6 +864,10 @@ impl GpuModel<'_> {
                         Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), 0, at(l.hr), ne, r.block, t)?; (at(l.hr), 0) }
                         None => (h, SAME_X),
                     };
+                    // Groups the layer start staged already (`early`): their copies are not repeated.
+                    let pre_staged = |j: usize| j < ne0;
+                    // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
+                    if ne0 > 0 { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         let grp = &staged[j];
                         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -859,7 +906,7 @@ impl GpuModel<'_> {
                                     if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
                                     g.gemm(md.ty, md.rows, md.cols, tp(s0), n0, at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                 }
-                                if let Some(j) = *cp { copy(j)?; }
+                                if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
                                 Ok(())
                             })?;
                         }

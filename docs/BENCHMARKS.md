@@ -159,6 +159,7 @@ page cache holding all of shard 1 before each RustingStrata run (an arena run dr
 | RustingStrata `d235116` (before) | ~35.5 tok/s | ~440 tok/s |
 | RustingStrata, default settings | ~38.5 tok/s | ~450 tok/s |
 | RustingStrata `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 42.5-42.6 tok/s | 466-472 tok/s |
+| RustingStrata, same plus early staging with `STRATA_STAGE_GROUPS=6` | 41.5-41.7 tok/s | 470-473 tok/s (server's own count ~495) |
 | Strata 0.2.24 | 43.1-43.3 tok/s | 536-549 tok/s |
 
 Where the time goes, per token, decode (Strata's from its own `STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1`, which

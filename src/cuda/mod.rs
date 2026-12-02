@@ -74,6 +74,11 @@ pub struct Gpu {
     pub stream: Arc<CudaStream>,
     /// Takes every second launch inside `batch`, so a captured graph runs them as parallel branches.
     side: Arc<CudaStream>,
+    /// `copy_beside`'s stream: host copies apart from `side`, which `batch` also launches kernels on.
+    copy: Arc<CudaStream>,
+    /// Set while `copy_beside` runs (its copies go to `copy`); the event its copies end with.
+    in_copy: std::sync::atomic::AtomicBool,
+    copy_ev: std::sync::Mutex<Option<CudaEvent>>,
     /// Launches so far in the current `batch` (usize::MAX outside one).
     nb: AtomicUsize,
     fns: HashMap<String, CudaFunction>,
@@ -705,7 +710,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1091,6 +1096,9 @@ impl Backend for Gpu {
         Ok(Box::new(Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
+            copy: self.stream.fork()?,
+            in_copy: Default::default(),
+            copy_ev: Default::default(),
             stream: self.stream.clone(),
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
@@ -1137,7 +1145,7 @@ impl Backend for Gpu {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         self.ctx.bind_to_thread()?;
         // Inside `batch` or `beside` a copy goes to the side stream, beside the next launch on the main stream.
-        let st = if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
+        let st = if self.in_copy.load(Relaxed) { &self.copy } else if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
         // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
         if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
         // Pinned host memory (the model arena, `host_register`): one DMA straight from it, no staging through the ring.
@@ -1211,6 +1219,20 @@ impl Backend for Gpu {
         let e = self.side.record_event(None)?;
         if let Some(p) = self.lag.lock().unwrap().replace(e) { self.stream.wait(&p)?; }
         r
+    }
+
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.copy.join(&self.stream)?;
+        self.in_copy.store(true, Relaxed);
+        let r = f();
+        self.in_copy.store(false, Relaxed);
+        *self.copy_ev.lock().unwrap() = Some(self.copy.record_event(None)?);
+        r
+    }
+
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if let Some(e) = self.copy_ev.lock().unwrap().take() { self.stream.wait(&e)?; }
+        Ok(())
     }
 
     fn beside_join(&self) -> anyhow::Result<()> {

@@ -203,6 +203,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `STRATA_PREFILL_CPU=1`: prompt chunks run a share of the experts that missed VRAM on the CPU, beside the staging
   copies (the share follows whichever side finishes first, as batch steps already did). Prompt output can differ
   slightly from the GPU-only path. +4% prompt speed in the measurement above.
+- A prompt chunk that routes to nearly every expert (tokens x experts used >= 4 x experts) copies its first staging
+  groups of experts outside VRAM at the start of each layer, on a copy stream of their own, so the copies run beside
+  the layer's attention or DeltaNet instead of after its routing; the routed experts then skip those copies (an expert
+  the routing left out was copied for nothing). `STRATA_EARLY_STAGE=0` turns it off. `STRATA_STAGE_GROUPS=N` (at
+  least 3, default 3; 16 experts a group) makes the staging area hold more groups, so more copies hide behind the
+  layers' first halves, and takes the VRAM from the expert cache: with `STRATA_ARENA=1` on Qwen3.8-Flash-Next IQ3_XXS,
+  6 groups made the prompt ~4% faster and decode ~2% slower (fewer experts in VRAM). Without the arena the copies
+  stage through host memory first and gain less.
 - `STRATA_STATIC=1` gives each CPU expert thread a fixed share of every expert's rows, and `STRATA_NEXT_PREFETCH=N`
   (with it) has the pool read the top N experts of the next layer's router, run on this layer's input, while the GPU
   runs that layer (61% of the next layer's CPU experts are in the top 10 on Qwen3.8-Flash-Next). Experimental, off:
