@@ -566,9 +566,7 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
 }
 
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(Into::into)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("rusting_strata");
+    let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.amdgcn", cache_key(src, arch, tag)));
     if let Ok(b) = std::fs::read(&path) { return Ok(b) }
     crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
