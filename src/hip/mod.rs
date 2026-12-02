@@ -608,7 +608,19 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 }
 
 /// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here.
-fn kernel_names() -> Vec<String> { crate::cuda::kernel_names(false) }
+fn kernel_names() -> Vec<String> {
+    let mut v = crate::cuda::kernel_names(false);
+    v.push("mla_attn_wmma".to_string());
+    v
+}
+
+/// Whether `kernels.cu` compiles its WMMA paths for `arch` (`GEMM_WMMA`: `STRATA_WMMA` in `compat.h` and
+/// `STRATA_HIP_WMMA` not 0). Kernels that only exist on the matrix cores are launched only then.
+fn wmma(arch: &str) -> bool {
+    const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
+    let base = arch.split(':').next().unwrap_or(arch);
+    ARCHS.contains(&base) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
+}
 
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "hip" }
@@ -1129,26 +1141,34 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16: Wave32 cards (gfx11/12) have no
-    /// such instruction and `compat.h` defines `mma16816` only as the sm_75 two-step m16n8k8 for CUDA, so they take the
-    /// one-warp-a-head kernel for every query count. Split or scaled queries (`mla_prompt`) are first packed into
-    /// whole scaled rows by `mla_qpack`. Key splitting is like CUDA's.
+    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16, which Wave32 cards (gfx11/12) do
+    /// not have; a prompt or split queries take `mla_attn_wmma` instead, the same kernel on the WMMA matrix cores.
+    /// Without WMMA (`STRATA_HIP_WMMA=0`, `STRATA_MLA_SIMT`, an unsupported shape) the one-wave-a-head kernel runs
+    /// every query count, its split or scaled queries packed into whole scaled rows by `mla_qpack` first. Key
+    /// splitting is like CUDA's.
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        let packed = if qp != 0 || qsc != 1.0 {
+        // A prompt or split queries: 32 heads a block on the matrix cores (`mla_attn_wmma`), else 4 (one wave a head).
+        let wm = (nt > 1 || qp != 0) && wmma(&self.arch) && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
+            && vd <= hd && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let packed = if !wm && (qp != 0 || qsc != 1.0) {
             let b = self.alloc(4 * nt * nh * hd)?;
             launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
             Some(b)
         } else { None };
-        let q = packed.as_ref().map_or(q, |b| b.addr());
-        let hb = 4;
-        let smem = 4 * hb * hd + 128 * (hd / 2 + 1);
+        let (q, qp, qsc) = match &packed { Some(b) => (b.addr(), 0u64, 1.0f32), None => (q, qp, qsc) };
+        let hb = if wm { 32 } else { 4 };
+        let smem = if wm { 2 * 32 * (hd + 8) + 4 * 2 * 32 * 33 + 2 * 32 * 40 + 4 * 64 } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
         let blocks = nt * nh / hb;
-        let nsp = (8 * self.sms as usize).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        let nsp = (8 * self.sms).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
         let part = if nsp > 1 { Some(self.alloc(nt * nh * nsp * (vd + 2) * 4)?) } else { None };
         let pa = part.as_ref().map_or(0, |b| b.addr());
-        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (128, 1, 1), shared_mem_bytes: smem as u32 };
-        launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if wm { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        if wm {
+            launch!(self, "mla_attn_wmma", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
+        } else {
+            launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
+        }
         if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
         Ok(())
     }
@@ -1481,6 +1501,74 @@ mod tests {
             eprintln!("hd {hd} T {t}: max |diff| = {worst:e} at {at} (row {}, head {}, d {}): got {gv_} want {}",
                       at / (nh * hd), (at / hd) % nh, at % hd, want[at]);
             assert!(worst < 5e-3, "hd {hd}: max |diff| = {worst} at {at}");
+        }
+    }
+
+    /// MLA prompt attention (`mla_attn` with several queries: `mla_attn_wmma` on WMMA cards) against an f64 reference
+    /// at GigaChat 4's shape (32 heads, rows of 576 = 512 latent + 64 rope, V the first 512): all positions up to the
+    /// query, a selected key list, split queries with a scale (`mla_prompt`'s form), and few queries, which split the
+    /// keys and go through `mla_combine`.
+    #[test]
+    fn mla_attn_prompt_matches_cpu() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd, vd) = (32usize, 576usize, 512usize);
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let nk = 700;
+        let kc: Vec<u16> = (0..nk * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+        let half = |h: u16| f16::from_bits(h).to_f32() as f64;
+        // (queries, selected keys a query or 0 for all up to it, split queries)
+        for (nt, sel, split) in [(40usize, 0usize, false), (40, 300, false), (37, 0, true), (3, 0, true), (2, 500, false)] {
+            let base = nk - nt;
+            let qsc = if split { 0.07f32 } else { 1.0 };
+            let qf: Vec<f32> = (0..nt * nh * hd).map(|_| rnd() * if split { 1.0 } else { 0.07 }).collect();
+            let (idx, cnt): (Vec<u32>, Vec<i32>) = if sel > 0 {
+                let mut idx = vec![0u32; nt * sel];
+                for t in 0..nt { for j in 0..sel { idx[t * sel + j] = ((j * 7 + t * 13) % (base + t + 1)) as u32; } }
+                (idx, vec![sel as i32; nt])
+            } else { (vec![], (0..nt).map(|t| (base + t + 1) as i32).collect()) };
+            let mut want = vec![0f64; nt * nh * vd];
+            for t in 0..nt {
+                let keys: Vec<usize> = (0..cnt[t] as usize).map(|j| if sel > 0 { idx[t * sel + j] as usize } else { j }).collect();
+                for h in 0..nh {
+                    let qr = &qf[(t * nh + h) * hd..][..hd];
+                    let qh: Vec<f64> = qr.iter().map(|&v| f16::from_f32(v * qsc).to_f32() as f64).collect();
+                    let s: Vec<f64> = keys.iter().map(|&k| (0..hd).map(|d| qh[d] * half(kc[k * hd + d])).sum()).collect();
+                    let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let den: f64 = e.iter().sum();
+                    for d in 0..vd {
+                        want[(t * nh + h) * vd + d] = keys.iter().zip(&e).map(|(&k, w)| w * half(kc[k * hd + d])).sum::<f64>() / den;
+                    }
+                }
+            }
+            // Split form: the first vd dims a (query, head) in q, rows vd apart; the rest from the start of a qp row, rows
+            // qps = hd apart (`mla_prompt` points qp at the rope part of its query rows).
+            let (qbuf, qpbuf): (Vec<f32>, Vec<f32>) = if split {
+                (qf.chunks_exact(hd).flat_map(|r| r[..vd].to_vec()).collect(), qf.chunks_exact(hd).flat_map(|r| { let mut v = r[vd..].to_vec(); v.resize(hd, 0.0); v }).collect())
+            } else { (qf.clone(), vec![]) };
+            let gq = g.alloc(4 * qbuf.len()).unwrap();
+            let gqp = g.alloc(4 * qpbuf.len().max(1)).unwrap();
+            let gk = g.alloc(2 * kc.len()).unwrap();
+            let gi = g.alloc(4 * idx.len().max(1)).unwrap();
+            let gc = g.alloc(4 * nt).unwrap();
+            let go = g.alloc(4 * want.len()).unwrap();
+            g.put(&qbuf, &gq, 0).unwrap();
+            if split { g.put(&qpbuf, &gqp, 0).unwrap(); }
+            g.put(&kc, &gk, 0).unwrap();
+            if sel > 0 { g.put(&idx, &gi, 0).unwrap(); }
+            g.put(&cnt, &gc, 0).unwrap();
+            let (qp, qps) = if split { (gqp.addr(), hd) } else { (0, 0) };
+            g.mla_attn(gq.addr(), gk.addr(), if sel > 0 { gi.addr() } else { 0 }, gc.addr(), go.addr(), nt, nh, hd, vd, sel,
+                       *cnt.iter().max().unwrap() as usize, qp, qps, qsc).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, want.len()).unwrap();
+            let scale = want.iter().fold(0f64, |a, &v| a.max(v.abs()));
+            let worst = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0f64, f64::max);
+            eprintln!("nt {nt} sel {sel} split {split}: max |diff| {worst:e} of max |want| {scale:e}");
+            assert!(worst < 1e-3, "nt {nt} sel {sel} split {split}: max |diff| {worst} (max |want| {scale})");
         }
     }
 

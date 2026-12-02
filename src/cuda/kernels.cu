@@ -3073,6 +3073,118 @@ extern "C" __global__ void __launch_bounds__(256) mla_attn_tc(const float* q, co
     }
 }
 
+#if STRATA_HIP
+// `mla_attn_tc` on the WMMA matrix cores (gfx11/12, the HIP backend): same inputs and outputs, block = (query t, 32
+// heads, key split z), 8 waves, a tile of 32 keys in shared memory with rows of hd + 8 halves (48.6 KiB at hd 576, where
+// `mla_attn_tc`'s Q tile would not fit a 64 KiB block). Wave w takes heads 16 (w & 1) .. +16 throughout; for S = Q K^T
+// it holds its own f16 Q rows in registers for half of hd (w >> 2) and computes the 16 x 16 score tile of keys
+// 16 ((w >> 1) & 1) .. +16, and the two halves are added in a fixed order in shared memory. The online softmax is
+// `mla_attn_tc`'s (wave w keeps max and sum of heads 4w .. 4w + 3). For O += P V wave w takes the value dims
+// (w >> 1) vd / 4 .. +vd / 4, 16 at a time, its results in AMD's layout (rows STRATA_WMMA_ROW). Needs nh % 32 == 0,
+// hd % 32 == 0, hd <= 576, vd % 64 == 0, vd <= 512.
+extern "C" __global__ void __launch_bounds__(256) mla_attn_wmma(const float* q, const u16* kc, const unsigned* idx, const int* cnt, float* out,
+                                                                float* part, int nh, int hd, int vd, int ns, int nsp, const float* qp, int qps, float qsc) {
+#if GEMM_WMMA
+    extern __shared__ float sm[];
+    const float ninf = __int_as_float(0xff800000);
+    const int t = blockIdx.x, h0 = blockIdx.y * 32, z = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31, l16 = l & 15;
+    const int w0 = STRATA_WMMA_K0(l), n = cnt[t], hs = hd + 8, mt = w & 1, nt = (w >> 1) & 1, kh = w >> 2, dq = w >> 1;
+    const int nks = hd / 32, nq = vd / 64, half = hd / 2;
+    u16* ks = (u16*)sm;                  // [32][hs] keys of the tile
+    float* sp = (float*)(ks + 32 * hs);  // [2][32][33] scores, one plane per half of hd
+    u16* ps = (u16*)(sp + 2 * 32 * 33);  // [32][40] P in halves
+    float* al = (float*)(ps + 32 * 40);  // [32] rescale of the step, at the end the sums
+    float* mm = al + 32;                 // [32] the maxima at the end
+    strata_hip::strata_hk qa[18];
+    {
+        size_t th = (size_t)t * nh + h0 + mt * 16 + l16;
+#pragma unroll
+        for (int s = 0; s < 18; s++) if (s < nks)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) {
+                int d = kh * half + 16 * s + w0 + e;
+                float v = qp ? (d >= vd ? qp[th * qps + d - vd] : q[th * vd + d]) : q[th * hd + d];
+                qa[s][e] = (_Float16)(v * qsc);
+            }
+    }
+    const unsigned* sel = idx ? idx + (size_t)t * ns : nullptr;
+    const int per = ((n + nsp - 1) / nsp + 31) & ~31, jb = z * per, je = min(n, jb + per), hw = hd / 8;
+    strata_hip::strata_f8 acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    float rm[4] = {ninf, ninf, ninf, ninf}, rl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j0 = jb; j0 < je; j0 += 32) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 32 * hw; i += 256) {
+            int r = i / hw, c = i % hw, j = j0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (j < je) v = ((const uint4*)(kc + (size_t)(sel ? sel[j] : j) * hd))[c];
+            *(uint4*)(ks + r * hs + 8 * c) = v;
+        }
+        __syncthreads();
+        {
+            strata_hip::strata_f8 c;
+#pragma unroll
+            for (int i = 0; i < 8; i++) c[i] = 0.0f;
+            const u16* kb = ks + (nt * 16 + l16) * hs + kh * half + w0;
+#pragma unroll
+            for (int s = 0; s < 18; s++) if (s < nks) c = strata_hip::strata_wmma(qa[s], strata_hip::strata_ld_wmma(kb + 16 * s), c);
+#pragma unroll
+            for (int i = 0; i < 8; i++) sp[(kh * 32 + mt * 16 + STRATA_WMMA_ROW(l, i)) * 33 + nt * 16 + l16] = c[i];
+        }
+        __syncthreads();
+        bool ok = j0 + l < je;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int r = 4 * w + i;
+            float s = ok ? sp[r * 33 + l] + sp[(32 + r) * 33 + l] : ninf, mx = s;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            float mn = fmaxf(rm[i], mx), a = expf(rm[i] - mn), p = ok ? expf(s - mn) : 0.0f, sum = p;
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            rl[i] = rl[i] * a + sum;
+            rm[i] = mn;
+            ps[r * 40 + l] = f2h(p);
+            if (l == 0) al[r] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            float a = al[mt * 16 + STRATA_WMMA_ROW(l, i)];
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < nq) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + (mt * 16 + l16) * 40 + k0 + w0);
+            const u16* vb = ks + (k0 + w0) * hs + dq * (vd / 4) + l16;
+#pragma unroll
+            for (int j = 0; j < 8; j++) if (j < nq) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, hs), acc[j]);
+        }
+    }
+    __syncthreads();
+    if (l == 0) for (int i = 0; i < 4; i++) { mm[4 * w + i] = rm[i]; al[4 * w + i] = rl[i]; }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r = mt * 16 + STRATA_WMMA_ROW(l, i);
+        size_t th = (size_t)t * nh + h0 + r;
+#pragma unroll
+        for (int j = 0; j < 8; j++) if (j < nq) {
+            int d = dq * (vd / 4) + 16 * j + l16;
+            if (nsp == 1) out[th * vd + d] = acc[j][i] / al[r];
+            else part[(th * nsp + z) * (vd + 2) + 2 + d] = acc[j][i];
+        }
+    }
+    if (nsp > 1 && threadIdx.x < 32) {
+        float* o = part + (((size_t)t * nh + h0 + threadIdx.x) * nsp + z) * (vd + 2);
+        o[0] = mm[threadIdx.x]; o[1] = al[threadIdx.x];
+    }
+#endif
+}
+#endif
+
 // Lightning-indexer scores (GigaChat 4): out[t][j] = sum_h max(q[t][h] . k[j], 0) * w[t][h], head dim 128. Block =
 // (64 keys, 64 queries), thread = 4 keys x 4 queries. The key tile stays in shared memory as [dim][key]; each head's
 // queries come in 4 slices of 32 dims as [dim][query], so a thread reads its 4 keys and its 4 queries as one float4

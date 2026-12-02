@@ -94,7 +94,8 @@ noted, one run each:
 | | pp 4096 (tok/s) | decode after it (tok/s) |
 |---|---|---|
 | MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
-| fused MLA (`mla_qpack`, this build) | 198.4, 200.5 | 18.9 |
+| fused MLA, one-wave-a-head kernel (`mla_qpack`) | 198.4, 200.5 | 18.9 |
+| fused MLA on the matrix cores (`mla_attn_wmma`, this build) | 338.7 | 19.9 |
 
 Without the cap, with the same kernels and the fallback, a 512-token prompt ran at 29.6 tok/s and decode at 15.5
 (`STRATA_DS_PROF`: 17.2 s for the chunk, 14.2 s of it in the experts, 96% of the missed experts on the CPU).
@@ -105,10 +106,27 @@ heads back separately. `mla_qpack` now builds the scaled query rows on the card 
 trip. A `rocprofv3 --kernel-trace` of two 2048-token prompts on the fallback showed 6.4 s of kernel time in 26 s of
 wall time, 5.2 s of it in `mla_attn`.
 
-At pp 4096 MLA attention still takes 1.1 to 3.9 s of each 1024-token chunk (it grows with the keys a query reads, up
-to the indexer's 2048) against about 1.8 s for the experts. The kernel is the one-warp-a-head `mla_attn` on the CUDA
-cores, because CUDA's `mla_attn_tc` uses `m16n8k16` and needs more shared memory than a 64 KiB block has. Porting it
-to WMMA is the next step.
+CUDA's prompt kernel `mla_attn_tc` uses `m16n8k16` and keeps 32 query rows of 576 halves in shared memory, more
+than a 64 KiB block has room for beside the key tile. `mla_attn_wmma` computes the same thing on the WMMA matrix
+cores: each wave holds its slice of the queries in registers, so shared memory holds only the 32-key tile, the
+partial scores and P (48.6 KiB). It took MLA from 1.1-3.9 s to 0.4-1.1 s of each 1024-token chunk at pp 4096.
+`hip::tests::mla_attn_prompt_matches_cpu` checks it against an f64 reference (all positions, a selected key list,
+split scaled queries, key splits; largest difference 2e-5), and greedy output is identical to the one-wave-a-head
+kernel. `STRATA_MLA_SIMT=1` selects that kernel.
+
+Long prompts, same settings with `--ctx` set to fit:
+
+| | pp 32768 | pp 65536 |
+|---|---|---|
+| prefill, one-wave-a-head kernel | 162.3 tok/s | - |
+| prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
+| decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
+| peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
+
+The experts take about 1.6 s of every 1024-token chunk at any depth. The MLA part grows linearly with depth, from
+0.5 s for the first chunk to 5.0 s at 57k: attention reads at most 2048 keys, so the growth is the lightning indexer,
+which scores every earlier key for every query, reads the scores back and selects the top 2048 on the host. A decode
+step at 64k takes 107 ms, 65 ms of it in the same part.
 
 Greedy output matches `STRATA_GIGA_CPU_ATTN=1` (MLA attention on the CPU) until the first near-tie: on a 0.8k-token
 prompt the first token's two best candidates are 0.024 logits apart on the GPU and 0.037 on the CPU, and the order
@@ -234,7 +252,7 @@ FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
 1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
    from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to). A version
    modelled on CUDA's made no difference on GigaChat 4 with `STRATA_DS_GPU_EXPERTS=4` (pp 512 156.8 vs 156.6 tok/s).
-2. MLA prompt attention on the matrix cores (see "Run GigaChat 4 on a 16 GB card").
+2. GigaChat 4: the indexer's top-2048 selection on the card (see "Run GigaChat 4 on a 16 GB card").
 3. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
    numbers from Strata in the handoff).
 
