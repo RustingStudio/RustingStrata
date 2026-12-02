@@ -183,36 +183,47 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   that run experts on the CPU (`STRATA_PREFILL_CPU`, batch steps) read each weight row once for eight tokens in these
   three and in IQ2_S, IQ3_S, Q2_0 and IQ4_NL; sixteen at a time where a prompt routes that many tokens to one expert,
   the grid types then with the signs in the weights and 128 added to the activations (one instruction fewer a token,
-  same bits; `STRATA_NO_OFF=1` keeps eight). About 5% less CPU time for a prompt's experts; within noise on prompt
-  speed in the measurement below, where the CPU takes about a quarter of the experts. `STRATA_NO_Z=1` turns the AVX-512 grid kernels off.
+  same bits; `STRATA_NO_OFF=1` keeps eight). For leftover tails, single-token tails use a single dot, 2-9 tokens use
+  eight-token calls (plus a single dot for 9), and 10-15 tokens use a padded sixteen-token call (bit-identical to
+  individual dots). `STRATA_NO_Z=1` turns the AVX-512 grid kernels off (falling back to AVX2).
 - A decode step's CPU experts run in one dispatch a layer: the threads take gate/up rows from one counter, and the
-  thread that finishes an expert's gate/up opens its down rows, so threads start on the first experts' downs while
-  others finish the last experts' gate/up instead of waiting at a barrier between the two. Same bits as before; the
-  CPU expert time a token went down 13-15% on Qwen3.8-Flash-Next IQ3_XXS (16 threads). `STRATA_FUSED=0` runs the
-  two passes. Prompt experts on the CPU take the same scheme (`STRATA_ROWS_FUSED_OFF=1` for the old one).
+  thread that finishes an expert's gate/up opens its down rows, so workers can claim ready down-projection chunks from
+  any finished expert instead of waiting in expert order or at a barrier between passes (keeping the same accumulation
+  order and bits). Decode reuses the worker's scratch buffers across MoE layers; `STRATA_FUSED_GU_ROWS` and
+  `STRATA_FUSED_DOWN_ROWS` (positive integer, default 128 each) override the gate/up and down row chunk sizes. The CPU
+  expert time a token went down 13-15% on Qwen3.8-Flash-Next IQ3_XXS (16 threads). `STRATA_FUSED=0` runs the two
+  passes. Prompt experts on the CPU take the same scheme (`STRATA_ROWS_FUSED_OFF=1` for the old one).
 - `STRATA_PIN=1` pins the CPU expert pool to one logical CPU on each physical core but the first (one thread a core,
   so one fewer than the cores), and the thread that drives the GPU to the first core and its SMT sibling. With
   `STRATA_ARENA=1` it was the fastest decode measured on Qwen3.8-Flash-Next IQ3_XXS (see
   [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)); off by default, measured on one
   machine only.
 - `STRATA_ARENA=1` reads the first model file into anonymous memory at load instead of mapping it (64 MB pieces on one
-  thread a CPU, ~11 s for 45 GB from the page cache), if it fits with 6 GB of RAM to spare, and pins it for the GPU.
-  The CPU experts then read anonymous memory (about 3% less CPU expert time a token in the measurement above). The
+  thread a CPU, ~7-11 s for 45 GB from the page cache), if it fits with 6 GB of RAM to spare, and pins it for the GPU.
+  The CPU experts then read anonymous memory (about 3% less CPU expert time a token in the Qwen3.8-Flash-Next
+  measurement in [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)). The
   copy takes the RAM of the file and drops the file from the page cache as it goes, so a later run of a mapped model
-  reads it from the drive again (`cat` the file to `/dev/null` first). Prompt staging copies from it with one DMA each.
-- `STRATA_HOST_SHARE=N` (needs `STRATA_ARENA=1`, CUDA): in a layer where a token misses at least N experts in VRAM,
-  the GPU computes the last of them from the pinned host copy over PCIe, beside the CPU's. Off by default (0): with
-  the pinned CPU pool it was slower in every measurement.
+  reads it from the drive again (`cat` the file to `/dev/null` first). Prompt staging copies from it with one DMA each,
+  skips `madvise` read-ahead for arena-backed weights, and can begin staging the next layer's likely cold experts before
+  the current layer's combine finishes.
+- `STRATA_HOST_SHARE=N` (needs `STRATA_ARENA=1`, CUDA; `STRATA_HOST_BLOCKS` overrides CUDA blocks per matrix, default 8):
+  in a layer where a token misses at least N experts in VRAM, the GPU computes the last of them from the pinned host
+  copy over PCIe, beside the CPU's. Off by default (0): with the pinned CPU pool it was slower in every measurement.
 - `STRATA_PREFILL_CPU=1`: prompt chunks run a share of the experts that missed VRAM on the CPU, beside the staging
-  copies. The split adapts to CPU and GPU completion times. `STRATA_CPU_FRAC` fixes the share to a value from 0 to 1.
-  Prompt output can differ slightly from the GPU-only path. +4% prompt speed in the measurement above.
+  copies. The split adapts to measured CPU and GPU completion times (using CUDA events where available) and weighs each
+  expert by both transfer savings and routed row count. On CUDA, pinned activation downloads overlap routing and CPU
+  expert outputs are packed into one contiguous upload on the copy stream while GPU work finishes. `STRATA_CPU_FRAC`
+  fixes the share to a value from 0 to 1. Prompt output can differ slightly from the GPU-only path. With
+  `STRATA_ARENA=1` and `STRATA_PIN=1` on Qwen3.8-Flash-Next IQ3_XXS, prompt speed reached ~646 tok/s (up from
+  ~450-470 tok/s earlier; see [BENCHMARKS.md](BENCHMARKS.md#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata)).
 - A sufficiently long prompt chunk (tokens x experts used >= 4 x experts) stages some experts outside VRAM at the
-  start of each layer so the copies overlap attention or DeltaNet. The window adapts to how many of the early
-  copies the GPU uses and leaves room for the planned CPU share. `STRATA_EARLY_STAGE=0` turns it off.
-  `STRATA_STAGE_GROUPS=N` (at least 3, default 3, 16 experts a group) lets more copies overlap the
-  layers' first halves, and takes the VRAM from the expert cache: with `STRATA_ARENA=1` on Qwen3.8-Flash-Next IQ3_XXS,
-  6 groups made the prompt ~4% faster and decode ~2% slower (fewer experts in VRAM). Without the arena the copies
-  stage through host memory first and gain less.
+  start of each layer so the copies overlap attention or DeltaNet; when the next layer's weights are pinned
+  (`STRATA_ARENA=1`), prefill also starts staging the next layer's likely cold experts before the current combine.
+  The window adapts to how many of the early copies the GPU uses and leaves room for the planned CPU share.
+  `STRATA_EARLY_STAGE=0` turns it off. `STRATA_STAGE_GROUPS=N` (at least 3, default 3, 16 experts a group) lets more
+  copies overlap the layers' first halves, and takes the VRAM from the expert cache: in an earlier `STRATA_ARENA=1` run
+  on Qwen3.8-Flash-Next IQ3_XXS (`155f6bc`), 6 groups made the prompt ~4% faster and decode ~2% slower (fewer experts in
+  VRAM). Without the arena the copies stage through host memory first and gain less.
 - `STRATA_STATIC=1` gives each CPU expert thread a fixed share of every expert's rows, and `STRATA_NEXT_PREFETCH=N`
   (with it) has the pool read the top N experts of the next layer's router, run on this layer's input, while the GPU
   runs that layer (61% of the next layer's CPU experts are in the top 10 on Qwen3.8-Flash-Next). Experimental, off:
@@ -486,7 +497,8 @@ start and nothing is dropped, so experts that run on the CPU do not wait for the
 holds only the Qwen3.8 Flash-Next n-gram table (`per_layer_token_embd`, 27 GB, a few rows read a token) does not count
 toward that size: with it, a model whose weights fit was taken for one that does not, and the experts placed in VRAM
 were dropped from the page cache (CPU expert time ~8% higher on IQ3_XXS). When the model fits, the CPU expert worker
-also starts no read-ahead thread: its `madvise` calls then only took CPU time from the expert threads.
+also starts no read-ahead thread (and prefill skips its read-ahead thread once the model is preloaded or when weights
+are in the pinned arena): its `madvise` calls then only took CPU time from the expert threads.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
 toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
