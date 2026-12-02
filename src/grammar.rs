@@ -130,7 +130,7 @@ impl Json {
         p.strip_prefix('/')?.split('/').try_fold(self, |j, t| {
             let t = t.replace("~1", "/").replace("~0", "~");
             match j {
-                Json::Map(_) => j.get_opt(&t),
+                Json::Map(_) => j.get_opt(&t).and_then(Json::opt),
                 Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)),
                 Json::Leaf(_) => None,
             }
@@ -769,6 +769,8 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
             "required": ["url", "scale"]}}}"##);
         assert!(full(&g, r#"{"url": "https:\/\/example.com\/a", "scale": 1e10}"#));
         assert!(full(&g, r#"{"url": "<\/script>", "scale": 2.5e-10}"#));
+        // A $ref pointing to a null definition must still be rejected as unresolved.
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": null}}}}"##).is_err());
         // A large const repeated through $refs, and a $ref chain past the depth bound, are refused.
         let big = "x".repeat(4000);
         let refs = vec![r##"{"$ref": "#/$defs/a"}"##; 100].join(",");
