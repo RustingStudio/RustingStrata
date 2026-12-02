@@ -2095,6 +2095,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
+                // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
+                // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
+                // image prompt can still run into "context full".
+                let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
+                if over(&alone)? {
+                    eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
+                    msgs.pop();
+                    continue;
+                }
+                let mut dropped = 0;
+                while over(&msgs)? {
+                    msgs.drain(first..first + 2);
+                    dropped += 1;
+                }
+                if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
                 let _live = term::Live::start();
                 let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
                 let (ids, logits) = match &image_input {
@@ -2115,12 +2132,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, room(&engine, ids.len(), n), think_cap, &mut |t| {
+                let cap = room(&engine, ids.len(), n);
+                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
                 })?;
                 println!("{}", if dim { "\x1b[0m" } else { "" });
+                if out.len() == cap && cap < n { eprintln!("(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
                 // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate.
                 let hit = match (h0, r.expert_summary()) {
                     (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses =>
