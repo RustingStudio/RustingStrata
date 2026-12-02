@@ -1523,6 +1523,11 @@ pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::A
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
+/// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged
+/// copies from it skip the pinned ring. False without a GPU or when the backend cannot.
+pub fn pin_host(data: &[u8]) -> bool {
+    dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false)))
+}
 /// (backend, resident expert slots, bytes of all uploaded weights) when the GPU path is open.
 pub fn dev_info() -> Option<(&'static str, usize, usize)> {
     dev::get().map(|d| d.lock().unwrap().info())

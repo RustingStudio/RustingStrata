@@ -145,6 +145,32 @@ flips; a 3k-token prompt agrees for about 30 tokens. Runs are repeatable with `S
 adapts the CPU's share of the missed experts to timing, and the CPU computes them at a different precision, so two
 default runs can differ after a near-tie.
 
+The experts that miss the cache are split between the CPU and the card by timing (`STRATA_DS_CPU_SHARE` fixes the
+CPU's share). Each expert the card takes is copied from the mapped model file for the chunk. Without pinning, that copy
+goes through the backend's pinned ring: one CPU thread copies the bytes from the page cache into the ring and the DMA
+reads them from there, so every byte crosses the memory bus three times and competes with the CPU's own experts. A
+temporary timer per layer measured about 4 GB/s for those copies, and the CPU's share settled at about 0.6.
+
+`STRATA_DS_PIN=1` registers the experts' part of the mapped file with `hipHostRegister` at load (93 tensors, 21.2 GB,
+2.0 s), so the DMA reads the page cache directly. The copies then run at about 8 GB/s and the CPU's experts get faster
+too, because no copy competes with them. The registered pages stay locked in RAM for the life of the process, so the
+switch is off by default: it suits a machine with RAM to spare beside the file. Greedy output does not change.
+
+A larger prompt chunk (`STRATA_DS_CHUNK`, default 1024) copies each missed expert once for more tokens. Up to 1953
+tokens the chunk's activations fit the fused expert path's scratch buffer; above that the experts fall back to one
+round trip each. At pp 4096, `--ctx 5120`, one run each:
+
+| | prefill (tok/s) | decode (tok/s) | peak VRAM |
+|---|---|---|---|
+| `STRATA_DS_GPU_EXPERTS=4`, chunk 1024 | 335.9 | 19.3 | 7.9 GiB |
+| budget 4, `STRATA_DS_CHUNK=1536` | 365.8, 368.9 | 19.6, 19.4 | 8.1 GiB |
+| budget 6, chunk 1024 | 338.0 | 20.7 | 11.3 GiB |
+| budget 6, chunk 1536 | 383.5 | 20.8 | 11.5 GiB |
+| budget 4, chunk 1536, `STRATA_DS_PIN=1` | 452.0 | 24.7 | 8.1 GiB |
+
+A larger cache moves fewer experts to the card than its size suggests: with budget 6 the hits rose from about 2,070 to
+3,550 a chunk, and the timing split gave the CPU a larger share of the remaining misses.
+
 ## How it works
 
 - `src/hip/compat.h` is prepended to `kernels.cu`: it supplies the CUDA intrinsics the source uses (`__shfl_*_sync`,
@@ -208,6 +234,8 @@ default runs can differ after a near-tie.
   `mla_attn_wmma`.
 - `STRATA_IDX_WMMA=1` computes GigaChat 4's indexer scores for a prompt on the matrix cores (f16 products; changes
   the selected keys where scores are close).
+- `STRATA_DS_PIN=1` page-locks GigaChat 4's routed experts in the mapped file (about 21 GB of RAM), so staged copies
+  are DMAs from it instead of going through the pinned ring.
 - `STRATA_HIP_WMMA=0` uses the CUDA-core multiplications in the prefill GEMM and in both products of the prefill
   attention instead of the matrix cores.
 - `STRATA_DS_FAST_KERNELS=0` runs Inkling 2 on the older attention and controller kernels (see "Faster Inkling 2
