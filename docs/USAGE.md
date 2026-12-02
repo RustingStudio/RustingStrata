@@ -479,8 +479,9 @@ them. It is slower and off by default: kernel reads reach about 11.8 GB/s agains
 on the bus hold the cores the resident experts' tiles would use (pp 9000: 953-1023 tok/s staged, 879-906 in place,
 bit-identical logits). It is the same-binary A/B side for the staging path.
 
-A prompt chunk runs a share of the experts that missed VRAM on the CPU, beside the GPU's copies and GEMMs, and
-stages the rest over PCIe; the share starts at 40% a layer and follows whichever side finishes first. On
-Qwen3.8-Flash-Next UD-IQ4_XS (8-core Ryzen, PCIe 3.0) pp 4096 went 1042 to 1291 tok/s and pp 9000 1024 to 1153.
-`STRATA_CPU_FRAC=X` fixes the share (0 to 1) instead, and `STRATA_CPU_FRAC=0` leaves a prompt chunk on the staged
-path alone. `--fixed-experts` keeps the starting share, so two runs of one prompt compute the same bits.
+`STRATA_PREFILL_CPU=1` lets a prompt chunk run a share of the experts that missed VRAM on the CPU, beside the GPU's
+copies and GEMMs, and stage the rest over PCIe; the share starts at 40% a layer and follows whichever side finishes
+first. On Qwen3.8-Flash-Next UD-IQ4_XS (8-core Ryzen, PCIe 3.0) pp 4096 went 1042 to 1291 tok/s and pp 9000 1024 to
+1153. It is off by default because an expert computed on the CPU rounds differently, so greedy output can change.
+With it on, `STRATA_CPU_FRAC=X` fixes the share (0 to 1), and `--fixed-experts` keeps the starting share, so two runs
+of one prompt compute the same bits.

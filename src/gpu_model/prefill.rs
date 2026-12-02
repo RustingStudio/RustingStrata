@@ -30,6 +30,11 @@ static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::e
 /// (2.7 MB at 14 GB/s); a single global share taking the last ids instead lost (879 at pp 9000), at ~60 us a row.
 pub(super) const PF_CPU_FRAC: f64 = 0.4;
 
+/// `STRATA_PREFILL_CPU=1`: a prompt chunk gives the CPU a share of its missed experts (`PF_CPU_FRAC`). Off by default:
+/// which side computes an expert changes its rounding, so greedy output may differ from the all-GPU prefill, and the
+/// share follows timing unless `--fixed-experts` or `STRATA_CPU_FRAC` holds it. A batch step's share is not affected.
+static PREFILL_CPU: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PREFILL_CPU").is_some_and(|v| v != "0"));
+
 /// Take the `n` experts of `missed` (sorted by id) with the fewest (token, expert) pairs, `pairs(e)`, out of it for
 /// the CPU, and return them sorted by id. `missed` keeps the rest in id order, which the staging runs rely on. The CPU's
 /// time and the rows it uploads grow with the pairs, while the link's cost is about the same for every expert.
@@ -869,8 +874,9 @@ impl GpuModel<'_> {
                     // A batch step, Qwen3.6-35B-A3B UD-Q2_K_XL, RTX 3060, 28 clients with --fixed-experts: all on the
                     // CPU 96-100 tok/s, the balanced share 167-168. A prompt chunk: see `PF_CPU_FRAC`.
                     let fixed: Option<f64> = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok());
-                    // A prompt chunk of the main model's layers (the draft head's layer stays on the GPU).
-                    let pf_cpu = rows.is_none() && il < c.n_layer && c.hadamard.is_none() && !missed.is_empty();
+                    // A prompt chunk of the main model's layers (the draft head's layer stays on the GPU), and only
+                    // under STRATA_PREFILL_CPU=1 (`PREFILL_CPU`).
+                    let pf_cpu = *PREFILL_CPU && rows.is_none() && il < c.n_layer && c.hadamard.is_none() && !missed.is_empty();
                     let n_missed = missed.len();
                     // cpu: the CPU's experts, the token rows of h it reads (sorted) and those rows.
                     let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
