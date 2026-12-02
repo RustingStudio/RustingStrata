@@ -303,6 +303,7 @@ macro_rules! affine_layouts {
     ($uniform:ident, $grouped:ident, $ty:expr) => {
         match $ty {
             GgmlType::PTQ1_0 => $uniform!(PTQ1_0, unpack_ptq1_0),
+            GgmlType::PTQ1R => $uniform!(PTQ1R, unpack_ptq1r),
             GgmlType::TQ2_0 => $uniform!(TQ2_0, unpack_tq2_0),
             GgmlType::Q1_0 => $grouped!(Q1_0, 128, unpack_q1_0),
             GgmlType::PQ2_0 => $grouped!(PQ2_0, 128, unpack_q2_0),
@@ -748,6 +749,58 @@ mod avx2 {
     pub fn dot_ptq1_0(row: &[u8], xq: &[Q8K]) -> f32 { ptq1_0(row, [xq])[0] }
 
     pub fn dot4_ptq1_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { ptq1_0(row, xq) }
+
+    pub fn dot_ptq1r(row: &[u8], xq: &[Q8K]) -> f32 { ptq1r_tile::<1, 1>([row], [xq])[0][0] }
+
+    pub fn dot4_ptq1r(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { ptq1r_tile::<1, 4>([row], xq)[0] }
+
+    /// PTQ1_0R (`quant::repack_ptq1_0`) rows times activations, `R * A` <= 8 products at once. Crumb l of a block's 32
+    /// code bytes is its elements 32 l.., so a group is a shift and a mask, and its codes 0..2 (value + 1) are the
+    /// unsigned operand of `maddubs`; the block's activation sum (eight Q8_K sub-block sums) is taken off in i16 to
+    /// remove the offset (each lane stays within 4 * 2 * 2 * 127 + 16 * 127, inside i16). Every product is the exact
+    /// integer dot of each block, scaled by d * y.d and added with one fma in block order: the same bits for any
+    /// tile shape, so decode (8 rows by 1), prefill (2 by 4), `int_dot` and `int_dot4` agree.
+    #[inline(always)]
+    pub fn ptq1r_tile<const R: usize, const A: usize>(rows: [&[u8]; R], xs: [&[Q8K]; A]) -> [[f32; A]; R] {
+        unsafe {
+            let (m3, ones, zero) = (_mm256_set1_epi8(3), _mm256_set1_epi16(1), _mm256_setzero_si256());
+            let mut accv = _mm256_setzero_ps();
+            let mut accs = [[0f32; A]; R];
+            for i in 0..rows[0].len() / 34 {
+                let (half, offset) = (i / 2, 128 * (i % 2));
+                let mut sums = [[zero; A]; R];
+                for g in 0..4 {
+                    // The code bytes are loaded again for each group (from L1): eight tiles of them do not fit the
+                    // registers beside the sums.
+                    let w: [__m256i; R] = std::array::from_fn(|r| _mm256_and_si256(_mm256_srl_epi16(
+                        _mm256_loadu_si256(rows[r].as_ptr().add(34 * i).cast()), _mm_cvtsi32_si128(2 * g as i32)), m3));
+                    for a in 0..A {
+                        let x = q8(&xs[a][half], offset + 32 * g);
+                        for r in 0..R { sums[r][a] = _mm256_add_epi16(sums[r][a], _mm256_maddubs_epi16(w[r], x)); }
+                    }
+                }
+                let bs: [__m256i; A] = std::array::from_fn(|a| _mm256_zextsi128_si256(_mm_loadu_si128(xs[a][half].bs.as_ptr().add(offset / 16).cast())));
+                let dots: [[__m256i; A]; R] = std::array::from_fn(|r| std::array::from_fn(|a| _mm256_madd_epi16(_mm256_sub_epi16(sums[r][a], bs[a]), ones)));
+                let d: [f32; R] = std::array::from_fn(|r| d16(&rows[r][34 * i + 32..]));
+                if R * A == 8 {
+                    let t = hsum8(std::array::from_fn(|k| dots[k / A][k % A]));
+                    let sc: [f32; 8] = std::array::from_fn(|k| d[k / A] * xs[k % A][half].d);
+                    let sc = _mm256_setr_ps(sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]);
+                    accv = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(t), accv);
+                } else {
+                    for r in 0..R {
+                        for a in 0..A { accs[r][a] = (d[r] * xs[a][half].d).mul_add(hsum_i32(dots[r][a]) as f32, accs[r][a]); }
+                    }
+                }
+            }
+            if R * A == 8 {
+                let mut lanes = [0f32; 8];
+                _mm256_storeu_ps(lanes.as_mut_ptr(), accv);
+                for (k, v) in lanes.into_iter().enumerate() { accs[k / A][k % A] = v; }
+            }
+            accs
+        }
+    }
 
     /// The four vectors follow the PTQ1_0 file's interleaved trit layout. Each 16-bit
     /// multiplier selects a power of three for two packed bytes. Masking after the
@@ -2576,13 +2629,13 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
-        return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
+        return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
     match ty { GgmlType::IQ2XS => Some(dot_iq2xs), GgmlType::IQ3XXS => Some(dot_iq3xxs), GgmlType::IQ4XS => Some(dot_iq4xs), GgmlType::IQ4NL => Some(dot_iq4nl), GgmlType::IQ3S => Some(dot_iq3s), GgmlType::Q6K => Some(dot_q6k), GgmlType::Q5K => Some(dot_q5k), GgmlType::Q8_0 => Some(dot_q8_0), GgmlType::IQ2XXS => Some(dot_iq2xxs), GgmlType::IQ2S => Some(dot_iq2s), GgmlType::IQ1S => Some(dot_iq1s), GgmlType::IQ1M => Some(dot_iq1m), GgmlType::Q2K => Some(dot_q2k), GgmlType::Q3K => Some(dot_q3k), GgmlType::Q4K => Some(dot_q4k), GgmlType::Q2_0 => Some(dot_q2_0), GgmlType::TQ1_0 => Some(dot_tq1_0), GgmlType::NVFP4 => Some(dot_nvfp4), GgmlType::Q4_0 => Some(dot_q4::<2>), GgmlType::Q4_1 => Some(dot_q4::<3>), GgmlType::Q5_0 => Some(dot_q4::<6>), GgmlType::Q5_1 => Some(dot_q4::<7>), _ => affine_dot1::<false>(ty) }
 }
 
 fn shared_int_by_default(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::PTQ1_0 | GgmlType::TQ2_0 | GgmlType::Q1_0 | GgmlType::PQ2_0 | GgmlType::Q8_1 | GgmlType::Q8K | GgmlType::MXFP4)
+    matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R | GgmlType::TQ2_0 | GgmlType::Q1_0 | GgmlType::PQ2_0 | GgmlType::Q8_1 | GgmlType::Q8K | GgmlType::MXFP4)
 }
 
 fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
@@ -2606,17 +2659,17 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
             GgmlType::IQ4NL => Some(avx512::dot4_iq4nl),
             GgmlType::IQ4XS => Some(avx512::dot4_iq4xs),
             GgmlType::Q6K => Some(avx512::dot4_q6k),
-            GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0),
+            GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r),
             _ => default_affine4::<true>(ty),
         };
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none()
-        && (std::env::var_os("STRATA_AVX512").is_none() || ty == GgmlType::PTQ1_0) {
+        && (std::env::var_os("STRATA_AVX512").is_none() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
         // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
         let vl = avx2::has_avx512_vl();
         macro_rules! k { ($f:ident) => { Some(if vl { avx2::vl::$f } else { avx2::$f }) } }
-        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), _ => default_affine4::<true>(ty) };
+        return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r), _ => default_affine4::<true>(ty) };
     }
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
@@ -2667,8 +2720,27 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
     matvec_q8k(t, &quantize_q8k(x), y, dot);
 }
 
+/// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
+fn ptq1r_tiles(ty: GgmlType) -> bool {
+    cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
+}
+
 pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &[Q8K]) -> f32) {
     let rb = t.ty.row_bytes(t.cols as u64);
+    #[cfg(target_feature = "avx2")]
+    if ptq1r_tiles(t.ty) {
+        // Eight rows a tile: the activation is read once for the eight.
+        return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
+            let row = |k: usize| &t.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
+            let mut k = 0;
+            while k + 8 <= ys.len() {
+                let v = avx2::ptq1r_tile::<8, 1>(std::array::from_fn(|j| row(k + j)), [xq]);
+                for j in 0..8 { ys[k + j] = v[j][0] * t.scale; }
+                k += 8;
+            }
+            for k in k..ys.len() { ys[k] = dot(row(k), xq) * t.scale; }
+        });
+    }
     y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
         for (k, v) in ys.iter_mut().enumerate() {
             let r = c * 32 + k;
@@ -2683,6 +2755,32 @@ pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> 
     const ROWS: usize = 32;
     let (rb, n, dot4) = (t.ty.row_bytes(t.cols as u64), xq.len(), int_dot4(t.ty));
     let mut out = vec![0f32; t.rows * n]; // [row][activation]
+    #[cfg(target_feature = "avx2")]
+    if ptq1r_tiles(t.ty) {
+        // Tiles of 2 rows by 4 activations: each row block is unpacked once for four, each activation read once for two.
+        // (Walking the columns in L1-sized slices, the sums carried between them, measured no faster on an i5-8365U.)
+        out.par_chunks_mut(ROWS * n).enumerate().for_each(|(c, ys)| {
+            let row = |r: usize| &t.data[(c * ROWS + r) * rb..(c * ROWS + r + 1) * rb];
+            let nr = ys.len() / n;
+            let mut j = 0;
+            while j + 4 <= n {
+                let xs = [&xq[j][..], &xq[j + 1], &xq[j + 2], &xq[j + 3]];
+                let mut r = 0;
+                while r + 2 <= nr {
+                    let v = avx2::ptq1r_tile::<2, 4>([row(r), row(r + 1)], xs);
+                    for (i, v) in v.iter().enumerate() { for k in 0..4 { ys[(r + i) * n + j + k] = v[k] * t.scale; } }
+                    r += 2;
+                }
+                if r < nr {
+                    let v = avx2::ptq1r_tile::<1, 4>([row(r)], xs);
+                    for k in 0..4 { ys[r * n + j + k] = v[0][k] * t.scale; }
+                }
+                j += 4;
+            }
+            for j in j..n { for r in 0..nr { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; } }
+        });
+        return (0..n).map(|j| (0..t.rows).map(|r| out[r * n + j]).collect()).collect();
+    }
     out.par_chunks_mut(ROWS * n).enumerate().for_each(|(c, ys)| {
         let row = |r: usize| &t.data[(c * ROWS + r) * rb..(c * ROWS + r + 1) * rb];
         let mut j = 0;
@@ -2910,10 +3008,10 @@ mod tests {
     /// A 4-activation kernel must give the bits of the single kernel (72 blocks, and 9: an odd count).
     #[test]
     fn dot4_matches_four_dots() {
-        for ty in [GgmlType::PTQ1_0, GgmlType::TQ2_0, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q4K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::Q2_0, GgmlType::IQ4XS] {
+        for ty in [GgmlType::PTQ1_0, GgmlType::PTQ1R, GgmlType::TQ2_0, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q4K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::Q2_0, GgmlType::IQ4XS] {
             let (Some(dot), Some(dot4)) = (int_dot(ty), int_dot4(ty)) else { continue };
             // Offsets of the f16 scales after the first one.
-            let more: &[usize] = match ty { GgmlType::PTQ1_0 => &[26], GgmlType::TQ2_0 => &[64], GgmlType::Q2K => &[80, 82], GgmlType::Q3K => &[108], GgmlType::Q4K | GgmlType::Q5K => &[2], _ => &[] };
+            let more: &[usize] = match ty { GgmlType::PTQ1_0 => &[26], GgmlType::PTQ1R => &[32], GgmlType::TQ2_0 => &[64], GgmlType::Q2K => &[80, 82], GgmlType::Q3K => &[108], GgmlType::Q4K | GgmlType::Q5K => &[2], _ => &[] };
             for cols in [2304usize, 288, 640, 2560].into_iter().filter(|c| c % ty.block_elems() == 0) {
                 let rb = ty.row_bytes(cols as u64);
                 let mut row: Vec<u8> = (0..rb).map(|i| (i * 37 % 251) as u8).collect();
@@ -3216,13 +3314,13 @@ mod tests {
         let mut r = 0x9E3779B97F4A7C15u64;
         let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
         let x: Vec<f32> = (0..1024).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
-        for ty in [GgmlType::PTQ1_0, GgmlType::TQ2_0, GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::IQ2XS, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ4XS, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q8_0, GgmlType::IQ2XXS, GgmlType::IQ2S, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ4NL, GgmlType::NVFP4] {
+        for ty in [GgmlType::PTQ1_0, GgmlType::PTQ1R, GgmlType::TQ2_0, GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::IQ2XS, GgmlType::IQ3XXS, GgmlType::IQ3S, GgmlType::IQ4XS, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q8_0, GgmlType::IQ2XXS, GgmlType::IQ2S, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ4NL, GgmlType::NVFP4] {
             // Q2_0 at 640 values exercises the zero-padded last Q8_K block.
-            let n = match ty { GgmlType::PTQ1_0 | GgmlType::Q2_0 => 640, GgmlType::IQ4NL => 672, GgmlType::NVFP4 => 704, _ => 1024 };
+            let n = match ty { GgmlType::PTQ1_0 | GgmlType::PTQ1R | GgmlType::Q2_0 => 640, GgmlType::IQ4NL => 672, GgmlType::NVFP4 => 704, _ => 1024 };
             let xq = quantize_q8k(&x[..n]);
             let mut row: Vec<u8> = (0..n / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
             // Offsets of the f16 scales (d, and dmin where the type has one).
-            let fs: &[usize] = match ty { GgmlType::PTQ1_0 => &[26], GgmlType::TQ2_0 => &[64], GgmlType::TQ1_0 => &[52], GgmlType::Q6K => &[208], GgmlType::Q2K => &[80, 82], GgmlType::Q3K => &[108], GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2], GgmlType::IQ1M | GgmlType::NVFP4 => &[], _ => &[0] };
+            let fs: &[usize] = match ty { GgmlType::PTQ1_0 => &[26], GgmlType::PTQ1R => &[32], GgmlType::TQ2_0 => &[64], GgmlType::TQ1_0 => &[52], GgmlType::Q6K => &[208], GgmlType::Q2K => &[80, 82], GgmlType::Q3K => &[108], GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2], GgmlType::IQ1M | GgmlType::NVFP4 => &[], _ => &[0] };
             for b in row.chunks_exact_mut(ty.block_bytes()) { for &o in fs { b[o..o + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); } }
             if ty == GgmlType::NVFP4 {
                 for b in row.chunks_exact_mut(36) { for s in 0..4 { b[s] = 0x20 + (b[s] & 0x1F); } }
@@ -3235,11 +3333,54 @@ mod tests {
             let mut w = vec![0f32; n];
             crate::quant::dequant_row(ty, &row, &mut w);
             let want: f64 = w.iter().enumerate().map(|(i, &v)| v as f64 * (xq[i / 256].d * xq[i / 256].qs[i % 256] as f32) as f64).sum();
-            let scalar = match ty { GgmlType::PTQ1_0 | GgmlType::TQ2_0 => affine_dot1::<false>(ty).unwrap(), GgmlType::TQ1_0 => dot_tq1_0, GgmlType::IQ2XS => dot_iq2xs, GgmlType::IQ3XXS => dot_iq3xxs, GgmlType::IQ3S => dot_iq3s, GgmlType::Q6K => dot_q6k, GgmlType::Q2K => dot_q2k, GgmlType::Q3K => dot_q3k, GgmlType::Q4K => dot_q4k, GgmlType::Q5K => dot_q5k, GgmlType::Q8_0 => dot_q8_0, GgmlType::IQ2XXS => dot_iq2xxs, GgmlType::IQ2S => dot_iq2s, GgmlType::IQ1S => dot_iq1s, GgmlType::IQ1M => dot_iq1m, GgmlType::Q2_0 => dot_q2_0, GgmlType::Q4_0 => dot_q4::<2>, GgmlType::Q4_1 => dot_q4::<3>, GgmlType::Q5_0 => dot_q4::<6>, GgmlType::Q5_1 => dot_q4::<7>, GgmlType::IQ4NL => dot_iq4nl, GgmlType::NVFP4 => dot_nvfp4, _ => dot_iq4xs };
+            let scalar = match ty { GgmlType::PTQ1_0 | GgmlType::PTQ1R | GgmlType::TQ2_0 => affine_dot1::<false>(ty).unwrap(), GgmlType::TQ1_0 => dot_tq1_0, GgmlType::IQ2XS => dot_iq2xs, GgmlType::IQ3XXS => dot_iq3xxs, GgmlType::IQ3S => dot_iq3s, GgmlType::Q6K => dot_q6k, GgmlType::Q2K => dot_q2k, GgmlType::Q3K => dot_q3k, GgmlType::Q4K => dot_q4k, GgmlType::Q5K => dot_q5k, GgmlType::Q8_0 => dot_q8_0, GgmlType::IQ2XXS => dot_iq2xxs, GgmlType::IQ2S => dot_iq2s, GgmlType::IQ1S => dot_iq1s, GgmlType::IQ1M => dot_iq1m, GgmlType::Q2_0 => dot_q2_0, GgmlType::Q4_0 => dot_q4::<2>, GgmlType::Q4_1 => dot_q4::<3>, GgmlType::Q5_0 => dot_q4::<6>, GgmlType::Q5_1 => dot_q4::<7>, GgmlType::IQ4NL => dot_iq4nl, GgmlType::NVFP4 => dot_nvfp4, _ => dot_iq4xs };
             for got in [scalar(&row, &xq), int_dot(ty).unwrap()(&row, &xq)] {
                 assert!(((got as f64 - want) / want.abs().max(1e-3)).abs() < 1e-5, "{}: {got} vs {want}", ty.name());
             }
         }
+    }
+
+    /// The PTQ1_0R tiles of the batched and single-token paths give the bits of `int_dot` per row and activation.
+    #[test]
+    fn ptq1r_tiles_match_dot() {
+        let (rows, cols, n) = (45usize, 640usize, 7usize);
+        let rb = GgmlType::PTQ1R.row_bytes(cols as u64);
+        let mut data: Vec<u8> = (0..rows * rb).map(|i| (i * 37 % 251) as u8 & 0xAA | (i * 11 % 7) as u8 & 0x55).collect();
+        for (i, b) in data.chunks_exact_mut(34).enumerate() { b[32..34].copy_from_slice(&f16::from_f32(0.01 + 0.001 * (i % 13) as f32).to_le_bytes()); }
+        let t = Tensor { ty: GgmlType::PTQ1R, cols, rows, data: &data, scale: 1.5 };
+        let xq: Vec<Vec<Q8K>> = (0..n).map(|k| quantize_q8k(&(0..cols).map(|i| ((i * 13 + k * 29) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>())).collect();
+        let dot = int_dot(GgmlType::PTQ1R).unwrap();
+        let batched = matmul_q8k(&t, &xq, dot);
+        for (j, x) in xq.iter().enumerate() {
+            let mut y = vec![0f32; rows];
+            matvec_q8k(&t, x, &mut y, dot);
+            for r in 0..rows {
+                let want = dot(&data[r * rb..(r + 1) * rb], x) * t.scale;
+                assert_eq!((y[r].to_bits(), batched[j][r].to_bits()), (want.to_bits(), want.to_bits()), "row {r}, activation {j}");
+            }
+        }
+    }
+
+    /// PTQ1_0R holds the values of the PTQ1_0 blocks it was repacked from, and its kernel the same integer dot.
+    #[test]
+    fn ptq1_0_repack_keeps_values() {
+        let mut r = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        let n = 1024;
+        let mut src: Vec<u8> = (0..n / 128 * 28).map(|_| rnd() % 243).collect();
+        for (i, b) in src.chunks_exact_mut(28).enumerate() {
+            b[24] %= 81; b[25] %= 81;
+            b[26..28].copy_from_slice(&f16::from_f32(0.01 * (i + 1) as f32).to_le_bytes());
+        }
+        let mut dst = vec![0u8; n / 128 * 34];
+        crate::quant::repack_ptq1_0(&src, &mut dst);
+        let (mut a, mut b) = (vec![0f32; n], vec![0f32; n]);
+        crate::quant::dequant_row(GgmlType::PTQ1_0, &src, &mut a);
+        crate::quant::dequant_row(GgmlType::PTQ1R, &dst, &mut b);
+        assert_eq!(a, b);
+        let xq = quantize_q8k(&(0..n).map(|i| ((i * 13) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>());
+        let (old, new) = (int_dot(GgmlType::PTQ1_0).unwrap()(&src, &xq), int_dot(GgmlType::PTQ1R).unwrap()(&dst, &xq));
+        assert!(((old - new) / old.abs().max(1e-3)).abs() < 1e-5, "{old} vs {new}");
     }
 
     #[test]
@@ -3335,3 +3476,4 @@ mod tests {
         }
     }
 }
+

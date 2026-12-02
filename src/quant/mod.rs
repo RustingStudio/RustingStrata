@@ -8,7 +8,7 @@ use half::{bf16, f16};
 use tables::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4 }
+pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4 }
 use GgmlType::*;
 
 impl GgmlType {
@@ -34,20 +34,20 @@ impl GgmlType {
     /// A GPU matvec of this type reads its input as floats, not as int8: the float types (F16 is uploaded as F32)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
     pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | TQ2T | TQK6 | TQK7) }
-    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
+    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
     pub const fn block_bytes(self) -> usize {
         match self {
-            F32 => 4, F16 => 2, BF16 => 2, F8E4M3 => 1, Q1_0 | Q2_0 => 18, PQ2_0 => 34, TQ1_0 => 54, TQ2_0 => 66, PTQ1_0 => 28, TQ2T => 34, TQK6 => 26, TQK7 => 30, Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36, Q8K => 292, Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210,
+            F32 => 4, F16 => 2, BF16 => 2, F8E4M3 => 1, Q1_0 | Q2_0 => 18, PQ2_0 => 34, TQ1_0 => 54, TQ2_0 => 66, PTQ1_0 => 28, PTQ1R => 34, TQ2T => 34, TQK6 => 26, TQK7 => 30, Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36, Q8K => 292, Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210,
             IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36,
         }
     }
     /// Backend `backend` ("cuda" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts it to
     /// F32, which holds its values exactly.
-    pub fn gpu(self, _backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | Q8_1 | Q8K | MXFP4) }
+    pub fn gpu(self, _backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K | MXFP4) }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {
         match self {
-            F32 => "F32", F16 => "F16", BF16 => "BF16", F8E4M3 => "F8_E4M3", Q1_0 => "Q1_0", PQ2_0 => "PQ2_0", Q2_0 => "Q2_0", TQ1_0 => "TQ1_0", TQ2_0 => "TQ2_0", PTQ1_0 => "PTQ1_0", TQ2T => "TQ2_T", TQK6 => "TQK6", TQK7 => "TQK7", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0", Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q8K => "Q8_K", Q2K => "Q2_K", Q3K => "Q3_K", Q4K => "Q4_K",
+            F32 => "F32", F16 => "F16", BF16 => "BF16", F8E4M3 => "F8_E4M3", Q1_0 => "Q1_0", PQ2_0 => "PQ2_0", Q2_0 => "Q2_0", TQ1_0 => "TQ1_0", TQ2_0 => "TQ2_0", PTQ1_0 => "PTQ1_0", PTQ1R => "PTQ1_0R", TQ2T => "TQ2_T", TQK6 => "TQK6", TQK7 => "TQK7", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0", Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q8K => "Q8_K", Q2K => "Q2_K", Q3K => "Q3_K", Q4K => "Q4_K",
             Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4",
         }
     }
@@ -90,6 +90,11 @@ pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
     let (be, bb) = (ty.block_elems(), ty.block_bytes());
     debug_assert_eq!(src.len(), ty.row_bytes(dst.len() as u64));
+    // F32 rows (the small Qwen3.5 projections and norms, read on every token) without a match per value.
+    if ty == F32 {
+        for (y, b) in dst.iter_mut().zip(src.chunks_exact(4)) { *y = f32::from_le_bytes(b.try_into().unwrap()); }
+        return;
+    }
     for (blk, y) in src.chunks_exact(bb).zip(dst.chunks_exact_mut(be)) {
         match ty {
             F32 => y[0] = f32::from_le_bytes(blk.try_into().unwrap()),
@@ -99,7 +104,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
             Q1_0 => unpack_q1_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             PQ2_0 => unpack_q2_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             Q2_0 => unpack_q2_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
-            TQ1_0 => tq1_0(blk, y), TQ2_0 => tq2_0(blk, y), PTQ1_0 => ptq1_0(blk, y),
+            TQ1_0 => tq1_0(blk, y), TQ2_0 => tq2_0(blk, y), PTQ1_0 => ptq1_0(blk, y), PTQ1R => ptq1r(blk, y),
             TQ2T | TQK6 | TQK7 => tq(blk, y),
             Q4_0 => unpack_q4_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             Q4_1 => unpack_q4_1(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
@@ -165,6 +170,31 @@ pub(crate) fn unpack_ptq1_0(b: &[u8], codes: &mut [u8; 128]) -> (f32, f32) {
     }
     let scale = h(b, 26);
     (scale, -scale)
+}
+
+/// PTQ1_0R: PTQ1_0 repacked in memory for the CPU kernels (never in a file; 34 bytes a block of 128). Element
+/// 32 l + m is bits 2 l of byte m, a code 0..3 for value (code - 1) d, then the same f16 d. A 2-bit code costs a shift
+/// and a mask to unpack instead of PTQ1_0's base-3 arithmetic, for 6 more bytes a block.
+fn ptq1r(b: &[u8], y: &mut [f32]) {
+    let mut codes = [0; 128];
+    let (scale, _) = unpack_ptq1r(b, &mut codes);
+    for (v, code) in y.iter_mut().zip(codes) { *v = scale * (code as f32 - 1.0); }
+}
+
+pub(crate) fn unpack_ptq1r(b: &[u8], codes: &mut [u8; 128]) -> (f32, f32) {
+    for (i, c) in codes.iter_mut().enumerate() { *c = (b[i % 32] >> (2 * (i / 32))) & 3; }
+    let scale = h(b, 32);
+    (scale, -scale)
+}
+
+/// PTQ1_0 bytes (whole blocks) as PTQ1_0R, block for block: the same codes and scale bits, so the same values.
+pub fn repack_ptq1_0(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(28).zip(dst.chunks_exact_mut(34)) {
+        let mut codes = [0; 128];
+        unpack_ptq1_0(s, &mut codes);
+        for m in 0..32 { d[m] = codes[m] | codes[32 + m] << 2 | codes[64 + m] << 4 | codes[96 + m] << 6; }
+        d[32..34].copy_from_slice(&s[26..28]);
+    }
 }
 
 /// TQ2_0 (66 bytes): 64 bytes of 2-bit codes, then f16 d. Element 128 j + 32 l + m is codes byte 32 j + m bits 2 l,

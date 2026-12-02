@@ -100,6 +100,9 @@ pub struct Weights<'a> {
     /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
     baked: HashMap<String, Box<[u8]>>,
     pub lora_baked: std::collections::HashSet<String>,
+    /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
+    /// after the tensors that point into it, and `clear_baked` does not touch it.
+    repacked: Vec<Box<[u8]>>,
 }
 
 impl<'a> Weights<'a> {
@@ -117,6 +120,7 @@ impl<'a> Weights<'a> {
             built: HashMap::new(),
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
+            repacked: Vec::new(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -264,6 +268,32 @@ impl<'a> Weights<'a> {
             return Ok(t);
         }
         self.get(&format!("blk.{p}.{suffix}"))
+    }
+
+    /// Every PTQ1_0 tensor but the token embedding (a row lookup, never a matvec) as a PTQ1_0R heap copy for the CPU
+    /// integer kernels, which unpack its 2-bit codes with a shift and a mask instead of base-3 arithmetic. The copy is
+    /// 34/28 of the file's bytes, read in place of them; the file's pages stay in the page cache, where the kernel can
+    /// drop them. Returns the bytes copied.
+    pub fn repack_ptq1_0(&mut self) -> usize {
+        let mut names: Vec<String> = self.g.tensors.keys().chain(self.built.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        let mut total = 0;
+        for name in names {
+            if name == "token_embd.weight" || self.lora_baked.contains(&name) { continue; }
+            let Ok(t) = self.get(&name) else { continue };
+            if t.ty != GgmlType::PTQ1_0 || t.data.len() % 28 != 0 { continue; }
+            let mut bytes = vec![0u8; t.data.len() / 28 * 34].into_boxed_slice();
+            const CHUNK: usize = 28 * 512;
+            bytes.par_chunks_mut(CHUNK / 28 * 34).zip(t.data.par_chunks(CHUNK))
+                .for_each(|(d, s)| crate::quant::repack_ptq1_0(s, d));
+            // `bytes` stays in `self.repacked` until `self` drops, after `built`.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            total += bytes.len();
+            self.built.insert(name, Tensor { ty: GgmlType::PTQ1R, data, ..t });
+            self.repacked.push(bytes);
+        }
+        total
     }
 
     /// Refuse files containing quant types this engine does not implement, except in the MTP (nextn) layers, blocks

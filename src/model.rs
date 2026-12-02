@@ -244,7 +244,16 @@ impl<'a> Model<'a> {
                 && ag.tensors.contains_key("token_embd.weight")
                 && ModelConfig::from_gguf(ag).is_ok()
         });
-        let w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
+        let mut w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
+        // PTQ1_0 rows are copied to the 2-bit PTQ1_0R layout, whose AVX2 tiles decode Ternary Bonsai 27B at 1.7 tok/s
+        // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM; STRATA_PTQ1_REPACK=0 keeps
+        // the file's layout.
+        if fast_matvec && cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()
+            && std::env::var("STRATA_PTQ1_REPACK").as_deref() != Ok("0") {
+            let t0 = std::time::Instant::now();
+            let n = w.repack_ptq1_0();
+            if n > 0 { crate::say!("ptq1_0: repacked {} MB for the CPU kernels in {:.1} s", n >> 20, t0.elapsed().as_secs_f32()); }
+        }
         let mut draft_model = None;
         if is_standalone_draft {
             let ag = aux.unwrap();
