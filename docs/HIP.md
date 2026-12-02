@@ -121,12 +121,23 @@ Long prompts, same settings with `--ctx` set to fit:
 | prefill, one-wave-a-head kernel | 162.3 tok/s | - |
 | prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
 | decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
+| prefill, indexer grid fixed (this build) | 319.4 tok/s | 274.8 tok/s |
+| decode, `idx_score_dec` (this build) | 17.4 tok/s | 16.1 tok/s |
+| prefill, `STRATA_IDX_WMMA=1` | 372.1 tok/s | - |
 | peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
 
-The experts take about 1.6 s of every 1024-token chunk at any depth. The MLA part grows linearly with depth, from
-0.5 s for the first chunk to 5.0 s at 57k: attention reads at most 2048 keys, so the growth is the lightning indexer,
-which scores every earlier key for every query, reads the scores back and selects the top 2048 on the host. A decode
-step at 64k takes 107 ms, 65 ms of it in the same part.
+The experts take about 1.6 s of every 1024-token chunk at any depth. Attention reads at most 2048 keys, so what grows
+with depth is the lightning indexer, which scores every earlier key for every query, reads the scores back and
+selects the top 2048 on the host. A `rocprofv3` trace of a 16k prompt put 15.8 s of 25.6 s of kernel time in
+`idx_score`. Two dispatch errors caused most of it: the prompt grid had one block row per 16 queries where the kernel
+takes 64, so three of four rows computed nothing, and decode ran the 64-query tile for one query where CUDA uses
+`idx_score_dec`. With both fixed, the MLA part of a 1024-token chunk at 31k depth is 1.7 s (3.0 s before), and a
+decode step at 32k spends 13 ms there (38 ms before).
+
+`STRATA_IDX_WMMA=1` computes the prompt scores on the matrix cores (`idx_score_wmma`). Its products are f16, and on a
+3k-token prompt it changes the selection: against the f32 kernel, 24% of the top-2048 key sets are identical, the
+mean overlap is 99.7% and the lowest 77%, and greedy output flips at the first near-tie. It is off by default for that
+reason; CUDA computes these scores in f32.
 
 Greedy output matches `STRATA_GIGA_CPU_ATTN=1` (MLA attention on the CPU) until the first near-tie: on a 0.8k-token
 prompt the first token's two best candidates are 0.024 logits apart on the GPU and 0.037 on the CPU, and the order
@@ -193,6 +204,10 @@ default runs can differ after a near-tie.
 - `STRATA_HIP_TRACE=1` names every launch before it goes out (grid, block, shared memory).
 - `STRATA_HIP_GRAPH=0` runs the forward every time instead of capturing it (capture is on by default, +5% decode).
 - `STRATA_NO_GRAPH=1` turns capture off for both GPU backends.
+- `STRATA_MLA_SIMT=1` runs MLA prompt attention (GigaChat 4) on the one-wave-a-head kernel instead of
+  `mla_attn_wmma`.
+- `STRATA_IDX_WMMA=1` computes GigaChat 4's indexer scores for a prompt on the matrix cores (f16 products; changes
+  the selected keys where scores are close).
 - `STRATA_HIP_WMMA=0` uses the CUDA-core multiplications in the prefill GEMM and in both products of the prefill
   attention instead of the matrix cores.
 - `STRATA_DS_FAST_KERNELS=0` runs Inkling 2 on the older attention and controller kernels (see "Faster Inkling 2
@@ -252,7 +267,8 @@ FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
 1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
    from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to). A version
    modelled on CUDA's made no difference on GigaChat 4 with `STRATA_DS_GPU_EXPERTS=4` (pp 512 156.8 vs 156.6 tok/s).
-2. GigaChat 4: the indexer's top-2048 selection on the card (see "Run GigaChat 4 on a 16 GB card").
+2. GigaChat 4: the experts the CPU computes (about 70% of the missed ones, 1.6 s of every 1024-token chunk), then
+   the indexer's top-2048 selection on the card (see "Run GigaChat 4 on a 16 GB card").
 3. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
    numbers from Strata in the handoff).
 

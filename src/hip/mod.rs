@@ -610,9 +610,12 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names(false);
-    v.push("mla_attn_wmma".to_string());
+    v.extend(["mla_attn_wmma", "idx_score_wmma"].map(String::from));
     v
 }
+
+/// `STRATA_IDX_WMMA=1`: the indexer's prompt scores on the matrix cores (off by default, see `Gpu::idx_score`).
+fn idx_wmma() -> bool { std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1") }
 
 /// Whether `kernels.cu` compiles its WMMA paths for `arch` (`GEMM_WMMA`: `STRATA_WMMA` in `compat.h` and
 /// `STRATA_HIP_WMMA` not 0). Kernels that only exist on the matrix cores are launched only then.
@@ -1135,6 +1138,8 @@ impl Backend for Gpu {
     }
 
     /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
+    /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
+    /// which keys a query selects where scores are close (docs/HIP.md).
     fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
         // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
@@ -1142,7 +1147,8 @@ impl Backend for Gpu {
             launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
         } else {
             // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
-            launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+            let name = if idx_wmma() && nh <= 64 && wmma(&self.arch) { "idx_score_wmma" } else { "idx_score" };
+            launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
         }
         Ok(())
     }
@@ -1578,8 +1584,9 @@ mod tests {
         }
     }
 
-    /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`) with partial query
-    /// and key tiles, and two decode queries (`idx_score_dec`). Only the scores
+    /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`, or `idx_score_wmma`
+    /// with f16 products under `STRATA_IDX_WMMA=1`) with partial query and key tiles, and two decode queries
+    /// (`idx_score_dec`). Only the scores
     /// a query reads are compared: keys up to its own position.
     #[test]
     fn idx_score_matches_cpu() {
@@ -1588,7 +1595,7 @@ mod tests {
         let (nh, hd) = (64usize, 128usize);
         let mut st = 11u32;
         let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
-        for (nt, nk, tol) in [(70usize, 300usize, 1e-5f64), (2, 333, 1e-5)] {
+        for (nt, nk, tol) in [(70usize, 300usize, if idx_wmma() { 3e-3f64 } else { 1e-5 }), (2, 333, 1e-5)] {
             let q: Vec<f32> = (0..nt * nh * hd).map(|_| 2.0 * rnd()).collect();
             let w: Vec<f32> = (0..nt * nh).map(|_| rnd() / 8.0).collect();
             let k: Vec<f32> = (0..nk * hd).map(|_| 2.0 * rnd()).collect();

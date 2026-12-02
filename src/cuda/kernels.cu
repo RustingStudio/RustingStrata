@@ -3233,6 +3233,72 @@ extern "C" __global__ void idx_score(const float* q, const float* w, const float
         for (int b = 0; b < 4; b++) if (j0 + kx + b < nk) out[(size_t)(t0 + qy + a) * nk + j0 + kx + b] = s[a][b];
 }
 
+#if STRATA_HIP
+// `idx_score` on the WMMA matrix cores (gfx11/12, the HIP backend): block = (64 keys, 64 queries), 8 waves. The key
+// tile and one head's queries sit in shared memory as f16 rows of 136 halves, the head weights of the 64 queries as f32.
+// Per head, wave w computes the 16 x 16 score tiles of queries 16 (w >> 1) .. +16 and keys 32 (w & 1) .. +32 over the
+// 128 dims (f16 products, f32 sums) and adds max(score, 0) * weight to its sums, heads in order. The products are
+// rounded to f16 where `idx_score` multiplies in f32, so near-equal scores can change order. Needs nh <= 64.
+extern "C" __global__ void __launch_bounds__(256) idx_score_wmma(const float* q, const float* w, const float* k, float* out, int nt, int nk, int nh) {
+#if GEMM_WMMA
+    __shared__ __align__(16) u16 ks[64 * 136];
+    __shared__ __align__(16) u16 qs[64 * 136];
+    __shared__ float ws[64 * 64];
+    const int j0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x, wv = tid >> 5, l = tid & 31, l16 = l & 15;
+    const int w0 = STRATA_WMMA_K0(l), qt = wv >> 1, kt0 = 2 * (wv & 1);
+    if (j0 > nk - nt + t0 + 63) return;
+    for (int i = tid; i < 64 * 32; i += 256) {
+        int r = i >> 5, c = (i & 31) * 4;
+        float4 v = j0 + r < nk ? *(const float4*)(k + (size_t)(j0 + r) * 128 + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *(u32*)(ks + r * 136 + c) = f2h(v.x) | (u32)f2h(v.y) << 16;
+        *(u32*)(ks + r * 136 + c + 2) = f2h(v.z) | (u32)f2h(v.w) << 16;
+    }
+    for (int i = tid; i < 64 * nh; i += 256) {
+        int r = i / nh, h = i % nh;
+        ws[r * 64 + h] = t0 + r < nt ? w[(size_t)(t0 + r) * nh + h] : 0.0f;
+    }
+    strata_hip::strata_f8 sum[2];
+#pragma unroll
+    for (int b = 0; b < 2; b++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) sum[b][i] = 0.0f;
+    for (int h = 0; h < nh; h++) {
+        __syncthreads();
+        for (int i = tid; i < 64 * 32; i += 256) {
+            int r = i >> 5, c = (i & 31) * 4;
+            float4 v = t0 + r < nt ? *(const float4*)(q + ((size_t)(t0 + r) * nh + h) * 128 + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *(u32*)(qs + r * 136 + c) = f2h(v.x) | (u32)f2h(v.y) << 16;
+            *(u32*)(qs + r * 136 + c + 2) = f2h(v.z) | (u32)f2h(v.w) << 16;
+        }
+        __syncthreads();
+        strata_hip::strata_hk qa[8];
+#pragma unroll
+        for (int s = 0; s < 8; s++) qa[s] = strata_hip::strata_ld_wmma(qs + (qt * 16 + l16) * 136 + 16 * s + w0);
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+            strata_hip::strata_f8 c;
+#pragma unroll
+            for (int i = 0; i < 8; i++) c[i] = 0.0f;
+            const u16* kr = ks + ((kt0 + b) * 16 + l16) * 136 + w0;
+#pragma unroll
+            for (int s = 0; s < 8; s++) c = strata_hip::strata_wmma(qa[s], strata_hip::strata_ld_wmma(kr + 16 * s), c);
+#pragma unroll
+            for (int i = 0; i < 8; i++) sum[b][i] = fmaf(fmaxf(c[i], 0.0f), ws[(qt * 16 + STRATA_WMMA_ROW(l, i)) * 64 + h], sum[b][i]);
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < 2; b++) {
+        int j = j0 + (kt0 + b) * 16 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int t = t0 + qt * 16 + STRATA_WMMA_ROW(l, i);
+            if (t < nt && j < nk) out[(size_t)t * nk + j] = sum[b][i];
+        }
+    }
+#endif
+}
+#endif
+
 // `idx_score` for a few queries (decode): block = (32 keys, one query), warp w takes heads w*nh/8.. of the 32 keys
 // (lane = key), up to 8 heads at once for ILP, then lane 0..31 sums its key's heads in order. Same fmaf order per key
 // as `idx_score`, so the scores are bit-identical. nh a multiple of 8, at most 64.
