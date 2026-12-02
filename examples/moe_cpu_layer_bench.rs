@@ -15,6 +15,7 @@ fn main() -> anyhow::Result<()> {
     let toks: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
     let gap = std::env::var("STRATA_BENCH_GAP_US").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_micros);
     let c = &m.cfg;
+    anyhow::ensure!(k <= c.n_expert, "requested {k} experts per layer, but model has only {}", c.n_expert);
     let layers: Vec<usize> = (0..c.n_layer).filter(|&il| m.w.layer(il, "ffn_gate_exps.weight").is_ok()).collect();
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
@@ -43,11 +44,12 @@ fn main() -> anyhow::Result<()> {
             if std::env::var_os("BENCH_WARM").is_some() { std::hint::black_box(rusting_strata::cpu_moe::experts(&m, il, &h, &sel)); }
             let t = Instant::now();
             let ntok: usize = std::env::var("BENCH_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            let fused = std::env::var_os("BENCH_FUSED").is_some();
             let y = if ntok > 1 {
                 let hs: Vec<Vec<f32>> = (0..ntok).map(|t| h.iter().map(|v| v * (1.0 + t as f32 * 0.01)).collect()).collect();
                 let pairs: Vec<(usize, usize, f32)> = sel.iter().flat_map(|&(e, _)| (0..ntok).map(move |t| (t, e, 0.0))).collect();
                 rusting_strata::cpu_moe::expert_rows(&m, il, &hs, &pairs)
-            } else if std::env::var_os("BENCH_FUSED").is_some() { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) };
+            } else if fused { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) };
             if std::env::var_os("BENCH_CHECK").is_some() {
                 let r = if ntok > 1 {
                     let hs: Vec<Vec<f32>> = (0..ntok).map(|t| h.iter().map(|v| v * (1.0 + t as f32 * 0.01)).collect()).collect();
@@ -56,7 +58,7 @@ fn main() -> anyhow::Result<()> {
                     let r = rusting_strata::cpu_moe::expert_rows(&m, il, &hs, &pairs);
                     unsafe { std::env::remove_var("STRATA_ROWS_FUSED_OFF") };
                     r
-                } else { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) };
+                } else if fused { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) };
                 assert!(y.len() == r.len() && y.iter().zip(&r).all(|(a, b)| a.to_bits() == b.to_bits()), "layer {il}: fused differs");
             }
             let dt = t.elapsed().as_nanos(); ns += dt;

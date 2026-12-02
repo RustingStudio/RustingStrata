@@ -706,6 +706,36 @@ fn arena_wanted(len: usize) -> bool {
     true
 }
 
+fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(dst, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut dst, mut off) = (dst, off);
+        while !dst.is_empty() {
+            match f.seek_read(dst, off) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    dst = &mut dst[n..];
+                    off += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (f, dst, off);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// The file in anonymous memory, read by one thread a CPU in 64 MB pieces; each piece then leaves the page cache, so
 /// the file is not held twice.
 fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memmap2::MmapMut> {
@@ -719,13 +749,12 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
     let k = std::thread::available_parallelism().map_or(4, |k| k.get()).min(16);
     std::thread::scope(|s| -> anyhow::Result<()> {
         let hs: Vec<_> = (0..k).map(|_| s.spawn(|| -> anyhow::Result<()> {
-            use std::os::unix::fs::FileExt;
             loop {
                 let a = next.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed);
                 if a >= len { return Ok(()); }
                 let n = PIECE.min(len - a);
                 let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, n) };
-                f.read_exact_at(dst, a as u64)?;
+                read_exact_at(f, dst, a as u64)?;
                 #[cfg(target_os = "linux")]
                 unsafe {
                     unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
