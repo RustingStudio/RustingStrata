@@ -568,10 +568,21 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
     let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.amdgcn", cache_key(src, arch, tag)));
-    if let Ok(b) = std::fs::read(&path) { return Ok(b) }
+    // A read that fails the ELF check is a partial write from a process that died, or two runs racing the same file:
+    // compile again instead of handing the loader a truncated object (which fails as "no kernel image is available"
+    // and silently leaves the model on the CPU).
+    if let Ok(b) = std::fs::read(&path) {
+        if b.starts_with(b"\x7fELF") { return Ok(b) }
+        crate::say!("HIP kernel cache {:016x} is not an ELF object; compiling again", cache_key(src, arch, tag));
+        let _ = std::fs::remove_file(&path);
+    }
     crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
     let b = rtc.compile(src, "kernels.cu", arch, &[])?;
-    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
+    // Written beside the target and renamed: a concurrent reader (or a kill) then sees either no file or the whole
+    // object, never a truncated one.
+    let tmp = dir.join(format!("{:016x}.{}.tmp", cache_key(src, arch, tag), std::process::id()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &b)).and_then(|_| std::fs::rename(&tmp, &path));
+    let _ = std::fs::remove_file(&tmp);
     Ok(b)
 }
 
