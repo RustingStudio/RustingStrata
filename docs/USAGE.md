@@ -101,7 +101,7 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   failed with "no VRAM to grow a slot's KV cache" completes with a shortened context instead (a message says where
   the window starts); the same prompt on a slot that holds every position and attends through the same window gives
   the same greedy tokens. Under `serve` the flag is a win at 8K and loses prefill past 32K (64K 547 against 663,
-  120K 418 against 643 tok/s, decode 14.8 against 22.2); `notes/kv-grow-measured.md` has the ladder.
+  120K 418 against 643 tok/s, decode 14.8 against 22.2).
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
