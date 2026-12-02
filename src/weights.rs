@@ -441,11 +441,38 @@ fn net_fs_in(p: &std::path::Path, mounts: &str) -> bool {
     fs_type_in(p, mounts).is_some_and(|t| ["cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "ceph", "glusterfs"].contains(&t) || t.starts_with("fuse."))
 }
 
-/// The file system type of `p` in the text of a mountinfo file: the longest mount point that is a prefix of `p` decides.
+/// The mountinfo line of `p`'s mount: the longest mount point that is a prefix of `p` decides.
 // ponytail: a mount point with a space is written with \040 and does not match, so the mount above it decides.
+fn mount_line<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
+    mounts.lines().filter_map(|l| Some((l.split_once(" - ")?.0.split(' ').nth(4)?, l)))
+        .filter(|(m, _)| p.starts_with(m)).max_by_key(|(m, _)| m.len()).map(|(_, l)| l)
+}
+
+/// The file system type of `p` in the text of a mountinfo file.
 fn fs_type_in<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
-    mounts.lines().filter_map(|l| { let (a, b) = l.split_once(" - ")?; Some((a.split(' ').nth(4)?, b.split(' ').next()?)) })
-        .filter(|(m, _)| p.starts_with(m)).max_by_key(|(m, _)| m.len()).map(|(_, t)| t)
+    mount_line(p, mounts)?.split_once(" - ")?.1.split(' ').next()
+}
+
+/// `p` is on a btrfs mount with `compress` or `compress-force` (the CachyOS default). A model that does not fit in RAM
+/// re-reads expert pages from the drive, and each re-read decompresses: on a 7900 XTX + 9800X3D the CPU worker took
+/// 11.6-12.3 ms a token instead of 5.4 on XFS, decode 48-78 tok/s instead of 76-86 (issue #168).
+fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
+    mount_line(p, mounts).and_then(|l| l.split_once(" - ")).is_some_and(|(_, b)| {
+        let mut f = b.split(' ');
+        f.next() == Some("btrfs") && f.nth(1).is_some_and(|o| o.split(',').any(|o| o.starts_with("compress")))
+    })
+}
+
+/// Says once when a model that does not fit in RAM is on a compressed btrfs mount (`btrfs_compressed_in`).
+pub fn warn_compressed_fs(path: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if fits_ram() || ONCE.is_completed() { return; }
+    let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
+    if btrfs_compressed_in(&p, &m) {
+        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and the model does not fit in RAM, so \
+            every page read again from the drive is decompressed first (about 2x the CPU expert time in issue #168). Copy it into a \
+            folder with `chattr +m` (no compression) or onto another file system.", path.display()));
+    }
 }
 
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
@@ -518,6 +545,17 @@ fn net_fs_reads_mountinfo() {
     let on = |p: &str| net_fs_in(std::path::Path::new(p), m);
     assert!(on("/mnt/nas/a.gguf") && on("/home/u/remote/a.gguf"));
     assert!(!on("/mnt/nas/local/a.gguf") && !on("/mnt/nasty/a.gguf") && !on("/home/u/a.gguf") && !on("/mnt/win/a.gguf"));
+}
+
+#[test]
+fn btrfs_compression_reads_super_options() {
+    let m = "22 1 0:30 /@ / rw,noatime - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,subvol=/@\n\
+             23 22 0:31 /@m /mnt/m rw - btrfs /dev/nvme1n1p1 rw,ssd,subvol=/@m\n\
+             24 22 0:32 / /mnt/x rw - xfs /dev/sdb1 rw,compress\n\
+             25 22 0:33 /@f /mnt/f rw - btrfs /dev/sdc1 rw,compress-force=zstd\n";
+    let on = |p: &str| btrfs_compressed_in(std::path::Path::new(p), m);
+    assert!(on("/home/u/a.gguf") && on("/mnt/f/a.gguf"));
+    assert!(!on("/mnt/m/a.gguf") && !on("/mnt/x/a.gguf"));
 }
 
 #[cfg(target_os = "linux")]

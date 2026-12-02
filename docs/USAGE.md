@@ -434,7 +434,12 @@ The two-card plan uses these knobs:
 
 Experts that do not fit in VRAM are read from the GGUF through the page cache. A file system that keeps file data out
 of the page cache (ZFS with `primarycache=metadata`) makes every run read them from disk again; load the model from a
-file system that caches data, or from a tmpfs copy.
+file system that caches data, or from a tmpfs copy. On btrfs with `compress` (the CachyOS default) every expert page
+read again from the drive is decompressed first: for a model larger than RAM that about doubled the CPU expert time
+per token against XFS on the same drive model (issue #168). The load prints a note in that case; copy the model into a
+folder marked `chattr +m` (no compression) before copying the file in, or onto another file system.
+`STRATA_HUGEPAGE=1` asks for huge pages on the model map. It made decode slower on a model larger than RAM (about 69-78
+against 115 tok/s, many more major faults in the same report), so leave it off there.
 
 When the model files fit in RAM with 4 GiB to spare, they are read into the page cache in the background from the
 start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.

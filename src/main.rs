@@ -3093,8 +3093,10 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
         // never crossed a workload depth (128/512/2048), so every candidate measured the same timings. One
         // threshold just above each --pp depth flips exactly that depth into the short path; 32 is the default.
+        // Depths past 4096 are left out: a 16K prompt on the short path runs token by token for minutes, and its
+        // samples used up the time budget without ever winning (issue #168).
         let mut short: Vec<f64> = vec![32.0];
-        short.extend(s.pp.iter().map(|&pp| pp.saturating_add(1) as f64));
+        short.extend(s.pp.iter().filter(|&&pp| pp <= 4096).map(|&pp| pp.saturating_add(1) as f64));
         short.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         short.dedup();
         debug_assert!(short.contains(&32.0));
@@ -5492,6 +5494,9 @@ mod calibrate_cli_tests {
         assert_eq!(short, &vec![32.0, 129.0, 513.0, 2049.0]);
         // Every threshold above its depth makes that workload take the short path; none is inert.
         for &pp in &s.pp { assert!(short.iter().any(|&t| t > pp as f64 && t <= (pp + 1) as f64)); }
+        let mut deep = CalibSettings::new(PathBuf::from("m.gguf"));
+        deep.pp = vec![512, 4096, 16384];
+        assert_eq!(build_space("qwen35moe", &deep, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
     }
 
     #[test]
