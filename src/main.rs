@@ -1703,6 +1703,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
+            // The CPU state grows past --ctx; refuse the prompt the same way the GPU does.
+            let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
+            anyhow::ensure!(n_in <= engine.ctx, "the prompt is {n_in} tokens, more than --ctx {}; raise --ctx", engine.ctx);
             let mut r = engine.runner(&m, &model)?;
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
