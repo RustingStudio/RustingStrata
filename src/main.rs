@@ -1396,11 +1396,35 @@ enum CalibrateSub {
 }
 
 fn main() {
+    no_power_throttling();
     if let Err(e) = start() {
         say!("error: {e:#}");
         std::process::exit(1);
     }
 }
+
+/// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,
+/// efficiency cores and coarse timers, so decode slowed down whenever the terminal was in the background. Opt out
+/// of execution speed throttling and of the timer resolution being ignored.
+#[cfg(windows)]
+fn no_power_throttling() {
+    #[repr(C)]
+    struct State { version: u32, control: u32, state: u32 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(p: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32;
+    }
+    // ProcessPowerThrottling = 4; PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1 | IGNORE_TIMER_RESOLUTION 4, state 0 = off.
+    // Fails harmlessly before Windows 10 1709 (execution speed) and Windows 11 (timer resolution).
+    let mut s = State { version: 1, control: 1 | 4, state: 0 };
+    if unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) } == 0 {
+        s.control = 1;
+        unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) };
+    }
+}
+#[cfg(not(windows))]
+fn no_power_throttling() {}
 
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();

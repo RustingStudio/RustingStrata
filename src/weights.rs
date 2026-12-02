@@ -480,10 +480,13 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+// Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
