@@ -2,7 +2,6 @@
 //! `ink_ctrl` for every token. Separate test binary so the env is isolated.
 mod common;
 use common::{down, up};
-use rusting_strata::backend::Backend;
 
 fn xs(n: usize) -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect() }
 

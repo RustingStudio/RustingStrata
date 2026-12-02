@@ -2,7 +2,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
-use rusting_strata::{cuda::Gpu, gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
+use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -513,7 +513,7 @@ fn same_x_inside_batch_falls_back_when_x_is_not_quantized() {
             let cols = info.dims[0] as usize;
             if !cols.is_multiple_of(128) { continue }
             let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-            if Gpu::mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
+            if gpu.mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
         }
         let Some((&cols, &(slow_name, _))) = slow.iter().find(|(c, _)| fast.contains_key(c)) else {
             eprintln!("{bk}: SKIP, no mixed-type pair with equal columns");
@@ -1659,8 +1659,10 @@ fn random_tensor_scales_are_finite() {
 }
 
 /// Every supported `GgmlType`, in the order `from_u32` accepts them.
+/// Every type with GPU kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
+/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K, MXFP4) are left out.
 fn all_types() -> Vec<GgmlType> {
-    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).collect()
+    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).filter(|&t| t.gpu("vulkan") || t == GgmlType::F16).collect()
 }
 
 #[test]
@@ -1753,7 +1755,7 @@ fn gemv_partial_superblocks_and_q2_0() {
 /// `STRATA_TEST_BACKENDS=vulkan`. Prints one `MATRIX ty=...` line per type for `docs/V100-results.md`.
 #[test]
 fn vulkan_type_matrix() {
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();

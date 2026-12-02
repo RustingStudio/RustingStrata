@@ -563,6 +563,13 @@ impl Template {
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
+    /// The calls of a reply that broke off inside a later call (max_tokens, a stop string) or went on past its
+    /// calls: those up to the last `</tool_call>`, the rest dropped. `None` when no call finished.
+    pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+        if matches!(self, Template::Ds | Template::Flint) { return None; }
+        let end = text.rfind("</tool_call>")? + "</tool_call>".len();
+        self.parse_calls(&text[..end], tools)
+    }
     /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
     /// a prefix of what `parse_calls` gives for the finished reply. A finished call is whole; in the call still open
     /// (`<function=` form, for a tool the request names) a string parameter grows as it comes, another value is added

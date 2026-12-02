@@ -24,6 +24,16 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+/// A clap parser for a sampling number in `lo..=hi` (`lo` excluded when `open`), the ranges `serve` checks per
+/// request: a repeat penalty of 0 or a min-p above 1 otherwise ends every reply in "NaN or infinite logits".
+fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> + Clone + Send + Sync + 'static {
+    move |s| {
+        let f: f32 = s.parse().map_err(|e| format!("{e}"))?;
+        let ok = f.is_finite() && (if open { f > lo } else { f >= lo }) && f <= hi;
+        if ok { Ok(f) } else if hi == f32::MAX { Err(format!("must be a number >= {lo}")) } else { Err(format!("must be a number in {}{lo}, {hi}]", if open { "(" } else { "[" })) }
+    }
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Run on the GPU (experts that do not fit in VRAM run on the CPU) instead of the CPU reference.
@@ -79,34 +89,34 @@ struct Engine {
     #[arg(long)]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
     temp: f32,
     /// Sample only from the K most likely tokens (0 = all).
     #[arg(long, default_value_t = 0)]
     top_k: usize,
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 1.0, true))]
     top_p: f32,
     /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 1.0, false))]
     min_p: f32,
     /// Default presence penalty (OpenAI `presence_penalty`); needs --temp > 0. Qwen recommends 1.5 against loops.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     presence_penalty: f32,
     /// Default frequency penalty (OpenAI `frequency_penalty`); needs --temp > 0.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     frequency_penalty: f32,
     /// Repeat penalty (llama.cpp `repeat_penalty`; 1 = off, 1.1 is a usual value) on the tokens among the last
     /// --penalty-last-n of the reply. Needs --temp > 0.
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
     repeat_penalty: f32,
     /// How many of the reply's last tokens --repeat-penalty looks at (0 = off, -1 = the whole reply).
     #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
     penalty_last_n: i32,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
     /// already wrote, more the longer the repeat. Stops paragraph loops that a presence penalty does not. Needs --temp > 0.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 5.0, false))]
     dry_multiplier: f32,
-    #[arg(long, default_value_t = 1.75)]
+    #[arg(long, default_value_t = 1.75, value_parser = range(1.0, 4.0, true))]
     dry_base: f32,
     /// Repeats up to this many tokens long are free.
     #[arg(long, default_value_t = 2)]
@@ -591,10 +601,18 @@ impl Engine {
         let gpu_threads = bk.is_some().then(physical_cores).flatten();
         let threads = self.threads.or(get("threads")).or(gpu_threads);
         // Every tuning value and where it came from, so a run says what it uses.
-        let settings = |e: &Self, chunk: usize, mtp: usize| say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, e.kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+        let settings = |e: &Self, chunk: usize, mtp: usize| {
+            // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
+            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+                Ok((k, v)) if k == v => k,
+                Ok((k, v)) => format!("{k}/{v}"),
+                Err(_) => e.kv.clone(),
+            };
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+        };
         if let Some(n) = threads {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
         }
@@ -1132,8 +1150,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models.
-    /// One request at a time; temperature, top_k, top_p and seed are honored, greedy when left out. A request that
+    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
+    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
+    /// greedy when left out. A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
@@ -1208,13 +1227,13 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         samples: usize,
         /// Benchmark repetitions inside each sample; their mean is used and run-to-run spread is reported.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         reps: usize,
         /// Extra discarded run before each sample (off by default: it loads the model a second time).
         #[arg(long, default_value_t = 0)]
         warmup: usize,
         /// Prompt depths of the workload matrix, comma-separated.
-        #[arg(long, value_delimiter = ',', default_value = "128,512,2048")]
+        #[arg(long, value_delimiter = ',', default_value = "128,512,2048", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
@@ -1263,11 +1282,11 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long, value_delimiter = ',', default_value = "512,4096")]
+        #[arg(long, value_delimiter = ',', default_value = "512,4096", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         #[arg(long, default_value_t = 128)]
         tg: usize,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         reps: usize,
         #[arg(long, value_parser = json_out_path)]
         json_out: Option<PathBuf>,
@@ -1377,11 +1396,35 @@ enum CalibrateSub {
 }
 
 fn main() {
+    no_power_throttling();
     if let Err(e) = start() {
         say!("error: {e:#}");
         std::process::exit(1);
     }
 }
+
+/// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,
+/// efficiency cores and coarse timers, so decode slowed down whenever the terminal was in the background. Opt out
+/// of execution speed throttling and of the timer resolution being ignored.
+#[cfg(windows)]
+fn no_power_throttling() {
+    #[repr(C)]
+    struct State { version: u32, control: u32, state: u32 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(p: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32;
+    }
+    // ProcessPowerThrottling = 4; PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1 | IGNORE_TIMER_RESOLUTION 4, state 0 = off.
+    // Fails harmlessly before Windows 10 1709 (execution speed) and Windows 11 (timer resolution).
+    let mut s = State { version: 1, control: 1 | 4, state: 0 };
+    if unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) } == 0 {
+        s.control = 1;
+        unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) };
+    }
+}
+#[cfg(not(windows))]
+fn no_power_throttling() {}
 
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
@@ -1582,7 +1625,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = Model::load_with_aux(&g, aux_g.as_ref(), &engine.lora_specs())?;
+            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.cfg.n_vocab) {
                 anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.cfg.n_vocab);
             }
@@ -1684,6 +1727,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
+            // The CPU state grows past --ctx; refuse the prompt the same way the GPU does.
+            let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
+            anyhow::ensure!(n_in <= engine.ctx, "the prompt is {n_in} tokens, more than --ctx {}; raise --ctx", engine.ctx);
             let mut r = engine.runner(&m, &model)?;
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
@@ -1710,7 +1756,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = Gguf::open(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
-            let ids = tok.encode(&std::fs::read_to_string(&file)?)?;
+            let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
@@ -1725,7 +1771,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None
             };
             let aux_g = if ink.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() { Some(Model::load_with_aux(&g, aux_g.as_ref(), &engine.lora_specs())?) } else { None };
+            let m = if ink.is_none() { Some(engine.load_inference_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.runner(m, &model)?), None => None };
             let nv = match (&ink, &m) { (Some(im), _) => im.cfg.n_vocab, (_, Some(m)) => m.cfg.n_vocab, _ => unreachable!() };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -2073,6 +2119,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
+                // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
+                // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
+                // image prompt can still run into "context full".
+                let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
+                if over(&alone)? {
+                    eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
+                    msgs.pop();
+                    continue;
+                }
+                let mut dropped = 0;
+                while over(&msgs)? {
+                    msgs.drain(first..first + 2);
+                    dropped += 1;
+                }
+                if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
                 let _live = term::Live::start();
                 let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
                 let (ids, logits) = match &image_input {
@@ -2093,12 +2156,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
-                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, room(&engine, ids.len(), n), think_cap, &mut |t| {
+                let cap = room(&engine, ids.len(), n);
+                let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
                 })?;
                 println!("{}", if dim { "\x1b[0m" } else { "" });
+                if out.len() == cap && cap < n { eprintln!("(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
                 // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate.
                 let hit = match (h0, r.expert_summary()) {
                     (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses =>
@@ -3085,8 +3150,10 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
         // never crossed a workload depth (128/512/2048), so every candidate measured the same timings. One
         // threshold just above each --pp depth flips exactly that depth into the short path; 32 is the default.
+        // Depths past 4096 are left out: a 16K prompt on the short path runs token by token for minutes, and its
+        // samples used up the time budget without ever winning (issue #168).
         let mut short: Vec<f64> = vec![32.0];
-        short.extend(s.pp.iter().map(|&pp| pp.saturating_add(1) as f64));
+        short.extend(s.pp.iter().filter(|&&pp| pp <= 4096).map(|&pp| pp.saturating_add(1) as f64));
         short.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         short.dedup();
         debug_assert!(short.contains(&32.0));
@@ -4722,10 +4789,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text.
-            let calls = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
+            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
+            // drops the rest. One cut by max_tokens still says "length".
+            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            let whole = full.is_some();
+            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
-            last.finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
             log(&last, &experts);
             s.stats.lock().unwrap().record(last);
@@ -4747,7 +4819,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             };
             if anth {
-                let reason = if calls.is_some() { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
+                let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
@@ -4770,7 +4842,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
-            let finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" };
+            let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
@@ -5476,6 +5548,15 @@ mod calibrate_cli_tests {
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
+    /// Sampling flags take the ranges `serve` checks per request: out of them every reply would end in NaN logits.
+    #[test]
+    fn sampling_flags_are_range_checked() {
+        use clap::Parser;
+        let ok = |a: &str| Cli::try_parse_from(["rs", "generate", "--model", "m.gguf", "--prompt", "hi", a]).is_ok();
+        assert!(ok("--repeat-penalty=1.1") && ok("--min-p=0.05") && ok("--presence-penalty=-1.5") && ok("--temp=0"));
+        assert!(!ok("--repeat-penalty=0") && !ok("--min-p=5") && !ok("--top-p=0") && !ok("--temp=-1") && !ok("--temp=inf"));
+    }
+
     #[test]
     fn short_candidates_cross_the_workload_depths() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
@@ -5484,6 +5565,9 @@ mod calibrate_cli_tests {
         assert_eq!(short, &vec![32.0, 129.0, 513.0, 2049.0]);
         // Every threshold above its depth makes that workload take the short path; none is inert.
         for &pp in &s.pp { assert!(short.iter().any(|&t| t > pp as f64 && t <= (pp + 1) as f64)); }
+        let mut deep = CalibSettings::new(PathBuf::from("m.gguf"));
+        deep.pp = vec![512, 4096, 16384];
+        assert_eq!(build_space("qwen35moe", &deep, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
     }
 
     #[test]

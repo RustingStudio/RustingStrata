@@ -171,6 +171,8 @@ impl Gguf {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
         crate::weights::preload(&mmap, read && !crate::weights::net_fs(path));
+        #[cfg(target_os = "linux")]
+        if read { crate::weights::warn_compressed_fs(path); }
         let mmap = Map(mmap, path.to_path_buf());
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }

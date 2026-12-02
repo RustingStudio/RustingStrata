@@ -67,6 +67,14 @@ fn parses_tool_calls() {
                 "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>"] {
         assert_eq!(Template::Xml.parse_calls(bad, &tools), None, "{bad}");
     }
+    // A reply cut inside its second call, or going on past its calls, keeps the finished ones.
+    let one = Some((String::new(), vec![("f".into(), "{}".into())]));
+    for cut in ["<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>\n<tool_call>{\"name\": \"g\", \"argu",
+                "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call> trailing"] {
+        assert_eq!(js.parse_calls(cut, &[]), None);
+        assert_eq!(js.finished_calls(cut, &[]), one, "{cut}");
+    }
+    assert_eq!(js.finished_calls("<tool_call>\n{\"name\": \"f\"", &[]), None);
 }
 
 #[test]

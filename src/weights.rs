@@ -37,11 +37,15 @@ impl<'a> Tensor<'a> {
 
     /// y[r] = row_r · x for all rows.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
+        self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
+    }
+
+    fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
         y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; self.cols], |buf, (ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 self.row(ci * 16 + k, buf);
-                *yv = buf.iter().zip(x).map(|(a, b)| a * b).sum();
+                *yv = dot(buf, x);
             }
         });
     }
@@ -49,6 +53,12 @@ impl<'a> Tensor<'a> {
     /// out[t][r] = row_r · x[t] for all rows and tokens. `x` is `n_tokens * cols`, `out` is `n_tokens * rows`.
     pub fn matmul(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
         assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if n_tokens <= 1 {
+            if n_tokens == 1 {
+                self.matvec_with(x, out, dot);
+            }
+            return;
+        }
         // Row-outer: each weight row is decoded once, whatever n_tokens is. Blocks of rows that fit the L2 cache stay
         // there while every token passes over them.
         let block = (1 << 16) / self.cols.max(1) + 1;
@@ -90,6 +100,9 @@ pub struct Weights<'a> {
     /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
     baked: HashMap<String, Box<[u8]>>,
     pub lora_baked: std::collections::HashSet<String>,
+    /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
+    /// after the tensors that point into it, and `clear_baked` does not touch it.
+    repacked: Vec<Box<[u8]>>,
 }
 
 impl<'a> Weights<'a> {
@@ -107,6 +120,7 @@ impl<'a> Weights<'a> {
             built: HashMap::new(),
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
+            repacked: Vec::new(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -256,6 +270,32 @@ impl<'a> Weights<'a> {
         self.get(&format!("blk.{p}.{suffix}"))
     }
 
+    /// Every PTQ1_0 tensor but the token embedding (a row lookup, never a matvec) as a PTQ1_0R heap copy for the CPU
+    /// integer kernels, which unpack its 2-bit codes with a shift and a mask instead of base-3 arithmetic. The copy is
+    /// 34/28 of the file's bytes, read in place of them; the file's pages stay in the page cache, where the kernel can
+    /// drop them. Returns the bytes copied.
+    pub fn repack_ptq1_0(&mut self) -> usize {
+        let mut names: Vec<String> = self.g.tensors.keys().chain(self.built.keys()).cloned().collect();
+        names.sort();
+        names.dedup();
+        let mut total = 0;
+        for name in names {
+            if name == "token_embd.weight" || self.lora_baked.contains(&name) { continue; }
+            let Ok(t) = self.get(&name) else { continue };
+            if t.ty != GgmlType::PTQ1_0 || t.data.len() % 28 != 0 { continue; }
+            let mut bytes = vec![0u8; t.data.len() / 28 * 34].into_boxed_slice();
+            const CHUNK: usize = 28 * 512;
+            bytes.par_chunks_mut(CHUNK / 28 * 34).zip(t.data.par_chunks(CHUNK))
+                .for_each(|(d, s)| crate::quant::repack_ptq1_0(s, d));
+            // `bytes` stays in `self.repacked` until `self` drops, after `built`.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            total += bytes.len();
+            self.built.insert(name, Tensor { ty: GgmlType::PTQ1R, data, ..t });
+            self.repacked.push(bytes);
+        }
+        total
+    }
+
     /// Refuse files containing quant types this engine does not implement, except in the MTP (nextn) layers, blocks
     /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
     /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
@@ -401,11 +441,38 @@ fn net_fs_in(p: &std::path::Path, mounts: &str) -> bool {
     fs_type_in(p, mounts).is_some_and(|t| ["cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "ceph", "glusterfs"].contains(&t) || t.starts_with("fuse."))
 }
 
-/// The file system type of `p` in the text of a mountinfo file: the longest mount point that is a prefix of `p` decides.
+/// The mountinfo line of `p`'s mount: the longest mount point that is a prefix of `p` decides.
 // ponytail: a mount point with a space is written with \040 and does not match, so the mount above it decides.
+fn mount_line<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
+    mounts.lines().filter_map(|l| Some((l.split_once(" - ")?.0.split(' ').nth(4)?, l)))
+        .filter(|(m, _)| p.starts_with(m)).max_by_key(|(m, _)| m.len()).map(|(_, l)| l)
+}
+
+/// The file system type of `p` in the text of a mountinfo file.
 fn fs_type_in<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
-    mounts.lines().filter_map(|l| { let (a, b) = l.split_once(" - ")?; Some((a.split(' ').nth(4)?, b.split(' ').next()?)) })
-        .filter(|(m, _)| p.starts_with(m)).max_by_key(|(m, _)| m.len()).map(|(_, t)| t)
+    mount_line(p, mounts)?.split_once(" - ")?.1.split(' ').next()
+}
+
+/// `p` is on a btrfs mount with `compress` or `compress-force` (the CachyOS default). A model that does not fit in RAM
+/// re-reads expert pages from the drive, and each re-read decompresses: on a 7900 XTX + 9800X3D the CPU worker took
+/// 11.6-12.3 ms a token instead of 5.4 on XFS, decode 48-78 tok/s instead of 76-86 (issue #168).
+fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
+    mount_line(p, mounts).and_then(|l| l.split_once(" - ")).is_some_and(|(_, b)| {
+        let mut f = b.split(' ');
+        f.next() == Some("btrfs") && f.nth(1).is_some_and(|o| o.split(',').any(|o| o.starts_with("compress")))
+    })
+}
+
+/// Says once when a model that does not fit in RAM is on a compressed btrfs mount (`btrfs_compressed_in`).
+pub fn warn_compressed_fs(path: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if fits_ram() || ONCE.is_completed() { return; }
+    let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
+    if btrfs_compressed_in(&p, &m) {
+        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and the model does not fit in RAM, so \
+            every page read again from the drive is decompressed first (about 2x the CPU expert time in issue #168). Copy it into a \
+            folder with `chattr +m` (no compression) or onto another file system.", path.display()));
+    }
 }
 
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
@@ -413,10 +480,13 @@ fn fs_type_in<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+// Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
@@ -478,6 +548,17 @@ fn net_fs_reads_mountinfo() {
     let on = |p: &str| net_fs_in(std::path::Path::new(p), m);
     assert!(on("/mnt/nas/a.gguf") && on("/home/u/remote/a.gguf"));
     assert!(!on("/mnt/nas/local/a.gguf") && !on("/mnt/nasty/a.gguf") && !on("/home/u/a.gguf") && !on("/mnt/win/a.gguf"));
+}
+
+#[test]
+fn btrfs_compression_reads_super_options() {
+    let m = "22 1 0:30 /@ / rw,noatime - btrfs /dev/nvme0n1p2 rw,compress=zstd:1,ssd,subvol=/@\n\
+             23 22 0:31 /@m /mnt/m rw - btrfs /dev/nvme1n1p1 rw,ssd,subvol=/@m\n\
+             24 22 0:32 / /mnt/x rw - xfs /dev/sdb1 rw,compress\n\
+             25 22 0:33 /@f /mnt/f rw - btrfs /dev/sdc1 rw,compress-force=zstd\n";
+    let on = |p: &str| btrfs_compressed_in(std::path::Path::new(p), m);
+    assert!(on("/home/u/a.gguf") && on("/mnt/f/a.gguf"));
+    assert!(!on("/mnt/m/a.gguf") && !on("/mnt/x/a.gguf"));
 }
 
 #[cfg(target_os = "linux")]
