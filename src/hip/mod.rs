@@ -1134,11 +1134,16 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    /// Lightning-indexer scores: the kernel is plain f32 shared memory and float4 loads, no architecture guard.
+    /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
     fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
-        // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in the kernel).
-        launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
+        if nt <= 4 && nh % 8 == 0 && nh <= 64 {
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
+        } else {
+            // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
+            launch!(self, "idx_score", cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        }
         Ok(())
     }
 
@@ -1570,6 +1575,43 @@ mod tests {
             let worst = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0f64, f64::max);
             eprintln!("nt {nt} sel {sel} split {split}: max |diff| {worst:e} of max |want| {scale:e}");
             assert!(worst < 1e-3, "nt {nt} sel {sel} split {split}: max |diff| {worst} (max |want| {scale})");
+        }
+    }
+
+    /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`) with partial query
+    /// and key tiles, and two decode queries (`idx_score_dec`). Only the scores
+    /// a query reads are compared: keys up to its own position.
+    #[test]
+    fn idx_score_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd) = (64usize, 128usize);
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for (nt, nk, tol) in [(70usize, 300usize, 1e-5f64), (2, 333, 1e-5)] {
+            let q: Vec<f32> = (0..nt * nh * hd).map(|_| 2.0 * rnd()).collect();
+            let w: Vec<f32> = (0..nt * nh).map(|_| rnd() / 8.0).collect();
+            let k: Vec<f32> = (0..nk * hd).map(|_| 2.0 * rnd()).collect();
+            let (gq, gw, gk, go) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * w.len()).unwrap(), g.alloc(4 * k.len()).unwrap(), g.alloc(4 * nt * nk).unwrap());
+            g.put(&q, &gq, 0).unwrap();
+            g.put(&w, &gw, 0).unwrap();
+            g.put(&k, &gk, 0).unwrap();
+            g.idx_score(gq.addr(), gw.addr(), gk.addr(), go.addr(), nt, nk, nh, hd).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, nt * nk).unwrap();
+            let (mut worst, mut scale) = (0f64, 0f64);
+            for t in 0..nt {
+                for j in 0..=(nk - nt + t) {
+                    let want: f64 = (0..nh).map(|h| {
+                        let d: f64 = (0..hd).map(|i| q[(t * nh + h) * hd + i] as f64 * k[j * hd + i] as f64).sum();
+                        d.max(0.0) * w[t * nh + h] as f64
+                    }).sum();
+                    scale = scale.max(want.abs());
+                    worst = worst.max((got[t * nk + j] as f64 - want).abs());
+                }
+            }
+            eprintln!("nt {nt} nk {nk}: max |diff| {worst:e} of max |score| {scale:e}");
+            assert!(worst <= tol * scale, "nt {nt} nk {nk}: max |diff| {worst} of {scale}");
         }
     }
 
