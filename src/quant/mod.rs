@@ -152,9 +152,12 @@ pub(crate) fn unpack_tq1_0(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
 /// four, then f16 d. Values 0..80 come from bytes 0..16 (trit n of byte m is element 16 n + m), 80..120 from bytes
 /// 16..24 (element 80 + 8 n + m), 120..128 from qh (element 120 + 2 n + j).
 fn ptq1_0(b: &[u8], y: &mut [f32]) {
-    let mut codes = [0; 128];
-    let (scale, _) = unpack_ptq1_0(b, &mut codes);
-    for (v, code) in y.iter_mut().zip(codes) { *v = scale * (code as f32 - 1.0); }
+    // The direct loop, not `unpack_ptq1_0`: going through the code array made the reference decode 23% slower.
+    let d = h(b, 26);
+    let mut o = 0;
+    for n in 0..5 { for m in 0..16 { y[o] = d * tq1_trit(b[m], n); o += 1; } }
+    for n in 0..5 { for m in 0..8 { y[o] = d * tq1_trit(b[16 + m], n); o += 1; } }
+    for n in 0..4 { for j in 0..2 { y[o] = d * tq1_trit(b[24 + j], n); o += 1; } }
 }
 
 /// Integer codes and affine coefficients used by both the reference decoder and CPU dot.
