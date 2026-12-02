@@ -207,8 +207,11 @@ pub fn kv_mode() -> u32 {
     if k == v { k } else { 10 }
 }
 
+/// TurboQuant bits of a cache side in mode `m` (turbo3 = 5, turbo2 = 6, else 4).
+pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
+
 /// u16 words a cache row of `n` values occupies in mode `m`.
-fn kv_mode_words(m: u32, n: usize) -> usize {
+pub(crate) fn kv_mode_words(m: u32, n: usize) -> usize {
     match m { 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => n }
 }
 
@@ -292,7 +295,6 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
 fn source(k_mode: u32, v_mode: u32, gemm_tc: bool) -> String { source_with(k_mode, v_mode, gemm_tc, Tune::from_env()) }
 
 fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
-    let tq_bits = |m: u32| match m { 5 => 3, 6 => 2, _ => 4 };
     let join = |v: Vec<String>| v.join(",");
     format!(
         "__device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
@@ -1060,7 +1062,7 @@ impl Gpu {
 /// tile a block (`tile`: the fast kernels are on and `STRATA_DS_ATTN_OLD` is not set), the scalar one takes 64 keys
 /// and every format. A 128-key kernel keeps the relative-bias row in 32 shared floats, so a wider `nr` uses the
 /// scalar kernel. Pure so a CPU test can pin the choice.
-fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
+pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
     match kv_mode {
         0 if tile && hd == 128 && nr <= 32 => ("ink_attn_128", 128),
         2 if tile && hd == 128 && nr <= 32 => ("ink_attn_128_q4", 128),

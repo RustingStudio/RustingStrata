@@ -144,8 +144,8 @@ fn source(k_mode: u32, v_mode: u32) -> String {
         k_mode as u8,
         k_mode as u8,
         v_mode as u8,
-        match k_mode { 0..=4 => 4, 5 => 3, 6 => 2, _ => 4 },
-        match v_mode { 0..=4 => 4, 5 => 3, 6 => 2, _ => 4 },
+        crate::cuda::tq_bits(k_mode),
+        crate::cuda::tq_bits(v_mode),
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
         // card's matrix cores misbehave).
         (std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)) as u8,
@@ -234,7 +234,7 @@ impl Gpu {
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode: kv_k_mode, kv_v_mode: kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -470,13 +470,7 @@ impl Gpu {
 
     /// The decode attention kernel and its key positions per block, chosen as on CUDA (`cuda::Gpu::ink_attn_kernel`).
     fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
-        if hd == 128 && nr <= 32 && self.kv_mode == 0 && self.flags.fast && !self.flags.attn_old {
-            ("ink_attn_128", 128)
-        } else if hd == 128 && nr <= 32 && self.kv_mode == 2 && self.flags.fast {
-            ("ink_attn_128_q4", 128)
-        } else {
-            ("ink_attn", 64)
-        }
+        crate::cuda::ink_attn_pick(self.kv_mode, self.flags.fast && !self.flags.attn_old, hd, nr)
     }
 }
 
@@ -738,24 +732,8 @@ impl Backend for Gpu {
         Ok((Buf::new(dev as u64, 4 * n, owner), host.cast()))
     }
 
-    fn kv_words(&self, n: usize) -> usize {
-        match self.kv_k_mode {
-            1 => n * 17 / 32,
-            2 | 4..=6  => n * 9 / 32,
-            3 => n * 3 / 16,
-            _ => n,
-        }
-    }
-
-    fn kv_words_v(&self, n: usize) -> usize {
-        match self.kv_v_mode {
-            1 => n * 17 / 32,
-            2 | 4..=6  => n * 9 / 32,
-            3 => n * 3 / 16,
-            _ => n,
-        }
-    }
-    //{ if self.kv_q8 { n * 17 / 32 } else { n } }
+    fn kv_words(&self, n: usize) -> usize { crate::cuda::kv_mode_words(self.kv_k_mode, n) }
+    fn kv_words_v(&self, n: usize) -> usize { crate::cuda::kv_mode_words(self.kv_v_mode, n) }
 
     // ---- kernels -------------------------------------------------------------------------------------------------
 
