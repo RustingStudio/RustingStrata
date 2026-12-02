@@ -966,6 +966,7 @@ mod avx2 {
     #[inline(always)]
     pub fn dot4_iq4nl(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq4nl(row, xq) }
     #[inline(always)] pub fn dot8_iq4nl(row: &[u8], xq: [&[Q8K]; 8]) -> [f32; 8] { dotn_iq4nl(row, xq) }
+    #[inline(always)] pub fn dot16_iq4nl(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] { dotn_iq4nl(row, xq) }
     #[inline(always)]
     fn dotn_iq4nl<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
         unsafe {
@@ -1358,6 +1359,7 @@ mod avx2 {
     /// and every lane runs `dot_q2_0`'s operations in its order.
     pub fn dot4_q2_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q2_0(row, xq) }
     #[inline(always)] pub fn dot8_q2_0(row: &[u8], xq: [&[Q8K]; 8]) -> [f32; 8] { dotn_q2_0(row, xq) }
+    #[inline(always)] pub fn dot16_q2_0(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] { dotn_q2_0(row, xq) }
     #[inline(always)]
     fn dotn_q2_0<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
         unsafe {
@@ -2020,6 +2022,14 @@ mod avx2 {
             }
         )* } }
         vl8!(dot8_iq2xxs dot8_iq2xs dot8_iq2s dot8_iq3xxs dot8_iq3s dot8_q2_0 dot8_iq4nl);
+        macro_rules! vl16 { ($($f:ident)*) => { $(
+            pub fn $f(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] {
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+                unsafe fn k(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] { super::$f(row, xq) }
+                unsafe { k(row, xq) }
+            }
+        )* } }
+        vl16!(dot16_q2_0 dot16_iq4nl);
         vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
@@ -2142,6 +2152,43 @@ mod avx2 {
             }
             acc.map(|a| fin * hsum(a))
         } }
+
+        /// `dotn` for activations stored with 128 added (`flip`, bytes xor 0x80): the signs go into the weights once a
+        /// block (`w`) instead of into every activation, and `vpdpbusd` takes the activation as its unsigned operand.
+        /// The 128 * sum(w) that adds is the same for every activation, so it is made once a block and taken off: the
+        /// integer sums, and so the bits, of `dotn`. One instruction fewer an activation and 64 weights.
+        #[inline(always)]
+        unsafe fn dotn_off<const N: usize, const BB: usize>(row: &[u8], xq: [&[Q8K]; N], fin: f32, dec: unsafe fn(&[u8], usize) -> (__m512i, u64, __m512i)) -> [f32; N] { unsafe {
+            let mut acc = [_mm256_setzero_ps(); N];
+            let (zero, c128) = (_mm512_setzero_si512(), _mm512_set1_epi8(-128));
+            for (i, b) in row.chunks_exact(BB).enumerate() {
+                let mut sumi = [_mm512_setzero_si512(); N];
+                let mut corr = _mm512_setzero_si512();
+                for ib in (0..8).step_by(2) {
+                    let (grid, m, ls) = dec(b, ib);
+                    let w = _mm512_mask_sub_epi8(grid, m, zero, grid);
+                    corr = _mm512_add_epi32(corr, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, c128, w), ls));
+                    for k in 0..N {
+                        let p = _mm512_dpbusd_epi32(zero, q8z(&xq[k][i], 32 * ib), w);
+                        sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(p, ls));
+                    }
+                }
+                for k in 0..N { acc[k] = _mm256_fmadd_ps(ds(b, xq[k][i].d), _mm256_cvtepi32_ps(fold(_mm512_sub_epi32(sumi[k], corr))), acc[k]); }
+            }
+            acc.map(|a| fin * hsum(a))
+        } }
+
+        macro_rules! zko { ($name:ident, $n:literal, $bb:literal, $fin:literal, $dec:ident) => {
+            pub fn $name(row: &[u8], xq: [&[Q8K]; $n]) -> [f32; $n] {
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,bmi2")]
+                unsafe fn k(row: &[u8], xq: [&[Q8K]; $n]) -> [f32; $n] { unsafe { dotn_off::<$n, $bb>(row, xq, $fin, $dec) } }
+                unsafe { k(row, xq) }
+            }
+        } }
+        zko!(dot8o_iq2xxs, 8, 66, 0.125, dec_iq2xxs); zko!(dot8o_iq2xs, 8, 74, 0.125, dec_iq2xs); zko!(dot8o_iq3xxs, 8, 98, 0.25, dec_iq3xxs);
+        zko!(dot8o_iq3s, 8, 110, 1.0, dec_iq3s); zko!(dot8o_iq2s, 8, 82, 0.125, dec_iq2s);
+        zko!(dot16o_iq2xxs, 16, 66, 0.125, dec_iq2xxs); zko!(dot16o_iq2xs, 16, 74, 0.125, dec_iq2xs); zko!(dot16o_iq3xxs, 16, 98, 0.25, dec_iq3xxs);
+        zko!(dot16o_iq3s, 16, 110, 1.0, dec_iq3s); zko!(dot16o_iq2s, 16, 82, 0.125, dec_iq2s);
 
         macro_rules! zk { ($name:ident, $n:literal, $bb:literal, $fin:literal, $dec:ident) => {
             pub fn $name(row: &[u8], xq: [&[Q8K]; $n]) -> [f32; $n] {
@@ -2871,6 +2918,46 @@ pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     None
 }
 
+/// `int_dot8` for activations flipped by `flip` (the AVX-512 grid kernels' `dotn_off`), where there is one.
+pub fn int_dot8_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
+    #[cfg(target_feature = "avx2")]
+    if int_dot8(ty).is_some() && std::env::var_os("STRATA_NO_Z").is_none() && std::env::var_os("STRATA_NO_OFF").is_none() && avx2::z::has() {
+        return match ty {
+            GgmlType::IQ2XXS => Some(avx2::z::dot8o_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8o_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8o_iq2s),
+            GgmlType::IQ3XXS => Some(avx2::z::dot8o_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8o_iq3s), _ => None,
+        };
+    }
+    let _ = ty;
+    None
+}
+
+/// `int_dot8_off`'s kernels for sixteen activations.
+pub fn int_dot16_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]> {
+    #[cfg(target_feature = "avx2")]
+    if int_dot8_off(ty).is_some() {
+        return match ty {
+            GgmlType::IQ2XXS => Some(avx2::z::dot16o_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot16o_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot16o_iq2s),
+            GgmlType::IQ3XXS => Some(avx2::z::dot16o_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot16o_iq3s), _ => None,
+        };
+    }
+    let _ = ty;
+    None
+}
+
+/// Sixteen activations a row read for the short down rows of Q2_0 and IQ4_NL (prompt experts on the CPU), with the
+/// bits of `int_dot`.
+pub fn int_dot16(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]> {
+    #[cfg(target_feature = "avx2")]
+    if int_dot8(ty).is_some() && std::env::var_os("STRATA_NO_OFF").is_none() {
+        return match ty { GgmlType::Q2_0 => Some(avx2::vl::dot16_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot16_iq4nl), _ => None };
+    }
+    let _ = ty;
+    None
+}
+
+/// The activation with 128 added to each value (bytes xor 0x80), as `int_dot8_off`'s kernels read it.
+pub fn flip(x: &Q8K) -> Q8K { Q8K { d: x.d, qs: x.qs.map(|q| q ^ -128), bs: x.bs } }
+
 /// Bytes of one Q4_K block of 8 rows in a `repack_q4k_x8` tile: d[8] and dmin[8] as f32 (64), the scales and then
 /// the mins as [sub-block][row] bytes (128), and the 128 quant bytes of each row as 32 runs of 4 bytes, run k of
 /// rows 0..8 together (1024).
@@ -3292,8 +3379,31 @@ pub fn experts_fused(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> V
 /// (eight at a time, then four, then one), so with its bits.
 #[inline]
 fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
-             dot: fn(&[u8], &[Q8K]) -> f32, dot4: Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]>, dot8: Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]>) {
+             dot: fn(&[u8], &[Q8K]) -> f32, dot4: Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]>, dot8: Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]>,
+             off: Option<(fn(&[u8], [&[Q8K]; 16]) -> [f32; 16], fn(&[u8], [&[Q8K]; 8]) -> [f32; 8], &[Vec<Q8K>])>,
+             d16: Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]>) {
     let mut j = 0;
+    if let Some((d16o, d8o, xf)) = off {
+        while j + 16 <= g.len() {
+            let v = d16o(w, std::array::from_fn(|i| &xf[g[j + i]][..]));
+            for i in 0..16 { o[j + i] = v[i] * scale; }
+            j += 16;
+        }
+        // The rest in one call of eight, the last activation repeated in the unused places (one block decode
+        // instead of a single-activation call each, which decodes it again).
+        while j < g.len() {
+            let v = d8o(w, std::array::from_fn(|i| &xf[g[(j + i).min(g.len() - 1)]][..]));
+            for i in 0..8.min(g.len() - j) { o[j + i] = v[i] * scale; }
+            j += 8;
+        }
+    }
+    if let Some(dot16) = d16 {
+        while j + 16 <= g.len() {
+            let v = dot16(w, std::array::from_fn(|i| &xq[g[j + i]][..]));
+            for i in 0..16 { o[j + i] = v[i] * scale; }
+            j += 16;
+        }
+    }
     if let Some(dot8) = dot8 {
         while j + 8 <= g.len() {
             let v = dot8(w, std::array::from_fn(|i| &xq[g[j + i]][..]));
@@ -3330,7 +3440,10 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let ng = groups.len();
     let xq: Vec<Vec<Q8K>> = hs.par_iter().map(|x| quantize_q8k(x)).collect();
     let (dg, dg4, dg8) = (int_dot(gate.ty).unwrap(), int_dot4(gate.ty), int_dot8(gate.ty));
-    let (dd, dd4, dd8) = (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty));
+    // Eight tokens at a time read the activations with 128 added (`int_dot8_off`), where the type has that kernel.
+    let dgo = int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty));
+    let xqf: Vec<Vec<Q8K>> = if dgo.is_some() { xq.par_iter().map(|x| x.iter().map(flip).collect()).collect() } else { Vec::new() };
+    let (dd, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
     const CH: usize = 32;
     let (ga, da) = ((2 * ff).div_ceil(CH), ne.div_ceil(CH));
     // tmp: per group, gate rows then up rows, each the group's tokens (as group_rows lays them out).
@@ -3353,7 +3466,7 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             for r in ch * CH..((ch + 1) * CH).min(2 * ff) {
                 let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
                 let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
-                row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8);
+                row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
             }
             if left[gi].fetch_sub(1, AcqRel) == 1 {
                 let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
@@ -3373,7 +3486,7 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let idx: Vec<usize> = (0..gl).collect();
             for r in ch * CH..((ch + 1) * CH).min(ne) {
                 let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
-                row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8);
+                row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
             }
         }
     });
@@ -3889,6 +4002,22 @@ mod tests {
         t.matvec(&x, &mut want);
         for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
             assert!(((g - w) / w.abs().max(1e-3)).abs() < 1e-5, "row {i}: {g} vs {w}");
+        }
+    }
+
+    /// `int_dot8_off` on flipped activations gives `int_dot`'s bits.
+    #[test]
+    fn dot8_off_matches_single_dots() {
+        let mut r = 0x5851F42D4C957F2Du64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        for ty in [GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
+            let (Some(d8), Some(d1)) = (int_dot8_off(ty), int_dot(ty)) else { continue };
+            let xs: Vec<Vec<Q8K>> = (0..8).map(|t| quantize_q8k(&(0..2560).map(|i| ((i as f32 * 0.7548777 + t as f32 * 0.37).fract() - 0.5) * (1.0 + t as f32)).collect::<Vec<f32>>())).collect();
+            let xf: Vec<Vec<Q8K>> = xs.iter().map(|x| x.iter().map(flip).collect()).collect();
+            let mut row: Vec<u8> = (0..2560 / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
+            for b in row.chunks_exact_mut(ty.block_bytes()) { b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); }
+            let v = d8(&row, std::array::from_fn(|i| &xf[i][..]));
+            for t in 0..8 { assert_eq!(v[t].to_bits(), d1(&row, &xs[t]).to_bits(), "{} activation {t}", ty.name()); }
         }
     }
 

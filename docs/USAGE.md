@@ -181,7 +181,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   and IQ3_XXS experts on the CPU use AVX-512 kernels: two sub-blocks a step, the signs as a byte mask instead of a
   table load per 8 weights. They give the bits of the AVX2 kernels and run 1.3-1.5x faster on one thread; prompts
   that run experts on the CPU (`STRATA_PREFILL_CPU`, batch steps) read each weight row once for eight tokens in these
-  three and in IQ2_S, IQ3_S, Q2_0 and IQ4_NL. `STRATA_NO_Z=1` turns the AVX-512 grid kernels off.
+  three and in IQ2_S, IQ3_S, Q2_0 and IQ4_NL; sixteen at a time where a prompt routes that many tokens to one expert,
+  the grid types then with the signs in the weights and 128 added to the activations (one instruction fewer a token,
+  same bits; `STRATA_NO_OFF=1` keeps eight). About 5% less CPU time for a prompt's experts; within noise on prompt
+  speed in the measurement below, where the CPU takes about a quarter of the experts. `STRATA_NO_Z=1` turns the AVX-512 grid kernels off.
 - A decode step's CPU experts run in one dispatch a layer: the threads take gate/up rows from one counter, and the
   thread that finishes an expert's gate/up opens its down rows, so threads start on the first experts' downs while
   others finish the last experts' gate/up instead of waiting at a barrier between the two. Same bits as before; the
