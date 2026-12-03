@@ -79,22 +79,25 @@ The main engine (`GpuModel`, every architecture outside `config::OWN_ARCHS`) all
 
 The models in `config::OWN_ARCHS` (DeepSeek, GLM, Gemma 4, Hy4, Kolibri, GigaChat 4, Raon, Inkling 2) run on
 `deepseek::mat::dev`. It sizes a weight budget for plain weights and the expert cache when the GPU opens, as a fraction
-of free VRAM (`STRATA_DS_GPU_FRACTION`) or an absolute size (`STRATA_DS_GPU_EXPERTS`), capped at free minus margin. Its
-K/V, state and prompt scratch all come later, so the fraction is the only reserve today. Inkling 2 adds a pool sized
-after its state, with its own floor.
+of free VRAM (`STRATA_DS_GPU_FRACTION`) or an absolute size (`STRATA_DS_GPU_EXPERTS`), capped at free minus margin
+minus the architecture's reserve (`dev::set_reserve`, from `reserve_for(arch, ctx, chunk)` at the architecture's
+entry). Its K/V, state and prompt scratch all come later: the reserve is what leaves them room. Every architecture's
+reserve is 0 until its measurements land (item 5), so the fraction is the only reserve today. Inkling 2 adds a pool
+sized after its state, with its own floor.
 
 | engine | budget today | allocated outside it, later | reserve today |
 |---|---|---|---|
 | main engine | expert slots: free after load minus margin | K/V growth, graphs | none needed for the initial `--ctx` |
-| DeepSeek | 80% of free, 95% on a card with 8 GB or more free | MLA K/V, prompt scratch, staged experts | 5 to 20% of free |
-| GLM, Gemma 4 | 90% of free | K/V, prompt scratch | 10% of free |
-| Hy4, Kolibri, Raon | 80% of free | K/V, prompt scratch | 20% of free |
-| GigaChat 4 | 80% / 95% of free | MLA K/V and indexer keys, DeltaNet state, prompt scratch, indexer scores | 5% of free on a 16 GB card, about 0.8 GB; what it needs is not yet measured (see below) |
-| Inkling 2 | weight budget 60% / 90% of free; pool after the state | K/V growth | pool floor of `margin + max(512 MB, state)` |
+| DeepSeek | 80% of free, 95% on a card with 8 GB or more free | MLA K/V, prompt scratch, staged experts | 5 to 20% of free, plus `reserve_for`: 0 for now |
+| GLM, Gemma 4 | 90% of free | K/V, prompt scratch | 10% of free, plus `reserve_for`: 0 for now |
+| Hy4, Kolibri, Raon | 80% of free | K/V, prompt scratch | 20% of free, plus `reserve_for`: 0 for now |
+| GigaChat 4 | 80% / 95% of free | MLA K/V and indexer keys, DeltaNet state, prompt scratch, indexer scores | 5% of free on a 16 GB card, about 0.8 GB, plus `reserve_for`: 0 for now; what it needs is not yet measured (see below) |
+| Inkling 2 | weight budget 60% / 90% of free; pool after the state | K/V growth | pool floor of `margin + max(512 MB, state)`; `reserve_for` is 0 for it |
 
 The reserve a `deepseek::mat` model needs depends on the chunk and the context, so a per-architecture estimate takes
 the form `fixed + per_chunk_token * chunk + per_context_token * ctx`, measured as the peak minus the desktop minus the
-budget. GigaChat 4 also has a term per chunk token per context token for its indexer scores. Its numbers wait for
+budget (`deepseek::mat::reserve_for`; every architecture returns 0 until item 5 fills the constants). GigaChat 4 also
+has a term per chunk token per context token for its indexer scores. Its numbers wait for
 #174: on `main` the HIP backend runs most of GigaChat 4's prefill on the CPU (23 tok/s at pp 4096), and #174 changes
 which scratch buffers its prefill allocates, so a reserve measured on `main` would not carry over.
 
@@ -155,7 +158,7 @@ path. Each item below is one change that can be reviewed on its own:
 |---|---|---|---|
 | 1 | HIP backend | no floor | floor in `alloc`, free figure corrected for sysfs lag (done on `vram-margin`) |
 | 2 | `--vram-margin` for `OWN_ARCHS` | reaches Inkling 2 only | set in `Engine::ds_env` for every architecture (done on `vram-margin`) |
-| 3 | `deepseek::mat` budget | fraction of free | `min(fraction * free, free - margin - reserve)`, reserve from each architecture |
+| 3 | `deepseek::mat` budget | fraction of free | `min(fraction * free, free - margin - reserve)`, reserve from each architecture (mechanism done on `vram-margin`; the numbers wait for 5) |
 | 4 | GigaChat 4 reserve | none | the estimate above, from `--ctx` and the chunk, measured on top of #174 |
 | 5 | DeepSeek, GLM, Gemma 4, Hy4, Kolibri, Raon reserves | the fraction | measure the peak outside the budget once per architecture; keep the fraction where it already covers it |
 | 6 | Inkling 2 | the pool floor and K/V growth overlap their room with the margin | the margin on top of the room in `pool_floor`, `room` and `prepare` (done on `vram-margin`) |
@@ -179,4 +182,6 @@ default margin matches the speed before the change.
   the desktop responsive; a warning keeps the old speed when the reserve is wrong.
 - Should the default margin rise from 512 MB on a GPU that drives a display? The backend can tell from sysfs on Linux
   (`boot_vga`, connected outputs); the default could then be 512 MB headless and 1024 MB with a display.
-- Should the reserve estimates live in each architecture's module, or in one table next to `deepseek::mat`?
+- Should the reserve estimates live in each architecture's module, or in one table next to `deepseek::mat`? They live
+  in one function, `deepseek::mat::reserve_for`, so the numbers can be compared side by side; an architecture whose
+  term is not `fixed + per_chunk_token * chunk + per_ctx_token * ctx` would move its own.

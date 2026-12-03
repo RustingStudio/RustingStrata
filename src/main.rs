@@ -486,6 +486,21 @@ impl Engine {
         Ok(())
     }
 
+    /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
+    /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
+    /// the prefill chunk into a size; 0 for every architecture until the measurements land (docs/VRAM.md item 5).
+    /// Called where the architecture is known, before its forward opens the GPUs.
+    fn own_reserve(&self, g: &Gguf) {
+        let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
+        // 32768 when the file does not say).
+        let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
+            .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
+        let ctx = rusting_strata::ctx_limit(trained);
+        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+    }
+
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
     /// Apply the measured chunk through the environment those engines actually read. Context and threads are not
     /// searched (they are memory choices), so this never touches the global CTX: doing that once made an explicit
@@ -1627,6 +1642,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
                 engine.ds_env()?;
+                engine.own_reserve(&g);
                 chat::gpu_defaults();
                 let mut m = Fwd::new(&g)?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
@@ -1669,6 +1685,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             let g = Gguf::open(&model)?;
+            engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
@@ -1785,6 +1802,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
+                engine.own_reserve(&g);
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -1841,6 +1859,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
+                    // After the context is final: the reserve is sized from the `--ctx` this run really uses.
+                    engine.own_reserve(&g);
                     return if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
@@ -2057,6 +2077,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = Gguf::open(&model)?;
+            engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let input = if image.is_empty() { None } else {
@@ -3125,6 +3146,25 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
     let nextn = g.get(&format!("{arch}.nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0);
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
+}
+
+/// The prefill chunk an own-forward model runs with: its own `STRATA_*_CHUNK` variable (a calibration sets it), else
+/// the default its forward falls back to. `Engine::own_reserve` sizes the room that chunk's prompt scratch needs.
+fn own_chunk(arch: &str) -> usize {
+    own_chunk_with(arch, |k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+}
+
+fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
+        else if arch == "gemma4" { "STRATA_G4_CHUNK" }
+        else { "STRATA_DS_CHUNK" };
+    if let Some(n) = var(key) { return n; }
+    // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
+    // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
+    if arch == "gemma4" || arch == rusting_strata::raon::ARCH { 256 }
+    else if arch == "glm5-next" || arch == "deepseek41" { 512 }
+    else if rusting_strata::inkling2::is_arch(arch) { 2048 }
+    else { 1024 }  // Hy4, Kolibri, GigaChat 4
 }
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
@@ -4229,6 +4269,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let tok = Tokenizer::from_gguf(&g)?;
     // `/api/load` can change `--vram-margin` for this model; `ds_env` set the one the server started with.
     engine.own_margin()?;
+    engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
@@ -5588,6 +5629,22 @@ mod calibrate_cli_tests {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let space = build_space("inkling2_loop", &s, false);
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
+    }
+
+    /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is
+    /// set. Process-wide env, so the test drives `own_chunk_with` instead of setting the variables.
+    #[test]
+    fn own_chunk_follows_each_forward_default_and_its_variable() {
+        let unset = |_: &str| None;
+        assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop"]
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048]);
+        // The variable each architecture reads, and only that one.
+        let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
+                                |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),
+                                |k: &str| (k == "STRATA_DS_CHUNK").then_some(2048));
+        assert_eq!([own_chunk_with("gemma4", gemma), own_chunk_with("glm5-next", gemma), own_chunk_with("hy_v4_flash", gemma)], [128, 512, 1024]);
+        assert_eq!([own_chunk_with("glm5-next", glm), own_chunk_with("gemma4", glm), own_chunk_with("kolibri1", glm)], [768, 256, 1024]);
+        assert_eq!([own_chunk_with("hy_v4_flash", ds), own_chunk_with("gemma4", ds), own_chunk_with("glm5-next", ds)], [2048, 256, 512]);
     }
 
     /// Sampling flags take the ranges `serve` checks per request: out of them every reply would end in NaN logits.
