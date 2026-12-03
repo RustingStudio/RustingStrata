@@ -155,7 +155,7 @@ last 3 requests (the first measured request is slower on both while the expert c
 measured both engines the same afternoon with nothing else on the GPU; the `f79d72c` follow-up reused the same script
 and prompt later the same day while `/usr/bin/sunshine` held ~122 MiB VRAM (so default margin fit 929 resident experts
 instead of 1,073; a second run with `--vram-margin 272` fit 1,219). Before each non-arena RustingStrata run, the page
-cache held all of shard 1 (an arena run drops it; see `STRATA_ARENA` in [USAGE.md](USAGE.md)).
+cache held all of shard 1 (an arena run drops it; see `--arena` in [USAGE.md](USAGE.md)).
 
 | Configuration | Resident experts | Decode | Prefill |
 |---|---:|---:|---:|
@@ -179,22 +179,18 @@ CLI `bench` follow-ups on the same machine and model (`bench --gpu --backend cud
 | Matched residency A/B (tuned flags, 4 reps): pre-`f79d72c` baseline | 960 | 35.5 tok/s | 580.7 tok/s |
 | Matched residency A/B (tuned flags, 4 reps): `f79d72c` | 960 | 39.7 tok/s (+12%) | 640.8 tok/s (+10%) |
 
-Environment variables for these changes (full notes in [USAGE.md](USAGE.md#flags)):
+The historical runs above used the settings available at the measured commits. On the current branch, the tuned
+configuration is `rustingstrata serve --model MODEL.gguf --gpu --ctx 8192 --mtp 0 --arena --pin --prefill-cpu`.
+See [USAGE.md](USAGE.md#flags) for details.
 
-| Variable | Default | Effect |
+| CLI flag | Default | Effect |
 |---|---|---|
-| `STRATA_ARENA=1` | off | Reads shard 1 into anonymous RAM (when it fits with 6 GB free) and pins it for CUDA DMA; skips prefill `madvise` read-ahead and enables next-layer look-ahead staging. Uses ~45 GB RAM, adds ~7-11 s load time and evicts the file from page cache. |
-| `STRATA_PIN=1` | off | Pins one CPU expert thread per physical core except the first, reserving core 0 (and its SMT sibling) for the GPU-driving thread. |
-| `STRATA_PREFILL_CPU=1` | off | Runs a share of VRAM-missed experts on the CPU during prompt prefill, balancing by CPU/GPU completion times and routed row cost; overlaps activation downloads and packs CPU outputs into one upload on CUDA. Prompt output can differ slightly from GPU-only prefill. |
-| `STRATA_CPU_FRAC` | adaptive | Fixes the prefill CPU expert share to `0.0`–`1.0` instead of adapting. |
-| `STRATA_EARLY_STAGE=0` | on | Disables early staging of missing experts beside attention/DeltaNet on the dedicated CUDA copy stream. |
-| `STRATA_STAGE_GROUPS=N` | `3` (min `3`) | Staging groups held in VRAM (16 experts/group); higher values hide more copies at the cost of fewer resident experts. |
-| `STRATA_NO_Z=1` | off | Disables runtime-selected AVX-512 IQ grid kernels (falls back to AVX2). |
-| `STRATA_NO_OFF=1` | off | Disables offset-based 16-token/8-token prompt kernels and keeps 8-token kernels. |
-| `STRATA_FUSED=0` / `STRATA_ROWS_FUSED_OFF=1` | fused on | Reverts single-dispatch fused CPU decode (`STRATA_FUSED=0`) or fused prompt rows (`STRATA_ROWS_FUSED_OFF=1`) to the two-pass paths. |
-| `STRATA_FUSED_GU_ROWS` / `STRATA_FUSED_DOWN_ROWS` | `128` / `128` | Overrides gate/up and down-projection row chunk sizes in fused CPU decode. |
-| `STRATA_HOST_SHARE=N` (`STRATA_HOST_BLOCKS`) | `0` (off; `8` blocks) | Experimental (CUDA, needs `STRATA_ARENA=1`): GPU computes one missed expert over PCIe when a token misses at least `N` experts. Measured slower on this machine. |
-| `STRATA_STATIC=1` / `STRATA_NEXT_PREFETCH=N` | off / `0` | Experimental fixed row ranges per worker and speculative next-layer prefetch. Measured slower than fused dispatch on this machine. |
+| `--arena` | off | Reads shard 1 into anonymous RAM (when it fits with 6 GB free) and pins it for CUDA DMA; skips prefill `madvise` read-ahead and enables next-layer look-ahead staging. Uses ~45 GB RAM, adds ~7-11 s load time and evicts the file from page cache. |
+| `--pin` | off | Pins one CPU expert thread per physical core except the first, reserving core 0 (and its SMT sibling) for the GPU-driving thread. |
+| `--prefill-cpu` | off | Runs a share of VRAM-missed experts on the CPU during prompt prefill, balancing by CPU/GPU completion times and routed row cost; overlaps activation downloads and packs CPU outputs into one upload on CUDA. Prompt output can differ slightly from GPU-only prefill. |
+| `--cpu-frac` | adaptive | Fixes the prefill CPU expert share to `0.0`–`1.0` instead of adapting. |
+| `--no-fused` | fused on | Uses the two-pass CPU expert path for decode and prefill. |
+| `--host-share N` | `0` (off) | Experimental (CUDA, needs `--arena`): GPU computes one missed expert over PCIe when a token misses at least `N` experts. Measured slower on this machine. |
 
 Where the time goes, per token, decode (Strata's from its own `STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1`, which
 slows it a little; RustingStrata's from the CPU worker's busy time and a CUPTI kernel trace):

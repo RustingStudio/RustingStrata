@@ -70,9 +70,9 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // STRATA_PIN=1: one pool thread a physical core but the first, which the thread driving the GPU takes.
+        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
         let mut threads = rayon::current_num_threads();
-        let cores = if std::env::var("STRATA_PIN").ok().as_deref() == Some("1") { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
         if let Some(c) = &cores { threads = c.len(); pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
@@ -85,20 +85,17 @@ impl CpuWorker {
             // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
-            let fixed_on = std::env::var("STRATA_STATIC").ok().as_deref() == Some("1");
-            let fits: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0)).map(|il| crate::cpu_moe::static_ok(m, il)).collect();
-            let fixed: Vec<bool> = fits.iter().map(|&f| fixed_on && f).collect();
-            // One dispatch a layer, no barrier between gate/up and down (`experts_fused`); STRATA_FUSED=0 for two.
-            let fused: Vec<bool> = fits.iter().map(|&f| f && std::env::var("STRATA_FUSED").ok().as_deref() != Some("0")).collect();
+            let fused_enabled = !m.w.g.moe.no_fused;
+            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
+                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
-            let mut next_pf = NextPrefetch::new(m, &moe_layers);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
-                for (li, &il) in moe_layers.iter().enumerate() {
+                for &il in &moe_layers {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
@@ -120,8 +117,6 @@ impl CpuWorker {
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
-                    next_pf.learn(il, &v[..kt], &v[2 * kt..3 * kt]);
-                    let mut have_hidden = false;
                     if let Some(pre) = &pre {
                         let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1).map(|j| v[j] as usize).collect();
                         // Gate and up first: they are read first.
@@ -157,15 +152,13 @@ impl CpuWorker {
                             unsafe { read_wc(at(lay.h), &mut hidden_words) };
                             for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
                             let owned;
-                            let y = if fused[il] && !fixed[il] {
+                            let y = if fused[il] {
                                 decode_scratch.run(m, il, &hidden, &selected)
                             } else {
-                                owned = if fixed[il] { crate::cpu_moe::experts_static(m, il, &hidden, &selected) }
-                                    else { crate::cpu_moe::experts(m, il, &hidden, &selected) };
+                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
                                 &owned
                             };
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
-                            have_hidden = true;
                         }
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
@@ -175,17 +168,7 @@ impl CpuWorker {
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // While the GPU runs the next layer up to its routing, read the experts its router picks for this
-                    // layer's input and that are not in VRAM (`NextPrefetch`).
-                    if let (true, Some(&nl)) = (have_hidden, moe_layers.get(li + 1)) {
-                        if (fixed[nl] || fused[nl]) && next_pf.top > 0 {
-                            // The next layer's request (or skip) flag: its words are read by every pool thread.
-                            let nb = nl * lay.stride;
-                            let (rq, sk) = (w(nb + REQ) as usize, w(nb + SKIP) as usize);
-                            let came = move || unsafe { (rq as *const u32).read_volatile() == seq || (sk as *const u32).read_volatile() == seq };
-                            next_pf.run(m, nl, &hidden, &came);
-                        }
-                    }
+
                 }
             }
         }))?;
@@ -269,54 +252,6 @@ fn pin_host() {
     let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
     let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
     if !cpus.is_empty() { set_affinity(&cpus); }
-}
-
-/// Next-layer read-ahead: after answering layer l, the worker runs layer l + 1's router on layer l's input (the
-/// residual changes little from one layer to the next: its top 10 held ~61% of the CPU's experts of layer l + 1 on
-/// Qwen3.8-Flash-Next) and has each thread read its share of those not in VRAM (`prefetch_experts`), while the GPU
-/// runs layer l + 1 up to its routing. Which experts are in VRAM is learned from the slots of the requests.
-/// `STRATA_NEXT_PREFETCH=N` takes the top N (0 off).
-struct NextPrefetch<'a> { top: usize, routers: Vec<Option<crate::weights::Tensor<'a>>>, vram: Vec<Vec<bool>> }
-
-impl<'a> NextPrefetch<'a> {
-    fn new(m: &'a Model<'a>, layers: &[usize]) -> NextPrefetch<'a> {
-        let top = std::env::var("STRATA_NEXT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let nl = layers.iter().copied().max().map_or(0, |l| l + 1);
-        let routers = (0..nl).map(|il| m.w.layer(il, "ffn_gate_inp.weight").ok().filter(|t| t.rows == m.cfg.n_expert)).collect();
-        NextPrefetch { top, routers, vram: vec![vec![false; m.cfg.n_expert]; nl] }
-    }
-
-    fn learn(&mut self, il: usize, ids: &[u32], slots: &[u32]) {
-        let Some(v) = self.vram.get_mut(il) else { return };
-        for (&e, &s) in ids.iter().zip(slots) { if let Some(x) = v.get_mut(e as usize) { *x = s as i32 >= 0; } }
-    }
-
-    fn run(&self, m: &Model, il: usize, h: &[f32], stop: &(dyn Fn() -> bool + Sync)) {
-        let Some(Some(r)) = self.routers.get(il) else { return };
-        let mut lg = vec![0f32; r.rows];
-        if r.ty == crate::quant::GgmlType::BF16 { bf16_matvec(r.data, r.cols, h, &mut lg); } else { crate::cpu_moe::matvec(r, h, &mut lg); }
-        let mut ord: Vec<usize> = (0..lg.len()).collect();
-        let top = self.top.min(ord.len());
-        ord.select_nth_unstable_by(top - 1, |&a, &b| lg[b].total_cmp(&lg[a]));
-        let es: Vec<usize> = ord[..top].iter().copied().filter(|&e| !self.vram[il][e]).collect();
-        crate::cpu_moe::prefetch_experts(m, il, &es, stop);
-    }
-}
-
-/// y = W h for a BF16 W of `cols` columns, 16 rows a task, in 16 lanes that the compiler vectorizes (a ranking of
-/// router logits: the sum order need not match any other kernel's).
-fn bf16_matvec(w: &[u8], cols: usize, h: &[f32], y: &mut [f32]) {
-    use rayon::prelude::*;
-    y.par_chunks_mut(16).enumerate().for_each(|(c, ys)| {
-        for (k, v) in ys.iter_mut().enumerate() {
-            let row = &w[(c * 16 + k) * 2 * cols..(c * 16 + k + 1) * 2 * cols];
-            let mut acc = [0f32; 16];
-            for (wb, hb) in row.chunks_exact(32).zip(h.chunks_exact(16)) {
-                for i in 0..16 { acc[i] += f32::from_bits((u16::from_le_bytes([wb[2 * i], wb[2 * i + 1]]) as u32) << 16) * hb[i]; }
-            }
-            *v = acc.iter().sum();
-        }
-    });
 }
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {

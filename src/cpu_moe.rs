@@ -2832,7 +2832,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_NO_Z").is_none() && avx2::z::has() {
+    if std::env::var_os("STRATA_SCALAR").is_none() && avx2::z::has() {
         match ty {
             GgmlType::IQ2XXS => return Some(avx2::z::dot_iq2xxs),
             GgmlType::IQ2XS => return Some(avx2::z::dot_iq2xs),
@@ -2881,7 +2881,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         && (std::env::var_os("STRATA_AVX512").is_none() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
         // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
         let vl = avx2::has_avx512_vl();
-        if vl && std::env::var_os("STRATA_NO_Z").is_none() && avx2::z::has() {
+        if vl && avx2::z::has() {
             match ty {
                 GgmlType::IQ2XXS => return Some(avx2::z::dot4_iq2xxs), GgmlType::IQ2XS => return Some(avx2::z::dot4_iq2xs), GgmlType::IQ2S => return Some(avx2::z::dot4_iq2s),
                 GgmlType::IQ3XXS => return Some(avx2::z::dot4_iq3xxs), GgmlType::IQ3S => return Some(avx2::z::dot4_iq3s), _ => {}
@@ -2903,7 +2903,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
 pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() && avx2::has_avx512_vl() {
-        if std::env::var_os("STRATA_NO_Z").is_none() && avx2::z::has() {
+        if avx2::z::has() {
             return match ty {
                 GgmlType::IQ2XXS => Some(avx2::z::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8_iq2s),
                 GgmlType::IQ3XXS => Some(avx2::z::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8_iq3s),
@@ -2923,7 +2923,7 @@ pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
 /// `int_dot8` for activations flipped by `flip` (the AVX-512 grid kernels' `dotn_off`), where there is one.
 pub fn int_dot8_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     #[cfg(target_feature = "avx2")]
-    if int_dot8(ty).is_some() && std::env::var_os("STRATA_NO_Z").is_none() && std::env::var_os("STRATA_NO_OFF").is_none() && avx2::z::has() {
+    if int_dot8(ty).is_some() && avx2::z::has() {
         return match ty {
             GgmlType::IQ2XXS => Some(avx2::z::dot8o_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8o_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8o_iq2s),
             GgmlType::IQ3XXS => Some(avx2::z::dot8o_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8o_iq3s), _ => None,
@@ -2950,7 +2950,7 @@ pub fn int_dot16_off(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16
 /// bits of `int_dot`.
 pub fn int_dot16(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 16]) -> [f32; 16]> {
     #[cfg(target_feature = "avx2")]
-    if int_dot8(ty).is_some() && std::env::var_os("STRATA_NO_OFF").is_none() {
+    if int_dot8(ty).is_some() {
         return match ty { GgmlType::Q2_0 => Some(avx2::vl::dot16_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot16_iq4nl), _ => None };
     }
     let _ = ty;
@@ -3106,11 +3106,10 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
     };
     // Every thread of the pool takes the next chunk from one counter: the same chunks as a parallel iterator, without
     // its work stealing (crossbeam's epoch and deques took ~25% of the CPU expert time of Qwen3.8-Flash-Next decode).
-    if dot.is_some() && std::env::var_os("STRATA_STEAL").is_none() {
+    if dot.is_some() {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let (n, op) = (out.len(), SendPtr(out.as_mut_ptr()));
-        let grab: usize = std::env::var("STRATA_GRAB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let batch = batch * grab;
+        let batch = batch * 4;
         rayon::broadcast(|_| {
             let op = op;
             let mut buf = Vec::new();
@@ -3228,93 +3227,18 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
     y
 }
 
-/// Rows [n t / p, n (t + 1) / p) of `n`: thread t's share in `experts_static` and `prefetch_experts`.
-fn part(n: usize, t: usize, p: usize) -> std::ops::Range<usize> { n * t / p..n * (t + 1) / p }
-
 struct SendPtr<T>(*mut T);
 impl<T> Copy for SendPtr<T> {}
 impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
 unsafe impl<T: Send> Send for SendPtr<T> {}
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
-/// Whether `experts_static` runs layer `il` (integer kernels for gate, up and down, no rotation, no LoRA).
-pub fn static_ok(m: &Model, il: usize) -> bool {
+/// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation, no LoRA).
+pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
     m.cfg.hadamard.is_none() && m.loras.is_empty() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
-}
-
-/// `experts` with a fixed share of every expert's rows on each thread of the pool (`part`), so that the rows a
-/// thread computes are the ones it read ahead (`prefetch_experts`) while the GPU ran. The same dots and sums as
-/// `experts`, so the same bits. Callers check `static_ok` first.
-pub fn experts_static(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32> {
-    let c = &m.cfg;
-    let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, sel.len());
-    let mut y = vec![0f32; ne];
-    if k == 0 { return y; }
-    let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
-    let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
-    let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
-    let xq = quantize_q8k(h);
-    let mut a = vec![0f32; 2 * k * ff];
-    let ap = SendPtr(a.as_mut_ptr());
-    let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-    rayon::broadcast(|bc| {
-        let ap = ap;
-        let rs = part(ff, bc.index(), bc.num_threads());
-        for (j, &(e, _)) in sel.iter().enumerate() {
-            let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-            for r in rs.clone() {
-                unsafe {
-                    *ap.0.add(2 * j * ff + r) = dg(&ge.data[r * rbg..(r + 1) * rbg], &xq) * ge.scale;
-                    *ap.0.add(2 * j * ff + ff + r) = dg(&ue.data[r * rbg..(r + 1) * rbg], &xq) * ue.scale;
-                }
-            }
-        }
-    });
-    let aq: Vec<Vec<Q8K>> = a.chunks_exact(2 * ff).map(|g| quantize_q8k(&(0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect::<Vec<f32>>())).collect();
-    let mut o = vec![0f32; k * ne];
-    let op = SendPtr(o.as_mut_ptr());
-    rayon::broadcast(|bc| {
-        let op = op;
-        let rs = part(ne, bc.index(), bc.num_threads());
-        for (j, &(e, _)) in sel.iter().enumerate() {
-            let de = down.expert(e, n);
-            for r in rs.clone() { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], &aq[j]) * de.scale; } }
-        }
-    });
-    for (oj, &(_, w)) in o.chunks_exact(ne).zip(sel) {
-        for (yy, oo) in y.iter_mut().zip(oj) { *yy += w * oo; }
-    }
-    y
-}
-
-/// Each thread of the pool reads its share (`part`) of the gate, up and down rows of experts `es` of layer `il`:
-/// the rows `experts_static` will have it compute, if the experts are the ones routed.
-pub fn prefetch_experts(m: &Model, il: usize, es: &[usize], stop: &(dyn Fn() -> bool + Sync)) {
-    let c = &m.cfg;
-    let t = |s: &str| m.w.layer(il, s).ok();
-    let (Some(gate), Some(up), Some(down)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return };
-    let (n, ff, ne) = (c.n_expert, c.n_ff_exp, c.n_embd);
-    rayon::broadcast(|bc| {
-        let (p, i) = (bc.num_threads(), bc.index());
-        let mut acc = 0u8;
-        for &e in es {
-            for (w, rows) in [(&gate, ff), (&up, ff), (&down, ne)] {
-                let x = w.expert(e, n);
-                let rb = x.row_bytes();
-                let rs = part(rows, i, p);
-                let b = &x.data[rs.start * rb..rs.end * rb];
-                // Stop when the request it reads ahead for has come (checked every 8 KB): it must not delay it.
-                for c in b.chunks(8192) {
-                    if stop() { std::hint::black_box(acc); return; }
-                    for o in (0..c.len()).step_by(64) { acc ^= unsafe { std::ptr::read_volatile(c.as_ptr().add(o)) }; }
-                }
-            }
-        }
-        std::hint::black_box(acc);
-    });
 }
 
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
@@ -3358,17 +3282,13 @@ pub struct DecodeExpertScratch {
     activation: Vec<Q8K>,
     left: Vec<std::sync::atomic::AtomicUsize>,
     down_chunks: Vec<std::sync::atomic::AtomicUsize>,
-    gu_rows: usize,
-    down_rows: usize,
 }
 
 impl DecodeExpertScratch {
     pub fn new() -> Self {
-        let rows = |var| std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(128);
         Self {
             gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
             input: Vec::new(), activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
-            gu_rows: rows("STRATA_FUSED_GU_ROWS"), down_rows: rows("STRATA_FUSED_DOWN_ROWS"),
         }
     }
 
@@ -3385,7 +3305,7 @@ impl DecodeExpertScratch {
         self.input.clear();
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
-        let (gu_rows, down_rows) = (self.gu_rows.min(2 * ff), self.down_rows.min(ne));
+        let (gu_rows, down_rows) = (128usize, 128usize);
         let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
@@ -3499,7 +3419,7 @@ fn row_group(w: &[u8], g: &[usize], xq: &[Vec<Q8K>], o: &mut [f32], scale: f32,
 pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Option<Vec<f32>> {
     use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
     let c = &m.cfg;
-    if pairs.is_empty() || !static_ok(m, il) || std::env::var_os("STRATA_PAIR_ROWS").is_some() || std::env::var_os("STRATA_ROWS_FUSED_OFF").is_some() { return None; }
+    if pairs.is_empty() || !fused_experts_supported(m, il) || std::env::var_os("STRATA_PAIR_ROWS").is_some() || m.w.g.moe.no_fused { return None; }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, pairs.len());
@@ -3584,9 +3504,13 @@ pub fn experts_multi(m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, 
 /// The output of each (token, expert, _) pair of layer `il`, unweighted, as rows of n_embd in pair order: the experts
 /// of every pair in the two parallel passes of `experts_multi`.
 pub fn expert_rows(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<f32> {
+    if let Some(o) = expert_rows_fused(m, il, hs, pairs) { return o; }
+    expert_rows_two_pass(m, il, hs, pairs)
+}
+
+pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize, usize, f32)]) -> Vec<f32> {
     let c = &m.cfg;
     if pairs.is_empty() { return vec![]; }
-    if let Some(o) = expert_rows_fused(m, il, hs, pairs) { return o; }
     let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
     let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
     let (n, ff, k) = (c.n_expert, c.n_ff_exp, pairs.len());

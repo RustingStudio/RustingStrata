@@ -104,16 +104,15 @@ enum Ffn {
 /// The GPU's share of the experts that missed the cache: in a layer where a token misses at least `hmin`
 /// experts, `moe_route` gives the last of them to the GPU, which runs it with `moe_gemv` over the expert's weights in
 /// pinned host memory (read over PCIe, beside the CPU worker's experts) instead of leaving it to the CPU. Needs the
-/// model file in anonymous memory (`STRATA_ARENA=1`, gguf.rs), which the backend pins (`host_register`).
-/// `STRATA_HOST_SHARE=N` sets `hmin` (default 0: off; with the pinned CPU pool it measured slower).
+/// model file in anonymous memory (`--arena`, gguf.rs), which the backend pins (`host_register`).
+/// `--host-share N` sets `hmin` (default 0: off; with the pinned CPU pool it measured slower).
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
 const HC_CNT: usize = 64;
 
 struct HostShare { hid: Buf, hmin: i32, layers: Vec<Option<HostLayer>> }
 
 /// Thread blocks of a host-share GEMV (per matrix): enough loads in flight to fill the PCIe link, few SMs held.
-/// `STRATA_HOST_BLOCKS` overrides.
-static HOST_BLOCKS_ENV: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_HOST_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
+const HOST_BLOCKS: usize = 8;
 
 /// One layer's expert tensors in host memory: gate and up (`up_off` bytes after gate, the same stride), down.
 #[derive(Clone, Copy)]
@@ -122,7 +121,7 @@ struct HostLayer { gate: u64, up_off: i64, down: u64, stride_gu: usize, stride_d
 impl HostShare {
     fn new(m: &Model, gpu: &dyn Backend, moe_layers: &[usize]) -> anyhow::Result<Option<HostShare>> {
         let c = &m.cfg;
-        let hmin = std::env::var("STRATA_HOST_SHARE").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let hmin = m.w.g.moe.host_share;
         let spans = m.w.g.anon_spans();
         // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
         let mut pinned = Vec::new();
@@ -140,7 +139,7 @@ impl HostShare {
         }
         let n = layers.iter().flatten().count();
         if n == 0 { return Ok(None); }
-        crate::say!("host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (STRATA_HOST_SHARE)");
+        crate::say!("host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share)");
         Ok(Some(HostShare { hid: gpu.zeros::<i32>(crate::cpu_worker::TMAX * c.n_expert_used)?, hmin, layers }))
     }
 }
@@ -3792,7 +3791,7 @@ impl<'a> GpuModel<'a> {
                         // The host share's gate and up beside the cached experts' (the other stream), in few blocks: its
                         // blocks wait on PCIe, and in the usual launch shape they held the SMs the cached GEMVs needed.
                         if let Some((hid, _, hl)) = hs {
-                            g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), *HOST_BLOCKS_ENV)?;
+                            g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
                         }
                         if !sh_gemm {
                             if let Some(s) = shared { sq = sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")?; }
@@ -3815,7 +3814,7 @@ impl<'a> GpuModel<'a> {
                     // Hyper-connections: the FFN output collects in "mo" (zero) and goes to the streams from there.
                     let fx = if l.hc.is_some() { p("mo") } else { x };
                     if let Some((hid, _, hl)) = hs {
-                        g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, *HOST_BLOCKS_ENV)?;
+                        g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
                     g.moe_down_combine(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, k, p("ge"), p("ye"), dq,
                                         fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;

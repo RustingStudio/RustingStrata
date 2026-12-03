@@ -54,10 +54,7 @@ fn main() -> anyhow::Result<()> {
                 let r = if ntok > 1 {
                     let hs: Vec<Vec<f32>> = (0..ntok).map(|t| h.iter().map(|v| v * (1.0 + t as f32 * 0.01)).collect()).collect();
                     let pairs: Vec<(usize, usize, f32)> = sel.iter().flat_map(|&(e, _)| (0..ntok).map(move |t| (t, e, 0.0))).collect();
-                    unsafe { std::env::set_var("STRATA_ROWS_FUSED_OFF", "1") };
-                    let r = rusting_strata::cpu_moe::expert_rows(&m, il, &hs, &pairs);
-                    unsafe { std::env::remove_var("STRATA_ROWS_FUSED_OFF") };
-                    r
+                    rusting_strata::cpu_moe::expert_rows_two_pass(&m, il, &hs, &pairs)
                 } else if fused { rusting_strata::cpu_moe::experts(&m, il, &h, &sel) } else { rusting_strata::cpu_moe::experts_fused(&m, il, &h, &sel) };
                 assert!(y.len() == r.len() && y.iter().zip(&r).all(|(a, b)| a.to_bits() == b.to_bits()), "layer {il}: fused differs");
             }

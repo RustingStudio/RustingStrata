@@ -33,7 +33,18 @@ impl Value {
 #[derive(Clone, Debug)]
 pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub offset: u64, /** Shard index. */ pub file: usize }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeOptions {
+    pub arena: bool,
+    pub pin: bool,
+    pub prefill_cpu: bool,
+    pub cpu_frac: Option<f64>,
+    pub host_share: i32,
+    pub no_fused: bool,
+}
+
 pub struct Gguf {
+    pub moe: MoeOptions,
     pub meta: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
@@ -102,14 +113,18 @@ impl Gguf {
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
-        let mut g = Self::open_one(path, 0, true)?;
+        Self::open_with_moe_options(path, MoeOptions::default())
+    }
+
+    pub fn open_with_moe_options(path: &Path, moe: MoeOptions) -> anyhow::Result<Gguf> {
+        let mut g = Self::open_one(path, 0, true, moe)?;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if n > 1 {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let tag = format!("-00001-of-{n:05}.gguf");
             let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
             for i in 1..n {
-                let mut s = Self::open_one(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)), i, true)?;
+                let mut s = Self::open_one(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)), i, true, moe)?;
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
@@ -140,7 +155,7 @@ impl Gguf {
                 let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
                     .filter(|p| p.file_name() != path.file_name() && p.extension().is_some_and(|e| e == "gguf")
                         && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("ple"))
-                        && Self::open_one(p, 0, false).is_ok_and(|g| g.tensors.contains_key(T)))
+                        && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(T)))
                     .collect();
                 found.sort();
                 match found.len() {
@@ -151,7 +166,7 @@ impl Gguf {
                 }
             }
         };
-        let mut s = Self::open_one(&file, self.files.len(), true)?;
+        let mut s = Self::open_one(&file, self.files.len(), true, self.moe)?;
         let t = s.tensors.remove(T).with_context(|| format!("{}: no tensor {T}", file.display()))?;
         crate::say!("n-gram table: {T} from {}", file.display());
         self.files.append(&mut s.files);
@@ -173,10 +188,10 @@ impl Gguf {
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {
-        Self::open_one(path, 0, false).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
+        Self::open_one(path, 0, false, MoeOptions::default()).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
     }
 
-    fn open_one(path: &Path, file: usize, read: bool) -> anyhow::Result<Gguf> {
+    fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
         // Expert rows are 2 MB apart in a file the page cache reads at random: huge pages save TLB misses.
@@ -226,10 +241,10 @@ impl Gguf {
         }
         #[cfg(target_os = "linux")]
         if read { crate::weights::warn_compressed_fs(path); }
-        if read && mmap.2 && arena_wanted(mmap.0.len()) {
+        if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)] })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -693,11 +708,9 @@ pub fn convert_safetensors_dflash_to_gguf(
     Ok(())
 }
 
-/// Whether a model file of `len` bytes is read into anonymous memory instead of mapped: `STRATA_ARENA=1` (and the
-/// RAM to hold it with 6 GB to spare). Anonymous memory can be pinned for the GPU, which then reads some missed
+/// Whether the file fits in anonymous memory with 6 GiB to spare. Anonymous memory can be pinned for the GPU, which then reads some missed
 /// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
 fn arena_wanted(len: usize) -> bool {
-    if std::env::var("STRATA_ARENA").ok().as_deref() != Some("1") { return false; }
     let free = crate::memory::available_ram().unwrap_or(0) as usize;
     if free < len + (6 << 30) {
         crate::say!("arena: {} MB do not fit in the {} MB of free RAM with 6 GB to spare: the file stays mapped", len >> 20, free >> 20);
