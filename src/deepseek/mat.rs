@@ -112,10 +112,10 @@ pub(crate) mod dev {
         }
         on.unwrap().then(|| &*DEV)
     }
-    /// Keep `margins[i]` bytes of the i-th device free beyond the weight budget (`--vram-margin`; the Inkling 2
-    /// commands pass it, the other model families leave it empty and keep the budget their fraction of free VRAM
-    /// gives). Set before the GPUs open, as `open` applies it to the budget it computes; afterwards only the forwards
-    /// that read it (the expert pool) see it. Empty or a zero entry: no cap.
+    /// Keep `margins[i]` bytes of the i-th device free beyond the weight budget (`--vram-margin`, set by
+    /// `Engine::own_margin` for every model on this path). Set before the GPUs open: `open` caps the budget with it and
+    /// hands it to the backend (`Backend::set_vram_margin`), which keeps it free for every later allocation. Empty or a
+    /// zero entry: no cap.
     pub fn set_margin(margins: &[usize]) {
         *MARGIN.lock().unwrap() = margins.to_vec();
     }
@@ -288,6 +288,9 @@ pub(crate) mod dev {
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
         let total: usize = free.iter().sum();
         let parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
+            // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
+            // that much free. State, K/V and prompt scratch come later and live outside the budget.
+            be.set_vram_margin(margin_of(i));
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
             let budget = match gb {
