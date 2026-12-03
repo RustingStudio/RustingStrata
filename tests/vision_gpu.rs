@@ -24,7 +24,7 @@ fn gpu_encode_matches_cpu() {
     }).collect();
     let pre: Vec<_> = projs.iter().map(|p| p.preprocess(&img).unwrap()).collect();
     let cpu: Vec<_> = projs.iter().zip(&pre).map(|(p, i)| p.encode(i).unwrap()).collect();
-    use_gpu(kind, 0);
+    use_gpu(kind, 0, 0);
     for ((p, i), want) in projs.iter().zip(&pre).zip(&cpu) {
         let got = p.encode(i).unwrap();
         assert_eq!(got.len(), want.len());
@@ -49,7 +49,7 @@ fn encode_time() {
     if !Path::new(&p).exists() { eprintln!("skip: {p} missing"); return; }
     let proj = VisionProjector::open(Path::new(&p)).expect("open mmproj");
     let img = image::RgbImage::from_fn(2048, 1536, |x, y| image::Rgb([(x % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8]));
-    use_gpu(kind, 0);
+    use_gpu(kind, 0, 0);
     for _ in 0..2 {
         let t = std::time::Instant::now();
         let (f, nx, ny) = rusting_strata::vision::encode_image(&proj, &img).unwrap();

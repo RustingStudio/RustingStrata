@@ -746,26 +746,32 @@ fn add_bias_rows(out: &mut [f32], bias: &Tensor, cols: usize) {
     });
 }
 
-/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind and device. Unset: the CPU.
-static GPU_AT: OnceLock<(Option<String>, usize)> = OnceLock::new();
+/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind, device and the VRAM that device
+/// keeps free (`--vram-margin`, in bytes for that device). Unset: the CPU.
+static GPU_AT: OnceLock<(Option<String>, usize, usize)> = OnceLock::new();
 /// The backend, opened at the first image (`Some(None)`: it did not open). Encodes take turns on it.
 static GPU: Mutex<Option<Option<Box<dyn Backend>>>> = Mutex::new(None);
 
-/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan). `STRATA_VISION_CPU` keeps the CPU.
-pub fn use_gpu(kind: Option<String>, device: usize) {
-    if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device)); }
+/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan), keeping `margin` bytes of its VRAM
+/// free as the rest of the run does (`Backend::set_vram_margin`). `STRATA_VISION_CPU` keeps the CPU.
+pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
+    if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device, margin)); }
 }
 
 /// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A failure is
 /// said and sets `off`: that operation stays on the CPU from then on.
 // ponytail: one failure (out of VRAM too) keeps the operation on the CPU for the rest of the run.
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
-    let (kind, device) = GPU_AT.get()?;
+    let (kind, device, margin) = GPU_AT.get()?;
     if off.load(Relaxed) { return None; }
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let b = g.get_or_insert_with(|| crate::backend::open(kind.as_deref(), *device)
         .inspect_err(|e| crate::say!("vision: no GPU ({e:#}), images encode on the CPU")).ok());
-    f(b.as_deref()?).inspect_err(|e| {
+    let b = b.as_deref()?;
+    // Every buffer of the encoder keeps the run's `--vram-margin` free, as the rest of the model does. 0 (no margin)
+    // leaves the backend as it was.
+    b.set_vram_margin(*margin);
+    f(b).inspect_err(|e| {
         off.store(true, Relaxed);
         crate::say!("vision: {e:#}; that part runs on the CPU");
     }).ok()

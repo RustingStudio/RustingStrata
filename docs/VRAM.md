@@ -117,10 +117,10 @@ expert pool shrank from 7.1 GB to 2.2 GB that way. The backend therefore adds ba
 Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up, the device memory the runtime takes for each instantiated graph (up to
 `GRAPHS_MAX`, 32, kept at once), and the 56 MB of `deepseek::mat` scratch per device, which `dev::open` allocates before
 it sets the margin; on Vulkan the
-64 MiB staging buffer and the 4 MiB `XQ` buffer. The vision encoder opens its own backend instance, on which no margin
-is set. On CUDA the lazily grown buffers (`xh`, `sk`, `skc`, `gd`, the rope table, the `q8` regrow) call
-`stream.alloc_zeros` directly and take the same floor check themselves (`Gpu::check_floor`); `skc` (2 KiB) is under
-1 MiB and so is not checked, as `alloc` itself would skip it.
+64 MiB staging buffer and the 4 MiB `XQ` buffer. The vision encoder opens its own backend instance; it sets that
+device's margin on it before its first allocation (item 11). On CUDA the lazily grown buffers (`xh`, `sk`, `skc`,
+`gd`, the rope table, the `q8` regrow) call `stream.alloc_zeros` directly and take the same floor check themselves
+(`Gpu::check_floor`); `skc` (2 KiB) is under 1 MiB and so is not checked, as `alloc` itself would skip it.
 
 ## Status and the work, case by case
 
@@ -165,7 +165,7 @@ path. Each item below is one change that can be reviewed on its own:
 | 8 | main engine load check | floor capped at 512 MB after load | drop the cap; the `alloc` floor holds the full margin (done on `vram-margin`) |
 | 9 | CUDA backend | no floor | floor in `alloc`; the lazy buffers take the same check (done on `vram-margin`, not yet run on a CUDA card) |
 | 10 | Vulkan backend | no floor | floor in `Inner::buffer` for device-local memory |
-| 11 | vision encoder | own backend, no margin | set the margin on its backend |
+| 11 | vision encoder | own backend, no margin | set the margin on its backend (done) |
 | 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms |
 
 Items 1 to 4 make the margin hold on the machine where it was broken; 5 to 8 make it hold without slowing any engine

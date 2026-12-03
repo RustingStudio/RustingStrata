@@ -449,7 +449,12 @@ impl Engine {
 
     /// Hand `--backend`, `--device`, and `--kv` to the DeepSeek, GLM, Gemma 4 and Inkling 2 paths.
     fn ds_env(&self) -> anyhow::Result<()> {
-        if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
+        if self.gpu {
+            // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
+            // backend instance, which nothing else sets the margin on.
+            let mb = vram_margins(&self.vram_margin, &self.device)?;
+            vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0), mb.first().copied().unwrap_or(0) << 20);
+        }
         // SAFETY: called at the start of a command, before any thread reads these variables.
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
