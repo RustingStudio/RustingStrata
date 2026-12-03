@@ -13,6 +13,8 @@ fn prompts_match_llama_cpp() {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
+            // Qwen's own template drops a system message after the first two; ours keeps it in place (#143).
+            if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
                 Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }

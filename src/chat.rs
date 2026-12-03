@@ -443,11 +443,9 @@ impl Template {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Xml => {
-                let (n_sys, sys) = match msgs {
-                    [a, b, ..] if a.role == "system" && b.role == "system" => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
-                    [a, ..] if a.role == "system" => (1, a.content.trim().to_string()),
-                    _ => (0, String::new()),
-                };
+                // Every leading system message goes into the one system block (SillyTavern sends a card as many).
+                let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
+                let sys = msgs[..n_sys].iter().map(|m| m.content.trim()).collect::<Vec<_>>().join("\n");
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
                     for t in tools { s += "\n"; s += &t.dump(); }
@@ -482,7 +480,8 @@ impl Template {
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
                         }
-                        _ => {}  // later system messages are dropped
+                        // Qwen's own template refuses a later system message; dropping it lost text without a word (#143).
+                        _ => s += &format!("<|im_start|>system\n{c}<|im_end|>\n"),
                     }
                 }
                 if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
@@ -789,6 +788,14 @@ impl Think {
 #[cfg(test)]
 mod think_tests {
     use super::*;
+    /// Issue 143: SillyTavern sends a card as many system messages, some after the chat starts; none is lost.
+    #[test]
+    fn xml_keeps_every_system_message() {
+        let m = |r, c| Msg::new(r, c);
+        let p = Template::Xml.render(&[m("system", "A"), m("system", "B"), m("system", "C"), m("user", "hi"), m("system", "D"), m("user", "x")], &[], false, false, true);
+        assert!(p.starts_with("<|im_start|>system\nA\nB\nC<|im_end|>\n<|im_start|>user\nhi"), "{p}");
+        assert!(p.contains("<|im_end|>\n<|im_start|>system\nD<|im_end|>\n<|im_start|>user\nx"), "{p}");
+    }
     /// Issue 136: a `developer` message is a `system` message; a role no template knows is still refused.
     #[test]
     fn developer_role_is_system() {
