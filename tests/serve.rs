@@ -982,3 +982,17 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
     let _ = p.wait();
     result.unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// `POST /v1/vram`'s body: MiB to bytes, null or no key for the margin each device loaded with, anything else refused.
+#[test]
+fn parses_vram_reserve() {
+    use rusting_strata::serve::vram_reserve_request as req;
+    assert_eq!(req(br#"{"reserve_mib": 4096}"#).unwrap(), Some(4096 << 20));
+    assert_eq!(req(br#"{"reserve_mib": 0}"#).unwrap(), Some(0));
+    assert_eq!(req(br#"{"reserve_mib": null}"#).unwrap(), None);
+    assert_eq!(req(b"{}").unwrap(), None);
+    assert_eq!(req(br#"{"reserve_mib": 18446744073709551615}"#).unwrap(), Some(usize::MAX));
+    for bad in [&br#"{"reserve_mib": -1}"#[..], br#"{"reserve_mib": 1.5}"#, br#"{"reserve_mib": "8000"}"#, br#"{"reserve_mib": true}"#, b"", b"not json"] {
+        assert!(req(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+    }
+}

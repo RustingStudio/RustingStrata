@@ -25,8 +25,36 @@ pub struct LayerExperts {
 
 struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
 
+/// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
+fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
+
+/// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
+/// estimate, which can be more than it will allocate (AMD's Windows driver): on a failed allocation, free the pools
+/// and try a tenth less.
+fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize) -> anyhow::Result<Vec<Pool>> {
+    let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    loop {
+        let r = specs.iter().map(|&(slot_bytes, k)| {
+            let slots = pool_slots(frac, k, min);
+            Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
+        }).collect::<anyhow::Result<Vec<_>>>();
+        match r {
+            Ok(p) => return Ok(p),
+            Err(e) if frac > 0.01 => {
+                crate::say!("expert slots: {e:#}; trying {:.0} MB", 0.9 * frac * total as f64 / 1048576.0);
+                frac *= 0.9;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct ExpertCache {
     pools: Vec<Pool>,
+    /// (slot bytes, experts) of each pool, to allocate it again in `resize`.
+    specs: Vec<(usize, usize)>,
+    /// Bytes and slots of the pools at the load: `resize` never grows past them.
+    full: (usize, usize),
     layers: Vec<Option<LayerExperts>>,
     n_expert: usize,
     /// Decayed routing counts, [layer * n_expert + expert]: they forget in a few hundred tokens, for `adapt`.
@@ -93,7 +121,7 @@ impl ExpertCache {
             layers.push(Some((pid, mats)));
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
-        let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
+        let frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
@@ -109,22 +137,7 @@ impl ExpertCache {
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
 
-        // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
-        // Windows driver): on a failed allocation, free the pools and try a tenth less.
-        let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = (frac * k as f64) as usize;
-                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
-            }).collect::<anyhow::Result<Vec<_>>>();
-            match r {
-                Ok(p) => break p,
-                Err(e) if frac > 0.01 => {
-                    crate::say!("expert slots: {e:#}; trying {:.0} MB", 0.9 * frac * total as f64 / 1048576.0);
-                    frac *= 0.9;
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let pools = alloc_pools(gpu, &pool_specs, frac, 0)?;
         let mut out: Vec<Option<LayerExperts>> = Vec::new();
         for l in &layers {
             out.push(match l {
@@ -136,13 +149,21 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
-        // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
-        let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
+        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
+        cache.fill(m, gpu)?;
+        cache.full = (cache.slot_bytes_total(), cache.slots());
+        Ok(cache)
+    }
+
+    /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
+    /// layer order.
+    fn fill(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let n = self.n_expert;
+        let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
+        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
-        let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
-        let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
+        let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
+        let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
@@ -155,14 +176,34 @@ impl ExpertCache {
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         for (k, i) in order.into_iter().enumerate() {
-            let p = cache.layers[i / n].as_ref().unwrap().pool;
-            let slot = cache.pools[p].owner.len();
-            cache.pools[p].owner.push((i / n, i % n));
-            cache.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
+            let p = self.layers[i / n].as_ref().unwrap().pool;
+            let slot = self.pools[p].owner.len();
+            self.pools[p].owner.push((i / n, i % n));
+            self.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
         }
-        for il in 0..cache.layers.len() { cache.sync_table(gpu, il)?; }
-        Ok(cache)
+        for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        Ok(())
     }
+
+    /// Give the pools `budget` bytes, between one slot a pool and their size at the load, and fill them again with
+    /// the hottest experts by the routing counts; the others run on the CPU. The old pools are freed before the new
+    /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
+    /// caller clears them. Returns whether the slots changed.
+    pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
+        let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
+        let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
+        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
+        if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
+        for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
+        self.pools.clear();
+        self.pools = alloc_pools(gpu, &self.specs, frac, 1)?;
+        self.fill(m, gpu)?;
+        Ok(true)
+    }
+
+    /// Slots in the pools now, and their bytes and slots at the load.
+    pub fn slots(&self) -> usize { self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).sum() }
+    pub fn full(&self) -> (usize, usize) { self.full }
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
     fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, drop: bool) -> anyhow::Result<()> {
@@ -372,6 +413,17 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 mod tests {
     use super::*;
 
+    /// `resize` keeps one slot a pool however small the budget (`min` 1), and the load never goes past a pool's
+    /// experts; `new` (`min` 0) rounds down as before.
+    #[test]
+    fn pool_slots_keep_the_floor_and_the_ceiling() {
+        assert_eq!(pool_slots(0.0, 256, 1), 1);
+        assert_eq!(pool_slots(0.0, 256, 0), 0);
+        assert_eq!(pool_slots(0.5, 255, 1), 127);
+        assert_eq!(pool_slots(1.0, 256, 1), 256);
+        assert_eq!(pool_slots(2.0, 256, 1), 256);
+    }
+
     /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
@@ -383,7 +435,7 @@ mod tests {
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
+        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {

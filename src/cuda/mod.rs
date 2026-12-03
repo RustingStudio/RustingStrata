@@ -1180,6 +1180,8 @@ impl Backend for Gpu {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.ctx.mem_get_info()?) }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+    // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
+    fn sync_freed(&self) -> anyhow::Result<()> { Ok(self.stream.synchronize()?) }
 
     // Every op batched on CUDA is one launch, so alternating launches never splits an op over the two streams. Copies
     // do not count: they all go to the side stream.
