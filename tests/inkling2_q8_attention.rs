@@ -212,6 +212,35 @@ fn dump_comparator_rejects_bit_changes_and_missing_values() {
     assert!(std::panic::catch_unwind(|| compare_dump(q8, "decode_seed1_rows1_gqa1_hd128_nr28_ptrfalse_pos0_out 2\n00000000\n3f800001\n", "P10")).is_err());
 }
 
+// Probe the driver/device independently of Gpu::new: missing NVRTC and kernel failures
+// after a device is present must remain test failures, not be classified as no CUDA.
+fn cuda_skip_reason() -> Option<&'static str> {
+    use cudarc::driver::{CudaContext, sys};
+    if let Ok(value) = std::env::var("STRATA_TEST_BACKENDS") {
+        let selected: Vec<_> = value.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+        if !selected.is_empty() && !selected.iter().any(|x| x.eq_ignore_ascii_case("cuda")) {
+            return Some("CUDA backend was filtered out");
+        }
+    }
+    if !unsafe { sys::is_culib_present() } { return Some("NVIDIA driver library is unavailable"); }
+    match CudaContext::device_count() {
+        Ok(0) => Some("no CUDA device is available"),
+        Ok(_) => None,
+        Err(e) if e.0 == sys::CUresult::CUDA_ERROR_NO_DEVICE => Some("no CUDA device is available"),
+        Err(e) => panic!("CUDA device probe failed: {e:?}"),
+    }
+}
+
+fn report_cuda_skip(reason: &str) {
+    eprintln!("SKIP: {reason}");
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut summary = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .expect("open GITHUB_STEP_SUMMARY");
+        writeln!(summary, "CUDA Q8 attention coverage skipped: {reason}.")
+            .expect("write GITHUB_STEP_SUMMARY");
+    }
+}
+
 fn run_parity_subprocesses() {
     let dir = std::env::temp_dir().join(format!("inkling-q8-parity-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -225,22 +254,17 @@ fn run_parity_subprocesses() {
         let mut command = std::process::Command::new(&exe);
         command.args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
             .env("Q8_ATTENTION_DUMP", &path)
+            .env("Q8_ATTENTION_INTERNAL", "1")
             .env("STRATA_DS_FAST_KERNELS", "0")
             .env("STRATA_DS_ATTN_OLD", "0")
-            .env("STRATA_DS_ATTN_KP4", "0");
+            .env("STRATA_DS_ATTN_KP4", "0")
+            .env_remove("GITHUB_STEP_SUMMARY");
         if let Some(value) = shared { command.env("STRATA_DS_ATTN_Q8_SHARED", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_SHARED"); }
         if let Some(value) = decode { command.env("STRATA_DS_ATTN_Q8_HD128", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_HD128"); }
         let output = command.output().expect("run isolated Q8 CUDA case process");
         assert!(output.status.success(), "{arm} failed; artifacts at {}\n{}\n{}", dir.display(),
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("SKIP: no CUDA device:") {
-            assert_eq!(arm, "P00", "CUDA became unavailable after a successful case");
-            assert!(!path.exists(), "{arm}: skipped run unexpectedly wrote a dump");
-            std::fs::remove_dir_all(&dir).expect("remove skipped parity artifacts");
-            eprintln!("SKIP: no CUDA device");
-            return;
-        }
         assert!(stderr.contains("executed 73 attention cases"), "{arm}: required cases were not executed; artifacts at {}", dir.display());
         eprintln!("{arm}: executed 73 attention cases");
         let dump = std::fs::read_to_string(&path).expect("child writes dump");
@@ -255,6 +279,9 @@ fn run_parity_subprocesses() {
 
 #[test]
 fn q8_attention_cases() {
+    if std::env::var_os("Q8_ATTENTION_INTERNAL").is_none() {
+        if let Some(reason) = cuda_skip_reason() { report_cuda_skip(reason); return; }
+    }
     if std::env::var_os("Q8_ATTENTION_DUMP").is_none() {
         run_parity_subprocesses();
         return;
@@ -263,11 +290,7 @@ fn q8_attention_cases() {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
     }
-    let gpu = match Gpu::new(0) {
-        Ok(gpu) => gpu,
-        Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: no CUDA device: {e:#}"); return; }
-        Err(e) => panic!("{e:#}"),
-    };
+    let gpu = Gpu::new(0).expect("CUDA backend initialization must succeed after device probe");
     assert_eq!(gpu.kv_mode, 1);
     let gpu = &gpu as &dyn Backend;
     let path = std::env::var_os("Q8_ATTENTION_DUMP").map(std::path::PathBuf::from)
