@@ -68,8 +68,10 @@ pub struct ExpertCache {
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
 /// `~/.cache`.
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+    // An empty variable is unset, not the working folder.
+    let env = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    env("XDG_CACHE_HOME").or_else(|| env("LOCALAPPDATA")).map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".cache"))
         .join("rusting_strata")
 }
 
@@ -892,7 +894,7 @@ mod tests {
     fn a_second_loan_does_not_overlap_the_first() {
         let g = Mem::new();
         let mut c = fake_pools(&[300], 4);
-        let (a1, l1, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
+        let (a1, _, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
         let (a2, l2, _) = c.lend(&g, 10 * 128).unwrap().unwrap();
         assert!(a2 + l2 as u64 <= a1, "the second loan lies below the first, not over it");
         assert_eq!(c.pools[0].lent, 20, "the pool knows both loans are out");
@@ -956,7 +958,7 @@ mod tests {
         let (freed, r) = c.release(&g, 4 * 128);
         assert!(r.is_err() && freed > 0, "the release freed bytes and then failed");
         assert!(c.unusable(), "a stale device table must stop the next forward");
-        let mut g2 = Mem::new();
+        let g2 = Mem::new();
         let mut c2 = fake_pools(&[300], 4);
         let (_, r) = c2.release(&g2, 4 * 128);
         r.unwrap();
@@ -979,7 +981,7 @@ mod tests {
         assert_eq!(c.pools[p].buf.len(), 300 * 128, "nor shrink");
         assert_eq!(c.pools[p].lent, 10, "its loan is still out");
         assert_eq!(c.pools[1 - p].buf.len(), 0, "the other pool gave everything");
-        c.refill((addr, len));
+        c.refill((addr, len)).unwrap();
     }
 
     /// A lent slot cannot be filled again: `swap` (and so `adapt`) builds its cold side and writes its placements
@@ -993,7 +995,7 @@ mod tests {
         let (addr, len, slots) = c.lend(&g, 5 * 128).unwrap().unwrap();
         let loan_from = c.pools[0].owner.len();
         assert_eq!(loan_from, full - slots, "swap's cold side stops below the loan");
-        c.refill((addr, len));
+        c.refill((addr, len)).unwrap();
         assert_eq!(c.pools[0].owner.len(), full, "the slots are owner again");
         assert_eq!(c.pools[0].lent, 0, "the pool has no loan out");
     }

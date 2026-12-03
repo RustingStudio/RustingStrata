@@ -2191,13 +2191,17 @@ impl<'a> GpuModel<'a> {
 
     /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
     fn read_states(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
+        self.read_states_from(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    fn read_states_from(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
         use std::io::Read;
-        let f = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+        let f = std::fs::File::open(path)?;
         let file_len = f.metadata()?.len() as usize;
         let mut r = std::io::BufReader::with_capacity(8 << 20, f);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        ensure!(&magic == b"STRATAPC", "invalid magic in prompt cache {}", path.display());
+        ensure!(&magic == b"STRATAPC", "not a prompt cache file");
         let mut u4 = [0u8; 4];
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
@@ -2217,7 +2221,7 @@ impl<'a> GpuModel<'a> {
             r.read_exact(&mut u4)?;
             let n_ids = u32::from_le_bytes(u4) as usize;
             if n_ids == 0 || n_ids > self.ctx {
-                bail!("cached sequence length {n_ids} exceeds --ctx {}", self.ctx);
+                bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx);
             }
             let mut ids = Vec::with_capacity(n_ids);
             for _ in 0..n_ids {
@@ -2239,7 +2243,7 @@ impl<'a> GpuModel<'a> {
                 for _ in 0..n_slot {
                     r.read_exact(&mut u8b)?;
                     let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "{}: truncated or corrupt", path.display());
+                    ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
                     slot.push(buf);
@@ -2250,7 +2254,7 @@ impl<'a> GpuModel<'a> {
                 for _ in 0..n_kv {
                     r.read_exact(&mut u8b)?;
                     let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "{}: truncated or corrupt", path.display());
+                    ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
                     kv.push(buf);

@@ -48,7 +48,7 @@ row.
 | Arch | Matrix multiply | Int8 GEMM | Async copy | Shared memory per block |
 | --- | --- | --- | --- | --- |
 | sm_80 and newer | `mma.m16n8k16` | yes | `cp.async` | 100 KB or more |
-| sm_75 | `mma.m16n8k8` (two steps per k16); cards without tensor cores (TU116/TU117: the GTX 16 series, MX450/MX550, T400-T2000, CMP 30HX) take `MMA_FMA` with native `__dp4a` int8 prefill GEMM and `fma.rn.f16x2` prefill attention. `STRATA_GEMM_FMA=1` selects that path on any sm_75 card, `STRATA_NO_DP4A=1` keeps f16 GEMMs, `STRATA_GEMM_TC=1` keeps `m16n8k8` | `__dp4a` on TU11x (`MMA_FMA`), no on tensor-core sm_75 | register copy | 64 KB |
+| sm_75 | `mma.m16n8k8` (two steps per k16); cards without tensor cores (TU116/TU117: the GTX 16 series, MX450/MX550, T400-T2000, CMP 30HX) take `MMA_FMA` with native `__dp4a` int8 prefill GEMM (IQ2_XS and IQ2_S included) and `fma.rn.f16x2` prefill attention. `STRATA_GEMM_FMA=1` selects that path on any sm_75 card, `STRATA_NO_DP4A=1` keeps f16 GEMMs, `STRATA_GEMM_TC=1` keeps `m16n8k8` | `__dp4a` on TU11x (`MMA_FMA`), no on tensor-core sm_75 | register copy | 64 KB |
 | sm_70 | `mma.m8n8k4` (`GEMM_TC`), or CUDA-core FMA with `STRATA_GEMM_FMA=1` | no | register copy | 96 KB opt-in |
 
 ## Add your GPU

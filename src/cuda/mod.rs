@@ -207,8 +207,11 @@ pub fn kv_mode() -> u32 {
     if k == v { k } else { 10 }
 }
 
+/// TurboQuant bits of a cache side in mode `m` (turbo3 = 5, turbo2 = 6, else 4).
+pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
+
 /// u16 words a cache row of `n` values occupies in mode `m`.
-fn kv_mode_words(m: u32, n: usize) -> usize {
+pub(crate) fn kv_mode_words(m: u32, n: usize) -> usize {
     match m { 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => n }
 }
 
@@ -292,7 +295,6 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
 fn source(k_mode: u32, v_mode: u32, gemm_tc: bool) -> String { source_with(k_mode, v_mode, gemm_tc, Tune::from_env()) }
 
 fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
-    let tq_bits = |m: u32| match m { 5 => 3, 6 => 2, _ => 4 };
     let join = |v: Vec<String>| v.join(",");
     format!(
         "__device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
@@ -550,7 +552,7 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
     h.finish()
 }
 
-/// Compile `src` to a cubin for `arch`, reusing `$XDG_CACHE_HOME/rusting_strata/<hash>.cubin` when present. A cubin,
+/// Compile `src` to a cubin for `arch`, reusing `<cache_dir>/<hash>.cubin` when present. A cubin,
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache entry is
 /// no longer reusable and the run reports the missing library instead of silently reusing a cubin.
@@ -564,9 +566,9 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     }
     let tag = nvrtc.map(|(maj, min)| format!("{maj}.{min}")).unwrap_or_else(|| "unverified".to_string());
     let tag = format!("{tag} {}", nvrtc::extra_opts()).trim_end().to_string();
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(Into::into)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("rusting_strata");
+    // Windows has no HOME: the cubins went to `.cache` in the working folder, unwritable from system32, and were
+    // compiled again on every start.
+    let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.cubin", cache_key(src, arch, &tag)));
     if let Ok(b) = std::fs::read(&path) {
         // Refresh mtime so pruning below keeps a cubin that is still in use.
@@ -781,6 +783,13 @@ impl Gpu {
         !Self::float_ty(ty) && std::env::var("STRATA_MMQ").map(|v| v.split(',').any(|t| t == ty.name())).unwrap_or(!matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics())
     }
 
+    /// `mmq` on this device. The dp4a path (TU11x, no int8 tensor cores) takes IQ2_XS and IQ2_S too: #31's cost, scaling
+    /// the per-16 tensor-core results, does not apply to `__dp4a`, and the alternative there is the FMA-emulated f16 GEMM
+    /// (GTX 1660 SUPER, IQ2_XS `ffn_gate_exps`: 1.47 -> 4.30 TFLOP/s). `STRATA_MMQ` still decides when it is set.
+    fn mmq_on(&self, ty: GgmlType) -> bool {
+        Self::mmq(ty) || (self.dp4a_gemm && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
@@ -809,7 +818,7 @@ impl Gpu {
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would land on different streams): when
         // the cached q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel. Volta and Turing have no int8 tensor-core mma: there the
         // kernels are not loaded (`i8_gemm`), so this gate must dominate `STRATA_MMQ`; they take the f16 gemm_*/gemms_*.
-        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && Self::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
         if !int8 || (!reuse && self.nb.load(Relaxed) < BESIDE) {
             if !same { q8.1 = None; }
             // A batched decode step of few blocks (an f16-path type such as BF16: k_proj is 16 blocks of 64 rows,
@@ -914,7 +923,7 @@ impl Gpu {
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !(self.int8_mma || self.dp4a_gemm) || !Self::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1064,7 +1073,7 @@ impl Gpu {
 /// tile a block (`tile`: the fast kernels are on and `STRATA_DS_ATTN_OLD` is not set), the scalar one takes 64 keys
 /// and every format. A 128-key kernel keeps the relative-bias row in 32 shared floats, so a wider `nr` uses the
 /// scalar kernel. Pure so a CPU test can pin the choice.
-fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
+pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
     match kv_mode {
         0 if tile && hd == 128 && nr <= 32 => ("ink_attn_128", 128),
         2 if tile && hd == 128 && nr <= 32 => ("ink_attn_128_q4", 128),
@@ -1122,7 +1131,7 @@ impl Backend for Gpu {
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
     /// tensor cores (Volta), so a test comparing kernels must not expect `gemmi_*` there.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm) && Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm) && self.mmq_on(ty) }
     /// sm_70 runs `mma16816` on CUDA cores (the `__CUDA_ARCH__ < 800` branch in kernels.cu): the same f16 products
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
@@ -1342,7 +1351,7 @@ impl Backend for Gpu {
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
-    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && Self::mmq(ty) }
+    fn int8_gemm(&self, ty: GgmlType) -> bool { (self.int8_mma || self.dp4a_gemm) && self.mmq_on(ty) }
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
