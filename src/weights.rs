@@ -463,15 +463,30 @@ fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
     })
 }
 
+/// The file has `chattr +m` (no compression) or `+C` (no copy-on-write, which btrfs never compresses) set (issue #177).
+#[cfg(target_os = "linux")]
+fn uncompressed_file(p: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_NOCOMP_FL: u32 = 0x400;
+    const FS_NOCOW_FL: u32 = 0x80_0000;
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    let mut flags = 0u64; // the kernel writes an int; a long-sized buffer is safe either way
+    unsafe { ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) == 0 && flags as u32 & (FS_NOCOMP_FL | FS_NOCOW_FL) != 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn uncompressed_file(_: &std::path::Path) -> bool { false }
+
 /// Says once when a model that does not fit in RAM is on a compressed btrfs mount (`btrfs_compressed_in`).
 pub fn warn_compressed_fs(path: &std::path::Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if fits_ram() || ONCE.is_completed() { return; }
     let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
-    if btrfs_compressed_in(&p, &m) {
+    if btrfs_compressed_in(&p, &m) && !uncompressed_file(&p) {
         ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and the model does not fit in RAM, so \
             every page read again from the drive is decompressed first (about 2x the CPU expert time in issue #168). Copy it into a \
-            folder with `chattr +m` (no compression) or onto another file system.", path.display()));
+            folder with `chattr +m` (no compression) or `chattr +C` (no copy-on-write), or onto another file system.", path.display()));
     }
 }
 
@@ -671,4 +686,20 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
     for (x, y) in ca.zip(cb) { for i in 0..16 { acc[i] += x[i] * y[i]; } }
     acc.iter().sum::<f32>() + tail
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nocow_file_counts_as_uncompressed() {
+    let d = std::env::temp_dir().join(format!("strata-nocow-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("m");
+    std::fs::write(&f, b"").unwrap();
+    let plain = uncompressed_file(&f);
+    // Only btrfs (and a few others) take +C; elsewhere there is nothing to check.
+    let set = std::process::Command::new("chattr").arg("+C").arg(&f).status().is_ok_and(|s| s.success());
+    let after = uncompressed_file(&f);
+    std::fs::remove_dir_all(&d).ok();
+    assert!(!plain);
+    if set { assert!(after) }
 }
