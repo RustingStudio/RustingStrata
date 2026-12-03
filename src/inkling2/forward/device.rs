@@ -495,6 +495,15 @@ impl Device {
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
             }).flatten();
+            // The expert cache takes what is left of the budget as experts miss: on one card it must leave the same
+            // floor, or after a few tokens the next CUDA graph (or the K/V growth) finds no room.
+            if one_gpu {
+                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank);
+                let mut d = dev::get().unwrap().lock().unwrap();
+                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::deepseek::mat::dev_margin(), state));
+                let over = d.budget_left().saturating_sub(room);
+                d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
+            }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
