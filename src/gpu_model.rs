@@ -1160,8 +1160,9 @@ impl<'a> GpuModel<'a> {
         };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
-        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
-        let floor = vram_margin.min(512 << 20);
+        // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
+        // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
+        let floor = vram_margin;
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
@@ -1178,7 +1179,7 @@ impl<'a> GpuModel<'a> {
                 }
                 None => free1.saturating_sub(vram_margin),
             };
-            Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
