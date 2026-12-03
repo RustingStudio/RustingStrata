@@ -1648,8 +1648,10 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
-        self.dflash_commit_ctx()?;
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
+        if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.kv_need(self.cur, self.pos + nt)?;
+        self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -3916,7 +3918,71 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally};
+    use super::{GpuModel, split_ends, split_shares, tally, KV_START};
+    use crate::gguf::Gguf;
+    use crate::model::Model;
+
+    /// Regression (Qwen3.8-27B, `--parallel 2`, `--kv q8`): a greedy decode past a slot's growing KV wrote the row at
+    /// `pos` before reserving it. `verify_greedy` — the forward `step_greedy` runs — was the one forward of the model
+    /// that did not call `kv_need`, so at `pos == cap` the KV store landed past the end of the buffer (the Vulkan
+    /// "device is gone" of a lost device, one row past a full cache).
+    #[test]
+    fn greedy_step_grows_the_kv_cache() {
+        let dir = std::env::temp_dir().join(format!("strata_kv_grow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            // Two slots and a context past KV_START: each slot's KV starts small and grows on demand, as under
+            // `--parallel` (`load_slots` is what serve uses then).
+            let ctx = KV_START + 8;
+            let mut gm = GpuModel::load_slots(&m, bk, ctx, 0, 0, 2).unwrap();
+            let cap0 = *gm.kv_cap.first().expect("a slot's KV that grows on demand");
+            assert!(cap0 <= ctx, "{} rows for a {ctx}-token slot", cap0);
+            // Decode up to the last row the slot holds: the cache is exactly full, nothing grew yet.
+            let mut t = 1u32;
+            while gm.pos < cap0 { t = gm.step_greedy(t).unwrap(); }
+            assert_eq!(gm.kv_cap[0], cap0, "growth before pos {cap0}");
+            // The step that writes row `cap0`: without the reservation it stored past the buffer instead.
+            t = gm.step_greedy(t).unwrap();
+            assert_eq!(gm.pos, cap0 + 1);
+            assert!(gm.kv_cap[0] > cap0, "step_greedy at pos {cap0} left the KV at {} rows", gm.kv_cap[0]);
+            // Rows past the old end are filled in a grown cache, and the decode goes on over them.
+            gm.step_greedy(t).unwrap();
+            assert_eq!(gm.pos, cap0 + 2);
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `step_greedy` past `ctx` reports the "context full" error `step` does, rather than forwarding past the end of
+    /// a KV that has no room left to grow into.
+    #[test]
+    fn greedy_step_bails_at_the_context_limit() {
+        let dir = std::env::temp_dir().join(format!("strata_kv_ctx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            // One slot: no growth, so the KV holds exactly `ctx` rows.
+            let ctx = 32;
+            let mut gm = GpuModel::load(&m, bk, ctx, 0, 0, 0).unwrap();
+            for _ in 0..ctx { gm.step(1).unwrap(); }
+            assert_eq!(gm.pos, ctx);
+            let err = gm.step_greedy(1).unwrap_err().to_string();
+            assert!(err.starts_with("context full"), "{err}");
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// Layer counts given as shares come back as the same counts: a calibrated split loads as it was measured.
     #[test]
