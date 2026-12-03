@@ -415,8 +415,12 @@ impl Device {
                     let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
-                    // One card keeps the old 384 MiB reserve; the KV/prefill reserve is for the two-card plan.
-                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { f_res };
+                    // Two cards reserve the K/V and prefill scratch on GPU 0. One card reserves what the pool would
+                    // (`state_bytes`, at least the old 384 MiB). Both on top of `--vram-margin`, which the backend does
+                    // not allocate into.
+                    let res0 = crate::deepseek::mat::dev_margin() + if n_parts > 1 { f_res + pf0 + kv } else {
+                        state_bytes(be0, c, kw, m.max_ctx, pf_cap, vocab, rank).max(f_res)
+                    };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -493,6 +497,18 @@ impl Device {
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
             }).flatten();
+            // Without a pool (a backend without its kernels, `--fixed-experts`, a CPU share), the layers without a slab
+            // run through the expert cache, which grows to the weight budget. That budget leaves only `--vram-margin`
+            // free, which the backend does not allocate into: cap it so the cache also leaves what the pool would.
+            if pool.is_none() && one_gpu {
+                let g = dev::get().unwrap();
+                let mut d = g.lock().unwrap();
+                let state = state_bytes(&*d.parts[0].be, c, kw, m.max_ctx, pf_tokens(), m.output.rows, rank);
+                let free = d.parts[0].be.mem_info().map_or(0, |m| m.0);
+                let room = free.saturating_sub(crate::deepseek::mat::dev_margin() + state);
+                let left = d.budget_left();
+                if left > room { d.parts[0].budget -= left - room; }
+            }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
