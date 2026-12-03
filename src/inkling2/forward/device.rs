@@ -234,6 +234,9 @@ fn f(floats: usize) -> u64 { 4 * floats as u64 }
 
 /// Rows of a K/V buffer that grows to hold `need`: a quarter more, so that a reply does not grow it at every token
 /// and a long prompt does not take twice its rows from the experts.
+/// K/V rows the expert pool leaves room for at load; a longer context rebuilds the pool in `prepare`.
+const KV_RESERVE: usize = 16384;
+
 fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple_of(1024).min(max_ctx) }
 
 /// Free expert slots until `need` bytes of VRAM are free.
@@ -483,10 +486,10 @@ impl Device {
                 let state = {
                     let g = dev::get().unwrap();
                     let d = g.lock().unwrap();
-                    // The K/V rows to the configured context (`m.max_ctx`), the rows it holds at load (`full`) and the
-                    // full prefill chunk: the pool must leave room for what a later 16k prompt allocates while the old
-                    // buffers are still live, or the growth drops it (see `state_bytes`).
-                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx, pf_tokens(), m.output.rows, rank)
+                    // The K/V rows to `KV_RESERVE` (or the rows it holds at load, `full`) and the full prefill chunk:
+                    // a 16k prompt's growth finds its room. Past that `prepare` rebuilds the pool smaller, so a large
+                    // `--ctx` does not take its whole K/V from the experts up front (#173).
+                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank)
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
             }).flatten();
@@ -556,6 +559,8 @@ impl Device {
         let need = need_pos + 1;
         ensure!(need <= m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         let mut d = dev::get().unwrap().lock().unwrap();
+        // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
+        let mut rebuild: Option<Vec<usize>> = None;
         let (kwk, kwv) = (d.parts[0].be.kv_words(kw), d.parts[0].be.kv_words_v(kw));
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
         if let Some(cap) = full_cap && need > cap {
@@ -569,6 +574,7 @@ impl Device {
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
             if free(&d) < bytes {
                 d.parts[0].be.sync()?;
+                rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
                 // Counted here: the driver may report the freed bytes late.
                 let mut short = bytes - free(&d);
                 // The expert pool goes first: its layers then run like the other layers without a slab. The budget
@@ -616,6 +622,18 @@ impl Device {
                 *b = new;
             }
             s.cap = new_cap;
+        }
+        if let Some(need) = rebuild.filter(|n| !n.is_empty()) {
+            // The rows are in: the pool leaves room for the scratch only, and the next growth rebuilds it again.
+            // ponytail: a rebuild re-uploads the pool (a second or two); a pool that gives back part of its slots
+            // would skip that.
+            let cap = grown(need_pos + 1, m.max_ctx);
+            let state = state_bytes(&*d.parts[0].be, c, kw, 0, pf_tokens(), m.output.rows, self.rank);
+            let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
+            self.pool = super::pool::Pool::new(m, &mut d, &need, runs, state);
+            self.all_full = self.rem.is_none() && (0..c.n_layer).all(|ip| self.layers[ip].full_exps.is_some()
+                || self.pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
+            crate::say!("inkling2: the expert pool was rebuilt for {cap} K/V rows ({})", if self.pool.is_some() { "ok" } else { "no room" });
         }
         Ok(())
     }
