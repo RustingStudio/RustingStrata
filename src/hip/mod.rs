@@ -614,10 +614,11 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
     free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
 }
 
-/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here.
+/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here,
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names(false);
-    v.extend(["mla_attn_wmma", "idx_score_wmma"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack"].map(String::from));
     v
 }
 

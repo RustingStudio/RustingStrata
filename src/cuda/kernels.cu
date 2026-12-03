@@ -3329,6 +3329,7 @@ extern "C" __global__ void idx_score_dec(const float* __restrict__ q, const floa
     }
 }
 
+#if STRATA_HIP
 // The query rows of `mla_attn` built from the inputs `mla_attn_tc` takes (the HIP backend, which has no
 // `mla_attn_tc`): out f32 [nth][hd] = q scaled by qsc, with qp the dims from vd on taken from qp (rows qps apart, one a
 // (query, head)) and q holding only the first vd dims (rows vd apart). One thread a value.
@@ -3339,6 +3340,7 @@ extern "C" __global__ void mla_qpack(const float* q, const float* qp, int qps, f
     int d = (int)(i % hd);
     out[i] = (qp ? (d >= vd ? qp[th * qps + d - vd] : q[th * vd + d]) : q[i]) * qsc;
 }
+#endif
 
 // The key splits of `mla_attn` merged: block = one (query, head), thread = one value of vd.
 extern "C" __global__ void mla_combine(const float* part, float* out, int vd, int nsp) {
