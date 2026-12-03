@@ -1078,6 +1078,24 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses.
+    fn pool_cached(&self) -> usize {
+        if !self.ctx.has_async_alloc() || self.ctx.bind_to_thread().is_err() { return 0; }
+        use cudarc::driver::{result::{device, mem_pool}, sys::CUmemPool_attribute as A};
+        let get = |pool, a: A| -> usize {
+            let mut v = 0u64;
+            // SAFETY: `pool` came from the driver, and every attribute read here is a u64.
+            unsafe { mem_pool::get_attribute(pool, a, &mut v as *mut u64 as *mut std::ffi::c_void) }.map_or(0, |_| v as usize)
+        };
+        // SAFETY: the ordinal is the one of this context.
+        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) };
+        let Ok(pool) = pool else { return 0 };
+        let (res, used) = (get(pool, A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT), get(pool, A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT));
+        res.saturating_sub(used)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -1177,7 +1195,13 @@ impl Backend for Gpu {
         Ok(unsafe { result::memset_d8_async(dst.addr(), 0, dst.len(), self.stream.cu_stream()) }?)
     }
 
-    fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.ctx.mem_get_info()?) }
+    /// `cuMemGetInfo` counts memory that `cuMemFreeAsync` returned to the stream-ordered allocator as used, although
+    /// the next allocation reuses it (a dropped 12 GB expert pool showed as 1.6 GB free while 13 GB could be
+    /// allocated), so the caller refused room that was there. The free figure adds what the allocator holds unused.
+    fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+        let (free, total) = self.ctx.mem_get_info()?;
+        Ok(((free + self.pool_cached()).min(total), total))
+    }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
 
