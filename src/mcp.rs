@@ -210,8 +210,9 @@ impl Server {
         if self.conn.is_some() { return Ok(()); }
         let mut c = Conn::open(&self.spec)?;
         let (mut tools, mut cursor, mut seen) = (Vec::new(), None::<String>, std::collections::HashSet::new());
-        // ponytail: at most 1000 tools and 100 pages per server, so a server cannot loop forever or flood memory;
-        // exceeding either limit or repeating a cursor fails loudly instead of silently returning a partial list.
+        // ponytail: caps retained tools (1000) and pagination depth (100 pages) accumulated across `tools/list`
+        // responses (per-response HTTP bytes are capped separately in `Conn::send`); exceeding either limit or
+        // repeating a cursor fails loudly instead of silently returning a partial list.
         let mut pages = 0;
         loop {
             pages += 1;
