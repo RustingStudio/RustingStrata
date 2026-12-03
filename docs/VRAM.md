@@ -10,7 +10,7 @@ rustingstrata serve --model Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --gpu --backend hip 
 ```
 
 This document describes the behaviour the flag is meant to have on every engine and backend, and how far each one is
-from it. It is the proposal for the change; the last section lists the work, case by case.
+from it. It is the proposal for the change; "Status and the work, case by case" lists the work.
 
 ## Choose a margin
 
@@ -57,7 +57,7 @@ A refused allocation takes the path a driver out-of-memory error takes on that c
 
 | where | on refusal |
 |---|---|
-| main engine expert cache (`expert_cache.rs`) | retries with 90% of the size until it fits |
+| main engine expert cache (`expert_cache.rs`) | retries 2% smaller, or at free minus margin when that is lower, until it fits |
 | main engine load (`Engine::runner`) | halves the prefill chunk down to 512 and loads again, then fails with a hint |
 | `deepseek::mat` scratch, staged experts, batched matmuls | runs that operation on the CPU |
 | `deepseek::mat` K/V and DeltaNet state (`rows_on`, `gdn_prompt`) | frees least recently used expert slots (`Dev::release`) and retries once |
@@ -81,22 +81,24 @@ The models in `config::OWN_ARCHS` (DeepSeek, GLM, Gemma 4, Hy4, Kolibri, GigaCha
 `deepseek::mat::dev`. It sizes a weight budget for plain weights and the expert cache when the GPU opens, as a fraction
 of free VRAM (`STRATA_DS_GPU_FRACTION`) or an absolute size (`STRATA_DS_GPU_EXPERTS`), capped at free minus margin
 minus the architecture's reserve (`dev::set_reserve`, from `reserve_for(arch, ctx, chunk)` at the architecture's
-entry). Its K/V, state and prompt scratch all come later: the reserve is what leaves them room. Every architecture's
-reserve is 0 until its measurements land (item 5), so the fraction is the only reserve today. Inkling 2 adds a pool
-sized after its state, with its own floor.
+entry). Its K/V, state and prompt scratch all come later: the reserve is what leaves them room. Gemma 4, Kolibri and
+Raon have measured reserves ("The measured reserves"); DeepSeek, GLM, Hy4 and GigaChat 4 return 0, so the fraction
+is their only reserve. Inkling 2 adds a pool sized after its state, with its own floor.
 
 | engine | budget today | allocated outside it, later | reserve today |
 |---|---|---|---|
 | main engine | expert slots: free after load minus margin | K/V growth, graphs | none needed for the initial `--ctx` |
 | DeepSeek | 80% of free, 95% on a card with 8 GB or more free | MLA K/V, prompt scratch, staged experts | 5 to 20% of free, plus `reserve_for`: 0 for now |
-| GLM, Gemma 4 | 90% of free | K/V, prompt scratch | 10% of free, plus `reserve_for`: 0 for now |
-| Hy4, Kolibri, Raon | 80% of free | K/V, prompt scratch | 20% of free, plus `reserve_for`: 0 for now |
+| GLM | 90% of free | K/V, prompt scratch | 10% of free, plus `reserve_for`: 0 for now |
+| Gemma 4 | 90% of free | K/V, prompt scratch | 10% of free, capped by `reserve_for`: 80 MiB + 80 KiB a chunk token |
+| Hy4 | 80% of free | K/V, prompt scratch | 20% of free, plus `reserve_for`: 0 for now |
+| Kolibri, Raon | 80% of free | K/V, prompt scratch | 20% of free, capped by `reserve_for`: see "The measured reserves" |
 | GigaChat 4 | 80% / 95% of free | MLA K/V and indexer keys, DeltaNet state, prompt scratch, indexer scores | 5% of free on a 16 GB card, about 0.8 GB, plus `reserve_for`: 0 for now; what it needs is not yet measured (see below) |
 | Inkling 2 | weight budget 60% / 90% of free; pool after the state | K/V growth | pool floor of `margin + max(512 MB, state)`; `reserve_for` is 0 for it |
 
 The reserve a `deepseek::mat` model needs depends on the chunk and the context, so a per-architecture estimate takes
-the form `fixed + per_chunk_token * chunk + per_context_token * ctx`, measured as the peak minus the desktop minus the
-budget (`deepseek::mat::reserve_for`; every architecture returns 0 until item 5 fills the constants). GigaChat 4 also
+the form `fixed + per_chunk_token * chunk + per_context_token * ctx`, measured as the process's own VRAM less a full
+budget (`deepseek::mat::reserve_for`; "The measured reserves" gives the method and the numbers). GigaChat 4 also
 has a term per chunk token per context token for its indexer scores. Its numbers wait for
 #174: on `main` the HIP backend runs most of GigaChat 4's prefill on the CPU (23 tok/s at pp 4096), and #174 changes
 which scratch buffers its prefill allocates, so a reserve measured on `main` would not carry over.
