@@ -237,7 +237,10 @@ fn f(floats: usize) -> u64 { 4 * floats as u64 }
 fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple_of(1024).min(max_ctx) }
 
 /// Free expert slots until `need` bytes of VRAM are free.
+/// Frees expert cache entries until `need` bytes are free on GPU 0 above `--vram-margin`, which the backend does not
+/// allocate into.
 fn room(d: &mut dev::Dev, need: usize) {
+    let need = need + crate::deepseek::mat::dev_margin();
     let free = d.parts[0].be.mem_info().map_or(0, |m| m.0);
     if free < need { d.release(0, need - free); }
 }
@@ -564,6 +567,8 @@ impl Device {
             // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
             let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
             room(&mut d, bytes);
+            // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
+            let bytes = bytes + crate::deepseek::mat::dev_margin();
             // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
             // then run through the expert cache or on the CPU, which costs less than a model without its device state.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
