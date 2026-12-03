@@ -406,18 +406,18 @@ where), a layer's FFN runs on the card that holds it, and the attention and tail
 
 - `auto` (default): the tiled controllers, the 128-key decode attention (`ink_attn_128`, with `--kv q4`
   `ink_attn_128_q4`) and the 16-query prefill (`kp16`, f16 cache) only when the run has more than one device. One card
-  keeps the `main` kernels, so the greedy output does not change.
+  keeps those fast kernels off. CUDA Q8 attention has its own switches below.
 - `1`: force them on one card (the one-card kernel numbers in the PR).
 - `0`: force the old kernels on two cards (the A/B).
 
 Per-kernel overrides: `STRATA_CTRL_TILE=0` (per-token controllers), `STRATA_DS_ATTN_OLD=1` (scalar decode and
 one-query-a-warp prefill), `STRATA_DS_ATTN_KP4=1` (four-query prefill).
 
-The two-card plan uses these knobs:
+Inkling 2 uses these settings:
 
 | variable | default | effect |
 |---|---|---|
-| `STRATA_DS_FAST_KERNELS` | `auto` | as above; one card keeps the old kernels unless forced |
+| `STRATA_DS_FAST_KERNELS` | `auto` | enable the fast kernels listed above on multi-GPU runs |
 | `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | keep the plain weights on GPU 0, where the decode state lives |
 | `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | tokens of one prompt chunk (at most 2048) |
 | `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab |
@@ -427,6 +427,10 @@ The two-card plan uses these knobs:
 | `STRATA_CTRL_TILE` | follows `FAST_KERNELS` | `0` forces the per-token controllers |
 | `STRATA_DS_ATTN_OLD` | off | `1` keeps the scalar decode and one-query-a-warp prefill |
 | `STRATA_DS_ATTN_KP4` | off | `1` selects the four-query 128-key prefill for the A/B |
+| `STRATA_DS_ATTN_Q8_SHARED` | on | CUDA full-attention prefill reuses each Q8 K/V tile across 1–4 query heads per KV head when the head dimension is 128. Set `0` to disable. |
+| `STRATA_DS_ATTN_Q8_HD128` | on | CUDA single-token decode uses the specialized kernel for Q8 keys and values with head dimension 128, including CUDA graph replay. Set `0` to disable. |
+
+Both Q8 settings apply on one or more GPUs. `STRATA_DS_ATTN_OLD=1` takes precedence.
 
 `STRATA_INKLING2_MODEL` (path to the GGUF) only selects the model for `tests/inkling2_forward.rs`.
 

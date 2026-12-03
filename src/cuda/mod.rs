@@ -44,9 +44,9 @@ pub(crate) struct InkFlags {
     pub(crate) attn_old: bool,
     /// `STRATA_DS_ATTN_KP4=1` selects the four-query 128-key tile prefill kernel.
     pub(crate) attn_kp4: bool,
-    /// `STRATA_DS_ATTN_Q8_SHARED=1` enables shared Q8 prefill.
+    /// `STRATA_DS_ATTN_Q8_SHARED=0` disables shared Q8 prefill.
     attn_q8_shared: bool,
-    /// `STRATA_DS_ATTN_Q8_HD128=1` enables specialized Q8 decode.
+    /// `STRATA_DS_ATTN_Q8_HD128=0` disables specialized Q8 decode.
     attn_q8_hd128: bool,
 }
 
@@ -60,19 +60,26 @@ impl InkFlags {
         };
         Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_q8_shared: false, attn_q8_hd128: false }
     }
+    fn with_cuda_q8(mut self, shared: Option<&str>, decode: Option<&str>) -> Self {
+        self.attn_q8_shared = shared != Some("0");
+        self.attn_q8_hd128 = decode != Some("0");
+        self
+    }
+
     fn from_env() -> Self {
         let multi = std::env::var("STRATA_DS_DEVICES")
             .map_or(false, |v| v.split(',').filter(|d| !d.trim().is_empty()).count() > 1);
-        let mut flags = Self::from_parts(
+        let flags = Self::from_parts(
             std::env::var("STRATA_DS_FAST_KERNELS").ok().as_deref(),
             multi,
             std::env::var("STRATA_CTRL_TILE").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_OLD").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_KP4").ok().as_deref(),
         );
-        flags.attn_q8_shared = std::env::var("STRATA_DS_ATTN_Q8_SHARED").as_deref() == Ok("1");
-        flags.attn_q8_hd128 = std::env::var("STRATA_DS_ATTN_Q8_HD128").as_deref() == Ok("1");
-        flags
+        flags.with_cuda_q8(
+            std::env::var("STRATA_DS_ATTN_Q8_SHARED").ok().as_deref(),
+            std::env::var("STRATA_DS_ATTN_Q8_HD128").ok().as_deref(),
+        )
     }
 }
 
@@ -1641,7 +1648,7 @@ impl Backend for Gpu {
             launch!(self, "ink_attn_prefill_128_old", cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
-        // Shared-memory prefill supports full-context F16 and opt-in Q8.
+        // Shared-memory prefill supports full-context F16 and Q8.
         } else if selected == InkPrefillKernel::Shared {
             // Every key: a block is one K/V head and `tb` tokens, with 32 keys of K and V in shared memory.
             let tb = (32 / g).min(8);
@@ -2370,6 +2377,15 @@ mod tests {
         use super::{InkFlags, InkPrefillKernel as P};
         let mut flags = InkFlags::from_parts(None, false, None, None, None);
         assert!(!flags.attn_q8_shared && !flags.attn_q8_hd128);
+        for (shared, decode, want_shared, want_decode) in [
+            (None, None, true, true), (Some("1"), Some("1"), true, true),
+            (Some("0"), None, false, true), (None, Some("0"), true, false),
+            (Some("0"), Some("0"), false, false), (Some("other"), Some(""), true, true),
+        ] {
+            let actual = flags.with_cuda_q8(shared, decode);
+            assert_eq!(actual.prefill_kernel(1, 128, 4, 2, 0) == P::Shared, want_shared);
+            assert_eq!(actual.decode_kernel(1, 128, 28).0 == "ink_attn_q8_hd128", want_decode);
+        }
         assert_eq!(flags.decode_kernel(1, 128, 40), ("ink_attn", 64));
         assert_eq!(flags.prefill_kernel(1, 128, 4, 1, 0), P::Grouped);
         flags.attn_q8_shared = true;

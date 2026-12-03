@@ -87,6 +87,7 @@ fn cpu_attention(
     rows: usize,
     nt: usize,
     nh: usize,
+    nkv: usize,
     hd: usize,
     nr: usize,
     ext: usize,
@@ -98,11 +99,12 @@ fn cpu_attention(
             let pos = pos + t;
             assert!(pos < rows);
             let qi = (t * nh + h) * hd;
+            let kv = h / (nh / nkv);
             let mut logits = Vec::new();
             for row in 0..=pos {
                 let mut x = 0.;
                 for c in 0..hd {
-                    x += q[qi + c] * k[row * hd + c] / (hd as f32).sqrt();
+                    x += q[qi + c] * k[(row * nkv + kv) * hd + c] / (hd as f32).sqrt();
                 }
                 let dist = pos - row;
                 if dist < ext {
@@ -116,7 +118,7 @@ fn cpu_attention(
             for c in 0..hd {
                 let mut x = 0.;
                 for row in 0..=pos {
-                    x += logits[row] * v[row * hd + c];
+                    x += logits[row] * v[(row * nkv + kv) * hd + c];
                 }
                 out[qi + c] = x * rusting_strata::ops::sigmoid(gate[qi + c]);
             }
@@ -154,9 +156,9 @@ fn record(file: &mut std::fs::File, name: &str, values: &[f32]) {
 // Only compare with tolerance when this arm actually selects a changed Q8 kernel.
 fn changed_dispatch(name: &str, arm: &str) -> bool {
     if name.starts_with("decode_") {
-        (arm == "P01" || arm == "P11") && name.contains("_hd128_")
+        (arm == "P01" || arm == "P11" || arm == "DEFAULT") && name.contains("_hd128_")
     } else if name.starts_with("prefill_") {
-        (arm == "P10" || arm == "P11") && name.contains("_hd128_")
+        (arm == "P10" || arm == "P11" || arm == "DEFAULT") && name.contains("_hd128_")
             && name.contains("_win0_") && (1..=4).any(|g| name.contains(&format!("_gqa{g}_")))
     } else { false }
 }
@@ -217,25 +219,36 @@ fn run_parity_subprocesses() {
     eprintln!("Q8 parity artifacts: {}", dir.display());
     let exe = std::env::current_exe().unwrap();
     let mut reference = String::new();
-    for (arm, shared, decode) in [("P00", "0", "0"), ("P10", "1", "0"), ("P01", "0", "1"), ("P11", "1", "1")] {
+    let mut enabled = String::new();
+    for (arm, shared, decode) in [("P00", Some("0"), Some("0")), ("P10", Some("1"), Some("0")), ("P01", Some("0"), Some("1")), ("P11", Some("1"), Some("1")), ("DEFAULT", None, None)] {
         let path = dir.join(format!("{arm}.txt"));
-        let output = std::process::Command::new(&exe)
-            .args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
+        let mut command = std::process::Command::new(&exe);
+        command.args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
             .env("Q8_ATTENTION_DUMP", &path)
             .env("STRATA_DS_FAST_KERNELS", "0")
             .env("STRATA_DS_ATTN_OLD", "0")
-            .env("STRATA_DS_ATTN_KP4", "0")
-            .env("STRATA_DS_ATTN_Q8_SHARED", shared)
-            .env("STRATA_DS_ATTN_Q8_HD128", decode)
-            .output().expect("run isolated Q8 CUDA case process");
+            .env("STRATA_DS_ATTN_KP4", "0");
+        if let Some(value) = shared { command.env("STRATA_DS_ATTN_Q8_SHARED", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_SHARED"); }
+        if let Some(value) = decode { command.env("STRATA_DS_ATTN_Q8_HD128", value); } else { command.env_remove("STRATA_DS_ATTN_Q8_HD128"); }
+        let output = command.output().expect("run isolated Q8 CUDA case process");
         assert!(output.status.success(), "{arm} failed; artifacts at {}\n{}\n{}", dir.display(),
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("executed 72 attention cases"), "{arm}: required cases were not executed; artifacts at {}", dir.display());
-        eprintln!("{arm}: executed 72 attention cases");
+        if stderr.contains("SKIP: no CUDA device:") {
+            assert_eq!(arm, "P00", "CUDA became unavailable after a successful case");
+            assert!(!path.exists(), "{arm}: skipped run unexpectedly wrote a dump");
+            std::fs::remove_dir_all(&dir).expect("remove skipped parity artifacts");
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        assert!(stderr.contains("executed 73 attention cases"), "{arm}: required cases were not executed; artifacts at {}", dir.display());
+        eprintln!("{arm}: executed 73 attention cases");
         let dump = std::fs::read_to_string(&path).expect("child writes dump");
         assert!(!dump.is_empty(), "{arm}: empty dump");
-        if arm == "P00" { reference = dump; } else { compare_dump(&reference, &dump, arm); }
+        if arm == "P00" { reference = dump; } else {
+            compare_dump(&reference, &dump, arm);
+            if arm == "P11" { enabled = dump; } else if arm == "DEFAULT" { assert!(enabled == dump, "DEFAULT differs from explicit P11"); }
+        }
     }
     std::fs::remove_dir_all(&dir).expect("remove successful parity artifacts");
 }
@@ -250,7 +263,11 @@ fn q8_attention_cases() {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
     }
-    let gpu = Gpu::new(0).expect("required CUDA device and NVRTC must be available");
+    let gpu = match Gpu::new(0) {
+        Ok(gpu) => gpu,
+        Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: no CUDA device: {e:#}"); return; }
+        Err(e) => panic!("{e:#}"),
+    };
     assert_eq!(gpu.kv_mode, 1);
     let gpu = &gpu as &dyn Backend;
     let path = std::env::var_os("Q8_ATTENTION_DUMP").map(std::path::PathBuf::from)
@@ -351,7 +368,7 @@ fn q8_attention_cases() {
         let k_cpu=cpu_cache(&down::<u16>(gpu, &kc), k_mode, rows, hd);
         let v_cpu=cpu_cache(&down::<u16>(gpu, &vc), v_mode, rows, hd);
         let prefill=read_guarded(gpu, &out, &name);
-        assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,nt,nh,hd,nr,ext,rows-nt), &prefill);
+        assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,nt,nh,nkv,hd,nr,ext,rows-nt), &prefill);
         record(&mut file, &format!("{name}_prefill"), &prefill);
         let score = guarded(gpu, nh * rows.div_ceil(64) * (hd + 2));
         let decode = guarded(gpu, nh * hd);
@@ -360,10 +377,66 @@ fn q8_attention_cases() {
             rows, rows - 1, nh, nkv, hd, nr, ext).unwrap();
         record(&mut file, &format!("{name}_split"), &read_guarded(gpu, &score, &name));
         let decoded=read_guarded(gpu, &decode, &name);
-        assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,1,nh,hd,nr,ext,rows-1), &decoded);
+        assert_oracle(&name, &cpu_attention(&q_cpu,&r_cpu,&sink_cpu,&gate_cpu,&k_cpu,&v_cpu,&bias_cpu,rows,1,nh,nkv,hd,nr,ext,rows-1), &decoded);
         record(&mut file, &format!("{name}_decode"), &decoded);
         count += 1;
     }
-    assert_eq!(count, 72, "all required planned cases must execute");
+    assert_eq!(count, 72, "all existing planned cases must execute");
+    // Two distinct KV heads, each shared by two query heads: check both outputs against
+    // independently decoded cache rows, and ensure exchanging the heads is detectable.
+    let (rows, nt, nh, nkv, hd, nr, ext) = (65, 17, 4, 2, 128, 28, 8);
+    let q_cpu = values(nt * nh * hd, 21);
+    let r_cpu = values(nt * nh * nr, 22);
+    let sink_cpu = values(nt * nh, 23);
+    let gate_cpu = values(nt * nh * hd, 24);
+    let bias_cpu = values(ext * nr, 25);
+    let kw = packed_q8(rows, nkv, hd, 26);
+    let vw = packed_q8(rows, nkv, hd, 27);
+    let k_cpu = cpu_cache(&kw, "q8", rows * nkv, hd);
+    let v_cpu = cpu_cache(&vw, "q8", rows * nkv, hd);
+    let (q, r, sink, gate, bias, k, v) = (up(gpu, &q_cpu), up(gpu, &r_cpu), up(gpu, &sink_cpu),
+        up(gpu, &gate_cpu), up(gpu, &bias_cpu), up(gpu, &kw), up(gpu, &vw));
+    let prefill = guarded(gpu, nt * nh * hd);
+    gpu.ink_attn_prefill(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(), 0, 0,
+        bias.addr(), prefill.addr() + (GUARD * 4) as u64, rows - nt, nt, nh, nkv, hd, nr, ext, rows, 0).unwrap();
+    let expected = cpu_attention(&q_cpu, &r_cpu, &sink_cpu, &gate_cpu, &k_cpu, &v_cpu, &bias_cpu,
+        rows, nt, nh, nkv, hd, nr, ext, rows - nt);
+    let actual = read_guarded(gpu, &prefill, "nkv2 prefill");
+    assert_oracle("nkv2 prefill", &expected, &actual);
+    record(&mut file, "prefill_nkv2_pos48_nt17_gqa2_hd128_win0", &actual);
+    let score = guarded(gpu, nh * rows.div_ceil(64) * (hd + 2));
+    let decode = guarded(gpu, nh * hd);
+    gpu.ink_attn(q.addr(), r.addr(), sink.addr(), gate.addr(), k.addr(), v.addr(), bias.addr(),
+        score.addr() + (GUARD * 4) as u64, decode.addr() + (GUARD * 4) as u64,
+        rows, rows - 1, nh, nkv, hd, nr, ext).unwrap();
+    let expected_decode = cpu_attention(&q_cpu, &r_cpu, &sink_cpu, &gate_cpu, &k_cpu, &v_cpu, &bias_cpu,
+        rows, 1, nh, nkv, hd, nr, ext, rows - 1);
+    let actual_decode = read_guarded(gpu, &decode, "nkv2 decode");
+    assert_oracle("nkv2 decode", &expected_decode, &actual_decode);
+    record(&mut file, "decode_nkv2_rows65_gqa2_hd128_nr28_ptrfalse_pos64_split", &read_guarded(gpu, &score, "nkv2 split"));
+    record(&mut file, "decode_nkv2_rows65_gqa2_hd128_nr28_ptrfalse_pos64_out", &actual_decode);
+    let mut swapped_k = k_cpu.clone();
+    let mut swapped_v = v_cpu.clone();
+    for row in 0..rows {
+        for c in 0..hd {
+            swapped_k.swap((row * nkv) * hd + c, (row * nkv + 1) * hd + c);
+            swapped_v.swap((row * nkv) * hd + c, (row * nkv + 1) * hd + c);
+        }
+    }
+    let wrong_prefill = cpu_attention(&q_cpu, &r_cpu, &sink_cpu, &gate_cpu, &swapped_k, &swapped_v, &bias_cpu,
+        rows, nt, nh, nkv, hd, nr, ext, rows - nt);
+    for h in 0..nh {
+        assert!((0..nt).any(|t| expected[(t * nh + h) * hd..(t * nh + h + 1) * hd].iter()
+            .zip(&wrong_prefill[(t * nh + h) * hd..(t * nh + h + 1) * hd])
+            .any(|(a, b)| (a - b).abs() > 1e-4)), "nkv2 prefill swap must be detectable for query head {h}");
+    }
+    let wrong = cpu_attention(&q_cpu, &r_cpu, &sink_cpu, &gate_cpu, &swapped_k, &swapped_v, &bias_cpu,
+        rows, 1, nh, nkv, hd, nr, ext, rows - 1);
+    for h in 0..nh {
+        assert!(expected_decode[h * hd..(h + 1) * hd].iter().zip(&wrong[h * hd..(h + 1) * hd])
+            .any(|(a, b)| (a - b).abs() > 1e-4), "nkv2 swap must be detectable for query head {h}");
+    }
+    count += 1;
+    assert_eq!(count, 73, "all required planned cases must execute");
     eprintln!("executed {count} attention cases, with split, output and guard checks");
 }
