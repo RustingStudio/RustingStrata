@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const VERSION: &str = "2025-06-18";
 const SUPPORTED_VERSIONS: &[&str] = &[VERSION, "2025-03-26", "2024-11-05"];
+const MAX_TOOLS: usize = 1000;
 const MAX_TOOL_PAGES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,18 +210,21 @@ impl Server {
         if self.conn.is_some() { return Ok(()); }
         let mut c = Conn::open(&self.spec)?;
         let (mut tools, mut cursor, mut seen) = (Vec::new(), None::<String>, std::collections::HashSet::new());
-        // ponytail: at most 1000 tools or 100 pages per server, so a server cannot loop forever;
-        // cursor cycles and runaway pagination fail loudly instead of silently returning a partial list.
+        // ponytail: at most 1000 tools and 100 pages per server, so a server cannot loop forever or flood memory;
+        // exceeding either limit or repeating a cursor fails loudly instead of silently returning a partial list.
         let mut pages = 0;
         loop {
             pages += 1;
             self.next += 1;
             let params = cursor.as_deref().map_or(json!({}), |c| json!({"cursor": c}));
             let r = c.rpc(self.next, "tools/list", params)?;
-            tools.extend(r["tools"].as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]})));
-            let next = r["nextCursor"].as_str().filter(|s| !s.is_empty());
-            if next.is_none() || tools.len() >= 1000 { break; }
-            let next = next.unwrap().to_string();
+            let page = r["tools"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if tools.len().saturating_add(page.len()) > MAX_TOOLS {
+                bail!("tools/list exceeded {MAX_TOOLS} tools");
+            }
+            tools.extend(page.iter().map(|t| json!({"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]})));
+            let Some(next) = r["nextCursor"].as_str().filter(|s| !s.is_empty()) else { break; };
+            let next = next.to_string();
             if !seen.insert(next.clone()) {
                 bail!("tools/list repeated pagination cursor {next:?}");
             }

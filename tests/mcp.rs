@@ -465,3 +465,79 @@ fn initialize_rejects_unsupported_protocol_version() {
         assert_eq!(proto.as_deref(), Some("2024-11-05"), "expected negotiated protocol on {method}");
     }
 }
+
+#[test]
+fn tools_list_enforces_1000_tool_limit_without_silent_truncation() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let run_pages = |name: &str, page_sizes: &'static [usize]| -> (usize, serde_json::Value) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        std::thread::spawn(move || for c in l.incoming() {
+            let mut c = c.unwrap();
+            let (_, m) = read_http_request(&c);
+            let id = &m["id"];
+            match m["method"].as_str().unwrap() {
+                "initialize" => write_http_response(
+                    &mut c,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}).to_string(),
+                ),
+                "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
+                "tools/list" => {
+                    let idx = calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let count = page_sizes[idx];
+                    let offset: usize = page_sizes[..idx].iter().sum();
+                    let tools: Vec<_> = (0..count)
+                        .map(|i| json!({"name": format!("t{}", offset + i), "description": "", "inputSchema": {"type": "object"}}))
+                        .collect();
+                    let next = if idx + 1 < page_sizes.len() { json!(format!("p{}", idx + 1)) } else { json!(null) };
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools, "nextCursor": next}}).to_string(),
+                    );
+                }
+                _ => write_http_response(&mut c, "400 Bad Request", "", ""),
+            }
+        });
+        let (f, h) = http_hub(name, &url);
+        let v = h.list(false);
+        let _ = std::fs::remove_file(f);
+        (calls.load(Ordering::SeqCst), v)
+    };
+
+    // 1. Exactly 1000 tools and complete (no nextCursor on final page) succeeds with all 1000 tools.
+    let (n, v) = run_pages("exact-1000", &[500, 500]);
+    assert_eq!(n, 2);
+    assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+    assert_eq!(v["servers"][0]["tools"].as_array().unwrap().len(), 1000);
+
+    // 2. Exactly 1000 tools followed by an empty terminating page also succeeds with all 1000 tools.
+    let (n, v) = run_pages("exact-1000-empty-tail", &[1000, 0]);
+    assert_eq!(n, 2);
+    assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+    assert_eq!(v["servers"][0]["tools"].as_array().unwrap().len(), 1000);
+
+    // 3. Reaching 1000 tools when another page still carries tools fails loudly instead of silently truncating.
+    let (n, v) = run_pages("full-with-next-page", &[500, 500, 1]);
+    assert_eq!(n, 3);
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("exceeded 1000 tools"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+
+    // 4. Crossing 1000 tools within a single page (no nextCursor) fails loudly instead of exceeding the cap.
+    let (n, v) = run_pages("single-page-1001", &[1001]);
+    assert_eq!(n, 1);
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("exceeded 1000 tools"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+
+    // 5. Crossing 1000 tools across pages (600 + 600, no nextCursor on page 2) also fails loudly.
+    let (n, v) = run_pages("two-pages-1200", &[600, 600]);
+    assert_eq!(n, 2);
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("exceeded 1000 tools"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+}
