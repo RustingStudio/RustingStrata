@@ -415,8 +415,10 @@ impl Device {
                     let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
-                    // One card keeps the old 384 MiB reserve; the KV/prefill reserve is for the two-card plan.
-                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { f_res };
+                    // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
+                    // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
+                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
+                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));

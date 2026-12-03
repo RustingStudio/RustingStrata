@@ -25,7 +25,7 @@ pub(super) const STAGE: usize = 32;
 /// the LUT and gate/bias slabs plus 64 MB, and at least what the K/V growth to the context and the decode and prefill
 /// buffers still need (`state`). The pool fills first and those buffers come after it, so the floor is where that room
 /// comes from: a larger `--vram-margin` raises it, a smaller one cannot go below it.
-fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
+pub(super) fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
     margin.max(512 << 20).max(f_res + (64 << 20)).max(state)
 }
 
