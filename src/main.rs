@@ -109,7 +109,7 @@ struct Engine {
     /// --penalty-last-n of the reply. Needs --temp > 0.
     #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
     repeat_penalty: f32,
-    /// How many of the reply's last tokens --repeat-penalty looks at (0 = off, -1 = the whole reply).
+    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
     #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
     penalty_last_n: i32,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
@@ -2152,7 +2152,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 };
                 let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
-                (smp.seen.clear(), smp.hist.clear());  // the penalties count this reply only, not the earlier turns
+                smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }

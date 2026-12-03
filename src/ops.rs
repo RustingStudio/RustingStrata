@@ -125,17 +125,17 @@ pub struct Sampler {
     pub min_p: f32,
     /// xorshift64 state; must not be 0.
     pub rng: u64,
-    /// OpenAI `presence_penalty`: subtracted once from the logit of every token this sampler already returned.
+    /// OpenAI `presence_penalty`: subtracted once from the logit of every token among the last `last_n` returned ones.
     pub presence: f32,
-    /// OpenAI `frequency_penalty`: subtracted from a returned token's logit once per time it was returned.
+    /// OpenAI `frequency_penalty`: subtracted from a token's logit once per time it is among the last `last_n` returned.
     pub frequency: f32,
     /// llama.cpp `repeat_penalty`: the logit of a token among the last `last_n` returned ones is divided by it when
     /// positive, multiplied when not. 1 is off.
     pub repeat: f32,
-    /// llama.cpp `penalty_last_n`, for `repeat` only: 0 turns it off, a negative value takes the whole reply.
+    /// llama.cpp `penalty_last_n`, the window of `repeat`, `presence` and `frequency` (as llama.cpp): 0 turns them
+    /// off, a negative value takes the whole reply. Counted over the whole reply, a frequency penalty of 0.2 took
+    /// 10 logits from a comma used 50 times: a long reply lost its common tokens and broke apart (#175).
     pub last_n: i32,
-    /// How often each token was returned, for the penalties (only the reply, not the prompt).
-    pub seen: std::collections::HashMap<usize, u32>,
     /// DRY ("don't repeat yourself") multiplier; 0 is off. A token that would extend a sequence of `n >=
     /// dry_allowed` tokens that already appeared in the reply loses `dry_mult * dry_base^(n - dry_allowed)` of logit.
     pub dry_mult: f32,
@@ -160,7 +160,6 @@ const DRY_MAX_MATCH: usize = 64;
 impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
-            seen: Default::default(),
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
             hist: Vec::new(), in_tool: false, limit: None }
     }
@@ -169,20 +168,18 @@ impl Sampler {
     /// Without them a quantized model that samples greedily (or nearly) falls into loops it never leaves.
     fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {
         if self.in_tool { return None; }
-        let rep = !self.seen.is_empty() && (self.presence != 0.0 || self.frequency != 0.0);
         let dry = self.dry_penalties();
-        let n = if self.repeat == 1.0 { 0 } else { usize::try_from(self.last_n).unwrap_or(usize::MAX) };
-        let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
-        if !rep && dry.is_empty() && last.is_empty() { return None; }
+        let n = usize::try_from(self.last_n).unwrap_or(usize::MAX);
+        let rep = self.repeat != 1.0;
+        let pf = self.presence != 0.0 || self.frequency != 0.0;
+        let mut last = if rep || pf { self.hist[self.hist.len().saturating_sub(n)..].to_vec() } else { vec![] };
+        if dry.is_empty() && last.is_empty() { return None; }
         let mut l = logits.to_vec();
-        (last.sort_unstable(), last.dedup());
-        for t in last {
-            if let Some(x) = l.get_mut(t) { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
-        }
-        if rep {
-            for (&t, &n) in &self.seen {
-                if let Some(x) = l.get_mut(t) { *x -= self.presence + self.frequency * n as f32; }
-            }
+        last.sort_unstable();
+        for c in last.chunk_by(|a, b| a == b) {
+            let Some(x) = l.get_mut(c[0]) else { continue };
+            if rep { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
+            if pf { *x -= self.presence + self.frequency * c.len() as f32; }
         }
         for (t, p) in dry {
             if let Some(x) = l.get_mut(t) { *x -= p; }
@@ -226,7 +223,6 @@ impl Sampler {
             if t == close { self.in_tool = false; return; }
         }
         if self.in_tool { return; }
-        *self.seen.entry(t).or_insert(0) += 1;
         self.hist.push(t);
     }
 

@@ -309,8 +309,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   are off by default, and they need a temperature above 0: greedy decoding does not use the sampler.
 - `repeat_penalty` and `penalty_last_n` (llama.cpp server names; `--repeat-penalty`, `--penalty-last-n`) follow the
   same rules. A repeat penalty above 1 (1.1 is usual; 1 is off, the default) lowers every token among the last
-  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). The window is for
-  the repeat penalty only: the presence and frequency penalties count the whole reply.
+  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). As in llama.cpp the
+  same window holds for the presence and frequency penalties.
 - `max_tokens` (or `max_completion_tokens`) and `stop` (up to 16 strings) work as in the OpenAI API; `n` must be 1.
   Without `max_tokens` (and without `--max-tokens` on the server) a reply runs until the model stops or the context
   is full.
