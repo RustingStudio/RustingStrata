@@ -166,7 +166,7 @@ path. Each item below is one change that can be reviewed on its own:
 | 9 | CUDA backend | no floor | floor in `alloc`; the lazy buffers take the same check (done on `vram-margin`, not yet run on a CUDA card) |
 | 10 | Vulkan backend | no floor | floor in `Inner::buffer` for device-local memory |
 | 11 | vision encoder | own backend, no margin | set the margin on its backend (done) |
-| 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms |
+| 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms (done) |
 
 Items 1 to 4 make the margin hold on the machine where it was broken; 5 to 8 make it hold without slowing any engine
 down, and 6 has to land with 1 and 2, because the floor alone slows Inkling 2 at a large margin; 9 to 12 extend it to the other backends and paths. Items 9 and 10 need a CUDA and a Vulkan machine for the

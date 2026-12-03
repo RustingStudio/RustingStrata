@@ -518,7 +518,8 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value.
+    /// `chunk`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
+    /// as before, or the flag's per-device string (`512,256`, `0:512,1:256`).
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
             if v[k].is_null() { return Ok(None); }
@@ -528,7 +529,7 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
+        if let Some(spec) = load_margin(&v["vram_margin"], &self.device)? { e.vram_margin = spec; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
         if !v["kv"].is_null() { e.kv = v["kv"].as_str().filter(|k| ["f16", "q8", "q4", "q2"].contains(k)).context("kv must be f16, q8, q4 or q2")?.into(); }
@@ -730,6 +731,26 @@ impl Engine {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
         }
     }
+}
+
+/// `/api/load`'s `vram_margin` option as a `--vram-margin` spec: a number for every device, or one of the flag's
+/// per-device strings (`512,256`, `0:512,1:256`). `None` when absent or null, so the value stays.
+fn load_margin(v: &serde_json::Value, devices: &[usize]) -> anyhow::Result<Option<Vec<String>>> {
+    if v.is_null() { return Ok(None); }
+    let spec = match v {
+        serde_json::Value::Number(n) => {
+            let mb = n.as_u64().context("vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`")?;
+            anyhow::ensure!(mb <= 1 << 20, "vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`");
+            vec![mb.to_string()]
+        }
+        serde_json::Value::String(s) => s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+        _ => anyhow::bail!("vram_margin must be a whole number of MB, or a string like `512,256` or `0:512,1:256`"),
+    };
+    anyhow::ensure!(!spec.is_empty(), "vram_margin: no value");
+    // The same parser the flag uses, against the server's devices, so a bad value is refused when it is sent rather
+    // than when the model loads.
+    vram_margins(&spec, devices)?;
+    Ok(Some(spec))
 }
 
 /// Per-device VRAM margins in MB from `--vram-margin`: one value for every device, one per device like `512,256`,
@@ -5038,12 +5059,38 @@ mod flag_tests {
         let e = <T as clap::Parser>::parse_from(["t"]).e;
         let n = e.with(&serde_json::json!({"ctx": 8192, "kv": "q8", "mtp": 2, "vram_margin": 256})).unwrap();
         assert_eq!((n.ctx, n.kv.as_str(), n.mtp, n.vram_margin, n.cache_ram), (8192, "q8", Some(2), vec!["256".to_string()], e.cache_ram));
+        // The flag's per-device forms, as a string or a number (the default server has one device).
+        for (v, want) in [(serde_json::json!("1024"), vec!["1024"]), (serde_json::json!("0: 768"), vec!["0: 768"]),
+                          (serde_json::json!(0), vec!["0"])] {
+            assert_eq!(e.with(&serde_json::json!({"vram_margin": v})).unwrap().vram_margin, want, "{v}");
+        }
+        assert_eq!(e.with(&serde_json::json!({"vram_margin": null})).unwrap().vram_margin, e.vram_margin);
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
-        for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1})] {
+        for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
+                    serde_json::json!({"vram_margin": -1}), serde_json::json!({"vram_margin": 1 << 21}), serde_json::json!({"vram_margin": "big"}),
+                    serde_json::json!({"vram_margin": "x:512"}), serde_json::json!({"vram_margin": ""}), serde_json::json!({"vram_margin": true})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn load_margin_parses_the_flag_forms() {
+        let spec = |v: serde_json::Value| super::load_margin(&v, &[0, 1]);
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(spec(serde_json::json!(512)).unwrap(), Some(strs(&["512"])));
+        assert_eq!(spec(serde_json::json!("512,256")).unwrap(), Some(strs(&["512", "256"])));
+        assert_eq!(spec(serde_json::json!("0:512,1:256")).unwrap(), Some(strs(&["0:512", "1:256"])));
+        assert_eq!(spec(serde_json::Value::Null).unwrap(), None);
+        assert!(spec(serde_json::json!("512.5")).is_err());
+        assert!(spec(serde_json::json!("512,big")).is_err());
+        assert!(spec(serde_json::json!("512,256,128")).is_err(), "one value per device of the two");
+        assert!(spec(serde_json::json!("0:512,0:256")).is_err());
+        assert!(spec(serde_json::json!(",")).is_err());
+        assert!(spec(serde_json::json!([512, 256])).is_err());
+        // Per-GPU indices are checked against the server's devices too.
+        assert!(super::load_margin(&serde_json::json!("2:512"), &[0, 1]).is_err());
     }
 
     #[test]

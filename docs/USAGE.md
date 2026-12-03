@@ -182,7 +182,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   RTX 3060 at `--vram-margin 4096` (about 8 GB free) and `--fixed-experts`, Gyro-S decodes at 12.3-12.6 tok/s with the
   integer kernel against 8.3-8.7 with the f32 one. The two do not give the same bits, so greedy output differs.
 - `--vram-margin` MB of VRAM left free. One value applies to every device; `512,256` gives one per device in
-  `--device` order, and `0:512,1:256` gives one per GPU index. On a GPU that drives no display, `--vram-margin 256` keeps more experts
+  `--device` order, and `0:512,1:256` gives one per GPU index. `/api/load`'s `vram_margin` option takes the same
+  three forms (a number or the string). On a GPU that drives no display, `--vram-margin 256` keeps more experts
   resident (+1-2% prefill); 128 runs out of memory.
 - `--kv q8` halves the KV cache (345 instead of 650 MB at 32K) at about 6% slower 32K decode and 14% slower 32K prefill.
   `--kv q4` and `--kv q2` store it in 4-bit and 2-bit form (about 28% and 19% of the f16 size) for very long
