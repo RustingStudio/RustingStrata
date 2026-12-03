@@ -1126,9 +1126,10 @@ pub(crate) mod dev {
             let from = match self.kv.get(&key) {
                 Some((b, f)) if b.len() >= data.len() => (*f).min(new),
                 _ => {
-                    // Room for twice the rows (at least 4096); short of VRAM, give back expert slots first.
+                    // Room for a quarter more rows (at least 4096): doubling overshot --ctx by up to 2x and ran a long
+                    // prompt out of VRAM. Short of VRAM, give back expert slots first.
                     self.kv.remove(&key);
-                    let bytes = rb * (2 * n).max(4096);
+                    let bytes = rb * (n + n / 4).max(4096);
                     let b = match self.parts.get(d)?.be.alloc(bytes) {
                         Ok(b) => b,
                         Err(_) => { self.release(d, bytes); self.parts[d].be.alloc(bytes).ok()? }

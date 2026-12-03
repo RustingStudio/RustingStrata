@@ -480,9 +480,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2, None for the others.
+    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2 and GigaChat 4, None for the others.
     fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
-        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch);
+        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str())
+            .is_some_and(|a| rusting_strata::inkling2::is_arch(a) || a == rusting_strata::gigachat4::ARCH);
         Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
     }
 
@@ -4211,7 +4212,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
     // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
-    // Inkling 2: its pool and graphs need the room, the other architectures keep the fraction's budget.
+    // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
     let margin_mb = engine.own_margin(&g)?;
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
