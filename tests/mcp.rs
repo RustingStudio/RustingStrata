@@ -111,3 +111,273 @@ fn http_server_lists_and_calls() {
     assert_eq!(v["servers"][0]["tools"][0]["name"], "up");
     assert_eq!(h.call("web", "up", json!({"text": "hi"})).unwrap(), json!({"content": "HI", "is_error": false}));
 }
+
+fn read_http_request(c: &std::net::TcpStream) -> (Vec<(String, String)>, serde_json::Value) {
+    use std::io::{BufRead, BufReader, Read};
+    let mut r = BufReader::new(c.try_clone().unwrap());
+    let mut headers = Vec::new();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h).unwrap();
+        let h = h.trim_end_matches(['\r', '\n']);
+        if h.is_empty() { break; }
+        if let Some((k, v)) = h.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().to_string();
+            if k == "content-length" { len = v.parse().unwrap(); }
+            headers.push((k, v));
+        }
+    }
+    let mut b = vec![0; len];
+    r.read_exact(&mut b).unwrap();
+    (headers, serde_json::from_slice(&b).unwrap())
+}
+
+fn write_http_response(c: &mut std::net::TcpStream, status: &str, head: &str, body: &str) {
+    use std::io::Write;
+    write!(c, "HTTP/1.1 {status}\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn http_hub(name: &str, url: &str) -> (std::path::PathBuf, Hub) {
+    let f = std::env::temp_dir().join(format!("strata-mcp-{name}-{}.json", std::process::id()));
+    std::fs::write(&f, json!({"mcpServers": {"web": {"url": url}}}).to_string()).unwrap();
+    (f.clone(), Hub::new(f))
+}
+
+#[test]
+fn http_multiline_sse_eof_batch_null_error_and_negotiated_protocol() {
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    let seen_protocols = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let seen_protocols_srv = Arc::clone(&seen_protocols);
+    let list_calls_srv = Arc::clone(&list_calls);
+    std::thread::spawn(move || for c in l.incoming() {
+        let mut c = c.unwrap();
+        let (headers, m) = read_http_request(&c);
+        let id = &m["id"];
+        let method = m["method"].as_str().unwrap();
+        seen_protocols_srv.lock().unwrap().push((method.to_string(), header_value(&headers, "mcp-protocol-version").map(String::from)));
+        match method {
+            "initialize" => write_http_response(
+                &mut c,
+                "200 OK",
+                "Content-Type: application/json\r\nMcp-Session-Id: s-proto\r\n",
+                &json!({"jsonrpc": "2.0", "id": id, "error": null, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}}).to_string(),
+            ),
+            "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
+            "tools/list" => {
+                let n = list_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let next_cursor = if n == 0 { json!("") } else { json!(null) };
+                let batch = json!([
+                    {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+                    {"jsonrpc": "2.0", "id": id, "error": null, "result": {
+                        "tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}],
+                        "nextCursor": next_cursor
+                    }}
+                ]);
+                write_http_response(&mut c, "200 OK", "Content-Type: application/json\r\n", &batch.to_string());
+            }
+            "tools/call" => {
+                let text = m["params"]["arguments"]["text"].as_str().unwrap();
+                if text == "batch" {
+                    let payload = json!([
+                        {"jsonrpc": "2.0", "id": "srv-2", "method": "ping"},
+                        {"jsonrpc": "2.0", "id": id, "error": null, "result": {"content": [{"type": "text", "text": "BATCH"}]}}
+                    ]);
+                    let body = format!("event: message\ndata: {}\n", payload);
+                    write_http_response(&mut c, "200 OK", "Content-Type: Text/Event-Stream; charset=UTF-8\r\n", &body);
+                } else {
+                    let pretty = serde_json::to_string_pretty(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": null,
+                        "result": {"content": [{"type": "text", "text": text.to_uppercase()}]}
+                    })).unwrap();
+                    let multiline: String = pretty.lines().map(|line| format!("data: {line}\n")).collect();
+                    // No trailing blank line before EOF on purpose.
+                    let body = format!(": keepalive\nevent: message\ndata: {}\n\n{multiline}", json!({"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}));
+                    write_http_response(&mut c, "200 OK", "Content-Type: Text/Event-Stream; charset=UTF-8\r\n", &body);
+                }
+            }
+            _ => write_http_response(&mut c, "400 Bad Request", "", ""),
+        }
+    });
+
+    let (f, h) = http_hub("http-sse-proto", &url);
+    let v = h.list(false);
+    assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+    assert_eq!(v["servers"][0]["tools"][0]["name"], "echo");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1, "empty nextCursor should stop pagination");
+    assert_eq!(h.call("web", "echo", json!({"text": "multi"})).unwrap(), json!({"content": "MULTI", "is_error": false}));
+    assert_eq!(h.call("web", "echo", json!({"text": "batch"})).unwrap(), json!({"content": "BATCH", "is_error": false}));
+
+    let protos = seen_protocols.lock().unwrap();
+    for (method, proto) in protos.iter().filter(|(m, _)| m != "initialize") {
+        assert_eq!(proto.as_deref(), Some("2025-03-26"), "expected negotiated protocol header on {method}");
+    }
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn http_expired_session_and_dropped_stream_reinitialize_while_remote_error_keeps_session() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let s1_expired = Arc::new(AtomicBool::new(false));
+    let init_count_srv = Arc::clone(&init_count);
+    let s1_expired_srv = Arc::clone(&s1_expired);
+    std::thread::spawn(move || for c in l.incoming() {
+        let mut c = c.unwrap();
+        let (headers, m) = read_http_request(&c);
+        let id = &m["id"];
+        let method = m["method"].as_str().unwrap();
+        let current_session = format!("s{}", init_count_srv.load(Ordering::SeqCst));
+        let sent_session = header_value(&headers, "mcp-session-id");
+        match method {
+            "initialize" => {
+                let n = init_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = format!("s{n}");
+                write_http_response(
+                    &mut c,
+                    "200 OK",
+                    &format!("Content-Type: application/json\r\nMcp-Session-Id: {sid}\r\n"),
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}).to_string(),
+                );
+            }
+            _ if sent_session != Some(current_session.as_str())
+                || (sent_session == Some("s1") && s1_expired_srv.load(Ordering::SeqCst)) =>
+            {
+                write_http_response(&mut c, "404 Not Found", "", "");
+            }
+            "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
+            "tools/list" => write_http_response(
+                &mut c,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [{"name": "work", "description": "Work", "inputSchema": {"type": "object"}}]}}).to_string(),
+            ),
+            "tools/call" => {
+                let tool = m["params"]["name"].as_str().unwrap();
+                let mode = m["params"]["arguments"]["mode"].as_str().unwrap_or("");
+                if tool == "bad" {
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "unknown tool"}}).to_string(),
+                    );
+                } else if tool == "bad_str" {
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": id, "error": "rate limited"}).to_string(),
+                    );
+                } else if mode == "expire" && current_session == "s1" {
+                    s1_expired_srv.store(true, Ordering::SeqCst);
+                    write_http_response(&mut c, "404 Not Found", "", "");
+                } else if mode == "drop-stream" && current_session == "s2" {
+                    write_http_response(&mut c, "200 OK", "Content-Type: text/event-stream\r\n", ": ping\n\n");
+                } else if mode == "wrong-id" && current_session == "s3" {
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": 999999, "result": {}}).to_string(),
+                    );
+                } else {
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": format!("ok:{current_session}")}]}}).to_string(),
+                    );
+                }
+            }
+            _ => write_http_response(&mut c, "400 Bad Request", "", ""),
+        }
+    });
+
+    let (f, h) = http_hub("http-session-reset", &url);
+    assert_eq!(h.call("web", "work", json!({"mode": "ok"})).unwrap(), json!({"content": "ok:s1", "is_error": false}));
+    assert!(h.call("web", "bad", json!({})).unwrap_err().to_string().contains("unknown tool"));
+    assert!(h.call("web", "bad_str", json!({})).unwrap_err().to_string().contains("rate limited"));
+    // JSON-RPC application errors must not drop the live session.
+    assert_eq!(h.call("web", "work", json!({"mode": "ok"})).unwrap(), json!({"content": "ok:s1", "is_error": false}));
+    assert_eq!(init_count.load(Ordering::SeqCst), 1);
+
+    // HTTP 404 (expired session) must drop the stale connection so the next call re-initializes.
+    assert!(h.call("web", "work", json!({"mode": "expire"})).unwrap_err().to_string().contains("HTTP 404"));
+    assert_eq!(h.call("web", "work", json!({"mode": "ok"})).unwrap(), json!({"content": "ok:s2", "is_error": false}));
+    assert_eq!(init_count.load(Ordering::SeqCst), 2);
+
+    // Dropped SSE stream must also reset the connection so the next call recovers cleanly.
+    assert!(h.call("web", "work", json!({"mode": "drop-stream"})).unwrap_err().to_string().contains("stream ended without an answer"));
+    assert_eq!(h.call("web", "work", json!({"mode": "ok"})).unwrap(), json!({"content": "ok:s3", "is_error": false}));
+    assert_eq!(init_count.load(Ordering::SeqCst), 3);
+
+    // Non-matching JSON-RPC id response must fail and reset the connection.
+    assert!(h.call("web", "work", json!({"mode": "wrong-id"})).unwrap_err().to_string().contains("did not match request"));
+    assert_eq!(h.call("web", "work", json!({"mode": "ok"})).unwrap(), json!({"content": "ok:s4", "is_error": false}));
+    assert_eq!(init_count.load(Ordering::SeqCst), 4);
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn tools_list_pagination_caps_empty_and_repeating_cursors() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let run_case = |name: &str, repeating: bool, max_server_pages: usize| -> usize {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        std::thread::spawn(move || for c in l.incoming() {
+            let mut c = c.unwrap();
+            let (_, m) = read_http_request(&c);
+            let id = &m["id"];
+            match m["method"].as_str().unwrap() {
+                "initialize" => write_http_response(
+                    &mut c,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}).to_string(),
+                ),
+                "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
+                "tools/list" => {
+                    let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let next = if n >= max_server_pages {
+                        json!(null)
+                    } else if repeating {
+                        json!("same")
+                    } else {
+                        json!(format!("p{n}"))
+                    };
+                    write_http_response(
+                        &mut c,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [], "nextCursor": next}}).to_string(),
+                    );
+                }
+                _ => write_http_response(&mut c, "400 Bad Request", "", ""),
+            }
+        });
+        let (f, h) = http_hub(name, &url);
+        let v = h.list(false);
+        assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+        let _ = std::fs::remove_file(f);
+        calls.load(Ordering::SeqCst)
+    };
+
+    assert_eq!(run_case("repeat-cursor", true, 5), 2, "repeating cursor should stop immediately");
+    assert_eq!(run_case("empty-pages", false, 110), 100, "empty paginated responses should stop at page cap");
+}
