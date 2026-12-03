@@ -119,6 +119,8 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
+    /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
+    marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
     done: CudaEvent,
     /// The side stream after the last `beside`'s copies; the next `beside` makes the stream wait for it.
@@ -705,7 +707,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1098,6 +1100,51 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// `htod` on stream `st`.
+    fn htod_to(&self, src: &[u8], dst: &Buf, off: usize, st: &CudaStream) -> anyhow::Result<()> {
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        self.ctx.bind_to_thread()?;
+        // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
+        if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
+        let mut g = self.ring.lock().unwrap();
+        let (pin, head, busy) = &mut *g;
+        let base = pin.as_mut_ptr()?;
+        for (i, c) in src.chunks(RING).enumerate() {
+            if *head + c.len() > RING { *head = 0; }
+            let (a, b) = (*head, *head + c.len());
+            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
+            unsafe {
+                let p = base.add(a);
+                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
+            }
+            busy.push_back((a, b, st.record_event(None)?));
+            *head = b;
+        }
+        Ok(())
+    }
+
+    /// Record an event on `st` and return its handle: one of the last 64 (a mark is used within a layer or two).
+    fn mark(&self, st: &CudaStream) -> anyhow::Result<usize> {
+        self.ctx.bind_to_thread()?;
+        let ev = st.record_event(None)?;
+        let mut g = self.marks.lock().unwrap();
+        let id = g.1;
+        if g.0.len() < 64 { g.0.push(ev); } else { let n = g.0.len(); g.0[id % n] = ev; }
+        g.1 += 1;
+        Ok(id)
+    }
+
+    fn wait_mark(&self, st: &CudaStream, id: usize) -> anyhow::Result<()> {
+        self.ctx.bind_to_thread()?;
+        let g = self.marks.lock().unwrap();
+        let n = g.0.len();
+        anyhow::ensure!(n > 0 && id < g.1 && g.1 - id <= n, "stream mark {id} is not one of the last {n}");
+        Ok(st.wait(&g.0[id % n])?)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -1131,6 +1178,7 @@ impl Backend for Gpu {
             am,
             graphs: Default::default(),
             ring,
+            marks: Default::default(),
             done,
             lag: Default::default(),
             fr: Default::default(),
@@ -1151,29 +1199,19 @@ impl Backend for Gpu {
 
     // Returns once `src` is copied (a copy still reading `src` after return broke greedy output).
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
-        self.ctx.bind_to_thread()?;
         // Inside `batch` or `beside` a copy goes to the side stream, beside the next launch on the main stream.
         let st = if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
-        // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
-        if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
-        let mut g = self.ring.lock().unwrap();
-        let (pin, head, busy) = &mut *g;
-        let base = pin.as_mut_ptr()?;
-        for (i, c) in src.chunks(RING).enumerate() {
-            if *head + c.len() > RING { *head = 0; }
-            let (a, b) = (*head, *head + c.len());
-            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
-            unsafe {
-                let p = base.add(a);
-                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
-                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
-            }
-            busy.push_back((a, b, st.record_event(None)?));
-            *head = b;
-        }
-        Ok(())
+        self.htod_to(src, dst, off, st)
     }
+
+    // The copy queue of a prompt chunk's expert staging: the DMA runs on the side stream beside the kernels. The
+    // marks are events: `side_mark`/`main_mark` record the point a stream has reached, `main_waits`/`side_waits`
+    // hold the other stream there (the callers in `prefill_ffn_pool` order the staging slots with them).
+    fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
+    fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
+    fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
+    fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
+    fn side_waits(&self, main_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.side, main_mark) }
 
     // As cudarc's clone_dtoh: copy, then a stream sync.
 
