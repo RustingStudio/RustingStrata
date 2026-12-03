@@ -1688,4 +1688,10 @@ mod tests {
             assert!(device::Scratch::aligned(1 << 20, &c, 64, vocab), "n_used {n_used}, vocab {vocab}, other base");
         }
     }
+
+    /// `--tail-skip` can drop every CPU expert of a token. The worker writes what this returns, so it has to be zeros.
+    #[test]
+    fn no_experts_to_run_gives_zeros() {
+        assert_eq!(run_experts(&[], &[1.0; 64], &scratch_cfg(64, 4, 8)), vec![0.0; 64]);
+    }
 }
