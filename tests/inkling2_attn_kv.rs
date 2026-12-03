@@ -103,7 +103,8 @@ fn ink_attn_scalar_keeps_the_bytes_of_main() {
     let steps = [Step::At(200, 199), Step::At(200, 37), Step::At(70, 69), Step::At(1, 0), Step::Pos(137, 192), Step::Pos(437, 200)];
     let mut diff = vec![];
     for kv in ["f16", "q8", "q4", "q2"] {
-        let Some(g) = open(kv, false, false) else { return };
+        // Q8 HD128 is enabled by default; keep this reference explicitly on scalar.
+        let Some(g) = open(kv, false, true) else { return };
         let rows: Vec<_> = MAIN_REFERENCE.lines().filter(|l| l.starts_with(kv)).collect();
         assert_eq!(rows.len(), shapes.len(), "{kv}: one reference line a shape");
         for (line, (nh, nkv, hd)) in rows.iter().zip(shapes) {
