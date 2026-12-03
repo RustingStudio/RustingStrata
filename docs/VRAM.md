@@ -109,7 +109,7 @@ The margin is only as good as the free figure it is compared with. Each backend 
 |---|---|---|---|
 | HIP | `min(hipMemGetInfo, sysfs total - used + own frees of the last second)` | yes, through sysfs | yes |
 | CUDA | `cuMemGetInfo` | yes | yes (not yet run on a CUDA card) |
-| Vulkan | `VK_EXT_memory_budget` heap budget minus usage; without the extension, heap size minus own buffers | with the extension | not yet |
+| Vulkan | `VK_EXT_memory_budget` heap budget minus usage; without the extension, heap size minus own buffers | with the extension | yes, except on an iGPU (device-local falls back to host memory there) |
 
 On HIP, `hipMemGetInfo` does not count the desktop, so the backend takes the smaller of it and the driver's sysfs
 counter. That counter keeps a freed buffer as used for up to half a second: in a probe that freed 6 GiB, sysfs reported
@@ -117,10 +117,10 @@ the memory as used immediately after `hipFree` and as free 0.5 s later, while th
 at once. Without a correction, a pool that frees a failed attempt and retries sees its own memory as taken; the Qwen
 expert pool shrank from 7.1 GB to 2.2 GB that way. The backend therefore adds back what it freed in the last second.
 
-Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up, the device memory the runtime takes for each instantiated graph (up to
-`GRAPHS_MAX`, 32, kept at once), and the 56 MB of `deepseek::mat` scratch per device, which `dev::open` allocates before
-it sets the margin; on Vulkan the
-64 MiB staging buffer and the 4 MiB `XQ` buffer. The vision encoder opens its own backend instance; it sets that
+Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up (32 KiB and at most
+2 KiB) and the device memory the runtime takes for each instantiated graph (up to `GRAPHS_MAX`, 32, kept at once); on
+Vulkan the 64 MiB staging buffer and the 4 MiB `XQ` buffer. `dev::open` sets the margin before it allocates its 56 MB
+of `deepseek::mat` scratch per device, so that scratch is checked. The vision encoder opens its own backend instance; it sets that
 device's margin on it before its first allocation (item 11). On CUDA the lazily grown buffers (`xh`, `sk`, `skc`,
 `gd`, the rope table, the `q8` regrow) call `stream.alloc_zeros` directly and take the same floor check themselves
 (`Gpu::check_floor`); `skc` (2 KiB) is under 1 MiB and so is not checked, as `alloc` itself would skip it.
@@ -138,6 +138,8 @@ VRAM minus margin; the peak is the driver's counter, desktop included.
 | Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048 | 3000 MB | 12.4 / 13.0 GiB | 184 tok/s prefill, 24.0 decode, expert slots 4.7 GB |
 | Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048, `main` | 1024 MB | 15.0 / 14.9 GiB | 189 tok/s prefill, 28.2 decode, expert slots 7.3 GB |
 | Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048 | 1024 MB | 14.2 / 14.9 GiB | 185 tok/s prefill, 25.3 decode, expert slots 6.5 GB: the 90% retry steps leave 0.7 GiB unused |
+| Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048, before item 7a, another run | 1024 MB | 14.8 / 14.9 GiB | 134 tok/s prefill, 14.7 decode, expert slots 6.2 GB |
+| Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048, item 7a, run right after | 1024 MB | 14.8 / 14.9 GiB | 136 tok/s prefill, 14.7 decode, expert slots 6.8 GB after one 2% step |
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096, `main` | 3000 MB | 14.1 / 13.0 GiB | 1243 tok/s prefill, 41.8 decode; margin not held |
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096 | 3000 MB | 12.3 / 13.0 GiB | 1233 tok/s prefill, 38.6 decode |
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096, `main` | 1024 MB | over 15.2 / 14.9 GiB | stopped by the watchdog at 15.2 GiB |
@@ -145,6 +147,20 @@ VRAM minus margin; the peak is the driver's counter, desktop included.
 | Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `main` | 3000 MB / 1024 MB | over 15.2 GiB at both | stopped by the watchdog |
 | Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `STRATA_DS_GPU_FRACTION=0.6`, `main` | 3000 MB | 15.1 / 13.0 GiB | 72 tok/s prefill, 15.8 decode; 5 GiB outside the weight budget |
 | Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `STRATA_DS_GPU_FRACTION=0.6` | 3000 MB | 13.0 / 13.0 GiB | 71 tok/s prefill, 12.1 decode |
+
+The two item 7a rows ran back to back while another process read the drive, so their speed is lower than the rows
+above; only their difference counts. On Vulkan (RADV, Mesa 26.0), at 3000 MB:
+
+| run | peak / limit | result |
+|---|---|---|
+| Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048, `main` | 13.0 / 13.0 GiB | 106 tok/s prefill, 11.4 decode |
+| Qwen3.8-Flash-Next UD-IQ4_XS, pp 2048 | 13.0 / 13.0 GiB | 122 tok/s prefill, 12.0 decode |
+| Inkling 2 Mini UD-Q4_K_XL, pp 4096, `main` | over 15.2 / 13.0 GiB | stopped by the watchdog |
+| Inkling 2 Mini UD-Q4_K_XL, pp 4096 | 13.0 / 13.0 GiB | 407 tok/s prefill, 27.1 decode |
+
+The main engine already held the margin on Vulkan, because the memory budget there counts the desktop. Inkling 2 has
+no expert pool on Vulkan: its expert layers are preloaded as slabs, which on one card kept only 384 MiB free, so the
+floor refused its prompt scratch until the slabs left `margin + state` free (`device.rs`).
 
 The Gemma 4 rows show the margin holding, not the speed it costs: Gemma 4 on the HIP backend is broken for now
 (prefill slower than Qwen3.6-35B-A3B, which it should beat), as GigaChat 4 is on `main`.
@@ -163,18 +179,19 @@ path. Each item below is one change that can be reviewed on its own:
 | 5 | DeepSeek, GLM, Gemma 4, Hy4, Kolibri, Raon reserves | the fraction | measure the peak outside the budget once per architecture; keep the fraction where it already covers it |
 | 6 | Inkling 2 | the pool floor and K/V growth overlap their room with the margin | the margin on top of the room in `pool_floor`, `room` and `prepare` (done on `vram-margin`) |
 | 6a | Inkling 2 prefill | one refused scratch buffer sends the rest of the run to the host chunk path | release pool entries and retry the chunk; not needed once 6 holds, and a retry has to undo the chunk's partial state first |
-| 7 | main engine K/V growth | fails the request | release expert slots and retry, as `deepseek::mat` and Inkling 2 do |
-| 7a | main engine expert slots | a refused size retries at 90%, which can leave up to a tenth of the slots unused | after a refusal, size the slots to free minus margin (done on `vram-margin`) |
+| 7 | main engine K/V growth | fails the request | nothing to do here: only a model without experts grows its K/V (`gpu_model.rs`, `grow`), and only such a model has no expert slots to release. The branch `kv-stage` lets an MoE grow and releases slots for it |
+| 7a | main engine expert slots | a refused size retries at 90%, which can leave up to a tenth of the slots unused | after a refusal, retry 2% smaller, or at free minus margin when that is lower (done on `vram-margin`) |
 | 8 | main engine load check | floor capped at 512 MB after load | drop the cap; the `alloc` floor holds the full margin (done on `vram-margin`) |
 | 9 | CUDA backend | no floor | floor in `alloc`; the lazy buffers take the same check (done on `vram-margin`, not yet run on a CUDA card) |
-| 10 | Vulkan backend | no floor | floor in `Inner::buffer` for device-local memory |
+| 10 | Vulkan backend | no floor | floor in `alloc` for device-local memory, and Inkling 2's slabs leave `margin + state` free (done on `vram-margin`) |
 | 11 | vision encoder | own backend, no margin | set the margin on its backend (done) |
 | 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms (done) |
 
 Items 1 to 4 make the margin hold on the machine where it was broken; 5 to 8 make it hold without slowing any engine
-down, and 6 has to land with 1 and 2, because the floor alone slows Inkling 2 at a large margin; 9 to 12 extend it to the other backends and paths. Items 9 and 10 need a CUDA and a Vulkan machine for the
-check, which is the run above repeated on that backend: the peak stays under total minus margin, and the speed at the
-default margin matches the speed before the change.
+down, and 6 has to land with 1 and 2, because the floor alone slows Inkling 2 at a large margin; 9 to 12 extend it to
+the other backends and paths. Item 9 still needs a CUDA machine for the check, which is the run above repeated on that
+backend: the peak stays under total minus margin, and the speed at the default margin matches the speed before the
+change.
 
 ## Questions for review
 
