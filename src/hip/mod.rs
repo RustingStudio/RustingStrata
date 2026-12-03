@@ -589,8 +589,10 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
     crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
     let b = rtc.compile(src, "kernels.cu", arch, &[])?;
     // Written beside the target and renamed: a concurrent reader (or a kill) then sees either no file or the whole
-    // object, never a truncated one.
-    let tmp = dir.join(format!("{:016x}.{}.tmp", cache_key(src, arch, tag), std::process::id()));
+    // object, never a truncated one. The counter keeps two devices of one process off the same temporary file.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{:016x}.{}.{seq}.tmp", cache_key(src, arch, tag), std::process::id()));
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &b)).and_then(|_| std::fs::rename(&tmp, &path));
     let _ = std::fs::remove_file(&tmp);
     Ok(b)
