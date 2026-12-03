@@ -1861,7 +1861,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
-                    return if arch == "deepseek41" {
+                    let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
@@ -1878,6 +1878,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     } else {
                         bench_glm(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     };
+                    // What the weight budget holds at the end: the VRAM peak less the desktop and this is what the
+                    // engine allocated outside the budget, the reserve `deepseek::mat::reserve_for` has to leave.
+                    if let Some((_, slots, bytes)) = rusting_strata::deepseek::mat::dev_info() {
+                        say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
+                            rusting_strata::deepseek::mat::budget_left() >> 20);
+                    }
+                    return r;
                 }
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
