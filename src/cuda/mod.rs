@@ -550,7 +550,7 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
     h.finish()
 }
 
-/// Compile `src` to a cubin for `arch`, reusing `$XDG_CACHE_HOME/rusting_strata/<hash>.cubin` when present. A cubin,
+/// Compile `src` to a cubin for `arch`, reusing `<cache_dir>/<hash>.cubin` when present. A cubin,
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache entry is
 /// no longer reusable and the run reports the missing library instead of silently reusing a cubin.
@@ -564,9 +564,9 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     }
     let tag = nvrtc.map(|(maj, min)| format!("{maj}.{min}")).unwrap_or_else(|| "unverified".to_string());
     let tag = format!("{tag} {}", nvrtc::extra_opts()).trim_end().to_string();
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(Into::into)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("rusting_strata");
+    // Windows has no HOME: the cubins went to `.cache` in the working folder, unwritable from system32, and were
+    // compiled again on every start.
+    let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.cubin", cache_key(src, arch, &tag)));
     if let Ok(b) = std::fs::read(&path) {
         // Refresh mtime so pruning below keeps a cubin that is still in use.

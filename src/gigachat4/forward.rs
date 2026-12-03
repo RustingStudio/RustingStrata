@@ -199,6 +199,13 @@ impl<'a> GigaChat4Model<'a> {
         // 12 GB card), the 80% default below that so a smaller card keeps room to stage experts.
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
         let cfg = GigaChat4Config::from_gguf(g)?;
+        // The K/V rows and indexer keys of the MLA layers and the prefill scratch live outside the expert budget.
+        // Without room for them at --ctx the expert cache fills VRAM and long prompts fall back to CPU attention
+        // (prefill dropped from ~400 to ~50 tok/s past 13-33k tokens on a 12 GB card). Before the first Mat::load opens the GPU.
+        let mla = cfg.recurrent[..cfg.n_layer].iter().filter(|r| !**r).count() + 1;
+        let kv = mla * cfg.n_ctx * (2 * (cfg.kv_lora + cfg.n_rot) + 4 * cfg.idx_head_dim);
+        let scratch = 4 * 1024 * cfg.n_ctx + (256 << 20);
+        crate::deepseek::mat::dev_set_margin(&[crate::deepseek::mat::dev_margin().max(kv * 5 / 4 + scratch)]);
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
         let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();
         let with_mtp = super::MTP.load(std::sync::atomic::Ordering::Relaxed) && !dump && g.tensors.contains_key(&nextn("eh_proj.weight"));

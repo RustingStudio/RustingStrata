@@ -352,15 +352,18 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   are off by default, and they need a temperature above 0: greedy decoding does not use the sampler.
 - `repeat_penalty` and `penalty_last_n` (llama.cpp server names; `--repeat-penalty`, `--penalty-last-n`) follow the
   same rules. A repeat penalty above 1 (1.1 is usual; 1 is off, the default) lowers every token among the last
-  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). The window is for
-  the repeat penalty only: the presence and frequency penalties count the whole reply.
+  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). As in llama.cpp the
+  same window holds for the presence and frequency penalties.
+- `serve --force-sampling` ignores the sampling fields of requests (`temperature`, `top_k`, `top_p`, `min_p`, the
+  penalties and DRY), so the server's flags hold for clients that send their own values and cannot be told not to.
 - `max_tokens` (or `max_completion_tokens`) and `stop` (up to 16 strings) work as in the OpenAI API; `n` must be 1.
   Without `max_tokens` (and without `--max-tokens` on the server) a reply runs until the model stops or the context
   is full.
 - A request whose last message has role `assistant` (and no tool calls) continues that message: the reply holds only
   the new text. The chat page's continue button uses this.
 - Thinking is on by default (`--think false` turns it off). A request overrides it with `chat_template_kwargs.enable_thinking`
-  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`).
+  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`), or turns it off with
+  `reasoning_effort: "none"` (for every model; the other levels act only on models whose template has them).
   Inkling 2 has no setting without thinking: at effort 0 (`--think false`, `enable_thinking: false` or
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
@@ -480,7 +483,8 @@ of the page cache (ZFS with `primarycache=metadata`) makes every run read them f
 file system that caches data, or from a tmpfs copy. On btrfs with `compress` (the CachyOS default) every expert page
 read again from the drive is decompressed first: for a model larger than RAM that about doubled the CPU expert time
 per token against XFS on the same drive model (issue #168). The load prints a note in that case; copy the model into a
-folder marked `chattr +m` (no compression) before copying the file in, or onto another file system.
+folder marked `chattr +m` (no compression) or `chattr +C` (no copy-on-write, never compressed) before copying the
+file in, or onto another file system.
 `STRATA_HUGEPAGE=1` asks for huge pages on the model map. It made decode slower on a model larger than RAM (about 69-78
 against 115 tok/s, many more major faults in the same report), so leave it off there.
 

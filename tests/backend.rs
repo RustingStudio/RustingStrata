@@ -103,7 +103,7 @@ fn shared_memory_refusal_names_kernel_spec_bytes_and_limit() {
 #[test]
 fn preflight_of_the_reference_model() {
     let Some(model) = common::model_path() else { return };
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gg = rusting_strata::gguf::Gguf::open(&model).unwrap();
     let types = rusting_strata::gpu_model::gpu_weight_types(&gg);
     assert!(!types.is_empty(), "no GPU weight type in {}", model.display());

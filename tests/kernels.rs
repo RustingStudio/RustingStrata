@@ -1659,8 +1659,10 @@ fn random_tensor_scales_are_finite() {
 }
 
 /// Every supported `GgmlType`, in the order `from_u32` accepts them.
+/// Every type with GPU kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
+/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K, MXFP4) are left out.
 fn all_types() -> Vec<GgmlType> {
-    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).collect()
+    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).filter(|&t| t.gpu("vulkan") || t == GgmlType::F16).collect()
 }
 
 #[test]
@@ -1753,7 +1755,7 @@ fn gemv_partial_superblocks_and_q2_0() {
 /// `STRATA_TEST_BACKENDS=vulkan`. Prints one `MATRIX ty=...` line per type for `docs/V100-results.md`.
 #[test]
 fn vulkan_type_matrix() {
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
