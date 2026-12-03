@@ -498,6 +498,16 @@ pub fn chat_image_opts(
     Ok(())
 }
 
+fn draft_kind(m: &Inkling2Model) -> &'static str {
+    let has_ngram = m.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled());
+    match (m.dspark.is_some(), has_ngram) {
+        (true, true) => "DSpark + speculative ngram",
+        (true, false) => "DSpark",
+        (false, true) => "speculative ngram",
+        (false, false) => "speculative",
+    }
+}
+
 /// The chat of `rustingstrata serve` for Inkling 2 (see `serve::Own`): one request at a time, JSON or SSE, with the
 /// sampler, `reasoning_effort`, `thinking_budget`, `stop` strings, images (with a projector) and the drafts of `opts`.
 /// Thinking is on unless the request turns it off (`chat_template_kwargs.enable_thinking: false`); it arrives as `reasoning_content`.
@@ -581,6 +591,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
+        let d0 = m.drafts;
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
@@ -599,7 +610,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done };
+        let drafts = crate::serve::draft_delta(draft_kind(&m), d0, m.drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

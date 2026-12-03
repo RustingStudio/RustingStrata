@@ -395,19 +395,7 @@ impl Runner<'_> {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
             let st = self.expert_stats().expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
-                let kind = if g.has_dflash() && g.ngram.is_some() {
-                    "FlashCascade (DFlash + suffix/ngram)"
-                } else if g.has_dflash() {
-                    "DFlash"
-                } else if g.has_ext_draft() && g.ngram.is_some() {
-                    "FlashCascade (external draft + suffix/ngram)"
-                } else if g.has_ext_draft() {
-                    "external draft"
-                } else if g.ngram.is_some() {
-                    "speculative ngram"
-                } else {
-                    "MTP"
-                };
+                let kind = gpu_draft_kind(g);
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
             say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps);
@@ -424,6 +412,22 @@ impl Runner<'_> {
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
+    }
+}
+
+fn gpu_draft_kind(g: &GpuModel) -> &'static str {
+    if g.has_dflash() && g.ngram.is_some() {
+        "FlashCascade (DFlash + suffix/ngram)"
+    } else if g.has_dflash() {
+        "DFlash"
+    } else if g.has_ext_draft() && g.ngram.is_some() {
+        "FlashCascade (external draft + suffix/ngram)"
+    } else if g.has_ext_draft() {
+        "external draft"
+    } else if g.ngram.is_some() {
+        "speculative ngram"
+    } else {
+        "MTP"
     }
 }
 
@@ -4262,7 +4266,15 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
-    s.stats.lock().unwrap().unload(None);
+    let own_drafts = {
+        let mut st = s.stats.lock().unwrap();
+        let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
+        st.unload(None);
+        d
+    };
+    if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
+        say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
+    }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
     Ok(next)
@@ -4392,6 +4404,20 @@ impl AnthStream {
         self.next += 1;
         Ok(())
     }
+}
+
+fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &str) -> String {
+    let decode_s = last.decode_ms / 1e3;
+    let prefill_s = last.prefill_ms / 1e3;
+    // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
+    let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
+    let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
+    let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
+    format!(
+        "done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
+        decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}{drafts}, finish={}",
+        last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish
+    )
 }
 
 fn llama_timings(l: &serve::Last) -> serde_json::Value {
@@ -4572,16 +4598,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if e.force_sampling { req.drop_sampling(); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
-            let log = |last: &serve::Last, experts: &str| {
-                let decode_s = last.decode_ms / 1e3;
-                let prefill_s = last.prefill_ms / 1e3;
-                // Cached prompt tokens were not prefilled again, so they do not count toward the prefill speed.
-                let new_prompt = last.prompt_tokens.saturating_sub(last.cached_tokens);
-                let decode_tps = if decode_s > 0.0 { last.completion_tokens as f64 / decode_s } else { 0.0 };
-                let prefill_tps = if prefill_s > 0.0 { new_prompt as f64 / prefill_s } else { 0.0 };
-                say!("done: key={key_name} model={} prompt={} tok ({} cached) -> {} tok in {decode_s:.2} s, \
-                    decode {decode_tps:.1} tok/s, prefill {prefill_tps:.1} tok/s{experts}, finish={}",
-                    last.model, last.prompt_tokens, last.cached_tokens, last.completion_tokens, last.finish);
+            let log = |last: &serve::Last, experts: &str, drafts: &str| {
+                say!("{}", format_done_line(key_name, last, experts, drafts));
                 if let Some(f) = &s.usage {
                     let mut v = json!(last);
                     v["key"] = who.name.clone().into();
@@ -4604,9 +4622,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 gpu_stats(r, &mut st);
                 return match res {
                     Ok(d) => {
+                        if let Some((kind, proposed, accepted)) = d.drafts {
+                            st.add_drafts(kind, proposed as u64, accepted as u64);
+                        }
+                        let drafts = serve::format_drafts_suffix(d.drafts);
                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
                             completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
-                        log(&last, "");
+                        log(&last, "", &drafts);
                         st.record(last);
                         Ok(())
                     }
@@ -4655,6 +4677,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // The request's own expert hit rate, from the cache counters before and after it.
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
             let h0 = hits(r);
+            // The request's own draft acceptance, from the counters before and after it.
+            let drafts_of = |r: &Runner| match r { Runner::Gpu(g) => Some((gpu_draft_kind(g), g.drafts)), _ => None };
+            let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
@@ -4773,6 +4798,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
                 _ => String::new(),
             };
+            let drafts = match (d0, drafts_of(r)) {
+                (Some((_, before)), Some((kind, after))) => serve::format_drafts_suffix(serve::draft_delta(kind, before, after)),
+                _ => String::new(),
+            };
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
@@ -4786,7 +4815,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     last.finish = if gone { "cut" } else { "error" }.into();
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
-                    if prefilled || !gone { log(&last, &experts); }
+                    if prefilled || !gone { log(&last, &experts, &drafts); }
                     if !req.stream && !gone {
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
@@ -4805,7 +4834,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
-            log(&last, &experts);
+            log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
                 let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
@@ -5585,6 +5614,34 @@ mod calibrate_cli_tests {
         let b = spec_baseline(&s);
         assert_eq!((b.i("spec_type"), b.i("draft_max"), b.i("ngram_n"), b.i("mtp")),
                    (Some(1), Some(2), Some(2), Some(0)));
+    }
+
+    #[test]
+    fn done_line_includes_per_request_draft_acceptance() {
+        let last = serve::Last {
+            at: 0,
+            model: "Inkling-2-Mini".into(),
+            system_tokens: 0,
+            cached_tokens: 0,
+            prompt_tokens: 185,
+            completion_tokens: 318,
+            prefill_ms: 204.06,
+            decode_ms: 3750.0,
+            finish: "stop".into(),
+        };
+        let plain = format_done_line("open", &last, "", "");
+        assert!(!plain.contains("drafts accepted"), "{plain}");
+        assert!(plain.ends_with(", finish=stop"), "{plain}");
+
+        let suffix = serve::format_drafts_suffix(serve::draft_delta("speculative ngram", (10, 4), (130, 88)));
+        let with_drafts = format_done_line("open", &last, "", &suffix);
+        assert!(with_drafts.contains(", speculative ngram drafts accepted 84/120 (70.0%), finish=stop"), "{with_drafts}");
+        assert_eq!(parse_drafts(&serde_json::Value::Null, &with_drafts), (120, 84));
+
+        let mtp_suffix = serve::format_drafts_suffix(serve::draft_delta("MTP", (0, 0), (300, 210)));
+        let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
+        assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
+        assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
     }
 }
 
