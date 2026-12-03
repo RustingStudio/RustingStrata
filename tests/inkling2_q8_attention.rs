@@ -234,10 +234,9 @@ fn cuda_skip_reason() -> Option<&'static str> {
 fn report_cuda_skip(reason: &str) {
     eprintln!("SKIP: {reason}");
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        let mut summary = std::fs::OpenOptions::new().create(true).append(true).open(path)
-            .expect("open GITHUB_STEP_SUMMARY");
-        writeln!(summary, "CUDA Q8 attention coverage skipped: {reason}.")
-            .expect("write GITHUB_STEP_SUMMARY");
+        let result = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .and_then(|mut summary| writeln!(summary, "CUDA Q8 attention coverage skipped: {reason}."));
+        if let Err(error) = result { eprintln!("Could not write GITHUB_STEP_SUMMARY: {error}"); }
     }
 }
 
@@ -254,7 +253,6 @@ fn run_parity_subprocesses() {
         let mut command = std::process::Command::new(&exe);
         command.args(["--exact", "q8_attention_cases", "--nocapture", "--test-threads=1"])
             .env("Q8_ATTENTION_DUMP", &path)
-            .env("Q8_ATTENTION_INTERNAL", "1")
             .env("STRATA_DS_FAST_KERNELS", "0")
             .env("STRATA_DS_ATTN_OLD", "0")
             .env("STRATA_DS_ATTN_KP4", "0")
@@ -279,9 +277,7 @@ fn run_parity_subprocesses() {
 
 #[test]
 fn q8_attention_cases() {
-    if std::env::var_os("Q8_ATTENTION_INTERNAL").is_none() {
-        if let Some(reason) = cuda_skip_reason() { report_cuda_skip(reason); return; }
-    }
+    if let Some(reason) = cuda_skip_reason() { report_cuda_skip(reason); return; }
     if std::env::var_os("Q8_ATTENTION_DUMP").is_none() {
         run_parity_subprocesses();
         return;
