@@ -350,6 +350,32 @@ fn stats_keep_totals_across_loads() {
 }
 
 #[test]
+fn draft_kind_and_ngram_enabled_are_consistent() {
+    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::serve::{DraftModel, draft_kind, ngram_enabled};
+
+    let disabled = NgramDrafter::new(NgramConfig::default(), None).unwrap();
+    let enabled = NgramDrafter::new(
+        NgramConfig { types: vec![SpecType::NgramMod], draft_max: 3, ..Default::default() },
+        None,
+    ).unwrap();
+    assert!(!ngram_enabled(None));
+    assert!(!ngram_enabled(Some(&disabled)));
+    assert!(ngram_enabled(Some(&enabled)));
+
+    assert_eq!(draft_kind(DraftModel::DFlash, true), "FlashCascade (DFlash + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::DFlash, false), "DFlash");
+    assert_eq!(draft_kind(DraftModel::External, true), "FlashCascade (external draft + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::External, false), "external draft");
+    assert_eq!(draft_kind(DraftModel::Dspark, true), "DSpark + speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Dspark, false), "DSpark");
+    assert_eq!(draft_kind(DraftModel::Mtp, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Mtp, false), "MTP");
+    assert_eq!(draft_kind(DraftModel::None, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::None, false), "speculative");
+}
+
+#[test]
 fn draft_delta_and_format_suffix() {
     use rusting_strata::serve::{draft_delta, format_drafts_suffix};
 

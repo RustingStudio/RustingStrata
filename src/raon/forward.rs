@@ -1360,29 +1360,24 @@ impl<'a> RaonModel<'a> {
         seq.extend_from_slice(draft);
         let logits = self.prefill_chunk_opt(&seq, true).unwrap();
         let kw = self.cfg.kv_lora_rank + self.cfg.qk_rope_hd;
-        let mut accepted = Vec::with_capacity(draft.len());
-        for (j, &d) in draft.iter().enumerate() {
-            let pred = crate::ops::argmax(&logits[j]) as u32;
-            if pred == d && !eos.contains(&pred) {
-                accepted.push(d);
-            } else {
-                let keep_len = p0 + j + 1;
-                self.toks.truncate(keep_len);
-                if !self.capture_layers.is_empty() {
-                    self.pending_feats.truncate(pf0 + j + 1);
-                }
-                for il in 0..self.cfg.n_layer {
-                    if !self.cfg.is_rda[il] {
-                        self.mla_keys[il].truncate(keep_len * kw);
-                    } else if let (Some(dst), Some(src)) = (self.rda_states[il].as_mut(), self.rda_snap_pool[j][il].as_ref()) {
-                        dst.q_hist.copy_from_slice(&src.q_hist);
-                        dst.k_hist.copy_from_slice(&src.k_hist);
-                        dst.v_hist.copy_from_slice(&src.v_hist);
-                        dst.state.copy_from_slice(&src.state);
-                    }
-                }
-                return (accepted, logits[j].clone());
+        let (accepted, next_idx) = greedy_accepted_prefix(draft, &logits, eos);
+        if next_idx < draft.len() {
+            let keep_len = p0 + next_idx + 1;
+            self.toks.truncate(keep_len);
+            if !self.capture_layers.is_empty() {
+                self.pending_feats.truncate(pf0 + next_idx + 1);
             }
+            for il in 0..self.cfg.n_layer {
+                if !self.cfg.is_rda[il] {
+                    self.mla_keys[il].truncate(keep_len * kw);
+                } else if let (Some(dst), Some(src)) = (self.rda_states[il].as_mut(), self.rda_snap_pool[next_idx][il].as_ref()) {
+                    dst.q_hist.copy_from_slice(&src.q_hist);
+                    dst.k_hist.copy_from_slice(&src.k_hist);
+                    dst.v_hist.copy_from_slice(&src.v_hist);
+                    dst.state.copy_from_slice(&src.state);
+                }
+            }
+            return (accepted, logits[next_idx].clone());
         }
         (accepted, logits[draft.len()].clone())
     }
@@ -1401,6 +1396,22 @@ impl<'a> RaonModel<'a> {
         }
         self.step_opt(last, true)
     }
+}
+
+/// Matches `draft` tokens against greedy argmax predictions in `logits[0..draft.len()]`, stopping at the
+/// first mismatch or EOS token. Returns `(accepted_draft_prefix, next_logits_index)`: neither the corrected
+/// token (`logits[j]`) nor the bonus token (`logits[draft.len()]`) is placed into `accepted_draft_prefix`.
+fn greedy_accepted_prefix(draft: &[u32], logits: &[Vec<f32>], eos: &[u32]) -> (Vec<u32>, usize) {
+    let mut accepted = Vec::with_capacity(draft.len());
+    for (j, &d) in draft.iter().enumerate() {
+        let pred = crate::ops::argmax(&logits[j]) as u32;
+        if pred == d && !eos.contains(&pred) {
+            accepted.push(d);
+        } else {
+            return (accepted, j);
+        }
+    }
+    (accepted, draft.len())
 }
 
 #[cfg(test)]
@@ -1468,5 +1479,41 @@ mod tests {
         let s1 = sigmoid(2.0);
         assert!((sel[0].1 - s0 / (s0 + s1)).abs() < 1e-6);
         assert!((sel[1].1 - s1 / (s0 + s1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn verify_greedy_prefix_excludes_corrected_and_bonus_tokens() {
+        let one_hot = |tok: u32| -> Vec<f32> {
+            let mut v = vec![0.0f32; 10];
+            v[tok as usize] = 1.0;
+            v
+        };
+        let draft = [1, 2, 3];
+        let eos = [9];
+
+        // Zero acceptance: mismatch at index 0 leaves corrected token (4) in logits[0], not accepted.
+        let logits_zero = [one_hot(4), one_hot(2), one_hot(3), one_hot(5)];
+        let (acc, next_idx) = greedy_accepted_prefix(&draft, &logits_zero, &eos);
+        assert_eq!((acc, next_idx), (vec![], 0));
+        assert_eq!(crate::ops::argmax(&logits_zero[next_idx]) as u32, 4);
+
+        // Partial acceptance: draft[0] accepted, mismatch at index 1 leaves corrected token (4) in logits[1].
+        let logits_partial = [one_hot(1), one_hot(4), one_hot(3), one_hot(5)];
+        let (acc, next_idx) = greedy_accepted_prefix(&draft, &logits_partial, &eos);
+        assert_eq!((acc, next_idx), (vec![1], 1));
+        assert_eq!(crate::ops::argmax(&logits_partial[next_idx]) as u32, 4);
+
+        // Full acceptance: all 3 drafts accepted (len == draft.len()); bonus token (5) stays in logits[3].
+        let logits_full = [one_hot(1), one_hot(2), one_hot(3), one_hot(5)];
+        let (acc, next_idx) = greedy_accepted_prefix(&draft, &logits_full, &eos);
+        assert_eq!((acc, next_idx), (vec![1, 2, 3], 3));
+        assert_eq!(crate::ops::argmax(&logits_full[next_idx]) as u32, 5);
+
+        // EOS match on draft[1]: stops before EOS so accepted only counts draft[0] and logits[1] yields EOS.
+        let draft_eos = [1, 9, 3];
+        let logits_eos = [one_hot(1), one_hot(9), one_hot(3), one_hot(5)];
+        let (acc, next_idx) = greedy_accepted_prefix(&draft_eos, &logits_eos, &eos);
+        assert_eq!((acc, next_idx), (vec![1], 1));
+        assert_eq!(crate::ops::argmax(&logits_eos[next_idx]) as u32, 9);
     }
 }

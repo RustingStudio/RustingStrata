@@ -498,16 +498,6 @@ pub fn chat_image_opts(
     Ok(())
 }
 
-fn draft_kind(m: &Inkling2Model) -> &'static str {
-    let has_ngram = m.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled());
-    match (m.dspark.is_some(), has_ngram) {
-        (true, true) => "DSpark + speculative ngram",
-        (true, false) => "DSpark",
-        (false, true) => "speculative ngram",
-        (false, false) => "speculative",
-    }
-}
-
 /// The chat of `rustingstrata serve` for Inkling 2 (see `serve::Own`): one request at a time, JSON or SSE, with the
 /// sampler, `reasoning_effort`, `thinking_budget`, `stop` strings, images (with a projector) and the drafts of `opts`.
 /// Thinking is on unless the request turns it off (`chat_template_kwargs.enable_thinking: false`); it arrives as `reasoning_content`.
@@ -610,7 +600,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let drafts = crate::serve::draft_delta(draft_kind(&m), d0, m.drafts);
+        let kind = crate::serve::draft_kind(
+            if m.dspark.is_some() { crate::serve::DraftModel::Dspark } else { crate::serve::DraftModel::None },
+            crate::serve::ngram_enabled(m.ngram.as_ref()),
+        );
+        let drafts = crate::serve::draft_delta(kind, d0, m.drafts);
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});

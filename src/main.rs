@@ -416,19 +416,14 @@ impl Runner<'_> {
 }
 
 fn gpu_draft_kind(g: &GpuModel) -> &'static str {
-    if g.has_dflash() && g.ngram.is_some() {
-        "FlashCascade (DFlash + suffix/ngram)"
-    } else if g.has_dflash() {
-        "DFlash"
-    } else if g.has_ext_draft() && g.ngram.is_some() {
-        "FlashCascade (external draft + suffix/ngram)"
+    let model = if g.has_dflash() {
+        serve::DraftModel::DFlash
     } else if g.has_ext_draft() {
-        "external draft"
-    } else if g.ngram.is_some() {
-        "speculative ngram"
+        serve::DraftModel::External
     } else {
-        "MTP"
-    }
+        serve::DraftModel::Mtp
+    };
+    serve::draft_kind(model, serve::ngram_enabled(g.ngram.as_ref()))
 }
 
 /// Chunk variables an `own_calib` call set, with the value each had before it. `serve` loads several models in one

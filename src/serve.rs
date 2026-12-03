@@ -319,6 +319,36 @@ impl Done {
     }
 }
 
+/// Primary model-based speculative drafter attached to a runner, paired with optional n-gram/suffix drafting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftModel {
+    None,
+    Mtp,
+    DFlash,
+    External,
+    Dspark,
+}
+
+/// Whether an optional `NgramDrafter` is actively enabled.
+pub fn ngram_enabled(ng: Option<&crate::ngram::NgramDrafter>) -> bool {
+    ng.is_some_and(|n| n.cfg.is_enabled())
+}
+
+/// Label for speculative draft acceptance logs across both the main GPU engine and `Runner::Own` architectures.
+pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
+    match (model, ngram) {
+        (DraftModel::DFlash, true) => "FlashCascade (DFlash + suffix/ngram)",
+        (DraftModel::DFlash, false) => "DFlash",
+        (DraftModel::External, true) => "FlashCascade (external draft + suffix/ngram)",
+        (DraftModel::External, false) => "external draft",
+        (DraftModel::Dspark, true) => "DSpark + speculative ngram",
+        (DraftModel::Dspark, false) => "DSpark",
+        (DraftModel::Mtp | DraftModel::None, true) => "speculative ngram",
+        (DraftModel::Mtp, false) => "MTP",
+        (DraftModel::None, false) => "speculative",
+    }
+}
+
 /// Per-request speculative draft counts `(kind, proposed, accepted)` from cumulative `(proposed, accepted)`
 /// counters before and after one request, or `None` when no drafts were proposed.
 pub fn draft_delta(kind: &'static str, before: (usize, usize), after: (usize, usize)) -> Option<(&'static str, usize, usize)> {
