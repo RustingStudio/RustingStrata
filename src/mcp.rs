@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 const VERSION: &str = "2025-06-18";
+const SUPPORTED_VERSIONS: &[&str] = &[VERSION, "2025-03-26", "2024-11-05"];
+const MAX_TOOL_PAGES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spec {
@@ -101,10 +103,11 @@ impl Conn {
             }
         };
         let init = c.rpc(1, "initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "rustingstrata", "version": env!("CARGO_PKG_VERSION")}}))?;
-        if let Conn::Http { protocol, .. } = &mut c
-            && let Some(v) = init["protocolVersion"].as_str().filter(|s| !s.is_empty())
-        {
-            *protocol = v.to_string();
+        if let Some(v) = init.get("protocolVersion").filter(|v| !v.is_null()) {
+            let Some(v) = v.as_str().filter(|s| SUPPORTED_VERSIONS.contains(s)) else {
+                bail!("unsupported MCP protocolVersion {v}");
+            };
+            if let Conn::Http { protocol, .. } = &mut c { *protocol = v.to_string(); }
         }
         c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), None)?;
         Ok(c)
@@ -205,15 +208,26 @@ impl Server {
     fn up(&mut self) -> anyhow::Result<()> {
         if self.conn.is_some() { return Ok(()); }
         let mut c = Conn::open(&self.spec)?;
-        let (mut tools, mut cursor) = (Vec::new(), None::<String>);
-        // ponytail: at most 100 pages or 1000 tools per server, so a server that keeps returning a cursor cannot loop forever.
-        for _ in 0..100 {
+        let (mut tools, mut cursor, mut seen) = (Vec::new(), None::<String>, std::collections::HashSet::new());
+        // ponytail: at most 1000 tools or 100 pages per server, so a server cannot loop forever;
+        // cursor cycles and runaway pagination fail loudly instead of silently returning a partial list.
+        let mut pages = 0;
+        loop {
+            pages += 1;
             self.next += 1;
             let params = cursor.as_deref().map_or(json!({}), |c| json!({"cursor": c}));
             let r = c.rpc(self.next, "tools/list", params)?;
             tools.extend(r["tools"].as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]})));
-            cursor = r["nextCursor"].as_str().filter(|s| !s.is_empty() && Some(*s) != cursor.as_deref()).map(String::from);
-            if cursor.is_none() || tools.len() >= 1000 { break; }
+            let next = r["nextCursor"].as_str().filter(|s| !s.is_empty());
+            if next.is_none() || tools.len() >= 1000 { break; }
+            let next = next.unwrap().to_string();
+            if !seen.insert(next.clone()) {
+                bail!("tools/list repeated pagination cursor {next:?}");
+            }
+            if pages >= MAX_TOOL_PAGES {
+                bail!("tools/list exceeded {MAX_TOOL_PAGES} pages");
+            }
+            cursor = Some(next);
         }
         (self.conn, self.tools) = (Some(c), tools);
         Ok(())

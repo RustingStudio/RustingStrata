@@ -332,10 +332,17 @@ fn http_expired_session_and_dropped_stream_reinitialize_while_remote_error_keeps
 }
 
 #[test]
-fn tools_list_pagination_caps_empty_and_repeating_cursors() {
+fn tools_list_pagination_rejects_cursor_cycles_and_page_cap_overflow() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
-    let run_case = |name: &str, repeating: bool, max_server_pages: usize| -> usize {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        RepeatSame,
+        AlternateAB,
+        Distinct(usize),
+    }
+
+    let run_case = |name: &str, mode: Mode| -> (usize, serde_json::Value) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", l.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -354,18 +361,19 @@ fn tools_list_pagination_caps_empty_and_repeating_cursors() {
                 "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
                 "tools/list" => {
                     let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let next = if n >= max_server_pages {
-                        json!(null)
-                    } else if repeating {
-                        json!("same")
-                    } else {
-                        json!(format!("p{n}"))
+                    let (tools, next) = match mode {
+                        Mode::RepeatSame => (json!([]), if n >= 5 { json!(null) } else { json!("same") }),
+                        Mode::AlternateAB => (json!([]), if n >= 10 { json!(null) } else if n % 2 == 1 { json!("A") } else { json!("B") }),
+                        Mode::Distinct(total) => (
+                            json!([{"name": format!("t{n}"), "description": "", "inputSchema": {"type": "object"}}]),
+                            if n >= total { json!(null) } else { json!(format!("p{n}")) },
+                        ),
                     };
                     write_http_response(
                         &mut c,
                         "200 OK",
                         "Content-Type: application/json\r\n",
-                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [], "nextCursor": next}}).to_string(),
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools, "nextCursor": next}}).to_string(),
                     );
                 }
                 _ => write_http_response(&mut c, "400 Bad Request", "", ""),
@@ -373,11 +381,87 @@ fn tools_list_pagination_caps_empty_and_repeating_cursors() {
         });
         let (f, h) = http_hub(name, &url);
         let v = h.list(false);
-        assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
         let _ = std::fs::remove_file(f);
-        calls.load(Ordering::SeqCst)
+        (calls.load(Ordering::SeqCst), v)
     };
 
-    assert_eq!(run_case("repeat-cursor", true, 5), 2, "repeating cursor should stop immediately");
-    assert_eq!(run_case("empty-pages", false, 110), 100, "empty paginated responses should stop at page cap");
+    // Immediate repeated cursor fails loudly on page 2 instead of silently truncating.
+    let (n, v) = run_case("repeat-cursor", Mode::RepeatSame);
+    assert_eq!(n, 2, "immediate repeated cursor should fail on page 2");
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("repeated pagination cursor"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+
+    // Alternating cursor cycle A -> B -> A fails loudly on page 3 instead of looping to the page cap.
+    let (n, v) = run_case("cycle-cursor", Mode::AlternateAB);
+    assert_eq!(n, 3, "alternating A -> B -> A cursor cycle should fail on page 3");
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("repeated pagination cursor"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+
+    // Exceeding the 100-page cap fails loudly instead of silently returning a truncated tool list.
+    let (n, v) = run_case("overflow-pages", Mode::Distinct(105));
+    assert_eq!(n, 100, "pagination should stop after 100 pages");
+    assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("exceeded 100 pages"), "{v}");
+    assert_eq!(v["servers"][0]["tools"], json!([]));
+
+    // Exactly 100 pages ending without nextCursor succeeds with all 100 tools intact.
+    let (n, v) = run_case("exact-100-pages", Mode::Distinct(100));
+    assert_eq!(n, 100);
+    assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+    assert_eq!(v["servers"][0]["tools"].as_array().unwrap().len(), 100);
+}
+
+#[test]
+fn initialize_rejects_unsupported_protocol_version() {
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+    let run_case = |name: &str, version: serde_json::Value| -> (usize, Vec<(String, Option<String>)>, serde_json::Value) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen_protocols = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let requests_srv = Arc::clone(&requests);
+        let seen_protocols_srv = Arc::clone(&seen_protocols);
+        std::thread::spawn(move || for c in l.incoming() {
+            let mut c = c.unwrap();
+            let (headers, m) = read_http_request(&c);
+            requests_srv.fetch_add(1, Ordering::SeqCst);
+            let id = &m["id"];
+            let method = m["method"].as_str().unwrap();
+            seen_protocols_srv.lock().unwrap().push((method.to_string(), header_value(&headers, "mcp-protocol-version").map(String::from)));
+            match method {
+                "initialize" => write_http_response(
+                    &mut c,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": version, "capabilities": {}}}).to_string(),
+                ),
+                "notifications/initialized" => write_http_response(&mut c, "202 Accepted", "", ""),
+                "tools/list" => write_http_response(
+                    &mut c,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}}).to_string(),
+                ),
+                _ => write_http_response(&mut c, "400 Bad Request", "", ""),
+            }
+        });
+        let (f, h) = http_hub(name, &url);
+        let v = h.list(false);
+        let _ = std::fs::remove_file(f);
+        (requests.load(Ordering::SeqCst), seen_protocols.lock().unwrap().clone(), v)
+    };
+
+    for (name, bad) in [("future-ver", json!("2099-01-01")), ("typo-ver", json!("2025-06-99")), ("empty-ver", json!("")), ("num-ver", json!(20250618))] {
+        let (n, _, v) = run_case(name, bad);
+        assert_eq!(n, 1, "{name}: must stop at initialize without sending initialized/tools/list");
+        assert!(v["servers"][0]["error"].as_str().unwrap_or_default().contains("unsupported MCP protocolVersion"), "{name}: {v}");
+    }
+
+    // Supported older protocol version (2024-11-05) succeeds and is echoed on subsequent requests.
+    let (n, protos, v) = run_case("v2024", json!("2024-11-05"));
+    assert_eq!(n, 3);
+    assert_eq!(v["servers"][0]["error"], json!(null), "{v}");
+    for (method, proto) in protos.iter().filter(|(m, _)| m != "initialize") {
+        assert_eq!(proto.as_deref(), Some("2024-11-05"), "expected negotiated protocol on {method}");
+    }
 }
