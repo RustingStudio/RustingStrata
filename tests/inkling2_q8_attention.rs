@@ -236,7 +236,10 @@ fn report_cuda_skip(reason: &str) {
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let result = std::fs::OpenOptions::new().create(true).append(true).open(path)
             .and_then(|mut summary| writeln!(summary, "CUDA Q8 attention coverage skipped: {reason}."));
-        if let Err(error) = result { eprintln!("Could not write GITHUB_STEP_SUMMARY: {error}"); }
+        if let Err(error) = result {
+            eprintln!("Could not write GITHUB_STEP_SUMMARY: {error}");
+            let _ = writeln!(std::io::stderr().lock(), "::warning title=CUDA Q8 attention coverage skipped::Could not write the GitHub step summary.");
+        }
     }
 }
 
