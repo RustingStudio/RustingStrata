@@ -138,6 +138,12 @@ VRAM minus margin; the peak is the driver's counter, desktop included.
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096 | 3000 MB | 12.3 / 13.0 GiB | 1233 tok/s prefill, 38.6 decode |
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096, `main` | 1024 MB | over 15.2 / 14.9 GiB | stopped by the watchdog at 15.2 GiB |
 | Inkling 2 Mini UD-Q4_K_XL, pp 4096 | 1024 MB | 14.2 / 14.9 GiB | 1376 tok/s prefill, 47.0 decode |
+| Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `main` | 3000 MB / 1024 MB | over 15.2 GiB at both | stopped by the watchdog |
+| Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `STRATA_DS_GPU_FRACTION=0.6`, `main` | 3000 MB | 15.1 / 13.0 GiB | 72 tok/s prefill, 15.8 decode; 5 GiB outside the weight budget |
+| Gemma 4 26B-A4B UD-Q4_K_XL, pp 4096, `STRATA_DS_GPU_FRACTION=0.6` | 3000 MB | 13.0 / 13.0 GiB | 71 tok/s prefill, 12.1 decode |
+
+The Gemma 4 rows show the margin holding, not the speed it costs: Gemma 4 on the HIP backend is broken for now
+(prefill slower than Qwen3.6-35B-A3B, which it should beat), as GigaChat 4 is on `main`.
 
 The margin holds on HIP for the main engine and for Inkling 2, at the speed of `main` give or take the expert slots
 they no longer take from the desktop (item 7a). Without item 6, Inkling 2 at 3000 MB ran at 64 tok/s prefill: its pool
