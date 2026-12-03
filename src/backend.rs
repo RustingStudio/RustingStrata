@@ -158,6 +158,10 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
+    /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
+    /// default, sets no floor. Backends that do not check it ignore it.
+    fn set_vram_margin(&self, _bytes: usize) {}
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
