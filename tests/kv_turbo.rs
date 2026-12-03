@@ -120,28 +120,32 @@ fn turboquant_kv_modes() {
     let _gpu = common::gpu_lock();
     let shapes = [(4, 2, 64), (4, 2, 128), (16, 2, 256), (8, 8, 128)];
     let (t, pos0) = (32, 5);
+    let mut card = vec![0, 1];  // the columns of `SM75_PREFILL` this card can be; one has to explain every row
     // 1. Legacy modes: byte-for-byte the same as main. A change to any shared prefill/decode/store path fails here.
     for kv in ["f16", "q8", "q4", "q2"] {
         let Some(g) = open(kv, kv) else { continue };
         let cc = g.ctx.compute_capability().unwrap();
         let sm75: Vec<_> = SM75_PREFILL.lines().filter(|l| l.starts_with(kv)).collect();
         let rows: Vec<_> = MAIN_REFERENCE.lines().filter(|l| l.starts_with(kv)).collect();
+        assert_eq!((rows.len(), sm75.len()), (shapes.len(), shapes.len()), "{kv}: a reference row is missing");
         for ((line, alt), (nh, nkv, hd)) in rows.iter().zip(&sm75).zip(shapes) {
             let f: Vec<_> = line.split_whitespace().collect();
             assert_eq!((f[1].parse::<usize>().unwrap(), f[2].parse::<usize>().unwrap(), f[3].parse::<usize>().unwrap()), (nh, nkv, hd));
             let (kc, vc, pf, dec) = run(&g, nh, nkv, hd, t, pos0);
             let got = [hash16(&kc), hash16(&vc), hash32(&pf), hash32(&dec)].map(|h| format!("{h:016x}"));
             for (j, want) in f[4..].iter().enumerate() {
-                let mut want = vec![*want];
                 if j == 2 && cc < (8, 0) {
-                    // Volta's prefill (m8n8k4) is not recorded: it has to be close to decode, which reads the same rows.
                     if cc < (7, 5) {
+                        // Volta's prefill (m8n8k4) is not recorded: it has to be close to decode, which reads the same rows.
                         assert!(rel_l2(&pf, &dec) < 5e-4, "{kv} nh {nh} nkv {nkv} hd {hd}: prefill vs decode");
-                        continue;
+                    } else {
+                        let cols: Vec<_> = alt.split_whitespace().skip(4).map(|h| if h == "=" { *want } else { h }).collect();
+                        card.retain(|&c: &usize| cols[c] == got[j]);
+                        assert!(!card.is_empty(), "{kv} nh {nh} nkv {nkv} hd {hd}: prefill {} is not this card's ({cols:?})", got[j]);
                     }
-                    want = alt.split_whitespace().skip(4).map(|h| if h == "=" { want[0] } else { h }).collect();
+                    continue;
                 }
-                assert!(want.contains(&got[j].as_str()), "{kv} nh {nh} nkv {nkv} hd {hd} field {j} differs from main: {} not in {want:?}", got[j]);
+                assert_eq!(got[j], *want, "{kv} nh {nh} nkv {nkv} hd {hd} field {j} differs from main");
             }
         }
     }
