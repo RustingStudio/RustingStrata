@@ -105,7 +105,7 @@ The margin is only as good as the free figure it is compared with. Each backend 
 | backend | free VRAM | counts other processes | floor in `alloc` |
 |---|---|---|---|
 | HIP | `min(hipMemGetInfo, sysfs total - used + own frees of the last second)` | yes, through sysfs | yes |
-| CUDA | `cuMemGetInfo` | yes | not yet |
+| CUDA | `cuMemGetInfo` | yes | yes (not yet run on a CUDA card) |
 | Vulkan | `VK_EXT_memory_budget` heap budget minus usage; without the extension, heap size minus own buffers | with the extension | not yet |
 
 On HIP, `hipMemGetInfo` does not count the desktop, so the backend takes the smaller of it and the driver's sysfs
@@ -114,12 +114,13 @@ the memory as used immediately after `hipFree` and as free 0.5 s later, while th
 at once. Without a correction, a pool that frees a failed attempt and retries sees its own memory as taken; the Qwen
 expert pool shrank from 7.1 GB to 2.2 GB that way. The backend therefore adds back what it freed in the last second.
 
-Some allocations bypass `alloc` and so bypass the floor: on CUDA the lazily grown buffers (`xh`, `sk`, `skc`, `gd`,
-the rope table, the `q8` regrow) call `stream.alloc_zeros` directly; on HIP two small buffers at start-up, the device memory the runtime takes for each instantiated graph (up to
+Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up, the device memory the runtime takes for each instantiated graph (up to
 `GRAPHS_MAX`, 32, kept at once), and the 56 MB of `deepseek::mat` scratch per device, which `dev::open` allocates before
 it sets the margin; on Vulkan the
 64 MiB staging buffer and the 4 MiB `XQ` buffer. The vision encoder opens its own backend instance, on which no margin
-is set.
+is set. On CUDA the lazily grown buffers (`xh`, `sk`, `skc`, `gd`, the rope table, the `q8` regrow) call
+`stream.alloc_zeros` directly and take the same floor check themselves (`Gpu::check_floor`); `skc` (2 KiB) is under
+1 MiB and so is not checked, as `alloc` itself would skip it.
 
 ## Status and the work, case by case
 
@@ -162,7 +163,7 @@ path. Each item below is one change that can be reviewed on its own:
 | 7 | main engine K/V growth | fails the request | release expert slots and retry, as `deepseek::mat` and Inkling 2 do |
 | 7a | main engine expert slots | a refused size retries at 90%, which can leave up to a tenth of the slots unused | after a refusal, size the slots to free minus margin |
 | 8 | main engine load check | floor capped at 512 MB after load | drop the cap; the `alloc` floor holds the full margin |
-| 9 | CUDA backend | no floor | floor in `alloc`; route the lazy buffers through `alloc` |
+| 9 | CUDA backend | no floor | floor in `alloc`; the lazy buffers take the same check (done on `vram-margin`, not yet run on a CUDA card) |
 | 10 | Vulkan backend | no floor | floor in `Inner::buffer` for device-local memory |
 | 11 | vision encoder | own backend, no margin | set the margin on its backend |
 | 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms |
