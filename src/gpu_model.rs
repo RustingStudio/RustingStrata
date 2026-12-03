@@ -603,6 +603,75 @@ fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     ends
 }
 
+fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
+    if let Ok(t) = t { *total += t.data.len(); }
+}
+
+/// The weights `load_part` uploads for `range`, and the output head in the last part. A split part used to count
+/// the whole model's weights, so a card with room for two slots saw no room for a second one: two requests then ran
+/// one after the other instead of together. The draft head is left out: `--parallel` turns MTP off (`resolve_flags`).
+fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool) -> usize {
+    let c = &m.cfg;
+    let mut total = 0;
+    for il in range {
+        match c.layers[il] {
+            LayerKind::Delta => for s in ["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight", "ssm_norm.weight", "ssm_out.weight"] {
+                add_weight(&mut total, m.w.layer(il, s));
+            },
+            LayerKind::Attn => {
+                for s in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_q_norm.weight", "attn_k_norm.weight", "attn_output.weight"] {
+                    add_weight(&mut total, m.w.layer(il, s));
+                }
+                if c.attn_sinks { add_weight(&mut total, m.w.layer(il, "attn_sinks.weight")); }
+                if m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                    for s in ["indexer.k_proj.weight", "indexer.q_proj.weight", "indexer.k_norm.weight", "indexer.q_norm.weight"] {
+                        add_weight(&mut total, m.w.layer(il, s));
+                    }
+                }
+            }
+        }
+        if c.is_moe_layer(il) {
+            add_weight(&mut total, m.w.layer(il, "ffn_gate_inp.weight"));
+            if m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
+                for s in ["ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
+                    add_weight(&mut total, m.w.layer(il, s));
+                }
+            }
+        } else {
+            for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] { add_weight(&mut total, m.w.layer(il, s)); }
+        }
+        if c.hc_n > 0 {
+            for p in ["hc_attn_", "hc_ffn_"] {
+                for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("blk.{il}.{p}{s}.weight"))); }
+            }
+        }
+        if c.mhc_streams > 0 && c.mhc_layer_kinds.get(il).copied().unwrap_or(0) != 0 {
+            for p in ["mhc_attn", "mhc_ffn"] {
+                add_weight(&mut total, m.w.layer(il, &format!("{p}.weight")));
+                add_weight(&mut total, m.w.layer(il, &format!("{p}.bias")));
+            }
+        }
+        if m.w.layer(il, "ple_key.weight").is_ok() {
+            for s in ["ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"] {
+                add_weight(&mut total, m.w.layer(il, s));
+            }
+        }
+        if c.hc_n == 0 {
+            for s in ["attn_norm.weight", "post_attention_norm.weight"] { add_weight(&mut total, m.w.layer(il, s)); }
+        }
+    }
+    if last {
+        if c.hc_n > 0 {
+            for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
+        } else {
+            add_weight(&mut total, m.w.get("output_norm.weight"));
+        }
+        add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+    }
+    total
+}
+
 /// Host-to-VRAM copy rate of `gpu` in MB/s over the path an expert upload takes (pageable host memory, so a fast
 /// link reads as the host's copy rate). The second of two 64 MB copies is timed: the first pays the set-up.
 fn copy_rate(gpu: &dyn Backend) -> anyhow::Result<f64> {
@@ -745,7 +814,7 @@ impl<'a> GpuModel<'a> {
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) }).sum::<usize>();
-            let w: usize = m.w.g.tensors.values().filter(|t| !t.name.contains("_exps.")).map(|t| m.w.g.bytes(t).len()).sum();
+            let w = part_weight_bytes(m, range.clone(), last);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
@@ -3992,6 +4061,26 @@ mod tests {
         assert_eq!(split_ends(&[30.0, 70.0], 48), [0, 14, 48]);
     }
 
+    /// A split part pays for its own layers; only the last part pays for the output head. Counting the whole model
+    /// on every part made a two-slot split believe it had room for one slot.
+    #[test]
+    fn a_split_part_counts_its_layers_and_the_last_the_head() {
+        let dir = std::env::temp_dir().join(format!("strata_part_weights_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false);
+        let head = super::part_weight_bytes(&m, 0..0, true);
+        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true);
+        assert!(layers > 0 && head > 0);
+        assert_eq!(full, layers + head);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn split_shares_take_one_positive_number_per_device() {
         assert_eq!(split_shares("30, 70", 2).unwrap(), [30.0, 70.0]);
@@ -3999,6 +4088,34 @@ mod tests {
         for bad in ["30", "30,70,10", "30,0", "30,-1", "30,x", "30,inf", ""] {
             assert!(split_shares(bad, 2).unwrap_err().to_string().starts_with("--split"), "{bad:?}");
         }
+    }
+
+    /// A prefill chunk belongs to its own slot after `between` ran another slot's decode. Writing it under the
+    /// decoding slot's state wrote past that slot's KV capacity (Qwen3.8-27B, `--parallel 2`, two 3k prompts).
+    #[test]
+    fn a_prefill_chunk_stays_on_its_slot_after_between() {
+        let dir = std::env::temp_dir().join(format!("strata_prefill_slot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            let mut gm = GpuModel::load_slots(&m, bk, 256, 16, 0, 2).unwrap();
+            gm.short = 0;  // take the chunked prefill, not `step_all`
+            // Slot 0 is decoding at position 1, as the other request is while a second prompt prefills.
+            gm.step(1).unwrap();
+            gm.use_slot(1);
+            let tokens: Vec<u32> = (1..=20).map(|i| i % 7 + 1).collect();
+            gm.prefill_with(&tokens, &mut |s| { s.use_slot(0); Ok(()) }).unwrap();
+            assert_eq!((gm.cur, gm.pos), (1, tokens.len()), "the next chunk ran on slot {}", gm.cur);
+            gm.use_slot(0);
+            assert_eq!(gm.pos, 1, "the decoding slot's position moved");
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// R1: a layer's routing gives the hit rate its numbers; a slot < 0 is an expert left on the CPU.

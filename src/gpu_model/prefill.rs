@@ -149,7 +149,13 @@ impl GpuModel<'_> {
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
         for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { between(self)?; }
+            if i > 0 {
+                // `between` decodes the other slots, which makes one of them current: the next chunk belongs to the
+                // prompt's slot. Without restoring it, the chunk wrote over the decoding slot's KV past its capacity.
+                let cur = self.cur;
+                between(self)?;
+                self.use_slot(cur);
+            }
             self.prefill_chunk(ch, None, None)?;
             crate::term::prefilled(ch.len());
             if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
