@@ -234,9 +234,17 @@ pub(crate) mod dev {
     /// The per-architecture reserve is 0 until the measurements land (docs/VRAM.md item 5), so a run behaves as
     /// before: the budget is `free - margin` alone, and no `--ctx` or chunk can change it.
     #[test]
-    fn every_architecture_reserves_nothing_yet() {
-        for arch in crate::config::OWN_ARCHS {
-            assert_eq!(super::reserve_for(arch, 4096, 512), 0, "{arch}");
+    fn measured_reserves_cover_the_measured_points() {
+        let mib = 1usize << 20;
+        // (arch, ctx, chunk, MiB measured outside the budget): each estimate must cover its measurement.
+        for (arch, ctx, chunk, got) in [("gemma4", 8192, 256, 83), ("gemma4", 16384, 1024, 134), ("gemma4", 32768, 256, 83),
+            (crate::kolibri::ARCH, 8192, 1024, 332), (crate::kolibri::ARCH, 16384, 1024, 370),
+            (crate::raon::ARCH, 8192, 256, 104), (crate::raon::ARCH, 16384, 1024, 174)] {
+            let est = super::reserve_for(arch, ctx, chunk);
+            assert!(est >= got * mib && est <= 2 * got * mib, "{arch} ctx {ctx} chunk {chunk}: {} MiB for {got}", est / mib);
+        }
+        // Not measured yet: 0, the fraction's room alone.
+        for arch in ["glm5-next", "deepseek41", crate::hy4::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH] {
             assert_eq!(super::reserve_for(arch, 65536, 4096), 0, "{arch}");
         }
         // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
@@ -1650,15 +1658,23 @@ pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
 /// Every architecture returns 0 for now: the constants wait for the measurements (docs/VRAM.md item 5).
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
-    // measured: TODO (item 5, docs/VRAM.md): peak minus desktop minus the weight budget, per architecture.
+    // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
+    // top (docs/VRAM.md, item 5). The other architectures have no model to measure on yet and keep 0, which is the
+    // fraction's room alone.
+    const KIB: usize = 1 << 10;
+    const MIB: usize = 1 << 20;
     let (fixed, per_chunk_token, per_ctx_token): (usize, usize, usize) = match arch {
-        "gemma4" => (0, 0, 0),
+        // 83 MiB at chunk 256, 134 MiB at chunk 1024; the same at 2k, 8k and 16k tokens (K/V lives on the host).
+        "gemma4" => (80 * MIB, 80 * KIB, 0),
         "glm5-next" => (0, 0, 0),
         "deepseek41" => (0, 0, 0),
         crate::hy4::ARCH => (0, 0, 0),
-        crate::kolibri::ARCH => (0, 0, 0),
+        // 332 MiB at --ctx 8192, 370 MiB at --ctx 16384, both at its default chunk of 1024. A larger chunk used less
+        // VRAM (a step moved to the CPU), so no chunk term is measured: the fixed part covers the default chunk.
+        crate::kolibri::ARCH => (370 * MIB, 0, 6 * KIB),
         crate::gigachat4::ARCH => (0, 0, 0),
-        crate::raon::ARCH => (0, 0, 0),
+        // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
+        crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

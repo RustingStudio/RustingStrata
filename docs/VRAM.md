@@ -119,7 +119,8 @@ expert pool shrank from 7.1 GB to 2.2 GB that way. The backend therefore adds ba
 
 Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up (32 KiB and at most
 2 KiB) and the device memory the runtime takes for each instantiated graph (up to `GRAPHS_MAX`, 32, kept at once); on
-Vulkan the 64 MiB staging buffer and the 4 MiB `XQ` buffer. `dev::open` sets the margin before it allocates its 56 MB
+Vulkan the 4 MiB `XQ` buffer at start-up and the small mailbox buffers in BAR memory (its 64 MiB staging buffer is in
+host memory and takes no VRAM). `dev::open` sets the margin before it allocates its 56 MB
 of `deepseek::mat` scratch per device, so that scratch is checked. The vision encoder opens its own backend instance; it sets that
 device's margin on it before its first allocation (item 11). On CUDA the lazily grown buffers (`xh`, `sk`, `skc`,
 `gd`, the rope table, the `q8` regrow) call `stream.alloc_zeros` directly and take the same floor check themselves
@@ -174,9 +175,9 @@ path. Each item below is one change that can be reviewed on its own:
 |---|---|---|---|
 | 1 | HIP backend | no floor | floor in `alloc`, free figure corrected for sysfs lag (done on `vram-margin`) |
 | 2 | `--vram-margin` for `OWN_ARCHS` | reaches Inkling 2 only | set in `Engine::ds_env` for every architecture (done on `vram-margin`) |
-| 3 | `deepseek::mat` budget | fraction of free | `min(fraction * free, free - margin - reserve)`, reserve from each architecture (mechanism done on `vram-margin`; the numbers wait for 5) |
+| 3 | `deepseek::mat` budget | fraction of free | `min(fraction * free, free - margin - reserve)`, reserve from each architecture (done on `vram-margin`) |
 | 4 | GigaChat 4 reserve | none | the estimate above, from `--ctx` and the chunk, measured on top of #174 |
-| 5 | DeepSeek, GLM, Gemma 4, Hy4, Kolibri, Raon reserves | the fraction | measure the peak outside the budget once per architecture; keep the fraction where it already covers it |
+| 5 | DeepSeek, GLM, Gemma 4, Hy4, Kolibri, Raon reserves | the fraction | measured for Gemma 4, Kolibri and Raon (done on `vram-margin`, see below); DeepSeek, GLM and Hy4 keep 0 until a model is at hand |
 | 6 | Inkling 2 | the pool floor and K/V growth overlap their room with the margin | the margin on top of the room in `pool_floor`, `room` and `prepare` (done on `vram-margin`) |
 | 6a | Inkling 2 prefill | one refused scratch buffer sends the rest of the run to the host chunk path | release pool entries and retry the chunk; not needed once 6 holds, and a retry has to undo the chunk's partial state first |
 | 7 | main engine K/V growth | fails the request | nothing to do here: only a model without experts grows its K/V (`gpu_model.rs`, `grow`), and only such a model has no expert slots to release. The branch `kv-stage` lets an MoE grow and releases slots for it |
@@ -192,6 +193,32 @@ down, and 6 has to land with 1 and 2, because the floor alone slows Inkling 2 at
 the other backends and paths. Item 9 still needs a CUDA machine for the check, which is the run above repeated on that
 backend: the peak stays under total minus margin, and the speed at the default margin matches the speed before the
 change.
+
+## The measured reserves
+
+`deepseek::mat::reserve_for` holds one estimate per architecture, `fixed + per_chunk_token * chunk + per_ctx_token *
+ctx`. Each was measured on Vulkan with the weight budget fixed (`STRATA_DS_GPU_EXPERTS=6`) and full, as the
+process's own VRAM from its DRM fdinfo (`drm-total-vram`) less the budget; the driver's total counter moved by up to
+1 GiB with the desktop during these runs and is no use for it. `bench` prints how full the budget is at the end
+(`gpu: N MiB in the weight budget`).
+
+| architecture | measured outside the budget | estimate |
+|---|---|---|
+| Gemma 4 26B-A4B | 83 MiB at chunk 256, 134 MiB at chunk 1024; the same at 2k, 8k and 16k tokens | 80 MiB + 80 KiB a chunk token |
+| Kolibri 1.1 | 332 MiB at `--ctx` 8192, 370 MiB at 16384, chunk 1024 | 370 MiB + 6 KiB a context token |
+| Raon-1 mini | 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens | 100 MiB + 116 KiB a chunk token |
+
+Kolibri at chunk 2048 took less VRAM than at 1024 and prefilled slower (65 against 101 tok/s): a step moves to the CPU
+above 1024 tokens, so its chunk term is not measured. With these reserves and the default budget at 3000 MB, all three
+stay under the limit without a refused allocation:
+
+| Vulkan, 3000 MB, default budget | reserve | own VRAM above the budget | peak / limit |
+|---|---|---|---|
+| Gemma 4 26B-A4B, pp 4096 | 100 MiB | 92 MiB | 13294 / 13304 MiB |
+| Kolibri 1.1, pp 4096 | 418 MiB | 363 MiB | 13243 / 13304 MiB |
+| Raon-1 mini, pp 2048 | 129 MiB | 119 MiB | 13291 / 13304 MiB |
+
+Raon prefills at 13 to 19 tok/s on Vulkan here, as slowly as Gemma 4: these runs count for VRAM, not speed.
 
 ## Questions for review
 
