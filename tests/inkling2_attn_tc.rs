@@ -13,8 +13,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 
 /// 70 queries (two partial tiles of 32) of 3 query heads over 2 K/V heads, `nr` = 16, with and without earlier rows
 /// (`pos`), and a bias reach (`ext`) shorter than the context so that some tiles skip the bias.
-#[test]
-fn ink_attn_prefill_tc_matches_the_decode_attention() {
+fn tc_matches_the_decode_attention() {
     unsafe { std::env::set_var("STRATA_DS_ATTN_TC", "1") };
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
@@ -59,4 +58,61 @@ fn ink_attn_prefill_tc_matches_the_decode_attention() {
             assert!(e < 2e-3, "pos {pos} ext {ext}: relative L2 error {e}");
         }
     }
+}
+
+/// A sliding layer as the engine calls it: the chunk's own K/V rows in `kc_new`/`vc_new`, the older ones in a ring of
+/// `win` rows (position p in row p % win), and the same with `win` 0 for a full layer. The tensor-core kernel against
+/// kp16 (the two backends differ only in `STRATA_DS_ATTN_TC`), for one, two and three query heads a K/V head and chunks
+/// that are not a multiple of 32.
+fn tc_matches_kp16_with_rings() {
+    let run = |tc: bool| -> Vec<(String, Vec<f32>)> {
+        unsafe {
+            std::env::set_var("STRATA_DS_FAST_KERNELS", "1");
+            if tc { std::env::set_var("STRATA_DS_ATTN_TC", "1") } else { std::env::remove_var("STRATA_DS_ATTN_TC") }
+        }
+        let mut out = vec![];
+        for (bk, gpu) in common::backends() {
+            let gpu = &*gpu;
+            if bk != "cuda" { continue; }
+            for (g, nkv, pos, nt, win, ext) in [(3usize, 2usize, 100usize, 70usize, 40usize, 16usize), (3, 2, 5, 33, 40, 64), (2, 3, 300, 100, 0, 24), (1, 4, 0, 1, 0, 8), (3, 1, 70, 31, 40, 1000)] {
+                let (nh, hd, nr) = (g * nkv, 128usize, 16usize);
+                let q = xs(nt * nh * hd + 3)[3..].to_vec();
+                let r = xs(nt * nh * nr + 5)[5..].to_vec();
+                let sink = xs(nt * nh + 7)[7..].to_vec();
+                let gate = xs(nt * nh * hd + 11)[11..].to_vec();
+                let bias = xs(ext * nr + 19)[19..].to_vec();
+                // Sliding: the old rows are a ring of `win`; the chunk's rows come separately. Full: one cache of pos + nt rows.
+                let (cache_rows, ring) = if win > 0 { (win, win) } else { (pos + nt, pos + nt) };
+                let k = xs(cache_rows * nkv * hd + 13)[13..].to_vec();
+                let v = xs(cache_rows * nkv * hd + 17)[17..].to_vec();
+                let kn = xs(nt * nkv * hd + 23)[23..].to_vec();
+                let vn = xs(nt * nkv * hd + 29)[29..].to_vec();
+                let h16 = |x: &[f32]| -> Vec<u16> { x.iter().map(|&y| half::f16::from_f32(y).to_bits()).collect() };
+                let (dq, dr, dsink, dgate, dbias) = (up(gpu, &q), up(gpu, &r), up(gpu, &sink), up(gpu, &gate), up(gpu, &bias));
+                let (dkc, dvc) = (up(gpu, &h16(&k)), up(gpu, &h16(&v)));
+                let (dkn, dvn) = (up(gpu, &h16(&kn)), up(gpu, &h16(&vn)));
+                let dout = gpu.zeros::<f32>(nt * nh * hd).unwrap();
+                let (a, b) = if win > 0 { (dkn.addr(), dvn.addr()) } else { (0, 0) };
+                gpu.ink_attn_prefill(
+                    dq.addr(), dr.addr(), dsink.addr(), dgate.addr(), dkc.addr(), dvc.addr(), a, b, dbias.addr(), dout.addr(),
+                    pos, nt, nh, nkv, hd, nr, ext, ring, win,
+                ).unwrap();
+                out.push((format!("g {g} nkv {nkv} pos {pos} nt {nt} win {win} ext {ext}"), down::<f32>(gpu, &dout)));
+            }
+        }
+        out
+    };
+    let (want, got) = (run(false), run(true));
+    for ((name, w), (_, g)) in want.iter().zip(&got) {
+        assert!(g.iter().all(|x| x.is_finite()), "{name}: non-finite output");
+        let e = rel_l2(g, w);
+        eprintln!("{name}: rel L2 {e:.2e}");
+        assert!(e < 2e-3, "{name}: relative L2 error {e}");
+    }
+}
+
+#[test]
+fn ink_attn_prefill_tensor_core_kernel() {
+    tc_matches_the_decode_attention();
+    tc_matches_kp16_with_rings();
 }
