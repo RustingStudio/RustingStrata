@@ -161,7 +161,7 @@ path. Each item below is one change that can be reviewed on its own:
 | 6 | Inkling 2 | the pool floor and K/V growth overlap their room with the margin | the margin on top of the room in `pool_floor`, `room` and `prepare` (done on `vram-margin`) |
 | 6a | Inkling 2 prefill | one refused scratch buffer sends the rest of the run to the host chunk path | release pool entries and retry the chunk; not needed once 6 holds, and a retry has to undo the chunk's partial state first |
 | 7 | main engine K/V growth | fails the request | release expert slots and retry, as `deepseek::mat` and Inkling 2 do |
-| 7a | main engine expert slots | a refused size retries at 90%, which can leave up to a tenth of the slots unused | after a refusal, size the slots to free minus margin |
+| 7a | main engine expert slots | a refused size retries at 90%, which can leave up to a tenth of the slots unused | after a refusal, size the slots to free minus margin (done on `vram-margin`) |
 | 8 | main engine load check | floor capped at 512 MB after load | drop the cap; the `alloc` floor holds the full margin |
 | 9 | CUDA backend | no floor | floor in `alloc`; the lazy buffers take the same check (done on `vram-margin`, not yet run on a CUDA card) |
 | 10 | Vulkan backend | no floor | floor in `Inner::buffer` for device-local memory |
