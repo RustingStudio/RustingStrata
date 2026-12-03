@@ -642,6 +642,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         }
         _ => bail!("reasoning_effort must be a string or a number"),
     };
+    // `reasoning_effort: "none"` turns thinking off for every family, not only those whose template reads it.
+    let think = think.or((reasoning_effort.as_deref() == Some("none")).then_some(false));
     let thinking_budget = match int("thinking_budget", 0)? {
         Some(n) => Some(n as usize),
         None => match &v["chat_template_kwargs"]["thinking_budget"] {
@@ -665,6 +667,15 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
         logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+}
+
+impl ChatRequest {
+    /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
+    /// agent apps) that send their own temperature or top_p and cannot be told not to.
+    pub fn drop_sampling(&mut self) {
+        (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
+            self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader

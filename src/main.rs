@@ -124,6 +124,10 @@ struct Engine {
     /// Random seed for sampling [default: from the clock].
     #[arg(long)]
     seed: Option<u64>,
+    /// `serve`: ignore the sampling fields of requests (temperature, top_k, top_p, min_p, the penalties, DRY), so the
+    /// flags above hold for clients that send their own and cannot be told not to.
+    #[arg(long)]
+    force_sampling: bool,
     /// CPU threads for expert work [default: calibrated, else physical cores on the GPU, else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
@@ -4565,6 +4569,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            if e.force_sampling { req.drop_sampling(); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str| {

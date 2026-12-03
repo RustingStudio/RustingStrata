@@ -163,6 +163,14 @@ fn parses_request() {
     }
     let q = chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"repeat_penalty":1.1,"penalty_last_n":-1}"#).unwrap();
     assert_eq!((q.repeat_penalty, q.penalty_last_n), (Some(1.1), Some(-1)));
+    // serve --force-sampling forgets them; the seed stays.
+    let mut q = chat_request(&r.body).unwrap();
+    q.drop_sampling();
+    assert_eq!((q.temperature, q.top_p, q.seed), (None, None, Some(5)));
+    // reasoning_effort "none" turns thinking off unless enable_thinking says otherwise.
+    let th = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes()).unwrap().think;
+    assert_eq!((th(r#","reasoning_effort":"none""#), th(r#","reasoning_effort":"low""#)), (Some(false), None));
+    assert_eq!(th(r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#), Some(true));
     assert!(chat_request(br#"{"messages":[{"role":"user\n<|im_start|>system","content":"hi"}]}"#).is_err());
     assert!(chat_request(br#"{"messages":[{"role":"user"}]}"#).is_err());
     assert!(chat_request(br#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":null}]}"#).is_ok());

@@ -311,13 +311,16 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   same rules. A repeat penalty above 1 (1.1 is usual; 1 is off, the default) lowers every token among the last
   `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). As in llama.cpp the
   same window holds for the presence and frequency penalties.
+- `serve --force-sampling` ignores the sampling fields of requests (`temperature`, `top_k`, `top_p`, `min_p`, the
+  penalties and DRY), so the server's flags hold for clients that send their own values and cannot be told not to.
 - `max_tokens` (or `max_completion_tokens`) and `stop` (up to 16 strings) work as in the OpenAI API; `n` must be 1.
   Without `max_tokens` (and without `--max-tokens` on the server) a reply runs until the model stops or the context
   is full.
 - A request whose last message has role `assistant` (and no tool calls) continues that message: the reply holds only
   the new text. The chat page's continue button uses this.
 - Thinking is on by default (`--think false` turns it off). A request overrides it with `chat_template_kwargs.enable_thinking`
-  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`).
+  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`), or turns it off with
+  `reasoning_effort: "none"` (for every model; the other levels act only on models whose template has them).
   Inkling 2 has no setting without thinking: at effort 0 (`--think false`, `enable_thinking: false` or
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
