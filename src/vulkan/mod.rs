@@ -582,7 +582,8 @@ impl Vk {
         let yn = |b: bool| if b { "yes" } else { "no" };
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
-        crate::say!("vulkan: {name} ({} {}){amd}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+        let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
+        crate::say!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
             s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::say!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
@@ -1223,17 +1224,35 @@ impl Backend for Vk {
     }
 
     /// Free from `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
+    /// On an iGPU (e.g. AMD Radeon 890M), `Inner::buffer` falls back from the small BIOS DEVICE_LOCAL carveout to the
+    /// unified HOST (GTT) heap, so sum all unique DEVICE+HOST heaps and cap `free` by available host RAM to avoid OOM.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         let m = &self.0.mem;
-        let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .context("no device-local heap")?;
-        let total = m.memory_heaps[h].size as usize;
-        if !self.0.budget { return Ok((total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum()), total)); }
-        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
-        let _ = p;
-        Ok((b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize, total))
+        let heaps = if self.0.igpu {
+            igpu_heaps(m)
+        } else {
+            let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .context("no device-local heap")?;
+            vec![h]
+        };
+        anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
+        let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
+        let free = if !self.0.budget {
+            total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+        } else {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+            let _ = p;
+            heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+        };
+        let free = if self.0.igpu {
+            let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
+            capped.min(total)
+        } else {
+            free.min(total)
+        };
+        Ok((free, total))
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
@@ -1791,3 +1810,60 @@ impl Vk {
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
     }
 }
+
+/// Unique Vulkan heap indices usable by `DEVICE` or `HOST` allocations on an integrated GPU (excluding AMD uncached
+/// flags 0xc0). Matches `Inner::buffer`'s fallback from `DEVICE` to `HOST` on APUs with a small BIOS VRAM carveout.
+fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
+    let mut heaps = Vec::new();
+    for i in 0..m.memory_type_count as usize {
+        let mt = m.memory_types[i];
+        let h = mt.heap_index as usize;
+        if h < m.memory_heap_count as usize
+            && DEVICE.iter().chain(HOST.iter()).any(|&w| ok(mt.property_flags, w))
+            && !heaps.contains(&h)
+        {
+            heaps.push(h);
+        }
+    }
+    heaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 512 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 256 << 20, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_type_count = 5;
+        // Heap 0: DEVICE_LOCAL (512 MB BIOS carveout on Radeon 890M)
+        m.memory_types[0] = vk::MemoryType { property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL, heap_index: 0 };
+        // Heap 0 duplicate: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[1] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 0,
+        };
+        // Heap 1: GTT HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (16 GB unified LPDDR)
+        m.memory_types[2] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 1,
+        };
+        // Heap 2: AMD device-coherent / uncached only (flags 0xc0) — must be excluded
+        m.memory_types[3] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::from_raw(0xc6),
+            heap_index: 2,
+        };
+        // Heap 1 duplicate: HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[4] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 1,
+        };
+        assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+}
+

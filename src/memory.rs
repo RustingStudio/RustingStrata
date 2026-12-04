@@ -36,10 +36,34 @@ pub fn total_ram() -> Option<u64> {
     None
 }
 
-/// RAM that programs can still take (Linux MemAvailable: free memory and page cache the kernel can drop), or `None`.
+/// RAM that programs can still take (Linux MemAvailable or Windows ullAvailPhys), or `None`.
 pub fn available_ram() -> Option<u64> {
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-    m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k << 10)
+    #[cfg(target_os = "linux")]
+    {
+        let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+        return m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k << 10);
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus {
+            len: u32,
+            load: u32,
+            total: u64,
+            avail: u64,
+            rest: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+        }
+        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.avail > 0 {
+            return Some(m.avail);
+        }
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 /// The memory limit of this process's cgroup: v2 `memory.max` of its own cgroup or one above it (a container sees
