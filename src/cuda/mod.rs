@@ -1395,7 +1395,12 @@ impl Backend for Gpu {
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
-    fn sync_freed(&self) -> anyhow::Result<()> { Ok(self.stream.synchronize()?) }
+    // The copy queues too: a copy still queued there must not write into a buffer that is dropped next.
+    fn sync_freed(&self) -> anyhow::Result<()> {
+        self.side.synchronize()?;
+        self.copy.synchronize()?;
+        Ok(self.stream.synchronize()?)
+    }
 
     fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> {
         let flags = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
