@@ -203,6 +203,38 @@ fn qwen4exp_mtp_matches() {
     spec_matches_greedy(&m, &tok);
 }
 
+/// Released Qwen4-35B-A3B with its in-file MTP block: GPU logits match the CPU reference (steps, verify, chunked
+/// prefill), and drafted decode gives the plain greedy tokens.
+#[test]
+fn qwen4_gpu_matches_cpu() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
+    let mut st = State::new(&m.cfg);
+    let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 4, 512 << 20, 0).unwrap();
+        let mut got: Vec<Vec<f32>> = ids.iter().map(|&t| gm.step(t).unwrap()).collect();
+        gm.reset().unwrap();
+        let n = ids.len().min(gm.tmax());
+        got.extend(gm.verify(&ids[..n]).unwrap());
+        gm.reset().unwrap();
+        gm.short = 0;
+        got.push(gm.prefill(&ids).unwrap());
+        for (i, (g, w)) in got.iter().zip(want.iter().chain(&want[..n]).chain(want.last())).enumerate() {
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("{bk} row {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(g), ops::argmax(w));
+            assert!(w[ops::argmax(g)] >= w[ops::argmax(w)] - 2.0 * diff, "row {i}");
+            assert!(diff <= 0.1 * range, "row {i}: {diff} vs range {range}");
+        }
+    }
+    spec_matches_greedy(&m, &tok);
+}
+
 fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
     // One device, then the layers split in two parts (on the same GPU): the draft head is on the last part.
     for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {

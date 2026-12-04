@@ -44,6 +44,45 @@ fn mtp_draft_acceptance() {
 
 const QWEN4EXP: &str = "/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf";
 
+/// Released Qwen4-35B-A3B (unsloth GGUF, arch `qwen4exp`): merged hc down/inject, qkv/gate and beta/alpha weights, and
+/// the MTP block in the same file (`blk.40`).
+#[test]
+fn qwen4_greedy_paris() {
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    assert_eq!((m.cfg.n_layer, m.cfg.n_nextn, m.cfg.hc_n), (40, 1, 4));
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut st = State::new(&m.cfg);
+    let mut logits = vec![];
+    for t in tok.encode("The capital of France is").unwrap() { logits = m.step(&mut st, t); }
+    assert_eq!(tok.decode(&[ops::argmax(&logits) as u32]).unwrap().trim(), "Paris");
+}
+
+/// The in-file MTP block drafts the token after next: at least 40% of drafts match the main model's greedy tokens
+/// (measured: GPU 63% on 30 drafts, CPU 61% on 33).
+#[test]
+#[ignore]
+fn qwen4_mtp_draft_acceptance() {
+    use rusting_strata::model::Mtp;
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut ids = tok.encode("Write a short story about a dragon.").unwrap();
+    let n_prompt = ids.len();
+    let (mut st, mut mtp, mut drafts) = (State::new(&m.cfg), Mtp::default(), vec![]);
+    for i in 0..n_prompt + 32 {
+        let (logits, x) = m.step_h(&mut st, ids[i]);
+        if i + 1 == ids.len() { ids.push(ops::argmax(&logits) as u32); }
+        drafts.push(ops::argmax(&m.mtp_step(&mut mtp, &x, ids[i + 1]).0) as u32);
+    }
+    let hits: Vec<bool> = (n_prompt - 2..drafts.len() - 1).map(|p| drafts[p] == ids[p + 2]).collect();
+    let n_ok = hits.iter().filter(|&&b| b).count();
+    eprintln!("MTP acceptance {n_ok}/{} on {:?}", hits.len(), tok.decode(&ids[n_prompt..]).unwrap());
+    assert!(n_ok * 10 >= hits.len() * 4, "MTP acceptance {n_ok}/{}", hits.len());
+}
+
 /// PLE n-gram hash against original Strata's oracle (src/kernels/ple_oracle_vectors.inc, case 0 "window
 /// direction": each token with its own synthetic predecessors, oldest first).
 #[test]
