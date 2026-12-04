@@ -178,8 +178,9 @@ The CPU reference runs at about 2 tok/s.
 - A conversation the prompt cache parks to serve another one is prefilled again when it returns: the test
   `prefill_cached_reuses_history` reuses 0 of 44 tokens (with the same logits). A request that extends the previous
   one is reused as for other models.
-- Checked on Vulkan only. The HIP backend picks a different first token than the CPU reference
-  (`gpu_forward_matches_cpu_reference`).
+- The first token of the `gpu_forward_matches_cpu_reference` prompt is a near-tie: the CPU scores 2614 and 220
+  0.0004 apart, HIP picks 220 and Vulkan 2614. The test accepts a GPU choice within its own logit error. Mean KLD
+  against llama.cpp on HIP is 0.0215 (measured with PR #166 merged), Vulkan 0.023.
 - A request's `reasoning_effort` of `low` or `xhigh` is not passed to the template; thinking on renders `high`,
   thinking off renders `off`.
 - Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
