@@ -507,6 +507,15 @@ for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop', 'k
 $('think').value = store.get('think', 'off');
 if (!$('think').value) $('think').value = 'off';   // an old "0"/"1" value matches no option
 $('think').onchange = () => store.set('think', $('think').value);
+// The think dropdown offers the loaded model's `reasoning_effort` levels (/api/models); without one it keeps these.
+const THINK_DEF = ['off', 'low', 'high', 'xhigh'];
+function thinkOpts(levels) {
+  const v = levels?.length ? levels : THINK_DEF;
+  const sel = store.get('think', 'off');
+  $('think').replaceChildren(...v.map(x => opt(x, x)));
+  $('think').value = v.includes(sel) ? sel : v[0];   // a saved level the model does not have becomes its first
+  store.set('think', $('think').value);
+}
 $('base').textContent = location.origin + '/v1';
 const headers = () => {
   const h = { 'Content-Type': 'application/json' };
@@ -1135,6 +1144,7 @@ async function models() {
   try { j = await api('/api/models'); } catch (e) { status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true); return; }
   known = j.models;
   listed = true; showOpts(j.options); tint();
+  thinkOpts(j.reasoning_effort);
   const loaded = j.models.find(m => m.loaded), top = best(known);
   $('model').replaceChildren(...(loaded ? [] : [opt('', j.models.length ? 'choose a model' : 'no models yet')]),
     ...j.models.map(m => opt(m.id, `${m.id.split(/[\\/]/).pop().replace(/\.gguf$/i, '')}  ${gb(m.bytes)}`)));
