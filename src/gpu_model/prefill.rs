@@ -538,8 +538,9 @@ impl GpuModel<'_> {
         let kv = nkv * hd;
         // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
         // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
-        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument.
-        let gather = match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
+        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
+        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             Some(0) => false,
             Some(n) => self.pos + t >= n,
             None => self.pos + t >= super::QSA_GATHER_MIN,
