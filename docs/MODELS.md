@@ -181,8 +181,9 @@ The CPU reference runs at about 2 tok/s.
 - The first token of the `gpu_forward_matches_cpu_reference` prompt is a near-tie: the CPU scores 2614 and 220
   0.0004 apart, HIP picks 220 and Vulkan 2614. The test accepts a GPU choice within its own logit error. Mean KLD
   against llama.cpp on HIP is 0.0215 (measured with PR #166 merged), Vulkan 0.023.
-- A request's `reasoning_effort` of `low` or `xhigh` is not passed to the template; thinking on renders `high`,
-  thinking off renders `off`.
+- A request's `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none` counts as `off`) goes to the template's
+  system line, and `off` turns thinking off. As in the template, other levels, or a level that contradicts
+  `enable_thinking`, get a 400. Without one, thinking on renders `high` and off renders `off`.
 - Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
   engine's messages carry no ids.
 

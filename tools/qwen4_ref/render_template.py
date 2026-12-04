@@ -36,6 +36,16 @@ cases = [
     ("history_keep", dict(messages=four, enable_thinking=True, preserve_thinking=True)),
     ("tools", dict(messages=[u("Weather in Paris?"), {"role": "assistant", "content": "", "tool_calls": [call]},
                              {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 21C"}], tools=[tool], enable_thinking=True)),
+    ("effort_low", dict(messages=[u("Hi")], reasoning_effort="low")),
+    ("effort_xhigh", dict(messages=[u("Hi")], enable_thinking=True, reasoning_effort="xhigh")),
+    ("effort_off", dict(messages=[u("Hi")], reasoning_effort="off")),
+    ("effort_off_nothink", dict(messages=[u("Hi")], enable_thinking=False, reasoning_effort="off")),
+    ("error_off_think", dict(messages=[u("Hi")], enable_thinking=True, reasoning_effort="off")),
+    ("error_low_nothink", dict(messages=[u("Hi")], enable_thinking=False, reasoning_effort="low")),
+    ("error_medium", dict(messages=[u("Hi")], reasoning_effort="medium")),
 ]
 for name, kw in cases:
-    print(name, json.dumps(t.render(add_generation_prompt=True, **kw), ensure_ascii=False))
+    try:
+        print(name, json.dumps(t.render(add_generation_prompt=True, **kw), ensure_ascii=False))
+    except Exception as e:
+        print(name, "raises:", e)
