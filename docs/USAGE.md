@@ -304,7 +304,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   file. Without `--ple`, a model file with no table takes the one `.gguf` next to it whose name has `PLE` in it and
   that holds the table; if there are none or several, the load stops and asks for `--ple`. It also names the shard
   of a split model that is not in the first shard's folder (unsloth's Qwen4 files keep the table alone in the last
-  shard, so it can be on another drive).
+  shard, so it can be on another drive). A `--ple`-named shard/file may carry `split.no = 0` (a standalone n-gram
+  GGUF standing in for a missing shard) as well as its expected shard number; only shards resolved from the model's
+  folder are required to match the expected number.
 - `--lora PATH:SCALE` applies a LoRA adapter at runtime, see [LORA.md](LORA.md).
 - `--mcp FILE` (`serve` only, or `STRATA_MCP`) lists the MCP servers whose tools the chat page may call, see
   [Tools (MCP)](#tools-mcp).

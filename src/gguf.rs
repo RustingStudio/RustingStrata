@@ -131,9 +131,15 @@ impl Gguf {
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
                 // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
-                if !p.exists() && let Some(q) = &ple { p = q.clone() }
+                let from_ple = !p.exists() && ple.is_some();
+                if from_ple { p = ple.as_ref().unwrap().clone() }
                 let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
-                anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                // `--ple` may name a standalone n-gram GGUF (`split.no = 0`) used in place of a missing shard: it is not
+                // a shard of this split set, so only a file resolved from the model folder must match the shard index.
+                let standalone_ple = from_ple && s.meta.get("split.no").and_then(Value::as_u64) == Some(0);
+                if !standalone_ple {
+                    anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                }
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
