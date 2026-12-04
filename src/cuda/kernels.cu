@@ -7144,8 +7144,10 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 // p0 / 4 + i if this call completes it. Members before p0 come from `ring` (the raw keys of the last 32 positions,
 // slot = position % 32); CTA 0, the only one reading the ring, then stores this call's keys. 32 rows, more than a
 // verify writes: after a rollback the keys of the kept positions are still there.
+// `off`: the positions a K/V window dropped (a multiple of 128): step[0] is a cache row, the block's RoPE position is
+// its first row + off.
 extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, const float* w, const int* step, int t,
-                                    int n_rot, float base, float eps) {
+                                    int n_rot, float base, float eps, int off) {
     int d = threadIdx.x, p0 = step[0], b = p0 / 4 + blockIdx.x;
     __shared__ float sx[QSA_D];
     if (4 * b + 4 <= p0 + t) {
@@ -7160,7 +7162,7 @@ extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, c
         int half = n_rot / 2, i = d < half ? d : d - half;
         float y = sx[d];
         if (d < n_rot) {
-            double theta = (double)(4 * b) * pow((double)base, -2.0 * i / n_rot);
+            double theta = (double)(4 * b + off) * pow((double)base, -2.0 * i / n_rot);
             float s = (float)sin(theta), c = (float)cos(theta);
             y = d < half ? sx[d] * c - sx[d + half] * s : sx[d - half] * s + sx[d] * c;
         }
@@ -7218,12 +7220,15 @@ __device__ int block_scan(int v, int* tot) {
 // mw = 0: sel row r (sst ints) = [cell count, cells...] with the 4 cells of each block, then the tail, or count -1
 // for a dense row. mw > 0: bit b of mask row r (mw words) set for each selected block and the tail block (all bits
 // for a dense row); the caller's causal check hides the cells past the row's position.
+// win > 0 (a sliding K/V window): only the complete blocks inside the row's last `win` positions compete, from block
+// lo on; a row with at most `top` of them is dense, and the attention's own `win` bounds it.
 extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score, int* sel, unsigned* mask, const int* step,
-                                                              int r0, int nbs, int top, int sst, int mw) {
+                                                              int r0, int nbs, int top, int sst, int mw, int win) {
     int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x;
+    int lo = win > 0 && pos + 1 > win ? (pos + 1 - win + 3) / 4 : 0;
     const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
     sel += (size_t)r * sst; mask += (size_t)r * mw;
-    if (nb <= top) {
+    if (nb - lo <= top) {
         if (mw) for (int i = tid; i < mw; i += blockDim.x) mask[i] = ~0u;
         else if (tid == 0) sel[0] = -1;
         return;
@@ -7237,7 +7242,7 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     for (int sh = 24; sh >= 0; sh -= 8) {
         for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
-        for (int i = tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
+        for (int i = lo + tid; i < nb; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 255], 1);
         __syncthreads();
         if (tid == 0) {
             int bin = 255;
@@ -7253,7 +7258,7 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
         __syncthreads();
     }
     // Ordered compaction: thread tid walks blocks [tid * cs, ...) knowing the selections before its chunk.
-    int cs = (nb + blockDim.x - 1) / blockDim.x, i0 = min(nb, tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
+    int cs = (nb - lo + blockDim.x - 1) / blockDim.x, i0 = min(nb, lo + tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
     for (int i = i0; i < i1; i++) { gt += u[i] > thr; eq += u[i] == thr; }
     gt = block_scan(gt, &tg);
     eq = block_scan(eq, &te);
