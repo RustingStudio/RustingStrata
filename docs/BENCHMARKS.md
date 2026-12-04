@@ -18,6 +18,7 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
 | Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
 | Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
+| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP; 44.7 with MTP, cold, 1 client) | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
 | GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
@@ -97,6 +98,46 @@ Not equal:
 - PolyStrata offers three sizes of Qwen3.6 (UD-Q3_K_M, UD-Q2_K_XL, UD-Q4_K_M). RustingStrata and llama.cpp take any GGUF. The Q3_K_M file was used for all three.
 - With MTP, PolyStrata is ahead of RustingStrata here (113.3 against 108.0). It was not checked why; PolyStrata's draft logic and acceptance were not read.
 - PolyStrata's engine for this model is built on llama.cpp's CUDA kernels. What else differs was not checked.
+
+## Qwen4-35B-A3B UD-Q5_K_M
+
+`Qwen4-35B-A3B-UD-Q5_K_M-0000{1,2}-of-00002.gguf` (architecture `qwen4exp`, 39.5 GB in two files), measured 2026-12-04
+on the reference machine (RTX 3060 12 GB, Ryzen 5 7600X at 6 threads capped at 4.5 GHz, 30 GB RAM, NVMe). The file
+does not fit in VRAM. RustingStrata (this release): `bench --model <file> --gpu --pp 512,8192,32768 --tg 128 --reps 2
+--ctx 33024`. llama.cpp 1579b02 (b12977), CUDA build, `llama-bench -fa 1 -t 6 -r 2`, with `--n-cpu-moe` and `-ub`
+swept per row and the best taken: pp512 `-ncmoe 28 -ub 2048 -b 2048`, pp8k and pp32k `-ncmoe 30 -ub 2048`, decode
+`-ncmoe 26` at 512 and `-ncmoe 28` at 8k and 32k. No drafts on either side in this table. tok/s:
+
+| Context | Prefill, RustingStrata | Prefill, llama.cpp | Decode, RustingStrata | Decode, llama.cpp |
+|---|---|---|---|---|
+| 512 | 554-581 | 463 (±12.6) | 69.0 | 43.6 |
+| 8192 | 1533 | 1082 | 67.5 | 43.9 |
+| 32768 | 1287 | 1196 | 64.6 | 42.3 |
+
+As servers, one streamed request (RustingStrata `serve --gpu --ctx 16384`, llama.cpp `llama-server -ngl 99
+--n-cpu-moe 28 -fa on -t 6 -c 16384`), time to first token: 1190 vs 1367 ms for a 489-token prompt, 4956 vs 8629 ms for
+a 6648-token prompt. Several clients at once (RustingStrata `--parallel 4`, llama.cpp `-np 4 -ub 512`, same 400-word
+prompts, 128 reply tokens):
+
+| Clients | TTFT, RustingStrata | TTFT, llama.cpp | Total decode, RustingStrata | Total decode, llama.cpp |
+|---|---|---|---|---|
+| 2 | 1.85 s | 2.57 s | 65.6 | 42.0 |
+| 3 | 2.70 s | 3.21 s | 70.2 | 53.1 |
+| 4 | 3.04 s | 3.70 s | 79.3 | 48.0 |
+
+With MTP drafts, one client, cold server (first requests after load), 256 reply tokens: RustingStrata `--mtp 0/1/2`
+31.0 / 34.6 / 38.2 tok/s; llama.cpp no draft 32.7, `--spec-type draft-mtp --spec-draft-n-max 1/2/3` 44.7 / 33.5 /
+35.1. llama.cpp with one MTP draft was the fastest in that cold run. Warm (after the placement adapts) and without
+drafts, RustingStrata gave 58.2 and llama.cpp 39.7; the warm MTP comparison is not measured yet.
+
+Vulkan, same card and command: prefill 444 / 1022 / 920 and decode 61.4 / 56.8 / 55.0 tok/s at 512 / 8192 / 32768.
+llama.cpp's Vulkan build is not measured yet.
+
+Memory, cold start (`smaps_rollup` plus `fincore` of the GGUF): RustingStrata touches 17.6-18.9 GB of the file and
+holds 0.5 GB of anonymous memory, llama.cpp 24.6-25.1 GB and 0.9 GB. VRAM 11.5 vs 10.4 GB (11.3 with MTP).
+
+Caveats: one session, two runs a row. llama.cpp's pp512 moves a lot with `-ub`, `-b` and the page cache (an earlier
+sweep gave 224 ±34, `-ub 512` 148.7); the number above is its best. The engines ran in turn, not interleaved.
 
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 

@@ -12,7 +12,7 @@ The engine picks the code path from `general.architecture` in the file.
 | Qwen3 | `qwen3`, `qwen3moe` | GPU forward with `--gpu` (CUDA or Vulkan), CPU reference without it |
 | Qwen3-Next | `qwen3next` | same |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same |
-| Qwen3.8-Flash-Next | `qwen4exp` | same |
+| Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same |
 | SenseNova-Loop | `sensenova_loop` | same |
 | Recursive Flint | `flint` | same |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | own forward, matvecs and expert cache on the card, attention on the CPU |
@@ -43,6 +43,30 @@ and 32 GB RAM:
 | Qwen3.6-35B-A3B UD-IQ4_XS (57% of experts fit in VRAM) | IQ3_S, IQ4_XS, Q6_K, Q8_0 | 94 / 96 tok/s |
 | Qwen3-Next-80B-A3B-Instruct UD-IQ1_S (most experts on the CPU) | IQ1_S to IQ4_NL, Q4_K to Q8_0, BF16 | 92 / 90 tok/s |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS (64 GB in two files, pass the `-00001-of-00002` one; 18% of experts fit in VRAM, and with 32 GB RAM the rest are partly read from disk) | Q2_0, IQ1_M to IQ4_XS, Q6_K, Q8_0, F16, BF16 | 22 / 20 tok/s |
+
+## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
+
+`chat`, `generate`, `serve`, `score`, `bench` and `check` run Qwen4-35B-A3B (architecture `qwen4exp`, the same code
+path as Qwen3.8-Flash-Next): 40 layers plus the MTP layer, three Gated DeltaNet layers then one full-attention layer, 256 experts a layer
+with 8 routed, hyper-connections (the residual is several streams, mixed before and after every block), a per-layer
+n-gram embedding table, sparse attention that picks the keys a row reads once the context is long, and an MTP layer
+(`--mtp N` drafts N tokens a step, off by default). Pass the `-00001-of-00002` file; the second shard holds the 14.3 GiB
+n-gram table, which stays in RAM.
+
+```bash
+rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
+rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
+```
+
+The file does not fit in 12 GB of VRAM: the most used experts stay on the card and the rest run on the CPU at the same
+time. `serve --parallel N` keeps the n-gram and sparse-attention state per slot. Splitting the layers over two GPUs is
+in the code and tested only as a fake 20/20 split on one card (`qwen4_slots_match_single`); no two-GPU numbers yet.
+
+Quality vs llama.cpp (1579b02), UD-Q5_K_M, top token over 20 prompts x 32 steps of llama.cpp's greedy output:
+llama.cpp agrees with itself (batch against token-by-token) at 613 of 640. RustingStrata matches either of llama.cpp's
+answers at 618 (CPU), 615 (CUDA) and 618 (Vulkan) steps; the misses are near ties.
+
+Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-ud-q5_k_m).
 
 ## GGUF types
 
