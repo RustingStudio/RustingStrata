@@ -356,8 +356,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   -100 and `false` ban the token. A token id that is not in the vocabulary is a `400`.
 - `grammar` (llama.cpp's GBNF, as a string) limits the reply to the text the grammar allows, for example
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
-  Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on, because the grammar
-  holds for the thinking text too. A grammar that does not parse is a `400` with the reason. With a grammar or a
+  Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on; then the model thinks
+  freely and the grammar holds from `</think>` on, as in llama.cpp, so the answer is `content` and not reasoning. A grammar that does not parse is a `400` with the reason. With a grammar or a
   bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
   model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
   that let free text through). `/v1/messages` takes neither field.
