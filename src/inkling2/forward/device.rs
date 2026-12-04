@@ -1748,8 +1748,13 @@ impl Device {
         // Staging copies go on the copy queue (`Backend::htod_side`) into `st0 + first..`, and return its mark. The
         // copy queue first waits for the kernels queued so far, which may still read those slots (an earlier round or
         // layer run).
-        let stage = |round: &[usize], first: usize, slot: &mut [i32]| -> Result<usize> {
-            be.side_waits(be.main_mark()?)?;
+        // `early`: the copy queue waits for the point the kernel queue had reached when the routing came back, not for
+        // the kernels queued since (the resident experts' GEMMs, which do not read the staging slots): the first two
+        // rounds then copy while those run instead of after them.
+        // Only the gemm path with misses stages anything, so only then is the mark taken.
+        let early_mark = if use_gemm && !missing.is_empty() { be.main_mark()? } else { 0 };
+        let stage = |round: &[usize], first: usize, slot: &mut [i32], early: bool| -> Result<usize> {
+            be.side_waits(if early { early_mark } else { be.main_mark()? })?;
             for (j, &e) in round.iter().enumerate() {
                 pool.upload_on(be, ip, e, st0 + first + j, true)?;
                 slot[e] = (st0 + first + j) as i32;
@@ -1758,7 +1763,7 @@ impl Device {
         };
         if !use_gemm {
             if missing.len() > STAGE { return Ok(false); }
-            if !missing.is_empty() { let m = stage(&missing, 0, &mut slot)?; be.main_waits(m)?; }
+            if !missing.is_empty() { let m = stage(&missing, 0, &mut slot, false)?; be.main_waits(m)?; }
             let sids: Vec<i32> = ids.iter().map(|&e| slot[e as usize]).collect();
             be.put(&sids, &pf.buf, ((p.ids - buf_o) / 4) as usize)?;
             let xh_tok_floats = (n + n.div_ceil(32) * 4).div_ceil(16) * 4;
@@ -1811,7 +1816,7 @@ impl Device {
         for (gi, g) in groups.iter().enumerate() {
             // The first two rounds are staged once the residents' kernels are queued: the host's part of a copy (into
             // the pinned ring) then runs while the card works.
-            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * HALF, &mut slot)?; } }
+            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * HALF, &mut slot, true)?; } }
             if gi > 0 { be.main_waits(ready[gi - 1])?; }
             let (mut tg, mut td) = (vec![], vec![]);
             for &e in g {
@@ -1831,7 +1836,7 @@ impl Device {
             be.situ(p.y + f(r0 * 2 * nf), nf, r1 - r0, if gsc_a != 0 { gsc_a + f(r0) } else { 0 }, c.situ_beta, c.situ_linear_beta)?;
             be.gemm(dt, dr, dc, ma + dn_off as u64, td.len() / 2, p.y, 2 * nf, np, 0, p.d, n, 0)?;
             // Round r + 2 takes this round's half once the kernels above are done with it (`stage` waits for them).
-            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * HALF, &mut slot)?; }
+            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * HALF, &mut slot, false)?; }
         }
         be.memset(&pf.acc_buf)?;
         be.moe_combine_seq(pf.acc_buf.addr(), p.d, p.wts, ma + inv_off as u64, k, 0, 0, n, nt)?;

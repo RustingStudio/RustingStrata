@@ -4980,6 +4980,175 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_prefill_128_kp16(
     else for (int q0 = 0; q0 < 16; q0 += 4)
         ink_attn_prefill_t<4>(q, r, sink, gate, kc, vc, kc_new, vc_new, bias, outp, pos, nt, nh, nkv, nr, ext, ring, win, blockIdx.x * 16 + q0);
 }
+// Tensor-core prompt attention for hd = 128, an f16 cache, nr = 16 and up to three query heads a K/V head (Inkling 2
+// Mini: 24 heads over 8 K/V heads). A block is 32 queries of every head of one K/V head: a warp is 16 queries of one
+// head, and the 32-key K/V tile in shared memory is read by all of them. The scores are mma.m16n8k16 (f16 in, f32
+// accumulate), the softmax is online as in `ink_attn_prefill_kp_t` (the same virtual key of logit 0 starts it, the same
+// sink is subtracted), P goes back through an f16 A fragment into the P*V mma.
+// The relative bias b(q, k) = sum_c r[q][c] * bias[q - k][c] depends on the distance only, so a warp computes it for the
+// distances its 16 x 32 tile spans (47 of them) as one small mma, T[i][d] = r_i . bias[dlo + d], into shared memory and
+// each score reads its diagonal element: 16 FMAs a score on CUDA cores would cost as much as the whole tensor-core
+// product. Tiles farther back than `ext` skip it. Needs sm_80 (the launcher checks), nr == 16, hd == 128.
+extern "C" __global__ void __launch_bounds__(192) ink_attn_prefill_128_tc(
+        const float* q, const float* r, const float* sink, const float* gate,
+        const u16* kc, const u16* vc, const u16* kc_new, const u16* vc_new,
+        const float* bias, float* outp,
+        int pos, int nt, int nh, int nkv, int nr, int ext, int ring, int win) {
+#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+    constexpr int HD = 128, PQ = HD + 8, BK = 32, TS = 49;
+    __shared__ __align__(16) u16 ks[BK * PQ], vs[BK * PQ];
+    __shared__ float ts[6][16 * TS];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = nh / nkv, kh = blockIdx.y, qt = warp / g, h = kh * g + warp % g;
+    const int t0b = blockIdx.x * 32, t0w = t0b + qt * 16;
+    const int gr = lane >> 2, t4 = lane & 3;
+    const int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8;
+    const size_t kw = (size_t)nkv * HD;
+    const float scale = 1.f / sqrtf((float)HD);
+    int tr[2], qpos[2], start[2];
+    bool ok[2];
+    float sk[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        tr[i] = t0w + gr + 8 * i;
+        ok[i] = tr[i] < nt;
+        qpos[i] = ok[i] ? pos + tr[i] : -1;
+        start[i] = (win > 0 && qpos[i] + 1 > win) ? qpos[i] + 1 - win : 0;
+        sk[i] = ok[i] ? sink[(size_t)tr[i] * nh + h] : 0.f;
+    }
+    u32 qa[HD / 16][4], ra[4];
+#pragma unroll
+    for (int kk = 0; kk < HD / 16; kk++) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int i = j & 1, d = kk * 16 + 2 * t4 + (j >> 1) * 8;
+            float2 x = make_float2(0.f, 0.f);
+            if (ok[i]) x = *(const float2*)(q + ((size_t)tr[i] * nh + h) * HD + d);
+            qa[kk][j] = h2pack(x.x * scale, x.y * scale);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const int i = j & 1, c = 2 * t4 + (j >> 1) * 8;
+        float2 x = make_float2(0.f, 0.f);
+        if (ok[i]) x = *(const float2*)(r + ((size_t)tr[i] * nh + h) * 16 + c);
+        ra[j] = h2pack(x.x, x.y);
+    }
+    float o[HD / 8][4], m[2] = {0.f, 0.f}, l[2] = {t4 == 0 ? 1.f : 0.f, t4 == 0 ? 1.f : 0.f};
+#pragma unroll
+    for (int d = 0; d < HD / 8; d++) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
+    const int kmax = pos + min(t0b + 31, nt - 1);
+    const int kmin = (win > 0 && pos + t0b + 1 > win) ? pos + t0b + 1 - win : 0;
+    float* tw = ts[warp];
+    for (int k0 = kmin; k0 <= kmax; k0 += BK) {
+        __syncthreads();
+        for (int i = tid; i < BK * (HD / 8); i += blockDim.x) {
+            const int rr = i >> 4, c = (i & 15) * 8, kp = k0 + rr;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+            if (kp <= kmax) {
+                const bool un = kc_new && kp >= pos;
+                const size_t row = un ? (size_t)(kp - pos) : (win > 0 ? (size_t)(kp % ring) : (size_t)kp);
+                const size_t off = row * kw + (size_t)kh * HD + c;
+                kv = *(const uint4*)((un ? kc_new : kc) + off);
+                vv = *(const uint4*)((un ? vc_new : vc) + off);
+            }
+            *(uint4*)(ks + rr * PQ + c) = kv;
+            *(uint4*)(vs + rr * PQ + c) = vv;
+        }
+        __syncthreads();
+        float s[BK / 8][4];
+#pragma unroll
+        for (int n = 0; n < BK / 8; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < HD / 16; kk++)
+#pragma unroll
+            for (int n = 0; n < BK / 8; n += 2) {
+                u32 b[4];
+                ldsm4<PQ, false>(b, ks + (n * 8 + (lane & 7) + (lane >> 4) * 8) * PQ + kk * 16 + ((lane >> 3) & 1) * 8);
+                mma16816(s[n], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b[0], b[1]);
+                mma16816(s[n + 1], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b[2], b[3]);
+            }
+        // Distances this warp's tile spans: dlo (row 0, key 31) to dlo + 46 (row 15, key 0).
+        const int dlo = pos + t0w - (k0 + BK - 1);
+        const bool use_b = pos + t0w + 15 - k0 >= 0 && dlo < ext;
+        if (use_b) {
+#pragma unroll
+            for (int nb = 0; nb < 6; nb++) {
+                float tc[4] = {0.f, 0.f, 0.f, 0.f};
+                const int dist = dlo + nb * 8 + gr;
+                u32 b0 = 0, b1 = 0;
+                if (dist >= 0 && dist < ext) {
+                    const float* br = bias + (size_t)dist * 16;
+                    const float2 x = *(const float2*)(br + 2 * t4), y = *(const float2*)(br + 2 * t4 + 8);
+                    b0 = h2pack(x.x, x.y); b1 = h2pack(y.x, y.y);
+                }
+                mma16816(tc, ra[0], ra[1], ra[2], ra[3], b0, b1);
+                tw[gr * TS + nb * 8 + 2 * t4] = tc[0];
+                tw[gr * TS + nb * 8 + 2 * t4 + 1] = tc[1];
+                tw[(gr + 8) * TS + nb * 8 + 2 * t4] = tc[2];
+                tw[(gr + 8) * TS + nb * 8 + 2 * t4 + 1] = tc[3];
+            }
+            __syncwarp();
+        }
+        float mx[2] = {m[0], m[1]};
+#pragma unroll
+        for (int n = 0; n < BK / 8; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int i = e >> 1, kp = k0 + n * 8 + 2 * t4 + (e & 1), dist = qpos[i] - kp;
+                if (ok[i] && kp >= start[i] && dist >= 0) {
+                    const float b = (use_b && dist < ext) ? tw[(gr + 8 * i) * TS + dist - dlo] : 0.f;
+                    s[n][e] = s[n][e] + b - sk[i];
+                    mx[i] = fmaxf(mx[i], s[n][e]);
+                } else {
+                    s[n][e] = -INFINITY;
+                }
+            }
+        float c[2];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffff, mx[i], 1));
+            mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffff, mx[i], 2));
+            c[i] = __expf(m[i] - mx[i]);
+            m[i] = mx[i];
+            l[i] *= c[i];
+        }
+#pragma unroll
+        for (int n = 0; n < BK / 8; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) { const float p = __expf(s[n][e] - mx[e >> 1]); s[n][e] = p; l[e >> 1] += p; }
+#pragma unroll
+        for (int d = 0; d < HD / 8; d++) { o[d][0] *= c[0]; o[d][1] *= c[0]; o[d][2] *= c[1]; o[d][3] *= c[1]; }
+#pragma unroll
+        for (int kb = 0; kb < BK / 16; kb++) {
+            const u32 a0 = h2pack(s[2 * kb][0], s[2 * kb][1]), a1 = h2pack(s[2 * kb][2], s[2 * kb][3]);
+            const u32 a2 = h2pack(s[2 * kb + 1][0], s[2 * kb + 1][1]), a3 = h2pack(s[2 * kb + 1][2], s[2 * kb + 1][3]);
+#pragma unroll
+            for (int d = 0; d < HD / 8; d += 2) {
+                u32 b[4];
+                ldsm4t<PQ, true>(b, vs + (kb * 16 + lr) * PQ + d * 8 + lc);
+                mma16816(o[d], a0, a1, a2, a3, b[0], b[1]);
+                mma16816(o[d + 1], a0, a1, a2, a3, b[2], b[3]);
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        float li = l[i] + __shfl_xor_sync(0xffffffff, l[i], 1);
+        li += __shfl_xor_sync(0xffffffff, li, 2);
+        if (!ok[i]) continue;
+        const float inv = 1.f / li;
+#pragma unroll
+        for (int d = 0; d < HD / 8; d++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const size_t idx = ((size_t)tr[i] * nh + h) * HD + d * 8 + 2 * t4 + e;
+                outp[idx] = o[d][2 * i + e] * inv * sigmoid(gate[idx]);
+            }
+    }
+#endif
+}
 #else
 extern "C" __global__ void __launch_bounds__(128) ink_attn_prefill_128_old(
         const float* q, const float* r, const float* sink, const float* gate,
@@ -5003,6 +5172,11 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_prefill_128_kp16(
     for (int q0 = 0; q0 < 16; q0 += 4)
         ink_attn_prefill_t<4>(q, r, sink, gate, kc, vc, kc_new, vc_new, bias, outp, pos, nt, nh, nkv, nr, ext, ring, win, blockIdx.x * 16 + q0);
 }
+extern "C" __global__ void __launch_bounds__(192) ink_attn_prefill_128_tc(
+        const float* q, const float* r, const float* sink, const float* gate,
+        const u16* kc, const u16* vc, const u16* kc_new, const u16* vc_new,
+        const float* bias, float* outp,
+        int pos, int nt, int nh, int nkv, int nr, int ext, int ring, int win) {}
 #endif
 // The same attention for a layer that sees every key, where the K/V rows of a long prompt do not stay in the cache.
 // The arithmetic of a (query, key) pair and the order of the keys are those of ink_attn_prefill_t: same bits.

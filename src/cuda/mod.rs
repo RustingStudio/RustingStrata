@@ -17,13 +17,13 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 86] = [
+pub(crate) const KERNELS: [&str; 87] = [
     "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -44,6 +44,8 @@ pub(crate) struct InkFlags {
     pub(crate) attn_old: bool,
     /// `STRATA_DS_ATTN_KP4=1` selects the four-query 128-key tile prefill kernel.
     pub(crate) attn_kp4: bool,
+    /// `STRATA_DS_ATTN_TC=1` runs the prompt attention of an f16 cache on the tensor cores (`ink_attn_prefill_128_tc`).
+    pub(crate) attn_tc: bool,
 }
 
 impl InkFlags {
@@ -54,7 +56,7 @@ impl InkFlags {
             Some("0") => false,
             Some(_) => true,
         };
-        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false) }
+        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_tc: std::env::var_os("STRATA_DS_ATTN_TC").is_some_and(|v| v != "0") }
     }
     fn from_env() -> Self {
         let multi = std::env::var("STRATA_DS_DEVICES")
@@ -117,6 +119,8 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
+    /// Events behind `side_mark`/`main_mark` (the last 64) and how many were made.
+    marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
     done: CudaEvent,
     /// The side stream after the last `beside`'s copies; the next `beside` makes the stream wait for it.
@@ -703,7 +707,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
+        Ok(Gpu { ctx, side: stream.fork()?, stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: InkFlags::from_env(), int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default() })
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1078,6 +1082,69 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Bytes the stream-ordered allocator holds from the driver but no live allocation uses.
+    fn pool_cached(&self) -> usize {
+        if !self.ctx.has_async_alloc() || self.ctx.bind_to_thread().is_err() { return 0; }
+        use cudarc::driver::{result::{device, mem_pool}, sys::CUmemPool_attribute as A};
+        let get = |pool, a: A| -> usize {
+            let mut v = 0u64;
+            // SAFETY: `pool` came from the driver, and every attribute read here is a u64.
+            unsafe { mem_pool::get_attribute(pool, a, &mut v as *mut u64 as *mut std::ffi::c_void) }.map_or(0, |_| v as usize)
+        };
+        // SAFETY: the ordinal is the one of this context.
+        let pool = unsafe { device::get(self.ctx.ordinal() as i32).and_then(|d| device::get_mem_pool(d)) };
+        let Ok(pool) = pool else { return 0 };
+        let (res, used) = (get(pool, A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT), get(pool, A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT));
+        res.saturating_sub(used)
+    }
+}
+
+impl Gpu {
+    /// `htod` on stream `st`.
+    fn htod_to(&self, src: &[u8], dst: &Buf, off: usize, st: &CudaStream) -> anyhow::Result<()> {
+        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        self.ctx.bind_to_thread()?;
+        // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
+        if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
+        let mut g = self.ring.lock().unwrap();
+        let (pin, head, busy) = &mut *g;
+        let base = pin.as_mut_ptr()?;
+        for (i, c) in src.chunks(RING).enumerate() {
+            if *head + c.len() > RING { *head = 0; }
+            let (a, b) = (*head, *head + c.len());
+            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
+            unsafe {
+                let p = base.add(a);
+                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
+                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
+            }
+            busy.push_back((a, b, st.record_event(None)?));
+            *head = b;
+        }
+        Ok(())
+    }
+
+    /// Record an event on `st` and return its handle: one of the last 64 (a mark is used within a layer or two).
+    fn mark(&self, st: &CudaStream) -> anyhow::Result<usize> {
+        self.ctx.bind_to_thread()?;
+        let ev = st.record_event(None)?;
+        let mut g = self.marks.lock().unwrap();
+        let id = g.1;
+        if g.0.len() < 64 { g.0.push(ev); } else { let n = g.0.len(); g.0[id % n] = ev; }
+        g.1 += 1;
+        Ok(id)
+    }
+
+    fn wait_mark(&self, st: &CudaStream, id: usize) -> anyhow::Result<()> {
+        self.ctx.bind_to_thread()?;
+        let g = self.marks.lock().unwrap();
+        let n = g.0.len();
+        anyhow::ensure!(n > 0 && id < g.1 && g.1 - id <= n, "stream mark {id} is not one of the last {n}");
+        Ok(st.wait(&g.0[id % n])?)
+    }
+}
+
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
@@ -1111,6 +1178,7 @@ impl Backend for Gpu {
             am,
             graphs: Default::default(),
             ring,
+            marks: Default::default(),
             done,
             lag: Default::default(),
             fr: Default::default(),
@@ -1131,29 +1199,19 @@ impl Backend for Gpu {
 
     // Returns once `src` is copied (a copy still reading `src` after return broke greedy output).
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
-        self.ctx.bind_to_thread()?;
         // Inside `batch` or `beside` a copy goes to the side stream, beside the next launch on the main stream.
         let st = if self.nb.load(Relaxed) == usize::MAX { &self.stream } else { &self.side };
-        // No stream sync: from pageable memory (every caller's) the driver has staged `src` when the call returns.
-        if src.len() < RING_MIN { return Ok(unsafe { result::memcpy_htod_async(dst.addr() + off as u64, src, st.cu_stream()) }?); }
-        let mut g = self.ring.lock().unwrap();
-        let (pin, head, busy) = &mut *g;
-        let base = pin.as_mut_ptr()?;
-        for (i, c) in src.chunks(RING).enumerate() {
-            if *head + c.len() > RING { *head = 0; }
-            let (a, b) = (*head, *head + c.len());
-            while busy.iter().any(|&(s, e, _)| s < b && a < e) { busy.pop_front().unwrap().2.synchronize()?; }
-            unsafe {
-                let p = base.add(a);
-                std::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len());
-                result::memcpy_htod_async(dst.addr() + (off + i * RING) as u64, std::slice::from_raw_parts(p, c.len()), st.cu_stream())?;
-            }
-            busy.push_back((a, b, st.record_event(None)?));
-            *head = b;
-        }
-        Ok(())
+        self.htod_to(src, dst, off, st)
     }
+
+    // The copy queue of a prompt chunk's expert staging: the DMA runs on the side stream beside the kernels. The
+    // marks are events: `side_mark`/`main_mark` record the point a stream has reached, `main_waits`/`side_waits`
+    // hold the other stream there (the callers in `prefill_ffn_pool` order the staging slots with them).
+    fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
+    fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
+    fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
+    fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
+    fn side_waits(&self, main_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.side, main_mark) }
 
     // As cudarc's clone_dtoh: copy, then a stream sync.
 
@@ -1177,7 +1235,13 @@ impl Backend for Gpu {
         Ok(unsafe { result::memset_d8_async(dst.addr(), 0, dst.len(), self.stream.cu_stream()) }?)
     }
 
-    fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.ctx.mem_get_info()?) }
+    /// `cuMemGetInfo` counts memory that `cuMemFreeAsync` returned to the stream-ordered allocator as used, although
+    /// the next allocation reuses it (a dropped 12 GB expert pool showed as 1.6 GB free while 13 GB could be
+    /// allocated), so the caller refused room that was there. The free figure adds what the allocator holds unused.
+    fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+        let (free, total) = self.ctx.mem_get_info()?;
+        Ok(((free + self.pool_cached()).min(total), total))
+    }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
     // Dropped buffers are freed into CUDA's memory pool, which gives them back at a stream sync, not at `wait`'s event.
@@ -1587,6 +1651,12 @@ impl Backend for Gpu {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(matches!(hd, 32 | 64 | 128), "ink_attn_prefill: unsupported hd={hd}");
         let g = nh / nkv.max(1);
+        if hd == 128 && self.kv_mode == 0 && self.flags.attn_tc && self.int8_mma && nr == 16 && nkv > 0 && nh % nkv == 0 && g <= 3 && !self.flags.attn_old {
+            launch!(self, "ink_attn_prefill_128_tc", cfg((nt.div_ceil(32) as u32, nkv as u32), (64 * g) as u32, 0),
+                q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
+                pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
+            return Ok(());
+        }
         if hd == 128 && self.kv_mode == 0 && (self.flags.fast || self.flags.attn_kp4) && !self.flags.attn_old {
             // The key-parallel kernels: kp16 (16 queries a block) by default, kp (4) for the A/B. The wrapper
             // falls back to the four-query template for a relative-bias width it cannot read as float4.
