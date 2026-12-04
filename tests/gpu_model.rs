@@ -753,6 +753,8 @@ fn slots_match_single() {
             gm.reset().unwrap();
             let mut l0 = vec![];
             let mut dec = |g: &mut GpuModel| -> anyhow::Result<()> {
+                // As `serve` does before a batched step: the decoding slot becomes current (issue #195).
+                g.use_slot(0);
                 let l = g.step_rows(&[(0, t, true)])?.pop().unwrap().1;
                 t = ops::argmax(&l) as u32;
                 l0.push(l);
@@ -760,6 +762,7 @@ fn slots_match_single() {
             };
             let l1 = if inter { gm.prefill_with(&prompts[2], &mut dec).unwrap() } else {
                 for _ in 0..prompts[2].len().div_ceil(4) - 1 { dec(gm).unwrap(); }
+                gm.use_slot(1);
                 gm.prefill(&prompts[2]).unwrap()
             };
             (l0, l1)

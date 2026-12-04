@@ -188,8 +188,8 @@ impl GpuModel<'_> {
         Ok(r)
     }
 
-    /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it must
-    /// leave the current slot's state alone).
+    /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
+    /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
@@ -201,7 +201,7 @@ impl GpuModel<'_> {
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
         for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { between(self)?; }
+            if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
             self.prefill_chunk(ch, None, None)?;
             crate::term::prefilled(ch.len());
             if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
