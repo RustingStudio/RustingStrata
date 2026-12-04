@@ -344,13 +344,16 @@ fn qwen4_syn(tag: &str, tensors: &[(&str, [u64; 2], u32)]) -> Gguf {
 /// `hc_attn_down_inject` splits into `hc_attn_down` (rows - hc_n) and `hc_attn_inject` (the last hc_n rows).
 #[test]
 fn qwen4_down_inject_splits() {
-    let g = qwen4_syn("qwen4-di", &[("blk.0.hc_attn_down_inject.weight", [4, 5], 0), ("token_embd.weight", [8, 16], 0)]);
+    let g = qwen4_syn("qwen4-di", &[("blk.0.hc_attn_down_inject.weight", [4, 5], 0), ("blk.0.hc_ffn_down_inject.weight", [4, 5], 0),
+        ("token_embd.weight", [8, 16], 0)]);
     let w = Weights::new(&g).unwrap();
-    let (down, inject) = (w.get("blk.0.hc_attn_down.weight").unwrap(), w.get("blk.0.hc_attn_inject.weight").unwrap());
-    assert_eq!((down.rows, down.cols, inject.rows, inject.cols), (3, 4, 2, 4));
-    // The inject half is rows 3..5 of the original, values 12..20.
-    assert_eq!(inject.to_f32(), (12..20).map(|i| i as f32).collect::<Vec<_>>());
-    assert_eq!(down.to_f32(), (0..12).map(|i| i as f32).collect::<Vec<_>>());
+    // The attn tensor holds values 0..20, the ffn tensor 20..40; inject is the last hc_n = 2 rows of each.
+    for (p, base) in [("attn", 0), ("ffn", 20)] {
+        let (down, inject) = (w.get(&format!("blk.0.hc_{p}_down.weight")).unwrap(), w.get(&format!("blk.0.hc_{p}_inject.weight")).unwrap());
+        assert_eq!((down.rows, down.cols, inject.rows, inject.cols), (3, 4, 2, 4), "{p}");
+        assert_eq!(down.to_f32(), (base..base + 12).map(|i| i as f32).collect::<Vec<_>>(), "{p}");
+        assert_eq!(inject.to_f32(), (base + 12..base + 20).map(|i| i as f32).collect::<Vec<_>>(), "{p}");
+    }
 }
 
 /// A file with no fused tensor at all still loads (the split loop skips only an absent tensor).
