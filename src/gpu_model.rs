@@ -659,6 +659,41 @@ fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     ends
 }
 
+fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
+    if let Ok(t) = t { *total += t.data.len(); }
+}
+
+/// The weights `load_part` uploads for `range`, and the output head in the last part: every non-expert tensor of
+/// those layers' blocks, read off the file so that the list cannot drift from the load. A split part used to count
+/// the whole model's weights, so a card with room for two slots saw no room for a second one: two requests then ran
+/// one after the other instead of together. Routed experts (`_exps.`) live in the expert cache, not the weights; a
+/// looped model's virtual layers share their block's weights, which `lt` uploads once per part; and the draft head
+/// (`blk.{n_layer}`) is left out: `--parallel` turns MTP off (`resolve_flags`).
+fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool) -> usize {
+    let c = &m.cfg;
+    let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
+    layers.sort_unstable();
+    layers.dedup();
+    let in_part = |name: &str| {
+        !name.contains("_exps.")
+            && name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
+                .and_then(|(il, _)| il.parse::<usize>().ok())
+                .is_some_and(|il| layers.binary_search(&il).is_ok())
+    };
+    // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
+    let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
+        .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
+    if last {
+        if c.hc_n > 0 {
+            for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
+        } else {
+            add_weight(&mut total, m.w.get("output_norm.weight"));
+        }
+        add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+    }
+    total
+}
+
 /// Host-to-VRAM copy rate of `gpu` in MB/s over the path an expert upload takes (pageable host memory, so a fast
 /// link reads as the host's copy rate). The second of two 64 MB copies is timed: the first pays the set-up.
 fn copy_rate(gpu: &dyn Backend) -> anyhow::Result<f64> {
@@ -799,7 +834,7 @@ impl<'a> GpuModel<'a> {
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) }).sum::<usize>();
-            let w: usize = m.w.g.tensors.values().filter(|t| !t.name.contains("_exps.") && !cpu_only(&t.name)).map(|t| m.w.g.bytes(t).len()).sum();
+            let w = part_weight_bytes(m, range.clone(), last);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
@@ -1757,8 +1792,10 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
-        self.dflash_commit_ctx()?;
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
+        if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.kv_need(self.cur, self.pos + nt)?;
+        self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
@@ -4084,7 +4121,71 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally};
+    use super::{GpuModel, split_ends, split_shares, tally, KV_START};
+    use crate::gguf::Gguf;
+    use crate::model::Model;
+
+    /// Regression (Qwen3.8-27B, `--parallel 2`, `--kv q8`): a greedy decode past a slot's growing KV wrote the row at
+    /// `pos` before reserving it. `verify_greedy` — the forward `step_greedy` runs — was the one forward of the model
+    /// that did not call `kv_need`, so at `pos == cap` the KV store landed past the end of the buffer (the Vulkan
+    /// "device is gone" of a lost device, one row past a full cache).
+    #[test]
+    fn greedy_step_grows_the_kv_cache() {
+        let dir = std::env::temp_dir().join(format!("strata_kv_grow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            // Two slots and a context past KV_START: each slot's KV starts small and grows on demand, as under
+            // `--parallel` (`load_slots` is what serve uses then).
+            let ctx = KV_START + 8;
+            let mut gm = GpuModel::load_slots(&m, bk, ctx, 0, 0, 2).unwrap();
+            let cap0 = *gm.kv_cap.first().expect("a slot's KV that grows on demand");
+            assert!(cap0 <= ctx, "{} rows for a {ctx}-token slot", cap0);
+            // Decode up to the last row the slot holds: the cache is exactly full, nothing grew yet.
+            let mut t = 1u32;
+            while gm.pos < cap0 { t = gm.step_greedy(t).unwrap(); }
+            assert_eq!(gm.kv_cap[0], cap0, "growth before pos {cap0}");
+            // The step that writes row `cap0`: without the reservation it stored past the buffer instead.
+            t = gm.step_greedy(t).unwrap();
+            assert_eq!(gm.pos, cap0 + 1);
+            assert!(gm.kv_cap[0] > cap0, "step_greedy at pos {cap0} left the KV at {} rows", gm.kv_cap[0]);
+            // Rows past the old end are filled in a grown cache, and the decode goes on over them.
+            gm.step_greedy(t).unwrap();
+            assert_eq!(gm.pos, cap0 + 2);
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `step_greedy` past `ctx` reports the "context full" error `step` does, rather than forwarding past the end of
+    /// a KV that has no room left to grow into.
+    #[test]
+    fn greedy_step_bails_at_the_context_limit() {
+        let dir = std::env::temp_dir().join(format!("strata_kv_ctx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            // One slot: no growth, so the KV holds exactly `ctx` rows.
+            let ctx = 32;
+            let mut gm = GpuModel::load(&m, bk, ctx, 0, 0, 0).unwrap();
+            for _ in 0..ctx { gm.step(1).unwrap(); }
+            assert_eq!(gm.pos, ctx);
+            let err = gm.step_greedy(1).unwrap_err().to_string();
+            assert!(err.starts_with("context full"), "{err}");
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// Layer counts given as shares come back as the same counts: a calibrated split loads as it was measured.
     #[test]
@@ -4094,6 +4195,29 @@ mod tests {
         assert_eq!(split_ends(&[30.0, 70.0], 48), [0, 14, 48]);
     }
 
+    /// A split part pays for its own layers; only the last part pays for the output head. Counting the whole model
+    /// on every part made a two-slot split believe it had room for one slot.
+    #[test]
+    fn a_split_part_counts_its_layers_and_the_last_the_head() {
+        let dir = std::env::temp_dir().join(format!("strata_part_weights_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false);
+        let head = super::part_weight_bytes(&m, 0..0, true);
+        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true);
+        assert!(layers > 0 && head > 0);
+        assert_eq!(full, layers + head);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false), 0);
+        // A range split in two adds up to the whole: no layer counted twice, none missed.
+        let half = m.cfg.n_layer / 2;
+        assert_eq!(super::part_weight_bytes(&m, 0..half, false) + super::part_weight_bytes(&m, half..m.cfg.n_layer, true), full);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn split_shares_take_one_positive_number_per_device() {
         assert_eq!(split_shares("30, 70", 2).unwrap(), [30.0, 70.0]);
@@ -4101,6 +4225,38 @@ mod tests {
         for bad in ["30", "30,70,10", "30,0", "30,-1", "30,x", "30,inf", ""] {
             assert!(split_shares(bad, 2).unwrap_err().to_string().starts_with("--split"), "{bad:?}");
         }
+    }
+
+    /// A prefill chunk belongs to its own slot after `between` ran another slot's decode. Writing it under the
+    /// decoding slot's state wrote past that slot's KV capacity (Qwen3.8-27B, `--parallel 2`, two 3k prompts).
+    #[test]
+    fn a_prefill_chunk_stays_on_its_slot_after_between() {
+        let dir = std::env::temp_dir().join(format!("strata_prefill_slot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        if let Ok(bk) = crate::backend::open(None, 0) {
+            let mut gm = GpuModel::load_slots(&m, bk, 256, 16, 0, 2).unwrap();
+            gm.short = 0;  // take the chunked prefill, not `step_all`
+            // Without the scratch, or with a prompt of one chunk, `prefill_with` never calls `between` and the test
+            // would pass without testing anything.
+            let chunk = gm.pf.as_ref().expect("no batched prefill scratch: the prompt would go through `step_all`").chunk;
+            // Slot 0 is decoding at position 1, as the other request is while a second prompt prefills.
+            gm.step(1).unwrap();
+            gm.use_slot(1);
+            let tokens: Vec<u32> = (1..=20).map(|i| i % 7 + 1).collect();
+            assert!(tokens.len() > chunk, "a {} token prompt is one chunk of {chunk}: `between` never runs", tokens.len());
+            gm.prefill_with(&tokens, &mut |s| { s.use_slot(0); Ok(()) }).unwrap();
+            assert_eq!((gm.cur, gm.pos), (1, tokens.len()), "the next chunk ran on slot {}", gm.cur);
+            gm.use_slot(0);
+            assert_eq!(gm.pos, 1, "the decoding slot's position moved");
+        } else {
+            eprintln!("SKIP: no GPU backend");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// R1: a layer's routing gives the hit rate its numbers; a slot < 0 is an expert left on the CPU.
