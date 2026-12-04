@@ -684,6 +684,9 @@ impl GpuModel<'_> {
                         if mk & 2 != 0 {
                             g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                         }
+                    } else if ly.hc.is_some() {
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }

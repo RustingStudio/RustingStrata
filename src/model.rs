@@ -330,8 +330,14 @@ impl<'a> Model<'a> {
                 let f = |k: &str| ag.meta.get(k).and_then(|v| v.as_f32());
                 let n_layer = u("dflash.block_count").context("dflash.block_count")?;
                 let block_size = u("dflash.block_size").unwrap_or(16).max(2);
+                let find_mask = |gg: &Gguf| -> Option<usize> {
+                    gg.meta.get("tokenizer.ggml.tokens")?.as_arr()?
+                        .iter().position(|v| matches!(v.as_str(), Some("<|MASK|>" | "<|mask|>")))
+                };
                 let mask_token_id = u("dflash.mask_token_id")
                     .or_else(|| u("tokenizer.ggml.mask_token_id"))
+                    .or_else(|| find_mask(ag))
+                    .or_else(|| find_mask(g))
                     .context("dflash.mask_token_id")? as u32;
                 let n_embd = u("dflash.embedding_length").unwrap_or(cfg.n_embd);
                 let n_ff = u("dflash.feed_forward_length").context("dflash.feed_forward_length")?;
@@ -343,7 +349,9 @@ impl<'a> Model<'a> {
                 let eps = f("dflash.attention.layer_norm_rms_epsilon").unwrap_or(cfg.eps);
                 let sliding_window = u("dflash.attention.sliding_window").unwrap_or(0);
                 let input_embedding_scale = f("dflash.input_embedding_scale").unwrap_or(1.0);
-                let output_multiplier = f("dflash.output_multiplier").unwrap_or(1.0);
+                let output_multiplier = f("dflash.output_multiplier")
+                    .or_else(|| f("dflash.logit_scale"))
+                    .unwrap_or(1.0);
                 let conv_kernel_size = u("dflash.conv_kernel_size").unwrap_or(0);
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
@@ -668,7 +676,8 @@ impl<'a> Model<'a> {
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
-            Self::hc_write(&mut r, &self.moe(il, &h), &inj);
+            let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+            Self::hc_write(&mut r, &ffn, &inj);
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
