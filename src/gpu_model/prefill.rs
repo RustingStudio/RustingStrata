@@ -865,10 +865,11 @@ impl GpuModel<'_> {
                             for (row, _, _) in &mut pairs { *row = remap[*row]; }
                             needed.iter().map(|&row| all[row * ne..(row + 1) * ne].to_vec()).collect()
                         } else {
+                            // Few rows in few runs: gather them into `ye` (not written yet in this layer) and read only those.
                             let hv = if needed.len() * 4 <= t * 3 && runs.clone().count() <= 16 {
                                 let mut dst = 0;
                                 for run in runs {
-                                    g.dtod(&pf.slab, 4 * (l.ye + dst * ne), &pf.slab, 4 * (l.h + run[0] * ne), 4 * run.len() * ne)?;
+                                    g.dtod(&pf.slab, 4 * (l.h + run[0] * ne), &pf.slab, 4 * (l.ye + dst * ne), 4 * run.len() * ne)?;
                                     dst += run.len();
                                 }
                                 for (i, &row) in needed.iter().enumerate() { remap[row] = i; }
