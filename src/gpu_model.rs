@@ -4530,6 +4530,67 @@ mod tests {
         });
     }
 
+    /// `reset` gives a grown slot's K/V back: the caches return to `kv0` positions and read zero, and the same prompt
+    /// after it computes the bits it did before the shrink (also the control that the next test's bitwise
+    /// comparison relies on).
+    #[test]
+    fn reset_shrinks_a_grown_slot() {
+        with_growing_slot("reset_shrinks_a_grown_slot", |gm| {
+            let (p, kv0) = (prompt(700, 0), gm.kv0);
+            let first = gm.prefill(&p).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(grown > kv0 && grown >= p.len(), "cap {grown} after {} tokens", p.len());
+            let lens: Vec<usize> = attn_kv(gm).iter().map(Vec::len).collect();
+            gm.reset().unwrap();
+            assert_eq!(gm.kv_cap[0], kv0);
+            assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.sys.is_none());
+            for (i, (b, n)) in attn_kv(gm).iter().zip(&lens).enumerate() {
+                assert_eq!(b.len(), n / grown * kv0, "buffer {i}");
+                assert!(b.iter().all(|&x| x == 0), "buffer {i} is not zeroed");
+            }
+            let again = gm.prefill(&p).unwrap();
+            assert_eq!(gm.kv_cap[0], grown);
+            let diff = first.iter().zip(&again).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("reset_shrinks_a_grown_slot: max |dlogit| before and after the shrink {diff}");
+            assert!(first == again, "the prompt after the shrink computes other logits (max diff {diff})");
+        });
+    }
+
+    /// The serve flow of a reused prefix: a slot's state is saved at a grown K/V cap, another prompt parks it and
+    /// resets the slot (which shrinks its K/V to `kv0`), and the first prompt again takes it back (`unpark` regrows
+    /// the K/V and copies the parked rows in). The restored rows, the logits and 16 greedy tokens are those of the
+    /// slot before it shrank.
+    #[test]
+    fn unpark_regrows_a_shrunk_slot() {
+        with_growing_slot("unpark_regrows_a_shrunk_slot", |gm| {
+            gm.cache_ram = 4 << 30;
+            let resident = gm.cache.as_ref().map(|c| c.resident_count());
+            let (p, q, kv0) = (prompt(700, 0), prompt(40, 5), gm.kv0);
+            let k = p.len() - 1;
+            let rows = |gm: &GpuModel| -> Vec<Vec<u8>> { let cap = gm.kv_cap[0]; attn_kv(gm).into_iter().map(|b| b[..b.len() / cap * k].to_vec()).collect() };
+            let (l0, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(reused == 0 && grown > kv0, "reused {reused}, cap {grown}");
+            let kv_want = rows(gm);
+            let want = greedy(gm, &l0, 16);
+            // Another prompt parks P's state and resets the slot.
+            let (_, reused) = gm.prefill_cached(&q, 0, q.len() - 1).unwrap();
+            assert_eq!(reused, 0);
+            assert_eq!(gm.kv_cap[0], kv0, "the reset did not shrink the slot");
+            assert!(gm.parked.len() == 1 && gm.parked[0].ids == p[..k], "P's state is not parked");
+            // P again: its parked state comes back into the regrown K/V.
+            let (l1, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            assert_eq!(reused, k, "P's state was not taken back");
+            assert_eq!(gm.kv_cap[0], grown);
+            for (i, (a, b)) in rows(gm).iter().zip(&kv_want).enumerate() { assert!(a == b, "K/V buffer {i}: the restored rows differ"); }
+            let diff = l0.iter().zip(&l1).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("unpark_regrows_a_shrunk_slot: max |dlogit| of the never-shrunk and the unparked slot {diff}");
+            assert!(l0 == l1, "the unparked slot computes other logits (max diff {diff})");
+            assert_eq!(greedy(gm, &l1, 16), want);
+            assert_eq!(gm.cache.as_ref().map(|c| c.resident_count()), resident, "experts were released: placement changed");
+        });
+    }
+
     /// A slot whose K/V cannot grow past `fail` positions keeps a sliding window and decodes on. Its reference is the
     /// same prompt on a slot that holds every position and attends through the same window (`kv_win` set by hand,
     /// nothing dropped): the windowed slot must give the same greedy tokens. The prompt is long enough that the QSA
