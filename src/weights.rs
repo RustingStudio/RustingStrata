@@ -159,6 +159,18 @@ impl<'a> Weights<'a> {
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
         }
+        // Qwen4 (qwen4exp): one hyper-connection matmul `{p}down_inject` = the hc_down rows, then hc_n hc_inject rows
+        // (llama.cpp src/models/qwen4exp.cpp build_hc_mix). The MTP block carries them too, hence + n_nextn.
+        for il in 0..c.n_layer + c.n_nextn {
+            for p in ["hc_attn_", "hc_ffn_"] {
+                let Ok(di) = w.layer(il, &format!("{p}down_inject.weight")) else { continue };
+                let (hc, rb) = (c.hc_n, di.row_bytes());
+                anyhow::ensure!(hc > 0 && di.rows > hc, "blk.{il}.{p}down_inject: {} rows for hc_n {hc}", di.rows);
+                let split_at = (di.rows - hc) * rb;
+                w.built.insert(format!("blk.{il}.{p}down.weight"), Tensor { rows: di.rows - hc, data: &di.data[..split_at], ..di });
+                w.built.insert(format!("blk.{il}.{p}inject.weight"), Tensor { rows: hc, data: &di.data[split_at..], ..di });
+            }
+        }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
         if let Some(ag) = aux_g.filter(|ag| {
             !ag.tensors.contains_key("dflash.fc.weight")
