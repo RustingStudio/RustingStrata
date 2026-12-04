@@ -126,6 +126,8 @@ rustingstrata calibrate --model $M     # once per model and machine: best chunk,
 rustingstrata chat --model $M --gpu    # --think for thinking mode, --temp 0.7 to sample
 rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
 rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
+# Optional inline terminal metrics and responsive Braille graphs:
+rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 

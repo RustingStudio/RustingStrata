@@ -17,6 +17,16 @@ On a terminal the engine's notes on stderr are dim, `warning` and `error` are co
 the prompt in colour and the reasoning dim. Output that goes to a pipe or a file has no escape codes; `NO_COLOR=1`
 turns them off on a terminal too. A failed command prints one `error: ...` line and exits with status 1.
 
+Inference and calibration keep timestamped speed logs by default. Pass `--pretty` to opt into the inline status and progress panel on a terminal. The panel is written to stderr, so generated model text on stdout is unchanged.
+
+For inference, `--graph` (requires `--pretty`) adds side-by-side, four-row Braille graphs for prefill and decode speed. Each Braille character encodes two adjacent time samples. The history keeps up to 100 recent rates, with each graph capped at 50 characters wide and reduced to fit narrower terminals. Average and last-request text uses the full available terminal width independently of the graph width, and is shortened only when the terminal is too narrow to fit it.
+
+The panel reports prefill and decode progress, sampled throughput and elapsed time. Prefill excludes cached prompt tokens and shows an ETA only when the amount of remaining work is known. Decode reports generated-token throughput without an ETA. Calibration uses a completion bar with percent, remaining sample count and ETA, then shows measured prefill/decode rates and draft acceptance for each sample.
+
+Set `--status-interval` from `100ms` through `5s` (default `500ms`), or set `STRATA_STATUS_INTERVAL`; a command-line value takes precedence. Engine config objects accept `status_interval`, `pretty`, and `graph` keys.
+
+Interactive chat and `generate` show live prefill while generated text streams to stdout; their completed decode rate is printed after the response. `serve` shows both phases live. With `serve --parallel`, the single panel reports aggregate rates and the number of active requests. When the server is idle, it stays visible with weighted average and last-request prefill/decode rates and available draft-acceptance and expert-hit summaries. The inline panel is disabled when stderr is not a terminal or `TERM=dumb`; the default timestamped logs remain available unless `--pretty` was selected.
+
 `rustingstrata update` downloads the newest release from GitHub for Linux or Windows x86_64 and puts it in place of
 the running binary; the old binary stays next to it as `rustingstrata.old` until the next update. `update --check`
 only says whether a newer release is out. At start `serve` (and a double-clicked binary) asks GitHub once, with a
@@ -360,10 +370,7 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   "with_pieces": false}` gives `{"tokens": [...]}` (with pieces each entry is `{"id", "piece"}`, and a piece that is
   not whole UTF-8 is its list of bytes), and `{"tokens": [...]}` gives `{"content": "text"}`. `add_special` puts the
   BOS token in front when the model asks for one.
-- Each status line on stderr starts with the local time (`[23:41:07]`). While a prompt runs or a reply is
-  generated, a line about every 2 s gives the speed: `prefill: X tok/s, N tok` (the prompt tokens so far over their
-  time), then `decode: X tok/s, N tok` (over the last 2 s). The terminal chat prints only the prefill line, so the
-  reply text is not broken up. Nothing is printed while the server is idle.
+- The inline status panel is opt-in with `--pretty`; timestamped status logs are the default. The panel uses stderr, so model text remains on stdout. Chat and `generate` show live prefill while streaming and print the completed decode rate after each response. `serve` shows prefill and decode live; `serve --parallel` reports aggregate rates and active request count. The idle server panel retains average/last-request rates and available draft/expert summaries. See [Terminal](#terminal) for the graph, width and refresh-interval options.
 
 `POST /v1/messages` speaks the Anthropic Messages API (text, `tool_use` and `tool_result` blocks, streamed or not, the
 key in `x-api-key`, and `POST /v1/messages/count_tokens`), so Claude Code can use the server:
