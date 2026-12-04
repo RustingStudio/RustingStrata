@@ -116,6 +116,17 @@ impl Read for Deadline<'_> {
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
 /// inside `--slot-save-path`.
+/// `POST /v1/vram`'s body, `{"reserve_mib": N}`: the VRAM to keep free in bytes, or `None` for `null` or no key (the
+/// `--vram-margin` each device loaded with). A number past what fits saturates, which shrinks the cache to its floor.
+pub fn vram_reserve_request(body: &[u8]) -> anyhow::Result<Option<usize>> {
+    let v: Value = serde_json::from_slice(body).context("the body must be JSON, as {\"reserve_mib\": 4096}")?;
+    match &v["reserve_mib"] {
+        Value::Null => Ok(None),
+        r => r.as_u64().map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX).saturating_mul(1 << 20)))
+            .context("reserve_mib: a whole number of MiB, 0 or more, or null"),
+    }
+}
+
 pub fn plain_file_name(f: &str) -> bool {
     !f.is_empty() && f.len() <= 255 && !f.starts_with('.') && f.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }

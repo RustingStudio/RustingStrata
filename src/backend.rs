@@ -173,6 +173,8 @@ pub trait Backend: Send {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
+    /// `sync`, and the memory of dropped buffers is free for other programs after it.
+    fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
     /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).
     /// `htod_side` queues a copy there; `side_mark`/`main_mark` record the point each queue has reached, and
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its

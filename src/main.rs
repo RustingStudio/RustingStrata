@@ -3836,6 +3836,8 @@ enum Job {
     Done(usize),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
+    Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
 }
 
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
@@ -3952,7 +3954,7 @@ impl Sched {
             match j {
                 Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
-                j @ Job::Slot { .. } => self.slot_jobs.push(j),
+                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
@@ -4052,9 +4054,14 @@ impl Serving {
                 if live.load(Relaxed) == 0 && self.idle.is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
                 s.take(&jobs, s.wait());
                 for j in std::mem::take(&mut s.slot_jobs) {
-                    let Job::Slot { slot, action, file, owner, back } = j else { unreachable!() };
-                    let busy = s.held.get(slot).copied().unwrap_or(false);
-                    let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
+                    match j {
+                        Job::Slot { slot, action, file, owner, back } => {
+                            let busy = s.held.get(slot).copied().unwrap_or(false);
+                            let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
+                        }
+                        Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
+                        _ => unreachable!("only slot and vram jobs are queued here"),
+                    }
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
                 // the least recently used one.
@@ -4547,6 +4554,22 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
                 }
                 _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot save and restore are not available for this model", "type": "not_supported_error"}})),
+            };
+            match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
+        }
+        // Give expert-cache VRAM to another program, or take it back (`GpuModel::vram_reserve`).
+        ("POST", "/v1/vram") => {
+            let bad = |w: &mut TcpStream, m: String| send(w, "400 Bad Request", json!({"error": {"message": m, "type": "invalid_request_error"}}));
+            let reserve = match serve::vram_reserve_request(&body) { Ok(r) => r, Err(e) => return bad(&mut w, format!("{e:#}")) };
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let res = match &mut l.r {
+                Runner::Gpu(g) => g.vram_reserve(reserve),
+                Runner::Slot(c) => {
+                    let (back, rx) = std::sync::mpsc::channel();
+                    c.tx.send(Job::Vram { reserve, back }).map_err(|_| anyhow::anyhow!("model gone"))
+                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
+                }
+                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "only the main engine's expert cache can be resized", "type": "not_supported_error"}})),
             };
             match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
         }
