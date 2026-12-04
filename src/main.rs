@@ -205,6 +205,10 @@ struct Engine {
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
+    /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
+    /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins.
+    #[arg(long, value_parser = parse_effort)]
+    reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
     /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16).
     #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
@@ -484,6 +488,14 @@ fn restore_calib_env() {
 fn parse_cpu_frac(value: &str) -> Result<f64, String> {
     value.parse().ok().filter(|v| (0.0..=1.0).contains(v))
         .ok_or_else(|| "CPU fraction must be between 0 and 1".into())
+}
+
+/// `--reasoning-effort`: a level name, or Inkling 2's number from 0 to 0.99 (what a request may send).
+fn parse_effort(value: &str) -> Result<String, String> {
+    const NAMES: [&str; 8] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let v = value.trim();
+    if NAMES.contains(&v) || v.parse::<f32>().is_ok_and(|n| (0.0..=0.99).contains(&n)) { return Ok(v.to_string()); }
+    Err(format!("reasoning effort must be one of {} or a number from 0 to 0.99", NAMES.join(", ")))
 }
 
 fn parse_host_share(value: &str) -> Result<i32, String> {
@@ -4773,7 +4785,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
+            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
+                req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
@@ -4806,6 +4819,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            req.default_effort(e.reasoning_effort.as_deref());
             // Qwen4 reads the effort level itself; "off" turns its thinking off.
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
             req.think = think;
@@ -5250,6 +5264,15 @@ mod preset_tests {
 #[cfg(test)]
 mod flag_tests {
     use super::{calibrated_split, resolve_flags, vram_margins};
+    use clap::Parser;
+
+    #[test]
+    fn reasoning_effort_flag_takes_levels_and_inkling_numbers() {
+        for ok in ["none", "off", "low", "high", "xhigh", "max", "0", "0.5", "0.99"] { assert_eq!(super::parse_effort(ok).as_deref(), Ok(ok)); }
+        for bad in ["hgih", "", "1", "-0.1", "medium-ish"] { assert!(super::parse_effort(bad).is_err(), "{bad}"); }
+        assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "hgih"]).is_err());
+        assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "xhigh"]).is_ok());
+    }
 
     #[test]
     fn calibrated_split_needs_the_same_devices_in_the_same_order() {

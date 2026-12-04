@@ -736,6 +736,15 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
 }
 
 impl ChatRequest {
+    /// `serve --reasoning-effort`: the effort of a request that names none; "none" turns its thinking off, as it does
+    /// in a request.
+    pub fn default_effort(&mut self, effort: Option<&str>) {
+        if self.reasoning_effort.is_some() { return; }
+        let Some(e) = effort else { return };
+        self.reasoning_effort = Some(e.to_string());
+        if e == "none" { self.think = self.think.or(Some(false)); }
+    }
+
     /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
     /// agent apps) that send their own temperature or top_p and cannot be told not to.
     pub fn drop_sampling(&mut self) {
@@ -1186,6 +1195,24 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod messages_tests {
     use super::messages_body;
+
+    /// `serve --reasoning-effort` fills only a request that names no effort; "none" also turns thinking off.
+    #[test]
+    fn server_default_effort() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("xhigh"), None));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}"#);
+        q.default_effort(Some("xhigh"));
+        assert_eq!(q.reasoning_effort.as_deref(), Some("low"));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("none"));
+        assert_eq!(q.think, Some(false));
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(None);
+        assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
 
     /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
     #[test]

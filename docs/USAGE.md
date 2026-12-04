@@ -271,6 +271,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--thinking-budget N` (`chat` and `serve`) ends the thinking block after `N` tokens by inserting `</think>`,
   so the model goes on to the answer (0, the default, is no limit). A request overrides it with
   `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+- `--reasoning-effort LEVEL` (`serve`) is the `reasoning_effort` of a request that sends none: `none`, `off`,
+  `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99 (Inkling 2). Any other value stops
+  the start. A request's own `reasoning_effort` wins; `none` turns thinking off as it does in a request. It acts on
+  the models whose template reads an effort level (Qwen4 takes `xhigh`, `high` and `low`), as the request field does.
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
