@@ -1629,6 +1629,78 @@ mod tests {
         }
     }
 
+    /// `attn_prefill_t` with a QSA block mask, against the dense kernel run on the keys the mask keeps. The mask drops
+    /// the same 4-key blocks for every row, so taking those keys (and the query rows at their positions) out of Q, K
+    /// and V gives a dense problem whose causal rows see exactly what the masked rows see. Rows below the first
+    /// dropped block see an unchanged set; rows past it see the kept keys only. The dropped blocks sit in odd 16-key
+    /// tiles at head_dim 256 (the HIP build's tile depth), where the mask byte must be read relative to the tile.
+    #[test]
+    fn attn_prefill_mask_matches_dense_on_kept_keys() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, nkv, t) = (4usize, 2usize, 200usize);
+        // Blocks 8 (keys 32..35, an even 16-key tile), 13 (keys 52..55, odd tile k0 48) and 37 (keys 148..151, odd
+        // tile k0 144, mask word 1).
+        let drop = [8usize, 13, 37];
+        let kept: Vec<usize> = (0..t).filter(|p| !drop.contains(&(p >> 2))).collect();
+        let tc = kept.len();
+        let mw = t.div_ceil(128) + 1;  // one spare word, so a wrong row stride shows
+        let rows = t.div_ceil(64) * 64;  // the kernel reads mask rows for the query tile padding too
+        let mut mask = vec![!0u32; rows * mw];
+        for r in 0..rows {
+            for &b in &drop { mask[r * mw + (b >> 5)] &= !(1u32 << (b & 31)); }
+        }
+        let mut fails = Vec::new();
+        for hd in [128usize, 256] {
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut st = 7u32;
+            let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+            let kh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let vh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let pick = |src: &[u16], w: usize| -> Vec<u16> { kept.iter().flat_map(|&p| src[p * w..(p + 1) * w].iter().copied()).collect() };
+            let qc: Vec<f32> = kept.iter().flat_map(|&p| q[p * nh * hd..(p + 1) * nh * hd].iter().copied()).collect();
+            let (kc, vc) = (pick(&kh, nkv * hd), pick(&vh, nkv * hd));
+            let run = |q: &[f32], k: &[u16], v: &[u16], n: usize, qm: &[u32]| -> Vec<f32> {
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * k.len()).unwrap();
+                let gv = g.alloc(2 * v.len()).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(4).unwrap();
+                let gm = g.alloc(4 * qm.len().max(1)).unwrap();
+                g.put(q, &gq, 0).unwrap();
+                g.put(k, &gk, 0).unwrap();
+                g.put(v, &gv, 0).unwrap();
+                g.put(&[0i32], &gs, 0).unwrap();
+                let (qma, mwa) = if qm.is_empty() { (0, 0) } else { g.put(qm, &gm, 0).unwrap(); (gm.addr(), mw) };
+                g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gs.addr(), n, nh, nkv, hd, scale, qma, mwa, 0, 0).unwrap();
+                g.sync().unwrap();
+                g.get(&go, 0, q.len()).unwrap()
+            };
+            let dense = run(&q, &kh, &vh, t, &[]);
+            let all = run(&q, &kh, &vh, t, &vec![!0u32; rows * mw]);
+            let masked = run(&q, &kh, &vh, t, &mask);
+            let want = run(&qc, &kc, &vc, tc, &[]);
+            // An all-kept mask takes the same path as no mask: bitwise.
+            let same = dense.iter().zip(&all).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            if same > 0 { fails.push(format!("hd {hd}: all-kept mask differs from qm = 0 in {same} values")); }
+            let mut worst = 0f32;
+            for (ci, &p) in kept.iter().enumerate() {
+                let w = nh * hd;
+                let d = masked[p * w..(p + 1) * w].iter().zip(&want[ci * w..(ci + 1) * w]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                worst = worst.max(d);
+                if d > 5e-3 {
+                    eprintln!("hd {hd} row {p} (16-key tile {}, sees {} dropped blocks): max |diff| = {d:e}", p / 16,
+                              drop.iter().filter(|&&b| 4 * b <= p).count());
+                }
+            }
+            eprintln!("hd {hd}: masked vs dense-on-kept-keys max |diff| = {worst:e}");
+            if worst >= 5e-3 { fails.push(format!("hd {hd}: masked rows differ from the dense reference by {worst}")); }
+        }
+        assert!(fails.is_empty(), "{fails:?}");
+    }
+
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
     #[test]
