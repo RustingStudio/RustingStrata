@@ -16,7 +16,8 @@ class Generation(Extension):
         return caller()
 
 def raise_exception(m): raise Exception(m)
-env = jinja2.Environment(extensions=[Generation])
+# A chat prompt is plain text, not HTML: escaping would change the tokens the model sees.
+env = jinja2.Environment(extensions=[Generation], autoescape=False)  # nosec B701
 env.globals["raise_exception"] = raise_exception
 # transformers' tojson: json.dumps without ASCII escaping or key sorting
 env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
