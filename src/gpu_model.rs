@@ -607,60 +607,26 @@ fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) 
     if let Ok(t) = t { *total += t.data.len(); }
 }
 
-/// The weights `load_part` uploads for `range`, and the output head in the last part. A split part used to count
+/// The weights `load_part` uploads for `range`, and the output head in the last part: every non-expert tensor of
+/// those layers' blocks, read off the file so that the list cannot drift from the load. A split part used to count
 /// the whole model's weights, so a card with room for two slots saw no room for a second one: two requests then ran
-/// one after the other instead of together. The draft head is left out: `--parallel` turns MTP off (`resolve_flags`).
+/// one after the other instead of together. Routed experts (`_exps.`) live in the expert cache, not the weights; a
+/// looped model's virtual layers share their block's weights, which `lt` uploads once per part; and the draft head
+/// (`blk.{n_layer}`) is left out: `--parallel` turns MTP off (`resolve_flags`).
 fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool) -> usize {
     let c = &m.cfg;
-    let mut total = 0;
-    for il in range {
-        match c.layers[il] {
-            LayerKind::Delta => for s in ["attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight",
-                "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight", "ssm_norm.weight", "ssm_out.weight"] {
-                add_weight(&mut total, m.w.layer(il, s));
-            },
-            LayerKind::Attn => {
-                for s in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_q_norm.weight", "attn_k_norm.weight", "attn_output.weight"] {
-                    add_weight(&mut total, m.w.layer(il, s));
-                }
-                if c.attn_sinks { add_weight(&mut total, m.w.layer(il, "attn_sinks.weight")); }
-                if m.w.layer(il, "indexer.k_proj.weight").is_ok() {
-                    for s in ["indexer.k_proj.weight", "indexer.q_proj.weight", "indexer.k_norm.weight", "indexer.q_norm.weight"] {
-                        add_weight(&mut total, m.w.layer(il, s));
-                    }
-                }
-            }
-        }
-        if c.is_moe_layer(il) {
-            add_weight(&mut total, m.w.layer(il, "ffn_gate_inp.weight"));
-            if m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
-                for s in ["ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
-                    add_weight(&mut total, m.w.layer(il, s));
-                }
-            }
-        } else {
-            for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] { add_weight(&mut total, m.w.layer(il, s)); }
-        }
-        if c.hc_n > 0 {
-            for p in ["hc_attn_", "hc_ffn_"] {
-                for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("blk.{il}.{p}{s}.weight"))); }
-            }
-        }
-        if c.mhc_streams > 0 && c.mhc_layer_kinds.get(il).copied().unwrap_or(0) != 0 {
-            for p in ["mhc_attn", "mhc_ffn"] {
-                add_weight(&mut total, m.w.layer(il, &format!("{p}.weight")));
-                add_weight(&mut total, m.w.layer(il, &format!("{p}.bias")));
-            }
-        }
-        if m.w.layer(il, "ple_key.weight").is_ok() {
-            for s in ["ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"] {
-                add_weight(&mut total, m.w.layer(il, s));
-            }
-        }
-        if c.hc_n == 0 {
-            for s in ["attn_norm.weight", "post_attention_norm.weight"] { add_weight(&mut total, m.w.layer(il, s)); }
-        }
-    }
+    let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
+    layers.sort_unstable();
+    layers.dedup();
+    let in_part = |name: &str| {
+        !name.contains("_exps.")
+            && name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
+                .and_then(|(il, _)| il.parse::<usize>().ok())
+                .is_some_and(|il| layers.binary_search(&il).is_ok())
+    };
+    // `get` rather than the file's bytes: a repacked or LoRA-baked tensor is uploaded in its new size.
+    let mut total: usize = m.w.g.tensors.values().filter(|t| in_part(&t.name))
+        .filter_map(|t| m.w.get(&t.name).ok()).map(|t| t.data.len()).sum();
     if last {
         if c.hc_n > 0 {
             for s in ["norm", "down", "up", "inject"] { add_weight(&mut total, m.w.get(&format!("output_hc_{s}.weight"))); }
@@ -4078,6 +4044,9 @@ mod tests {
         assert!(layers > 0 && head > 0);
         assert_eq!(full, layers + head);
         assert_eq!(super::part_weight_bytes(&m, 0..0, false), 0);
+        // A range split in two adds up to the whole: no layer counted twice, none missed.
+        let half = m.cfg.n_layer / 2;
+        assert_eq!(super::part_weight_bytes(&m, 0..half, false) + super::part_weight_bytes(&m, half..m.cfg.n_layer, true), full);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4104,10 +4073,14 @@ mod tests {
         if let Ok(bk) = crate::backend::open(None, 0) {
             let mut gm = GpuModel::load_slots(&m, bk, 256, 16, 0, 2).unwrap();
             gm.short = 0;  // take the chunked prefill, not `step_all`
+            // Without the scratch, or with a prompt of one chunk, `prefill_with` never calls `between` and the test
+            // would pass without testing anything.
+            let chunk = gm.pf.as_ref().expect("no batched prefill scratch: the prompt would go through `step_all`").chunk;
             // Slot 0 is decoding at position 1, as the other request is while a second prompt prefills.
             gm.step(1).unwrap();
             gm.use_slot(1);
             let tokens: Vec<u32> = (1..=20).map(|i| i % 7 + 1).collect();
+            assert!(tokens.len() > chunk, "a {} token prompt is one chunk of {chunk}: `between` never runs", tokens.len());
             gm.prefill_with(&tokens, &mut |s| { s.use_slot(0); Ok(()) }).unwrap();
             assert_eq!((gm.cur, gm.pos), (1, tokens.len()), "the next chunk ran on slot {}", gm.cur);
             gm.use_slot(0);
