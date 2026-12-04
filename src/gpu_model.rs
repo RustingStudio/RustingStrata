@@ -727,7 +727,6 @@ impl<'a> GpuModel<'a> {
             Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject: t("inject").ok() })
         };
         let hcn = c.hc_n.max(1);
-        if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
         let (free0, _) = gpu.mem_info()?;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
@@ -3638,6 +3637,10 @@ impl<'a> GpuModel<'a> {
                         if mk & 2 != 0 {
                             g.dtod(&self.bufs["ye"], 0, &self.x, 0, 4 * nt * ne)?;
                         }
+                        return Ok(0);
+                    }
+                    if l.hc.is_some() {
+                        g.hc_write(x, p("ye"), p("inj"), ne, c.hc_n, nt, false)?;
                         return Ok(0);
                     }
                     return Ok(p("ye"));
