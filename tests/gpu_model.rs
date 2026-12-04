@@ -237,7 +237,7 @@ fn qwen4_gpu_matches_cpu() {
 
 /// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
 /// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
-/// each row's PLE ring, QSA ring and pooled keys must be its own slot's.
+/// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.
 #[test]
 fn qwen4_slots_match_single() {
     let _gpu = common::gpu_lock();
@@ -249,8 +249,20 @@ fn qwen4_slots_match_single() {
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", long.as_str()].iter().map(|s| tok.encode(s).unwrap()).collect();
     assert!(prompts[2].len() > 2100, "long prompt: {} tokens", prompts[2].len());
     let plan: [&[usize]; 5] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2]];
-    for (bk, gpu) in common::backends() {
-        let mut gm = GpuModel::load_slots(&m, gpu, 4096, 512, 512 << 20, 3).unwrap();
+    // One device, then the layers split in two parts on the same GPU: each part hands the next every row's
+    // hyper-connection streams and PLE input.
+    for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
+        let mut gm = if split {
+            let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+            // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
+            unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+            let gm = GpuModel::load_split(&m, vec![gpu, second], 4096, 512, 512 << 20, 0, 3);
+            unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+            gm.unwrap()
+        } else {
+            GpuModel::load_slots(&m, gpu, 4096, 512, 512 << 20, 3).unwrap()
+        };
+        let bk = if split { format!("{bk} split {:?}", gm.part_layers()) } else { bk.to_string() };
         assert_eq!(gm.slots(), 3, "{bk}: slots that fit");
         gm.adapt_every = 0;
         let mut want: Vec<Vec<Vec<f32>>> = vec![];
