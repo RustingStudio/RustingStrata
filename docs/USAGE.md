@@ -169,6 +169,13 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
 - Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
 - Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
+- A model with experts keeps `--ctx` of K/V for its one slot: the expert slots take the VRAM a cache that started
+  small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
+  slots get the difference. Qwen3.8-Flash-Next (q8, `--vram-margin 3000`, one slot) then decodes 37.7/35.2/44.7
+  instead of 35.8/33.7/42.3 tok/s at 8K/32K/64K, with 144 to 1300 more experts resident.
+- A cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions (rounded up to 128) as a
+  sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's KV cache". A line says
+  where the window starts. Greedy output equals a full cache attending through the same window.
 
 ### Sampling
 
