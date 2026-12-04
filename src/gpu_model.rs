@@ -78,13 +78,13 @@ enum Mixer {
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
-/// per block of 4 positions) and this layer's 32 rows of `QsaBufs::ring`.
-struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: Buf, ring: u64 }
+/// per block of 4 positions, one buffer per slot) and the byte offset of this layer's 32 rows in `QsaBufs::ring`.
+struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: Vec<Buf>, ring: u64 }
 
 /// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
 /// and their copy at `save_state`, block scores (rows of `nbs`), decode cell lists (rows of `sst`), prefill masks
 /// (rows of `mw` words).
-struct QsaBufs { ring: Buf, saved: Buf, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
+struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
 const QSA_POOL: usize = 4;
@@ -441,7 +441,8 @@ struct MtpHead {
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64 }
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64,
+             ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -464,8 +465,8 @@ pub struct GpuModel<'a> {
     /// None on all but the last part of a split model.
     output: Option<GpuTensor>,
     /// qwen4exp PLE: the normalized rows of the last 16 positions (see `ple_conv`), its copy at `save_state`, the two
-    /// previous tokens for the n-gram hash and their copy.
-    ple_ring: Option<(Buf, Buf)>,
+    /// previous tokens for the n-gram hash and their copy. The rings are per slot (`cur` indexes them).
+    ple_ring: Option<Vec<(Buf, Buf)>>,
     qsa: Option<QsaBufs>,
     ple_prev: [i64; 2],
     saved_ple_prev: [i64; 2],
@@ -682,8 +683,6 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize) -> anyhow::Result<GpuModel<'a>> {
-        let c = &m.cfg;
-        ensure!(ns == 1 || c.hc_n == 0 && c.n_embd_ple == 0 && c.idx_top_k == 0, "--parallel: not supported for this model (hyper-connections, PLE or QSA)");
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
@@ -745,7 +744,7 @@ impl<'a> GpuModel<'a> {
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) }).sum::<usize>();
-            let w: usize = m.w.g.tensors.values().filter(|t| !t.name.contains("_exps.")).map(|t| m.w.g.bytes(t).len()).sum();
+            let w: usize = m.w.g.tensors.values().filter(|t| !t.name.contains("_exps.") && !cpu_only(&t.name)).map(|t| m.w.g.bytes(t).len()).sum();
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
@@ -755,7 +754,6 @@ impl<'a> GpuModel<'a> {
         } else { ns };
         let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
-        let ring = gpu.zeros::<f32>(if qsa_on { c.n_layer * QSA_RING } else { 1 })?;
 
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
@@ -798,7 +796,7 @@ impl<'a> GpuModel<'a> {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
                             // Rows of 128 floats per position, as the KV rows (`kv_bufs`): ctx / 4 blocks of 512.
-                            pool: gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)?, ring: ring.addr() + (4 * il * QSA_RING) as u64,
+                            pool: (0..ns).map(|_| gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
                         })
                     } else { None },
                 }
@@ -836,7 +834,9 @@ impl<'a> GpuModel<'a> {
         };
         let layers = range.clone().map(|il| load_layer(il, c.layers[il])).collect::<anyhow::Result<Vec<_>>>()?;
         let (output_norm, output_hc) = if !last { (None, None) } else if c.hc_n > 0 { (None, Some(hc_read("output_hc_")?)) } else { (Some(up("output_norm.weight")?), None) };
-        let ple_ring = if c.n_embd_ple > 0 { Some((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?)) } else { None };
+        let ple_ring = if c.n_embd_ple > 0 {
+            Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
+        } else { None };
         let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
@@ -1108,12 +1108,13 @@ impl<'a> GpuModel<'a> {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
             let rows = pf.as_ref().map_or(0, |p| p.chunk.next_multiple_of(64));
-            Some(QsaBufs { saved: gpu.zeros::<f32>(ring.len() / 4)?, ring, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
+            let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
+            Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
-        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq::default()).collect();
+        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
         if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
@@ -1412,6 +1413,9 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
+        std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
+        std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
         self.seqs[self.cur] = q;
         self.cur = s;
     }
@@ -1495,7 +1499,16 @@ impl<'a> GpuModel<'a> {
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
-        self.put_embed(&rows.iter().map(|r| r.1).collect::<Vec<_>>())?;
+        let hc = self.m.cfg.hc_n.max(1);
+        self.gpu.put(&rows.iter().flat_map(|r| self.m.embed(r.1).repeat(hc)).collect::<Vec<f32>>(), &self.x, 0)?;
+        if self.ple_ring.is_some() {
+            // Each row's PLE n-gram context is its own slot's (`put_embed` used the current slot's).
+            let pe: Vec<f32> = rows.iter().flat_map(|&(s, t, _)| {
+                let prev = if s == self.cur { &mut self.ple_prev } else { &mut self.seqs[s].ple_prev };
+                self.m.ple_embed(prev, t)
+            }).collect();
+            self.gpu.put(&pe, &self.bufs["emb"], 0)?;
+        }
         let res = self.rows_pass(rows, &pos).and_then(|_| {
             let t = self.tail();
             let g = &t.gpu;
@@ -1714,8 +1727,8 @@ impl<'a> GpuModel<'a> {
             let src = h.eagle.as_ref().map_or(&self.x, |e| &e.cur_g);
             g.dtod(src, 0, &h.saved_x, 0, h.saved_x.len())?;
         }
-        if let Some((r, sr)) = &self.ple_ring { g.dtod(r, 0, sr, 0, r.len())?; }
-        if let Some(q) = &self.qsa { g.dtod(&q.ring, 0, &q.saved, 0, q.ring.len())?; }
+        if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(r, 0, sr, 0, r.len())?; }
+        if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
         self.saved_ids.clear();
@@ -1727,8 +1740,8 @@ impl<'a> GpuModel<'a> {
     fn slot(&self) -> Vec<&Buf> {
         let mut v: Vec<&Buf> = self.saved.iter().flat_map(|(c, s)| [c, s]).collect();
         v.extend(self.mtp.as_ref().map(|h| &h.saved_x));
-        v.extend(self.ple_ring.as_ref().map(|(_, sr)| sr));
-        v.extend(self.qsa.as_ref().map(|q| &q.saved));
+        v.extend(self.ple_ring.as_ref().map(|pr| &pr[self.cur].1));
+        v.extend(self.qsa.as_ref().map(|q| &q.saved[self.cur]));
         v
     }
 
@@ -1752,7 +1765,7 @@ impl<'a> GpuModel<'a> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
         self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool, ctx))).collect(),
+                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
                 _ => vec![],
             })
             .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
@@ -1822,7 +1835,7 @@ impl<'a> GpuModel<'a> {
         self.m.cfg.head_dim.hash(&mut h);
         self.m.cfg.ssm_d_inner.hash(&mut h);
         self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring.len().hash(&mut h); }
+        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
         let mut p = Some(self);
         while let Some(q) = p {
             q.layers.len().hash(&mut h);
@@ -2169,8 +2182,8 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = self.saved_pos;
-        if let Some((r, sr)) = &self.ple_ring { g.dtod(sr, 0, r, 0, r.len())?; }
-        if let Some(q) = &self.qsa { g.dtod(&q.saved, 0, &q.ring, 0, q.ring.len())?; }
+        if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(sr, 0, r, 0, r.len())?; }
+        if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(sr, 0, r, 0, r.len())?; }
         self.ple_prev = self.saved_ple_prev;
         // The draft head's entries before the saved position are still the ones its prompt fill wrote (see `mtp_synced`).
         if let Some(h) = self.mtp.as_mut() {
@@ -2335,7 +2348,14 @@ impl<'a> GpuModel<'a> {
         self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
         g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
         self.gnorm(a.pg, pl.norm_conv.ptr, a.pn, nt)?;
-        g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, self.ple_ring.as_ref().unwrap().0.addr(), step, d, nt)
+        let ring = self.ple_ring.as_ref().unwrap();
+        if self.rows.is_empty() { return g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring[self.cur].0.addr(), step, d, nt); }
+        // `step_rows`: each row convolves over its own slot's ring.
+        for (r, &(sl, _)) in self.rows.iter().enumerate() {
+            let o = (4 * r * d) as u64;
+            g.ple_conv(x + o, a.pg + o, a.pn + o, pl.conv.ptr, ring[sl].0.addr(), step + 8 * r as u64, d, 1)?;
+        }
+        Ok(())
     }
 
     /// y[t] = W x[t] for t < nt (strides in floats).
@@ -3524,10 +3544,28 @@ impl<'a> GpuModel<'a> {
                                 Ok(())
                             })?;
                         }
+                        // QSA: each row pools its key into and selects blocks from its own slot's pooled keys.
+                        let (sel, sst) = match (qsa, &self.qsa) {
+                            (Some(a), Some(b)) => {
+                                mv2(&a.qp, &a.kp, "iq", "ik")?;
+                                for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                    g.qsa_pool(at("ik", r, QSA_D), b.ring[sl].addr() + a.ring, a.pool[sl].addr(), a.kn.ptr, step + 8 * r as u64, 1, c.n_rot, c.rope_base, eps)?;
+                                }
+                                g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
+                                for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                    // rope_neox turns row t by position step[0] + t: one call a row, each at its own slot's.
+                                    g.rope_neox(at("iqn", r, QSA_H * QSA_D), QSA_D, QSA_H, QSA_H, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
+                                    g.qsa_select(at("iqn", r, QSA_H * QSA_D), a.pool[sl].addr(), b.score.addr() + (4 * r * b.nbs) as u64, b.sel.addr() + (4 * r * b.sst) as u64,
+                                                 0, step + 8 * r as u64, 0, 1, b.nbs, b.top, b.sst, 0)?;
+                                }
+                                (b.sel.addr(), b.sst)
+                            }
+                            _ => (0, 0),
+                        };
                         for (r, &(sl, pos)) in self.rows.iter().enumerate() {
                             g.attn_decode_q(at("q", r, nh * hd), kc[sl].addr(), vc[sl].addr(), if c.q_gate { at("qg", r, nh * qs) } else { 0 }, at("att", r, nh * hd),
-                                            p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0, 0, 0,
-                                            sink_addr, win)?;
+                                            p("attp"), step + 8 * r as u64, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq_min(pos, 1), 1, 0,
+                                            if sel == 0 { 0 } else { sel + (4 * r * sst) as u64 }, sst, sink_addr, win)?;
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
@@ -3558,14 +3596,14 @@ impl<'a> GpuModel<'a> {
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
-                            g.qsa_pool(p("ik"), a.ring, a.pool.addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
                             g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
                             // An image row's query turns by its M-RoPE positions, as in attention.
                             match (self.mrope, c.mrope_sections) {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
                                 _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
-                            g.qsa_select(p("iqn"), a.pool.addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                            g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
                             (b.sel.addr(), b.sst)
                         }
                         _ => (0, 0),

@@ -612,13 +612,13 @@ impl GpuModel<'_> {
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, a.ring, a.pool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
                                                  step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
                                 }
                                 (b.mask.addr(), b.mw)

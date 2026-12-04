@@ -11,7 +11,7 @@ pub fn model_path() -> Option<std::path::PathBuf> {
 /// The released Qwen4-35B-A3B (arch `qwen4exp`, MTP block in the file), or `STRATA_QWEN4`; `None` when missing.
 pub fn qwen4_path() -> Option<std::path::PathBuf> {
     let p: std::path::PathBuf = std::env::var_os("STRATA_QWEN4").map(Into::into).unwrap_or_else(||
-        "/home/vasylt/Code/rusting/models-qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf".into());
+        "/home/vasylt/Code/rusting/models-qwen4/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf".into());
     if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 file missing"); None }
 }
 
