@@ -65,7 +65,8 @@ unsafe impl Plain for u64 {}
 /// Pointer arguments are device addresses; strides are in floats unless named otherwise.
 /// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
 /// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (hipSetDevice runs once, in `Gpu::new`), so a split over two cards would run both layers on the first one.
+/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
+/// cards would run both layers on the first one.
 pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
     if kind == Some("hip") && devices.len() > 1 {
         anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
@@ -259,6 +260,8 @@ pub trait Backend: Send {
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
+    /// Whether the stream is recording a graph right now: no synchronous call may be issued inside one.
+    fn capturing(&self) -> bool { false }
     /// Free every recorded graph, after buffers they use were replaced (a slot's KV cache grew).
     fn graph_clear(&self) -> anyhow::Result<()> { Ok(()) }
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no

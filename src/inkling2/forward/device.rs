@@ -344,19 +344,30 @@ impl Device {
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
         let (c, pos) = (&m.cfg, m.toks.len());
         let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        if off || c.n_conv > 8 || 128 % c.head_dim != 0 || m.loops.is_empty() { return None; }
+        let decline = |why: &str| crate::say!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
+        if off { return None; }
+        if c.n_conv > 8 { decline(&format!("n_conv {}", c.n_conv)); return None; }
+        if 128 % c.head_dim != 0 { decline(&format!("head_dim {}", c.head_dim)); return None; }
+        if m.loops.is_empty() { decline("no core loop"); return None; }
         let rank = m.loops[0].down[0].len() / (2 * c.n_embd);
-        if !shapes_fit(m, rank) { return None; }
+        if !shapes_fit(m, rank) { decline("shapes the kernels do not take"); return None; }
         let (kw, nr, ext) = (c.n_head_kv * c.head_dim, c.n_rel, c.rel_extent);
         let full = (2 * (pos + 1)).clamp(4096.min(m.max_ctx), m.max_ctx);
         {
-            let mut d = dev::get()?.lock().unwrap();
+            let Some(g) = dev::get() else { decline("no GPU pool (STRATA_DS_GPU=0?)"); return None };
+            let mut d = g.lock().unwrap();
             // Local patch: several GPUs are fine as long as the plain weights are on GPU 0 (see STRATA_DS_PLAIN_FIRST); the
             // experts that live on another GPU run as a third share in `layer`.
             let dense = |x: &Mat| !x.host_only() && d.on_first(x);
-            if !dense(&m.output) || !m.layers.iter().all(|l| {
-                [l.wq, l.wk, l.wv, l.wo, l.gate, l.rel, l.sink].iter().chain(l.conv_proj.iter().flatten()).all(dense)
-            }) { return None; }
+            if !dense(&m.output) { decline("the output head is not in VRAM"); return None; }
+            if let Some((ip, name)) = m.layers.iter().enumerate().find_map(|(ip, l)| {
+                let bad = [("wq", &l.wq), ("wk", &l.wk), ("wv", &l.wv), ("wo", &l.wo), ("gate", &l.gate), ("rel", &l.rel), ("sink", &l.sink)]
+                    .into_iter().find(|(_, x)| !dense(x)).map(|(n, _)| n)
+                    .or(l.conv_proj.iter().flatten().find(|x| !dense(x)).map(|_| "conv_proj"));
+                bad.map(|n| (ip, n))
+            }) {
+                decline(&format!("layer {ip} weight {name} is not in VRAM")); return None;
+            }
             let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else { full }).sum();
             let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw, c.head_dim);
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
@@ -510,6 +521,7 @@ impl Device {
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
+            crate::say!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
                 && layers.iter().all(|l| l.full_exps.is_some())
@@ -735,11 +747,16 @@ impl Device {
             if last != 0 && last != key { be.graph_drop(last)?; }
             if !self.seg_graph {
                 be.graph(key, &mut || {
+                    let prof = std::env::var_os("STRATA_DS_PROF").is_some() && !be.capturing();
+                    let mut tt = std::time::Instant::now();
                     let mut nb = 0usize;
                     for il in 0..c.loop_start {
                         self.layer_attn(be, &d, m, il, il, false, pos, true, &mut nb)?;
+                        if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                         self.layer_ffn_gpu(be, m, il, il)?;
+                        if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                     }
+                    if prof { be.sync()?; m.lap(0, tt); tt = std::time::Instant::now(); }
                     be.dtod(&self.scr, (self.s.cur - o) as usize, &self.scr, (self.s.prelude - o) as usize, 4 * n)?;
                     let n_pre = nb;
                     for pass in 0..c.loop_count {
@@ -753,6 +770,7 @@ impl Device {
                             be.dtod(&self.scr, (s.prelude - o) as usize, &self.scr, (s.cur - o) as usize, 4 * n)?;
                             nb = n_pre;
                         }
+                        let pt = tt;
                         for ip in c.loop_start..c.loop_end {
                             let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
                             if pass > 0 {
@@ -760,17 +778,24 @@ impl Device {
                                 be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n)?;
                             }
                             self.layer_attn(be, &d, m, il, ip, pass > 0, pos, true, &mut nb)?;
+                            if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                             self.layer_ffn_gpu(be, m, il, ip)?;
+                            if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                         }
+                        if prof { m.lap(1 + pass, pt); }
                     }
                     for il in c.loop_end..c.n_layer {
                         self.layer_attn(be, &d, m, il, il, false, pos, true, &mut nb)?;
+                        if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                         self.layer_ffn_gpu(be, m, il, il)?;
+                        if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                     }
+                    if prof { be.sync()?; m.lap(4, tt); tt = std::time::Instant::now(); }
                     self.finish_logits(be, &d, m, nb)?;
                     if argmax {
                         be.argmax_rows(self.s.logits, c.n_vocab, 1, self.s.amax)?;
                     }
+                    if prof { be.sync()?; m.lap(7, tt); }
                     Ok(())
                 })?;
             } else {
@@ -975,7 +1000,7 @@ impl Device {
         if self.all_full || self.seg_graph {
             let t = std::time::Instant::now();
             let (logits, _) = self.step_fast(m, tok, false);
-            m.lap(7, t);
+            m.lap(10, t);
             return logits;
         }
         let nb = self.step_layers(m, tok);
@@ -999,7 +1024,7 @@ impl Device {
         if self.all_full || self.seg_graph {
             let t = std::time::Instant::now();
             let (_, id) = self.step_fast(m, tok, true);
-            m.lap(7, t);
+            m.lap(10, t);
             return id;
         }
         let nb = self.step_layers(m, tok);

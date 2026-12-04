@@ -156,7 +156,7 @@ impl DraftGate {
 /// use, GPU experts; and the experts `Dev::admit` moved into VRAM.
 static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HYB: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-const PROF: [&str; 8] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits"];
+const PROF: [&str; 11] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits", "attn", "ffn", "step"];
 
 /// A tensor read from the mapped file only: never uploaded.
 fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
@@ -501,6 +501,9 @@ impl<'a> Inkling2Model<'a> {
             unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
+        crate::say!("inkling2: {} layers (core {}..{} x{}), n_embd {}, n_head {} @ head_dim {}, n_head_kv {}, n_expert {}, used {}, n_ff_exp {}, n_conv {}, window {}",
+            cfg.n_layer, cfg.loop_start, cfg.loop_end, cfg.loop_count, cfg.n_embd, cfg.n_head, cfg.head_dim,
+            cfg.n_head_kv, cfg.n_expert, cfg.n_used, cfg.n_ff_exp, cfg.n_conv, cfg.n_swa);
         let has = |n: &str| g.tensors.contains_key(n);
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
