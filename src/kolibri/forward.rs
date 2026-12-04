@@ -487,7 +487,7 @@ impl<'a> KolibriModel<'a> {
                         let col = |i: usize| -> Vec<Mat> { on_gpu.iter().map(|g| [g.1, g.2, g.3][i]).chain([*sh[i]]).collect() };
                         let mut pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, ..)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
                         pairs.push((0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect());
-                        if let Some(sum) = swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1) {
+                        if let Some(sum) = swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, 0.0) {
                             return (vec![], Some(sum), t.elapsed().as_secs_f32());
                         }
                     }

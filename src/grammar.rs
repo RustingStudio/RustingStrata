@@ -52,10 +52,10 @@ array  ::=
 string ::=
   "\"" (
     [^"\\\x7F\x00-\x1F] |
-    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
+    "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
   )* "\"" ws
 
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 
 # Optional space: by convention, applied in this grammar after literal chars when allowed
 ws ::= | " " | "\n" [ \t]{0,20}
@@ -66,8 +66,8 @@ const JSON_RULES: &str = r#"
 value  ::= object | array | string | number | ("true" | "false" | "null") ws
 object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
 array  ::= "[" ws ( value ("," ws value)* )? "]" ws
-string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 integer ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ws
 boolean ::= ("true" | "false") ws
 null ::= "null" ws
@@ -109,9 +109,10 @@ impl<'de> serde::Deserialize<'de> for Json {
 static NULL: Json = Json::Leaf(Value::Null);
 
 impl Json {
-    pub fn get(&self, k: &str) -> &Json {
-        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map_or(&NULL, |(_, v)| v), _ => &NULL }
+    fn get_opt(&self, k: &str) -> Option<&Json> {
+        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v), _ => None }
     }
+    pub fn get(&self, k: &str) -> &Json { self.get_opt(k).unwrap_or(&NULL) }
     fn str(&self) -> Option<&str> { if let Json::Leaf(Value::String(s)) = self { Some(s) } else { None } }
     fn null(&self) -> bool { matches!(self, Json::Leaf(Value::Null)) }
     fn opt(&self) -> Option<&Json> { (!self.null()).then_some(self) }
@@ -129,8 +130,8 @@ impl Json {
         p.strip_prefix('/')?.split('/').try_fold(self, |j, t| {
             let t = t.replace("~1", "/").replace("~0", "~");
             match j {
-                Json::Map(_) => j.opt().map(|j| j.get(&t)).and_then(Json::opt),
-                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)),
+                Json::Map(_) => j.get_opt(&t).and_then(Json::opt),
+                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)).and_then(Json::opt),
                 Json::Leaf(_) => None,
             }
         })
@@ -215,7 +216,7 @@ impl<'a> Schema<'a> {
             self.rules[i] = self.rule(target)?;
             return Ok(format!("s{i}"));
         }
-        if let Some(c) = s.get("const").opt() { return Ok(Self::lit(c)); }
+        if let Some(c) = s.get_opt("const") { return Ok(Self::lit(c)); }
         if let Some(e) = s.get("enum").opt() {
             let Json::List(e) = e else { bail!("response_format: enum must be a non-empty array") };
             ensure!(!e.is_empty(), "response_format: enum must be a non-empty array");
@@ -751,6 +752,28 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": {
             "type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/n"}, {"type": "null"}]}}, "required": ["next"]}}}}}"##);
         assert!(full(&g, r#"{"next": {"next": null}}"#) && !full(&g, "{}"));
+        // Explicit `"const": null` must match only `null`, not any JSON value.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"err": {"const": null}, "val": {"anyOf": [{"type": "string"}, {"const": null}]}},
+            "required": ["err", "val"]}}}"##);
+        assert!(full(&g, r#"{"err": null, "val": null}"#));
+        assert!(full(&g, r#"{"err": null, "val": "ok"}"#));
+        assert!(!full(&g, r#"{"err": 1, "val": null}"#), "const: null must reject non-null");
+        assert!(!full(&g, r#"{"err": "x", "val": null}"#), "const: null must reject strings");
+        assert!(!full(&g, r#"{"err": null, "val": 123}"#), "anyOf string|const:null must reject numbers");
+        // RFC 8259 escaped slashes and exponents containing zero digits in schema-derived JSON rules.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "scale": {"type": "number"}},
+            "required": ["url", "scale"]}}}"##);
+        assert!(full(&g, r#"{"url": "https:\/\/example.com\/a", "scale": 1e10}"#));
+        assert!(full(&g, r#"{"url": "<\/script>", "scale": 2.5e-10}"#));
+        // A $ref pointing to a null definition (in a map or list) must be rejected as unresolved.
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": null}}}}"##).is_err());
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [null]}}}}"##).is_err());
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [{"type": "string"}]}}}}"##);
+        assert!(full(&g, r#""ok""#) && !full(&g, "123"));
         // A large const repeated through $refs, and a $ref chain past the depth bound, are refused.
         let big = "x".repeat(4000);
         let refs = vec![r##"{"$ref": "#/$defs/a"}"##; 100].join(",");
@@ -764,7 +787,7 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
     #[test]
     fn json_grammar() {
         let g = Grammar::parse(JSON_GBNF).unwrap();
-        assert!(full(&g, r#"{"a": [1, -2.5e3, true, null], "b": {"c": "x\"é ✓"}}"#));
+        assert!(full(&g, r#"{"a": [1, -2.5e3, 1e10, 1e-10, 3e100, true, null], "b": {"c": "x\"\/é ✓"}}"#));
         assert!(full(&g, "{}"));
         assert!(!full(&g, r#"{"a": 1,}"#));
         assert!(!full(&g, "[1]"));

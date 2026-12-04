@@ -8,6 +8,13 @@ pub fn model_path() -> Option<std::path::PathBuf> {
     if p.exists() { Some(p) } else { eprintln!("SKIP: model file missing"); None }
 }
 
+/// The released Qwen4-35B-A3B (arch `qwen4exp`, MTP block in the file), or `STRATA_QWEN4`; `None` when missing.
+pub fn qwen4_path() -> Option<std::path::PathBuf> {
+    let p: std::path::PathBuf = std::env::var_os("STRATA_QWEN4").map(Into::into).unwrap_or_else(||
+        "/home/vasylt/Code/rusting/models-qwen4/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf".into());
+    if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 file missing"); None }
+}
+
 /// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
 /// counts); tests of its exact shapes and type mix skip those checks on any other.
 pub fn is_default_model(p: &std::path::Path) -> bool {
@@ -57,7 +64,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: cuda (filtered)");
     }
     if wanted("vulkan") {
-        match rusting_strata::vulkan::Vk::new(0) {
+        match vk_new() {
             Ok(g) => v.push(("vulkan", Box::new(g))),
             Err(e) if format!("{e}") == "Vulkan init" => eprintln!("SKIP: vulkan: {e:#}"),
             Err(e) => panic!("{e:#}"),
@@ -65,12 +72,30 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: vulkan (filtered)");
     }
+    if wanted("hip") {
+        match rusting_strata::hip::Gpu::new(0) {
+            Ok(g) => v.push(("hip", Box::new(g))),
+            // A missing runtime and a missing hiprtc both carry "HIP init" in the chain, the second under more context.
+            Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => eprintln!("SKIP: hip: {e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    } else {
+        eprintln!("SKIP: hip (filtered)");
+    }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan")) {
+        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
             eprintln!("SKIP: {name} (filtered)");
         }
     }
     v
+}
+
+/// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
+/// of them with "Initialization of an object has failed".
+pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rusting_strata::vulkan::Vk::new(0)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.

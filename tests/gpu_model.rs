@@ -25,7 +25,10 @@ fn gpu_forward_matches_cpu_reference() {
             let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
             let diff = got.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
             eprintln!("pos {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(w));
-            assert_eq!(ops::argmax(&got), ops::argmax(w), "pos {i}");
+            // A different argmax is allowed only where the CPU scores the GPU's choice within its own error of the
+            // CPU's: Qwen4's first token is a near-tie (CPU gap 0.0004) that HIP and Vulkan resolve differently.
+            let (ga, wa) = (ops::argmax(&got), ops::argmax(w));
+            assert!(ga == wa || w[ga] >= w[wa] - 2.0 * diff, "pos {i}: argmax {ga} vs CPU {wa} too far in CPU logits");
             assert!(diff <= tol * range, "pos {i}: {diff} vs range {range}");
         }
         eprintln!("{} tokens in {:?} (CPU {:?}), expert hits {} misses {}", ids.len(), t0.elapsed(), gm.cpu_time, gm.hits, gm.misses);
@@ -201,6 +204,102 @@ fn qwen4exp_mtp_matches() {
     let tok = Tokenizer::from_gguf(&g).unwrap();
     draft_matches_reference(&m, &tok);
     spec_matches_greedy(&m, &tok);
+}
+
+/// Released Qwen4-35B-A3B with its in-file MTP block: GPU logits match the CPU reference (steps, verify, chunked
+/// prefill), and drafted decode gives the plain greedy tokens.
+#[test]
+fn qwen4_gpu_matches_cpu() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
+    let mut st = State::new(&m.cfg);
+    let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 4, 512 << 20, 0).unwrap();
+        let mut got: Vec<Vec<f32>> = ids.iter().map(|&t| gm.step(t).unwrap()).collect();
+        gm.reset().unwrap();
+        let n = ids.len().min(gm.tmax());
+        got.extend(gm.verify(&ids[..n]).unwrap());
+        gm.reset().unwrap();
+        gm.short = 0;
+        got.push(gm.prefill(&ids).unwrap());
+        for (i, (g, w)) in got.iter().zip(want.iter().chain(&want[..n]).chain(want.last())).enumerate() {
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("{bk} row {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(g), ops::argmax(w));
+            assert!(w[ops::argmax(g)] >= w[ops::argmax(w)] - 2.0 * diff, "row {i}");
+            assert!(diff <= 0.1 * range, "row {i}: {diff} vs range {range}");
+        }
+    }
+    spec_matches_greedy(&m, &tok);
+}
+
+/// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
+/// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
+/// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.
+#[test]
+fn qwen4_slots_match_single() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let long = "The river bends twice before the old mill, where the miller keeps a ledger of every sack of grain. ".repeat(110);
+    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", long.as_str()].iter().map(|s| tok.encode(s).unwrap()).collect();
+    assert!(prompts[2].len() > 2100, "long prompt: {} tokens", prompts[2].len());
+    let plan: [&[usize]; 5] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2]];
+    // One device, then the layers split in two parts on the same GPU: each part hands the next every row's
+    // hyper-connection streams and PLE input.
+    for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
+        let mut gm = if split {
+            let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+            // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
+            unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+            let gm = GpuModel::load_split(&m, vec![gpu, second], 4096, 512, 512 << 20, 0, 3);
+            unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+            gm.unwrap()
+        } else {
+            GpuModel::load_slots(&m, gpu, 4096, 512, 512 << 20, 3).unwrap()
+        };
+        let bk = if split { format!("{bk} split {:?}", gm.part_layers()) } else { bk.to_string() };
+        assert_eq!(gm.slots(), 3, "{bk}: slots that fit");
+        gm.adapt_every = 0;
+        let mut want: Vec<Vec<Vec<f32>>> = vec![];
+        let mut toks: Vec<Vec<u32>> = vec![];
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.reset().unwrap();
+            let mut l = vec![gm.prefill(ids).unwrap()];
+            let mut t = vec![];
+            for _ in plan.iter().filter(|r| r.contains(&s)) {
+                t.push(ops::argmax(l.last().unwrap()) as u32);
+                l.push(gm.step(*t.last().unwrap()).unwrap());
+            }
+            want.push(l);
+            toks.push(t);
+        }
+        let mut got: Vec<Vec<Vec<f32>>> = vec![vec![]; 3];
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            got[s].push(gm.prefill(ids).unwrap());
+        }
+        for rows in plan {
+            let rl: Vec<(usize, u32, bool)> = rows.iter().map(|&s| (s, toks[s][got[s].len() - 1], true)).collect();
+            for (&(s, ..), (t, l)) in rl.iter().zip(gm.step_rows(&rl).unwrap()) {
+                let w = &want[s][got[s].len()];
+                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let diff = l.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+                eprintln!("{bk} slot {s} step {}: token {t}, max |dlogit| {diff:.4} (range {range:.2})", got[s].len());
+                assert_eq!(t, ops::argmax(w) as u32, "{bk} slot {s}: greedy token");
+                assert!(diff <= 0.02 * range, "{bk} slot {s}: {diff} vs range {range}");
+                got[s].push(l);
+            }
+        }
+    }
 }
 
 fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
@@ -724,9 +823,11 @@ fn gpu_image_prefill_matches_cpu() {
     assert_eq!(st.pos, p.ids.len());
     assert_eq!(st.rope_pos, [p.next_position; 4]);
 
-    for (bk, gpu) in common::backends() {
+    // Chunk 0: one token per forward; 16: text runs and image rows in batched forwards.
+    for ((bk, gpu), chunk) in [0, 16].into_iter().flat_map(|c| common::backends().into_iter().map(move |b| (b, c))) {
+        let bk = format!("{bk} chunk {chunk}");
         eprintln!("backend {bk}");
-        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let mut gm = GpuModel::load(&m, gpu, 256, chunk, 512 << 20, 0).unwrap();
         gm.adapt_every = 0;
         let got = gm.prefill_image(&p, &[feats.clone()]).unwrap();
         assert_eq!(gm.pos, p.ids.len(), "backend {bk}: KV rows");

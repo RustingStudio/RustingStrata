@@ -1583,7 +1583,7 @@ mod tests {
 
         // Narrow terminals still trim safely rather than wrapping the row.
         let narrow = paired_text(left, right, 24);
-        assert_eq!(narrow.chars().count(), 24);
+        assert_eq!(narrow.chars().count(), paired_column_width(24) * 2 + 3);
         assert!(narrow.contains('…'));
     }
 

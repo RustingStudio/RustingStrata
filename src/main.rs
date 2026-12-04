@@ -24,6 +24,16 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+/// A clap parser for a sampling number in `lo..=hi` (`lo` excluded when `open`), the ranges `serve` checks per
+/// request: a repeat penalty of 0 or a min-p above 1 otherwise ends every reply in "NaN or infinite logits".
+fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> + Clone + Send + Sync + 'static {
+    move |s| {
+        let f: f32 = s.parse().map_err(|e| format!("{e}"))?;
+        let ok = f.is_finite() && (if open { f > lo } else { f >= lo }) && f <= hi;
+        if ok { Ok(f) } else if hi == f32::MAX { Err(format!("must be a number >= {lo}")) } else { Err(format!("must be a number in {}{lo}, {hi}]", if open { "(" } else { "[" })) }
+    }
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
@@ -88,34 +98,34 @@ struct Engine {
     #[arg(long)]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
     temp: f32,
     /// Sample only from the K most likely tokens (0 = all).
     #[arg(long, default_value_t = 0)]
     top_k: usize,
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 1.0, true))]
     top_p: f32,
     /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 1.0, false))]
     min_p: f32,
     /// Default presence penalty (OpenAI `presence_penalty`); needs --temp > 0. Qwen recommends 1.5 against loops.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     presence_penalty: f32,
     /// Default frequency penalty (OpenAI `frequency_penalty`); needs --temp > 0.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     frequency_penalty: f32,
     /// Repeat penalty (llama.cpp `repeat_penalty`; 1 = off, 1.1 is a usual value) on the tokens among the last
     /// --penalty-last-n of the reply. Needs --temp > 0.
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
     repeat_penalty: f32,
-    /// How many of the reply's last tokens --repeat-penalty looks at (0 = off, -1 = the whole reply).
+    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
     #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
     penalty_last_n: i32,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
     /// already wrote, more the longer the repeat. Stops paragraph loops that a presence penalty does not. Needs --temp > 0.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 5.0, false))]
     dry_multiplier: f32,
-    #[arg(long, default_value_t = 1.75)]
+    #[arg(long, default_value_t = 1.75, value_parser = range(1.0, 4.0, true))]
     dry_base: f32,
     /// Repeats up to this many tokens long are free.
     #[arg(long, default_value_t = 2)]
@@ -123,6 +133,10 @@ struct Engine {
     /// Random seed for sampling [default: from the clock].
     #[arg(long)]
     seed: Option<u64>,
+    /// `serve`: ignore the sampling fields of requests (temperature, top_k, top_p, min_p, the penalties, DRY), so the
+    /// flags above hold for clients that send their own and cannot be told not to.
+    #[arg(long)]
+    force_sampling: bool,
     /// CPU threads for expert work [default: calibrated, else physical cores on the GPU, else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
@@ -263,6 +277,14 @@ struct Hosting {
     /// server is reached through a LAN name while bound to `0.0.0.0`. [default: $STRATA_ALLOWED_HOSTS]
     #[arg(long, value_delimiter = ',')]
     allowed_hosts: Vec<String>,
+    /// Origins whose web pages may call the server from a browser (CORS), comma-separated, or `*` for any. The
+    /// responses then carry `Access-Control-Allow-*` headers and a preflight `OPTIONS` gets `204` without a key; every
+    /// other request still needs the key. [default: none, no CORS headers]
+    #[arg(long, value_delimiter = ',', value_name = "ORIGIN")]
+    cors_origin: Vec<String>,
+    /// No chat page at `/`: it answers `404` like any unknown path (only the API is served).
+    #[arg(long)]
+    no_webui: bool,
     /// Most reply tokens a request may ask for (and the default when it asks for none) [default: what the context
     /// leaves].
     #[arg(long)]
@@ -298,7 +320,7 @@ impl Runner<'_> {
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
-            Runner::Cpu(m, st) => Ok(ts.iter().map(|&t| { let l = m.step(st, t); term::prefilled(1); l }).last().unwrap_or_default()),
+            Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
@@ -322,15 +344,19 @@ impl Runner<'_> {
         live.prefill_cached(reused);
         Ok((ids, logits, reused))
     }
-    /// Feed a prompt that contains image embeddings as a fresh sequence.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], live: &mut term::Live) -> anyhow::Result<Vec<f32>> {
+    /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
+    /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
+    /// Returns the logits and the rows reused.
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
-        match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); vision::feed_prompt(m, st, p, embs) }
-            Runner::Gpu(g) => g.prefill_image(p, embs),
-            Runner::Slot(c) => c.chat_image(p, embs),
+        let (logits, reused) = match self {
+            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
+            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
+            Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
-        }
+        }?;
+        live.prefill_cached(reused);
+        Ok((logits, reused))
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
@@ -436,12 +462,13 @@ impl Engine {
         let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
         Ok((interval, self.pretty, self.graph))
     }
-    /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it; `--mmproj none` gives none.
+    /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
+    /// embeds the vision tower; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
         match &self.mmproj {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
-            None => vision::find_sibling(model),
+            None => vision::find_sibling(model).or_else(|| vision::embedded(model)),
         }
     }
 
@@ -450,7 +477,9 @@ impl Engine {
         if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
         // SAFETY: called at the start of a command, before any thread reads these variables.
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
-        if self.device != [0] { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
+        // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
+        let given = std::env::args().any(|a| a == "--device" || a.starts_with("--device="));
+        if self.device != [0] || given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
@@ -458,6 +487,29 @@ impl Engine {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
         Ok(())
+    }
+
+    /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
+    /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
+    fn ds_threads(&self) {
+        if let Some(n) = self.threads.or_else(physical_cores) { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+    }
+
+    /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
+    /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
+    /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
+    /// this and keep the budget their fraction of free VRAM gives.
+    fn inkling_margin(&self) -> anyhow::Result<()> {
+        let mb = vram_margins(&self.vram_margin, &self.device)?;
+        rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
+        Ok(())
+    }
+
+    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2 and GigaChat 4, None for the others.
+    fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
+        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str())
+            .is_some_and(|a| rusting_strata::inkling2::is_arch(a) || a == rusting_strata::gigachat4::ARCH);
+        Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -585,10 +637,18 @@ impl Engine {
         let gpu_threads = bk.is_some().then(physical_cores).flatten();
         let threads = self.threads.or(get("threads")).or(gpu_threads);
         // Every tuning value and where it came from, so a run says what it uses.
-        let settings = |e: &Self, chunk: usize, mtp: usize| say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, e.kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+        let settings = |e: &Self, chunk: usize, mtp: usize| {
+            // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
+            let kv = match effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()) {
+                Ok((k, v)) if k == v => k,
+                Ok((k, v)) => format!("{k}/{v}"),
+                Err(_) => e.kv.clone(),
+            };
+            say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
+            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+        };
         if let Some(n) = threads {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
         }
@@ -690,6 +750,15 @@ impl Engine {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        // GigaChat 4 drafts one token a step with the MTP block of its own file.
+        if arch == rusting_strata::gigachat4::ARCH {
+            rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
+                say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
+            }
+            return;
+        }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rusting_strata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -779,6 +848,8 @@ fn vram_margins(spec: &[String], devices: &[usize]) -> anyhow::Result<Vec<usize>
 struct ImageInput {
     grids: Vec<(usize, usize)>,
     embeddings: Vec<Vec<Vec<f32>>>,
+    /// Each image's source and projector, hashed: the prefix cache keys image rows by it.
+    hashes: Vec<u64>,
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -810,20 +881,30 @@ fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     groups.len()
 }
 
-/// Decode and encode every `--image` with the projector at `mmproj`.
+/// Decode and encode every `--image` with the projector at `mmproj`. The last call's encodings are kept by source:
+/// a chat client sends its images again with every turn.
 fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    let projector = VisionProjector::open(mmproj)?;
-    let mut grids = Vec::with_capacity(images.len());
-    let mut embeddings = Vec::with_capacity(images.len());
+    use std::hash::{Hash, Hasher};
+    type Encoded = (u64, (usize, usize), Vec<Vec<f32>>);
+    static LAST: std::sync::Mutex<Vec<Encoded>> = std::sync::Mutex::new(Vec::new());
+    let mut last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut projector = None;
+    let mut kept = Vec::with_capacity(images.len());
     for src in images {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (mmproj, src).hash(&mut h);
+        let key = h.finish();
+        if let Some(i) = last.iter().position(|e| e.0 == key) { kept.push(last.swap_remove(i)); continue; }
+        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
         let img = vision::load_image(src)?;
         let t0 = Instant::now();
-        let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+        let (feats, nx, ny) = vision::encode_image(projector, &img)?;
         say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
-        grids.push((nx, ny));
-        embeddings.push(feats);
+        kept.push((key, (nx, ny), feats));
     }
-    Ok(ImageInput { grids, embeddings })
+    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect(), hashes: kept.iter().map(|e| e.0).collect() };
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+    Ok(input)
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
@@ -1078,7 +1159,7 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
     v["results"] = json!(results);
     if let Some(e) = expert {
         v["expert"] = json!({
-            "hit_rate_pct": round1(100.0 * e.hits as f64 / (e.hits + e.misses).max(1) as f64),
+            "hit_rate_pct": if e.hits + e.misses == 0 { 100.0 } else { round1(100.0 * e.hits as f64 / (e.hits + e.misses) as f64) },
             "misses": e.misses,
             "swaps": e.swaps,
             "resident": e.resident,
@@ -1143,8 +1224,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models.
-    /// One request at a time; temperature, top_k, top_p and seed are honored, greedy when left out. A request that
+    /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
+    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
+    /// greedy when left out. A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
@@ -1228,13 +1310,13 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         samples: usize,
         /// Benchmark repetitions inside each sample; their mean is used and run-to-run spread is reported.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         reps: usize,
         /// Extra discarded run before each sample (off by default: it loads the model a second time).
         #[arg(long, default_value_t = 0)]
         warmup: usize,
         /// Prompt depths of the workload matrix, comma-separated.
-        #[arg(long, value_delimiter = ',', default_value = "128,512,2048")]
+        #[arg(long, value_delimiter = ',', default_value = "128,512,2048", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
@@ -1283,11 +1365,11 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long, value_delimiter = ',', default_value = "512,4096")]
+        #[arg(long, value_delimiter = ',', default_value = "512,4096", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         #[arg(long, default_value_t = 128)]
         tg: usize,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         reps: usize,
         #[arg(long, value_parser = json_out_path)]
         json_out: Option<PathBuf>,
@@ -1397,11 +1479,35 @@ enum CalibrateSub {
 }
 
 fn main() {
+    no_power_throttling();
     if let Err(e) = start() {
         say!("error: {e:#}");
         std::process::exit(1);
     }
 }
+
+/// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,
+/// efficiency cores and coarse timers, so decode slowed down whenever the terminal was in the background. Opt out
+/// of execution speed throttling and of the timer resolution being ignored.
+#[cfg(windows)]
+fn no_power_throttling() {
+    #[repr(C)]
+    struct State { version: u32, control: u32, state: u32 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(p: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32;
+    }
+    // ProcessPowerThrottling = 4; PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1 | IGNORE_TIMER_RESOLUTION 4, state 0 = off.
+    // Fails harmlessly before Windows 10 1709 (execution speed) and Windows 11 (timer resolution).
+    let mut s = State { version: 1, control: 1 | 4, state: 0 };
+    if unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) } == 0 {
+        s.control = 1;
+        unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) };
+    }
+}
+#[cfg(not(windows))]
+fn no_power_throttling() {}
 
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
@@ -1602,7 +1708,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = Model::load_with_aux(&g, aux_g.as_ref(), &engine.lora_specs())?;
+            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.cfg.n_vocab) {
                 anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.cfg.n_vocab);
             }
@@ -1647,6 +1753,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
+                engine.ds_threads();
                 return rusting_strata::deepseek::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
@@ -1674,6 +1781,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let max_ctx = 0;
@@ -1712,13 +1820,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
+            // The CPU state grows past --ctx; refuse the prompt the same way the GPU does.
+            let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
+            anyhow::ensure!(n_in <= engine.ctx, "the prompt is {n_in} tokens, more than --ctx {}; raise --ctx", engine.ctx);
             let mut r = engine.runner(&m, &model)?;
             let mut _live = term::Live::start();
             _live.prefill_total(vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len()));
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &mut _live)?, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
@@ -1740,7 +1851,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = Gguf::open(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
-            let ids = tok.encode(&std::fs::read_to_string(&file)?)?;
+            let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
@@ -1749,12 +1860,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
+                engine.inkling_margin()?;
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
             };
             let aux_g = if ink.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() { Some(Model::load_with_aux(&g, aux_g.as_ref(), &engine.lora_specs())?) } else { None };
+            let m = if ink.is_none() { Some(engine.load_inference_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.runner(m, &model)?), None => None };
             let nv = match (&ink, &m) { (Some(im), _) => im.cfg.n_vocab, (_, Some(m)) => m.cfg.n_vocab, _ => unreachable!() };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -2000,7 +2112,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let p = m.1.canonicalize().unwrap_or_else(|_| m.1.clone());
                 if !models.iter().any(|x| x.1 == p) { models.push(m); }
             }
-            let mut args = interface_args(&mut std::io::stdin().lock(), models)?;
+            let mut args = interface_args(&mut std::io::stdin().lock(), models, rusting_strata::cuda::device_uuids().len())?;
             if let Ok(p) = std::path::Path::new(&args[2]).canonicalize() {
                 let keep: Vec<_> = std::iter::once(&p).chain(old.iter().filter(|&o| *o != p)).take(10).map(|p| p.to_string_lossy()).collect();
                 let _ = std::fs::create_dir_all(hist.parent().unwrap()).and_then(|_| std::fs::write(&hist, keep.join("\n") + "\n"));
@@ -2045,6 +2157,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
                 let _live = term::Live::start();
+                engine.ds_threads();
                 return rusting_strata::deepseek::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
@@ -2068,6 +2181,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2111,13 +2225,30 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
                 msgs.push(Msg::new("user", line.trim_end()));
+                // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
+                // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
+                // image prompt can still run into "context full".
+                let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
+                if over(&alone)? {
+                    eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
+                    msgs.pop();
+                    continue;
+                }
+                let mut dropped = 0;
+                while over(&msgs)? {
+                    msgs.drain(first..first + 2);
+                    dropped += 1;
+                }
+                if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
                 let mut _live = term::Live::start();
                 let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &mut _live)?;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
                         (ids, logits)
                     }
                     None => {
@@ -2126,7 +2257,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                 };
                 let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
-                (smp.seen.clear(), smp.hist.clear());  // the penalties count this reply only, not the earlier turns
+                smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
@@ -2138,6 +2269,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Ok(false)
                 })?;
                 println!("{}", if dim { "\x1b[0m" } else { "" });
+                if out.len() == cap && cap < n { eprintln!("(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
                 // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate.
                 let hit = match (h0, r.expert_summary()) {
                     (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses =>
@@ -2161,6 +2293,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
+            let no_webui = host.no_webui;
             let mut allowed_hosts = host.allowed_hosts.clone();
             if allowed_hosts.is_empty() && let Ok(v) = std::env::var("STRATA_ALLOWED_HOSTS") {
                 allowed_hosts.extend(v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned));
@@ -2184,6 +2317,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     .with_context(|| format!("opening {}", f.display()))?)),
                 None => None,
             };
+            if !host.cors_origin.is_empty() { let _ = serve::CORS_ORIGINS.set(host.cors_origin.clone()); }
             let max_waiting = host.max_waiting.map_or(usize::MAX, |n| n.max(1));
             anyhow::ensure!(host.max_per_key != Some(0), "--max-per-key must be at least 1");
             let url = format!("http://{addr}/");
@@ -2247,13 +2381,22 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 let (tx, oc, st, a, k, allowed, held, hub, offer) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone());
                 std::thread::spawn(move || {
-                    let q = c.set_read_timeout(Some(Duration::from_secs(30))).and_then(|_| c.set_write_timeout(Some(Duration::from_secs(30))))
-                        .map_err(Into::into).and_then(|_| serve::read_request(&mut BufReader::new(&c)));
+                    let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
+                        .and_then(|_| serve::read_request(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME))));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
-                        let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         oc.fetch_sub(1, Relaxed);
                     };
+                    // `--cors-origin`: every response head carries the CORS lines, and a browser's preflight is
+                    // answered before the key check (it carries no key); the request after it still needs the key.
+                    if let Ok(r) = &q { serve::cors_keep(&c, r); }
+                    if let Ok(r) = &q && r.method == "OPTIONS" && serve::CORS_ORIGINS.get().is_some() {
+                        let _ = serve::cors(&c);
+                        let _ = write!(&c, "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", serve::cors_lines(&r.origin, &r.cors_headers));
+                        oc.fetch_sub(1, Relaxed);
+                        return;
+                    }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
                         let (model, loading, slots, unloaded) = { let g = st.lock().unwrap(); (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded) };
@@ -2269,7 +2412,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
                         if r.path == "/metrics" {
                             let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -2312,8 +2455,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             say!("request {i}: {e:#}");
                             return reply(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}), "400 Bad Request");
                         }
-                        Ok(r) if r.method == "GET" && r.path == "/" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}", PAGE.len());
+                        Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
+                            oc.fetch_sub(1, Relaxed);
+                            return;
+                        }
+                        // The KaTeX files of the page (math in replies), under /katex/ with the same checks as the page.
+                        // The files never change with the server running, so the browser may keep them.
+                        Ok(r) if r.method == "GET" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
+                            && let Some(file) = r.path.strip_prefix("/katex/")
+                            && let Some((_, ty, b)) = serve::KATEX.iter().find(|&(n, _, _)| *n == file) => {
+                            let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nCache-Control: max-age=31536000, immutable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                            let _ = c.write_all(b);
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -2362,7 +2515,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             None => {
                                 say!("request {i}: {} already has {cap} requests open, answered 429", w.name);
                                 let b = json!({"error": {"message": format!("this key already has {cap} requests open, retry later"), "type": "rate_limit_error"}}).to_string();
-                                let _ = write!(&c, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                                let _ = write!(&c, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                                 oc.fetch_sub(1, Relaxed);
                                 return;
                             }
@@ -2436,7 +2589,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let (mut c, ..) = s.parked.lock().unwrap().take().unwrap();
                         s.waiting.fetch_sub(1, Relaxed);
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
-                        let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
                         match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
                     }
@@ -2448,7 +2601,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
-                        let _ = write!(w.unwrap(), "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let mut w = w.unwrap(); let _ = write!(w, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
                     }
                 }
             }
@@ -2517,11 +2670,15 @@ fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: 
 
 /// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).
 fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
-    rusting_strata::deepseek::chat::gpu_defaults();
+    rusting_strata::deepseek::chat::ds_defaults();
+    engine.ds_threads();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = rusting_strata::deepseek::forward::DsModel::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2555,15 +2712,22 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
-/// `strata bench` for a token-by-token forward (GPU matvecs when enabled).
+/// `strata bench` for a token-by-token forward (GPU matvecs when enabled); `$decode` runs the greedy tokens and
+/// returns their count (`step` after step by default).
 macro_rules! bench_tokenwise {
     ($name:ident, $model:ty) => {
+        bench_tokenwise!($name, $model, |m: &mut $model, logits: Vec<f32>, eos: &[u32], tg: usize| decode_greedy_big(&mut |t| m.step(t), logits, eos, tg), 0);
+    };
+    ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = <$model>::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2573,7 +2737,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
             let logits = m.prefill(&ids);
             p.push(n as f64 / t.elapsed().as_secs_f64());
             let t = Instant::now();
-            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            let k = ($decode)(&mut m, logits, &eos, tg);
             d.push(k as f64 / t.elapsed().as_secs_f64());
         }
         let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -2590,7 +2754,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         ctx: engine.ctx,
         chunk: 1,
         kv: &engine.kv,
-        mtp: 0,
+        mtp: $mtp,
         tg,
         reps,
     };
@@ -2600,7 +2764,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 }
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model);
+bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut k = 0;
+    m.drafts = (0, 0);
+    rusting_strata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
+    if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{}", m.drafts.1, m.drafts.0); }
+    k
+}, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
@@ -2611,6 +2781,9 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2655,6 +2828,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     rusting_strata::inkling2::chat::gpu_defaults();
+    engine.inkling_margin()?;
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2666,6 +2840,9 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     let mut m = opts.build_model(g, &tok)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -2702,7 +2879,12 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     if m.drafts.0 > 0 {
         say!("speculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
-    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    // A layer whose experts are one slab on a card makes no expert-cache lookups, so its tensors count as resident here;
+    // the hit rate is that of the cache alone (with every layer in slabs there is no lookup, and it says 100%).
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert).map(|mut e| {
+        e.resident = (e.resident + 3 * m.slab_layers() * m.cfg.n_expert).min(e.total);
+        e
+    });
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
@@ -2727,6 +2909,9 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
     let eos = tok.eos_ids();
     let chunk = std::env::var("STRATA_GLM_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
     let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
     for &n in pp {
         let ids = prose(&tok, n)?;
         let (mut p, mut d) = (Vec::new(), Vec::new());
@@ -3056,6 +3241,13 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
         // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
         if default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
+        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
+        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
+        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
+        if default_chunk <= s.ctx {
+            let (p, d) = (s.pp.iter().max().copied().unwrap_or(0) as f64, default_chunk as f64);
+            chunks.retain(|&c| c == d || p >= d && (c < d || p > d));
+        }
         if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
         chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         space.push(KnobSpec::new("chunk", chunks, false));
@@ -3065,8 +3257,10 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
         // never crossed a workload depth (128/512/2048), so every candidate measured the same timings. One
         // threshold just above each --pp depth flips exactly that depth into the short path; 32 is the default.
+        // Depths past 4096 are left out: a 16K prompt on the short path runs token by token for minutes, and its
+        // samples used up the time budget without ever winning (issue #168).
         let mut short: Vec<f64> = vec![32.0];
-        short.extend(s.pp.iter().map(|&pp| pp.saturating_add(1) as f64));
+        short.extend(s.pp.iter().filter(|&&pp| pp <= 4096).map(|&pp| pp.saturating_add(1) as f64));
         short.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         short.dedup();
         debug_assert!(short.contains(&32.0));
@@ -3423,6 +3617,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
+        let mut feed = false;
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -3441,9 +3636,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
-            Runner::Slot(c) if free && smp.temp <= 0.0 => { ahead = Some(c.step(next, false)?.0); vec![next] }
+            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
+            // is emitted before it is fed (else every request's first token waits for all queued prefills).
+            Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
+        macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
+            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            _ => logits = r.step(next)?,
+        } } } }
         for t in toks {
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
@@ -3460,10 +3661,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     if !in_think && tail.contains("<think>") { in_think = true; }
                     if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
                 }
-                if emit(&s)? { stopped = true; break 'outer; }
+                if emit(&s)? { stopped = true; if feed { r.step(next)?; } break 'outer; }
                 start = out.len();
             }
         }
+        feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
             let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
             let mut close_ids = tok.encode(close_str)?;
@@ -3496,9 +3698,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
-/// the last row and then a path to a file or to a folder to list), the mode, GPU or CPU, the context length and, for a server, the
-/// address. An empty answer takes the default in brackets.
-fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u64)>) -> anyhow::Result<Vec<String>> {
+/// the last row and then a path to a file or to a folder to list), the mode, GPU or CPU, which GPUs (every one of the
+/// `gpus` found by default), the context length and, for a server, the address. An empty answer takes the default in
+/// brackets.
+fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u64)>, gpus: usize) -> anyhow::Result<Vec<String>> {
     let on = term::out();
     let mut ask = |q: &str, default: &str| -> anyhow::Result<String> {
         if default.is_empty() { print!("{q}: "); } else { print!("{q} {}: ", term::paint(on, "2", &format!("[{default}]"))); }
@@ -3542,6 +3745,13 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 
     head("Settings");
     let gpu = !ask("run on the GPU (y/n)", "y")?.to_lowercase().starts_with('n');
+    // Several GPUs split the layers (issue #153).
+    let all = (0..gpus.max(1)).map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+    let devices = if !gpu { String::new() } else { loop {
+        let a = ask("GPUs to use, by number (such as 0,1)", &all)?.replace(' ', "");
+        if a.split(',').all(|d| d.parse::<usize>().is_ok()) { break a; }
+        println!("GPU numbers separated by commas, such as 0,1");
+    } };
     let ctx = loop {
         let a = ask("context length in tokens", "default")?;
         if a == "default" || a.parse::<usize>().is_ok_and(|n| n > 0) { break a; }
@@ -3551,6 +3761,7 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 
     let mut args: Vec<String> = vec![["chat", "serve", "serve", "bench"][mode - 1].into(), "--model".into(), model.to_string_lossy().into()];
     if gpu { args.push("--gpu".into()); }
+    if !devices.is_empty() && devices != "0" { args.extend(["--device".into(), devices]); }
     if ctx != "default" { args.extend(["--ctx".into(), ctx]); }
     if !addr.is_empty() { args.extend(["--addr".into(), addr]); }
     if mode == 2 { args.push("--open".into()); }
@@ -3731,8 +3942,8 @@ enum Job {
     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
     Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
-    /// `prefill_image` in a free slot, answered as `Chat` (no tokens reused).
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    /// `prefill_image_with` in a free slot, answered as `Chat`.
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -3770,9 +3981,9 @@ impl Client {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        let (p, embs) = (p.clone(), embs.to_vec());
-        Ok(self.submit(|owner, gone, back| Job::Image { p, embs, owner, gone, back })?.0)
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+        let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, keep, owner, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -4015,10 +4226,10 @@ impl Serving {
                                     g.owner = *owner;
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, &mut between).map(|l| (l, 0))]
+                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -4141,15 +4352,17 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
+    // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
+    let margin_mb = engine.own_margin(&g)?;
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
             "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
-            "deepseek41" => rusting_strata::deepseek::chat::serve(&g, &tok, &name)?,
+            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve(&g, &tok, &name)? }
             rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
@@ -4165,6 +4378,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
+    if r.expert_bytes_per_token() > 0 {
+        rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
+    }
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
@@ -4180,7 +4396,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
-        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
     s.stats.lock().unwrap().unload(None);
@@ -4204,13 +4420,17 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
 struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
-    fn new() -> OwnState {
+    /// Called before a model of its own forward opens the GPUs: `margin` is the Inkling 2 `--vram-margin` (None for
+    /// the other architectures, which keep the budget their fraction of free VRAM gives).
+    fn new(margin: Option<&[usize]>) -> OwnState {
+        if let Some(mb) = margin { rusting_strata::deepseek::mat::dev_set_margin_mb(mb) }
         OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
 
 impl Drop for OwnState {
     fn drop(&mut self) {
+        // `dev_free` clears the margin too.
         rusting_strata::deepseek::mat::dev_free();
         for (k, v) in &self.0 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
@@ -4247,10 +4467,68 @@ fn open_browser(url: &str) {
 /// One Messages API stream event.
 fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
-/// Streamed reply text as a Messages API text block (index 0), started by the first piece.
-fn text_delta(w: &mut impl Write, opened: &mut bool, t: &str) -> anyhow::Result<()> {
-    if !std::mem::replace(opened, true) { sse(w, json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))?; }
-    sse(w, json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}))
+/// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
+fn split_think(open: bool, text: &str) -> (String, String) {
+    let mut th = Think::new(open);
+    let (mut r, mut a) = th.feed(text);
+    let (r2, a2) = th.finish();
+    r += &r2;
+    a += &a2;
+    (r, a)
+}
+
+/// The content of a whole Messages API reply: the reasoning as a `thinking` block (its signature empty: a local model
+/// has none to give), then the answer as a `text` block, then the tool calls.
+fn anthropic_content(reasoning: &str, text: &str, uses: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let thinking = (!reasoning.is_empty()).then(|| json!({"type": "thinking", "thinking": reasoning, "signature": ""}));
+    let text = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+    thinking.into_iter().chain(text).chain(uses).collect()
+}
+
+/// A streamed Messages API reply: the reasoning as a `thinking` block, then the answer as a `text` block. Each block
+/// starts with its first piece and stops before the next one starts; `next` is the index the next block (a tool
+/// call) takes. A thinking block gets an empty `signature_delta` before it stops, as the API requires.
+struct AnthStream { think: Think, open: Option<bool>, next: usize }
+
+impl AnthStream {
+    fn new(think_open: bool) -> AnthStream { AnthStream { think: Think::new(think_open), open: None, next: 0 } }
+    /// Sends what is safe to send of `t` (a `</think>` split over two pieces waits for the second).
+    fn feed(&mut self, w: &mut impl Write, t: &str) -> anyhow::Result<()> {
+        let p = self.think.feed(t);
+        self.send(w, p)
+    }
+    /// Sends `rest` and what the splitter still holds, then stops the open block.
+    fn finish(&mut self, w: &mut impl Write, rest: &str) -> anyhow::Result<()> {
+        self.feed(w, rest)?;
+        let p = self.think.finish();
+        self.send(w, p)?;
+        self.close(w)
+    }
+    fn send(&mut self, w: &mut impl Write, (r, a): (String, String)) -> anyhow::Result<()> {
+        self.piece(w, true, &r)?;
+        self.piece(w, false, &a)
+    }
+    fn piece(&mut self, w: &mut impl Write, thinking: bool, t: &str) -> anyhow::Result<()> {
+        if t.is_empty() { return Ok(()); }
+        if self.open != Some(thinking) {
+            self.close(w)?;
+            // The same shape as a whole reply's block; the (empty) signature also comes as a `signature_delta` at the end.
+            let block = if thinking { json!({"type": "thinking", "thinking": "", "signature": ""}) } else { json!({"type": "text", "text": ""}) };
+            sse(w, json!({"type": "content_block_start", "index": self.next, "content_block": block}))?;
+            self.open = Some(thinking);
+        }
+        let delta = if thinking { json!({"type": "thinking_delta", "thinking": t}) } else { json!({"type": "text_delta", "text": t}) };
+        sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": delta}))
+    }
+    fn close(&mut self, w: &mut impl Write) -> anyhow::Result<()> {
+        let Some(thinking) = self.open.take() else { return Ok(()) };
+        if thinking {
+            sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": {"type": "signature_delta", "signature": ""}}))?;
+        }
+        sse(w, json!({"type": "content_block_stop", "index": self.next}))?;
+        self.next += 1;
+        Ok(())
+    }
 }
 
 fn llama_timings(l: &serve::Last) -> serde_json::Value {
@@ -4275,7 +4553,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     let send = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
         let b = v.to_string();
         if head_sent { return Ok(write!(w, "data: {b}\n\n")?) }
-        Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())?)
+        Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
     let serve::Request { method, path, host, auth, json, body, .. } = match q {
@@ -4287,7 +4565,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     };
     let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
     // Browsers can reach a loopback server: the Host check stops DNS rebinding, and requiring a JSON content type
-    // makes a cross-site POST need a CORS preflight, which is never answered.
+    // makes a cross-site POST need a CORS preflight, which is answered only with `--cors-origin`.
     // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
     let keys = s.keys.read().unwrap().clone();
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
@@ -4395,19 +4673,26 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
-            match serve::messages_body(&body).and_then(|b| serve::chat_request(&b)) {
-                Ok(req) => {
-                    let prompt = l.tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
-                    let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-                    let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
-                        let mmproj = e.mmproj_for(&l.path);
-                        let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                        let input = load_images(mmproj, &images)?;
-                        build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
-                    };
-                    send(&mut w, "200 OK", json!({"input_tokens": n}))
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
+            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|req| {
+                let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+                let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+                Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    let input = load_images(mmproj, &images)?;
+                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                })
+            });
+            match n {
+                Ok(n) => send(&mut w, "200 OK", json!({"input_tokens": n})),
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    sent
                 }
-                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             }
         }
         // The Anthropic Messages API (Claude Code) is translated to a chat request, and the reply back.
@@ -4422,6 +4707,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            // Qwen4 reads the effort level itself; "off" turns its thinking off.
+            let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+            req.think = think;
+            if e.force_sampling { req.drop_sampling(); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             let draft_start = match r { Runner::Gpu(g) => g.drafts, _ => (0, 0) };
             // The `done:` line of a chat request, and its line in the usage log.
@@ -4481,16 +4770,28 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
             let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-            let image_input = if images.is_empty() { None } else {
-                let mmproj = e.mmproj_for(&l.path);
-                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                Some(load_images(mmproj, &images)?)
+            // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
+            let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
+                let image_input = if images.is_empty() { None } else {
+                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                    Some(load_images(mmproj, &images)?)
+                };
+                let vision_prompt = match &image_input {
+                    Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
+                    None => None,
+                };
+                let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
+                Ok((image_input, vision_prompt, ids))
+            })() {
+                Ok(x) => x,
+                Err(err) => {
+                    let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                    // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                    serve::exit_if_gpu_dead(&err);
+                    return sent;
+                }
             };
-            let vision_prompt = match &image_input {
-                Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
-                None => None,
-            };
-            let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
             // One line per chat request, and one when it finishes (see `log` above).
             say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
@@ -4527,12 +4828,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let tools = req.tool_calls && !req.tools.is_empty();
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
-            let mut opened = false;  // Messages API stream: the text block has started
             let mut hold = Hold::new(tools, req.stop);
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
             let mut think = Think::new(think_open);
+            let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
             let n_system = tok.encode(&system)?.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
@@ -4551,9 +4852,19 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let logits;
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
-                if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?; }
+                if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings, &mut _live)?, 0),
+                    Some(p) => {
+                        // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                        let input = image_input.as_ref().unwrap();
+                        let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                        let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
+                        let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
+                        let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                            .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep, &mut _live)?;
+                        (p.ids.clone(), logits, reused)
+                    }
                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
@@ -4581,7 +4892,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let t = hold.push(t);
                     if req.stream {
                         if !t.is_empty() {
-                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { text_delta(&mut w, &mut opened, &t)?; }
+                            if !anth { send_split(&mut w, &chunk, think.feed(&t))?; } else { blocks.feed(&mut w, &t)?; }
                             last_stream_activity = Instant::now();
                         } else if last_stream_activity.elapsed() >= Duration::from_secs(15) {
                             w.write_all(b": keep-alive\n\n")?;
@@ -4634,10 +4945,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text.
-            let calls = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
+            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
+            // drops the rest. One cut by max_tokens still says "length".
+            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
+            let whole = full.is_some();
+            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
-            last.finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" }.into();
+            last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
             let timings = llama_timings(&last);
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
@@ -4647,24 +4963,32 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     if stream { c["index"] = k.into(); }
                     c
                 }).collect();
-                if stream { json!({"tool_calls": c}) }
-                else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+                if stream {
+                    // A stream sent the reasoning already, as `reasoning_content` deltas before the calls.
+                    json!({"tool_calls": c})
+                } else {
+                    // The text before the calls opens with the reasoning when the prompt ended in an open think block.
+                    let (r, a) = split_think(think_open, content);
+                    let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
+                    if !r.is_empty() { m["reasoning_content"] = r.into(); }
+                    m
+                }
             };
             if anth {
-                let reason = if calls.is_some() { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
+                let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
                 if !req.stream {
-                    let text = calls.as_ref().map_or(&hold.text, |c| &c.0);
-                    let content: Vec<_> = (!text.is_empty()).then(|| json!({"type": "text", "text": text})).into_iter().chain(uses).collect();
+                    let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
+                    let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                if calls.is_none() && !hold.rest().is_empty() { text_delta(&mut w, &mut opened, hold.rest())?; }
-                if opened { sse(&mut w, json!({"type": "content_block_stop", "index": 0}))?; }
+                // A parsed call's text stays held back: only the text before it (already sent) goes out.
+                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
                 for (k, u) in uses.iter().enumerate() {
-                    let (index, input) = (k + opened as usize, u["input"].to_string());
+                    let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
                     start["input"] = json!({});
                     sse(&mut w, json!({"type": "content_block_start", "index": index, "content_block": start}))?;
@@ -4674,7 +4998,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
-            let finish = if calls.is_some() { "tool_calls" } else if stop { "stop" } else { "length" };
+            let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
@@ -4693,10 +5017,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let mut th = Think::new(think_open);
-                    let (mut r, mut a) = th.feed(&hold.text);
-                    let (r2, a2) = th.finish();
-                    r += &r2; a += &a2;
+                    let (r, a) = split_think(think_open, &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
                 send(&mut w, "200 OK", json!({"id": id, "object": "chat.completion", "created": created, "model": name,
@@ -4708,18 +5029,88 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
 }
 
 #[cfg(test)]
+mod messages_api_tests {
+    use super::*;
+
+    /// The events a Messages API stream wrote, one line each.
+    fn events(out: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(out).split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: "))).map(|d| {
+            let e: serde_json::Value = serde_json::from_str(d).unwrap();
+            let (i, d) = (&e["index"], &e["delta"]);
+            match e["type"].as_str().unwrap() {
+                "content_block_start" => format!("start {i} {}", e["content_block"]["type"].as_str().unwrap()),
+                "content_block_stop" => format!("stop {i}"),
+                _ => match d["type"].as_str().unwrap() {
+                    "thinking_delta" => format!("{i} thinking {:?}", d["thinking"].as_str().unwrap()),
+                    "text_delta" => format!("{i} text {:?}", d["text"].as_str().unwrap()),
+                    t => format!("{i} {t} {:?}", d["signature"].as_str().unwrap_or("")),
+                },
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn streamed_reasoning_is_a_thinking_block_before_the_text() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        for p in ["Let me", " think.\n</th", "ink>\n\nThe answer", " is 4."] { b.feed(&mut out, p).unwrap(); }
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "Let me""#, r#"0 thinking " think.\n""#, r#"0 signature_delta """#,
+            "stop 0", "start 1 text", r#"1 text "The answer""#, r#"1 text " is 4.""#, "stop 1"]);
+        assert_eq!(b.next, 2);  // a tool call would be block 2
+        // The thinking block starts with the same fields as a whole reply's: an empty signature included.
+        let start: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out).lines()
+            .find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+        assert_eq!(start["content_block"], json!({"type": "thinking", "thinking": "", "signature": ""}));
+    }
+
+    #[test]
+    fn streamed_reply_without_think_block_is_one_text_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(false));
+        b.feed(&mut out, "Hi").unwrap();
+        b.finish(&mut out, " there").unwrap();
+        assert_eq!(events(&out), ["start 0 text", r#"0 text "Hi""#, r#"0 text " there""#, "stop 0"]);
+        assert_eq!(b.next, 1);
+    }
+
+    #[test]
+    fn reasoning_cut_off_by_max_tokens_still_stops_its_block() {
+        let (mut out, mut b) = (Vec::new(), AnthStream::new(true));
+        b.feed(&mut out, "still thinking").unwrap();
+        b.finish(&mut out, "").unwrap();
+        assert_eq!(events(&out), ["start 0 thinking", r#"0 thinking "still thinking""#, r#"0 signature_delta """#, "stop 0"]);
+    }
+
+    #[test]
+    fn whole_reply_puts_reasoning_in_a_thinking_block() {
+        let (r, a) = split_think(true, "Reasoning.\n</think>\n\n391");
+        assert_eq!((r.as_str(), a.as_str()), ("Reasoning.", "391"));
+        assert_eq!(split_think(false, "no think block"), (String::new(), "no think block".to_string()));
+        let types = |c: Vec<serde_json::Value>| c.iter().map(|b| b["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(anthropic_content(&r, &a, vec![json!({"type": "tool_use"})])), ["thinking", "text", "tool_use"]);
+        assert_eq!(types(anthropic_content("", "391", vec![])), ["text"]);
+        assert_eq!(anthropic_content(&r, &a, vec![])[0], json!({"type": "thinking", "thinking": "Reasoning.", "signature": ""}));
+    }
+}
+
+#[cfg(test)]
 mod interface_tests {
     #[test]
     fn answers_become_the_arguments_of_the_command() {
         let models = vec![("a.gguf".to_string(), "/m/a.gguf".into(), 1), ("b.gguf".to_string(), "/m/b.gguf".into(), 2)];
         // Model 9 does not exist, row 3 asks for a path and /no/such is not one, and mode 7 does not exist: each is
         // asked again. Then model 2, API server, GPU, 8192, default address.
-        let args = super::interface_args(&mut &b"9\n3\n/no/such\n2\n7\n3\n\nmany\n8192\n\n"[..], models.clone()).unwrap();
+        // GPUs "x" are asked again; the default takes the one GPU.
+        let args = super::interface_args(&mut &b"9\n3\n/no/such\n2\n7\n3\n\nx\n\nmany\n8192\n\n"[..], models.clone(), 1).unwrap();
         assert_eq!(args, ["serve", "--model", "/m/b.gguf", "--gpu", "--ctx", "8192", "--addr", "127.0.0.1:8080"]);
+        // Two GPUs: both by default, or the one asked for.
+        let args = super::interface_args(&mut &b"1\n4\n\n\n\n"[..], models.clone(), 2).unwrap();
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "0,1"]);
+        let args = super::interface_args(&mut &b"1\n4\n\n1\n\n"[..], models.clone(), 2).unwrap();
+        assert_eq!(args, ["bench", "--model", "/m/a.gguf", "--gpu", "--device", "1"]);
         // Every default, on the CPU: chat with the first model.
-        let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone()).unwrap();
+        let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone(), 2).unwrap();
         assert_eq!(args, ["chat", "--model", "/m/a.gguf"]);
-        assert!(super::interface_args(&mut &b"1\n"[..], models).is_err(), "the input ended before the last answer");
+        assert!(super::interface_args(&mut &b"1\n"[..], models, 1).is_err(), "the input ended before the last answer");
     }
 }
 
@@ -5051,7 +5442,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new();
+        let st = super::OwnState::new(None);
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -5281,6 +5672,17 @@ mod calibrate_cli_tests {
     }
 
     #[test]
+    fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        (s.pp, s.ctx) = (vec![512], 8192);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
+        (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
+        s.pp = vec![6000];
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+    }
+
+    #[test]
     fn the_baseline_chunk_is_each_engines_own_default() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
@@ -5302,6 +5704,15 @@ mod calibrate_cli_tests {
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
+    /// Sampling flags take the ranges `serve` checks per request: out of them every reply would end in NaN logits.
+    #[test]
+    fn sampling_flags_are_range_checked() {
+        use clap::Parser;
+        let ok = |a: &str| Cli::try_parse_from(["rs", "generate", "--model", "m.gguf", "--prompt", "hi", a]).is_ok();
+        assert!(ok("--repeat-penalty=1.1") && ok("--min-p=0.05") && ok("--presence-penalty=-1.5") && ok("--temp=0"));
+        assert!(!ok("--repeat-penalty=0") && !ok("--min-p=5") && !ok("--top-p=0") && !ok("--temp=-1") && !ok("--temp=inf"));
+    }
+
     #[test]
     fn short_candidates_cross_the_workload_depths() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
@@ -5310,6 +5721,9 @@ mod calibrate_cli_tests {
         assert_eq!(short, &vec![32.0, 129.0, 513.0, 2049.0]);
         // Every threshold above its depth makes that workload take the short path; none is inert.
         for &pp in &s.pp { assert!(short.iter().any(|&t| t > pp as f64 && t <= (pp + 1) as f64)); }
+        let mut deep = CalibSettings::new(PathBuf::from("m.gguf"));
+        deep.pp = vec![512, 4096, 16384];
+        assert_eq!(build_space("qwen35moe", &deep, true).last().unwrap().values, vec![32.0, 513.0, 4097.0]);
     }
 
     #[test]

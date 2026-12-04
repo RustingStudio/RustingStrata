@@ -8,7 +8,8 @@ Everything here applies to `rustingstrata chat`, `generate`, `bench` and `serve`
 `rustingstrata interface` is a short set of questions in the terminal: the model (a numbered list of the last 10
 models picked here, the last one first, then the models folder and the Hugging Face and llama.cpp caches; its last
 row takes a path to one file, or to a folder whose models it then lists), the mode (chat in the terminal,
-chat page in the browser, API server, speed test), GPU or CPU, the context length and, for a server, the address.
+chat page in the browser, API server, speed test), GPU or CPU, which GPUs (every NVIDIA card by default; for other
+cards type their numbers, such as 0,1), the context length and, for a server, the address.
 Enter takes the default in brackets. It prints the command the answers make and runs it, so the command can be
 copied for the next time. `--models-dir DIR` lists another folder.
 
@@ -89,10 +90,30 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 ## Flags
 
 - `--backend NAME` GPU backend: `cuda`, `vulkan` or `hip` (AMD cards through ROCm, one device per run, see [HIP.md](HIP.md)). Without it CUDA is used when it loads, else Vulkan.
+- `--fast-cpu` (without `--gpu`) runs the CPU path with integer kernels instead of the F32 reference: activations
+  are quantized to 8 bits (Q8_K) and dotted with the quantized weights directly, AVX2 where the machine has it.
+  Compatible formats can share a Q8_K dot using integer codes and a scale and offset per weight group. Q1_0,
+  PQ2_0, Q8_1, Q8_K, MXFP4 and TQ2_0 use the shared CPU path by default. Set `STRATA_CPU_SHARED_INT=1` to select it for
+  the Q and IQ variants that also have dedicated kernels. The newly supported Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 formats are CPU-only.
+  Formats without an integer kernel use a vectorized F32 dot. Batched prefill reuses unpacked
+  weights across tokens without storing an expanded copy of the model. Logits can differ slightly from the reference, so greedy
+  text can differ at a near tie. It is the mode to use on a machine without a usable GPU, including laptops whose
+  integrated GPU is slower than their cores (on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s on
+  `--fast-cpu` and 2.5 tok/s on Vulkan). The prompt is prefilled 32 tokens at a time per layer, with the same
+  result as feeding it token by token; Ternary Bonsai 2B Q2_0 on that CPU: prefill about 15 tok/s, decode about
+  7.5 tok/s (`STRATA_CPU_PREFILL_CHUNK` sets the chunk). PTQ1_0 weights (Ternary Bonsai from PrismML) are copied at
+  load to a 2-bit layout whose codes unpack with a shift and a mask, read in tiles of 8 rows when decoding and of 2 rows
+  by 4 tokens when prefilling: Ternary Bonsai 2.5 27B on that CPU decodes 1.7 tok/s instead of 0.7 and prefills 2.5
+  tok/s instead of 1.8. The copy is 34/28 of the file's size in RAM (6.3 GB for the 27B); `STRATA_PTQ1_REPACK=0` keeps
+  the file's layout. Models with hyper-connections or sparse attention
+  (`qwen4exp`, `sensenova_loop`) prefill token by token. A `--lora` adapter stays a run-time correction on this path, see
+  [LORA.md](LORA.md). Applies to the Qwen-family forward; DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore it.
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
   distribution. Needs a GGUF with an MTP head (for example the Qwen3.6-35B-A3B MTP files).
   Qwen3.8-Flash-Next (`qwen4exp`) takes its head from a companion file: `--mtp-model mtp-...-shared-Q8_0.gguf`.
+  GigaChat 4 (`gigachat4`) drafts one token a step with the MTP block of its own file (`--mtp 1`, greedy decode on
+  a GPU, not with a grammar). It is off by default; at a near tie the greedy output can differ from a run without it.
   Drafts only pay when most experts are in VRAM: on the 12 GB reference machine with the IQ2_XS file (CPU experts
   on most tokens) `--mtp 1` decodes slower than no drafts. With a `--device 0,1` split the head runs on the
   last device (EAGLE3 heads excepted: those decode without drafts on a split).
@@ -199,6 +220,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
+- `--no-webui` (`serve`) serves only the API: `/` answers `404` instead of the chat page.
+- `--cors-origin http://127.0.0.1:9999` (`serve`, comma-separated, or `*` for any origin) lets a web UI served from
+  another origin call the server from a browser. The responses carry `Access-Control-Allow-Origin` (the request's
+  origin when it is listed, or `*`), `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization`,
+  `Content-Type`, `x-api-key` and what the preflight asks for) and `Vary: Origin`, and a preflight `OPTIONS` is
+  answered `204` before the key check. Every other request still needs the key. Without the flag no CORS headers
+  are sent and a browser on another origin cannot call the server. Set `--api-key` with it: without a key any page
+  the browser opens may then use the server.
 - `--auto-unload 600` (`serve`) frees the model after 600 seconds without a chat request: the VRAM and the memory of
   the process go back to the system, so an idle home server does not hold the GPU. The next chat request loads the
   model again with the same options and is answered after the load; the model stays in `/v1/models` meanwhile, and
@@ -273,8 +302,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
   Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on, because the grammar
   holds for the thinking text too. A grammar that does not parse is a `400` with the reason. With a grammar or a
-  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request, and each token checks the whole vocabulary
-  against the grammar (about 10 ms per token for a 150K vocabulary). `/v1/messages` takes neither field.
+  bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
+  model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
+  that let free text through). `/v1/messages` takes neither field.
 - `response_format` (OpenAI) makes the reply JSON through the same grammar check: `{"type": "json_object"}` takes
   any JSON object, and `{"type": "json_schema", "json_schema": {"schema": {...}}}` (or llama.cpp's
   `{"type": "json_object", "schema": {...}}`) takes JSON that fits the schema. The schema may use `type` (one or a
@@ -289,19 +319,28 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   are off by default, and they need a temperature above 0: greedy decoding does not use the sampler.
 - `repeat_penalty` and `penalty_last_n` (llama.cpp server names; `--repeat-penalty`, `--penalty-last-n`) follow the
   same rules. A repeat penalty above 1 (1.1 is usual; 1 is off, the default) lowers every token among the last
-  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). The window is for
-  the repeat penalty only: the presence and frequency penalties count the whole reply.
+  `penalty_last_n` tokens of the reply (default 64; 0 turns it off, -1 takes the whole reply). As in llama.cpp the
+  same window holds for the presence and frequency penalties.
+- `serve --force-sampling` ignores the sampling fields of requests (`temperature`, `top_k`, `top_p`, `min_p`, the
+  penalties and DRY), so the server's flags hold for clients that send their own values and cannot be told not to.
 - `max_tokens` (or `max_completion_tokens`) and `stop` (up to 16 strings) work as in the OpenAI API; `n` must be 1.
   Without `max_tokens` (and without `--max-tokens` on the server) a reply runs until the model stops or the context
   is full.
 - A request whose last message has role `assistant` (and no tool calls) continues that message: the reply holds only
   the new text. The chat page's continue button uses this.
 - Thinking is on by default (`--think false` turns it off). A request overrides it with `chat_template_kwargs.enable_thinking`
-  (Anthropic: `thinking: {"type": "enabled"}`; `enable_thinking: false` turns it off for that request).
+  (Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`), or turns it off with
+  `reasoning_effort: "none"` (for every model; the other levels act only on models whose template has them).
   Inkling 2 has no setting without thinking: at effort 0 (`--think false`, `enable_thinking: false` or
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
   because the tool calls get worse without it. A `reasoning_effort` in the request has priority over `enable_thinking`.
+  Qwen4 reads the level too (`xhigh`, `high`, `low`, `off`, and the OpenAI names as the nearest of them; see
+  [MODELS.md](MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb)). Its thinking is off when either the level or
+  `enable_thinking` says so.
+- The reasoning comes apart from the answer: as `reasoning_content` on `/v1/chat/completions` (also in a reply that
+  ends in tool calls), and as a `thinking` block before the `text` block on `/v1/messages`. Streamed, that block's
+  pieces are `thinking_delta`s, and it stops after an empty `signature_delta` (a local model has no signature).
 - `tools` and `tool_choice` work as in the OpenAI API: calls come back as `tool_calls` with `finish_reason:
   "tool_calls"`. `tool_choice: "required"` does not force a call. A streamed chat on `/v1/chat/completions` sends each
   call's name as soon as the model writes it, and for a model with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3
@@ -378,8 +417,9 @@ where), a layer's FFN runs on the card that holds it, and the attention and tail
 
 `STRATA_DS_FAST_KERNELS` selects the kernels:
 
-- `auto` (default): the tiled controllers, `ink_attn_128` and the 16-query prefill (`kp16`) only when the run has more
-  than one device. One card keeps the `main` kernels, so the greedy output does not change.
+- `auto` (default): the tiled controllers, the 128-key decode attention (`ink_attn_128`, with `--kv q4`
+  `ink_attn_128_q4`) and the 16-query prefill (`kp16`, f16 cache) only when the run has more than one device. One card
+  keeps the `main` kernels, so the greedy output does not change.
 - `1`: force them on one card (the one-card kernel numbers in the PR).
 - `0`: force the old kernels on two cards (the A/B).
 
@@ -392,7 +432,7 @@ The two-card plan uses these knobs:
 |---|---|---|
 | `STRATA_DS_FAST_KERNELS` | `auto` | as above; one card keeps the old kernels unless forced |
 | `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | keep the plain weights on GPU 0, where the decode state lives |
-| `STRATA_DS_PF_TOKENS` | 256 one card, 512 two | tokens of one prompt chunk (at most 2048) |
+| `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | tokens of one prompt chunk (at most 2048) |
 | `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab |
 | `STRATA_DS_PROF` | unset | print `inkling2: preloaded N/24 ...` and the per-chunk profile |
 | `STRATA_DS_NO_AFFINITY` | unset | pick the GPU per expert instead of per stacked tensor |
@@ -407,13 +447,27 @@ The two-card plan uses these knobs:
 
 Experts that do not fit in VRAM are read from the GGUF through the page cache. A file system that keeps file data out
 of the page cache (ZFS with `primarycache=metadata`) makes every run read them from disk again; load the model from a
-file system that caches data, or from a tmpfs copy.
+file system that caches data, or from a tmpfs copy. On btrfs with `compress` (the CachyOS default) every expert page
+read again from the drive is decompressed first: for a model larger than RAM that about doubled the CPU expert time
+per token against XFS on the same drive model (issue #168). The load prints a note in that case; copy the model into a
+folder marked `chattr +m` (no compression) or `chattr +C` (no copy-on-write, never compressed) before copying the
+file in, or onto another file system.
+`STRATA_HUGEPAGE=1` asks for huge pages on the model map. It made decode slower on a model larger than RAM (about 69-78
+against 115 tok/s, many more major faults in the same report), so leave it off there.
 
 When the model files fit in RAM with 4 GiB to spare, they are read into the page cache in the background from the
 start and nothing is dropped, so experts that run on the CPU do not wait for the drive on their first use.
 `STRATA_PRELOAD=1` forces that, `STRATA_PRELOAD=0` turns it off. On Linux the RAM is the cgroup's memory limit when
 that is lower than the machine's RAM (a container or a systemd unit with `MemoryMax`), since the page cache counts
-toward the limit.
+toward the limit. A limit set outside the container's own cgroup namespace is not visible: Docker inside an LXC
+container sees no limit and the host's RAM, so give the Docker container its own `--memory` (or set
+`STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`).
+A model that does not fit is not read ahead, so its first prompt waits for the drive. `serve` runs one untimed
+512-token prefill at load for that reason, for every model with routed experts (`warm-up: ... s` in the log;
+`STRATA_WARMUP=0` skips it; see [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb)). For
+`Qwen3.8-Flash-Next-Gyro-S-TQ1_0` (58 GB) on the RTX 3060 / 30 GB RAM desktop, with the page cache emptied before
+each start, the first 482-token request prefilled at 121 to 128 tok/s without it (3 runs, median 125) and at 132 to
+203 tok/s with it (3 runs, median 202); the warm-up took 6.5 s.
 A file on a network file system (SMB, NFS, a FUSE mount) is not read ahead, because that asks the server for the whole
 file at once: its pages are read when they are used (`STRATA_PRELOAD=1` reads it ahead all the same).
 
@@ -425,4 +479,6 @@ does not fit in RAM and the table is on ZFS, its rows are read with `O_DIRECT` i
 Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`), so on a model close to the machine's
 RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
 the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
-`STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+`STRATA_ADAPT_SWAPS` override that. A prompt moves at most 10% of the expert slots there and leaves the counts decode
+learned, so each turn starts from the last reply's hot set (`STRATA_PREFILL_PROTECT=0` lets the prompt place freely);
+`STRATA_RESET_COUNTS=1` turns that on for other commands.

@@ -149,14 +149,30 @@ fn penalties_push_away_from_returned_tokens() {
     assert_eq!(picks, [0, 0, 1, 0]);
     // A rejected draft draws from the rest, and that draw counts too.
     let mut s = Sampler { temp: 1e-3, presence: 5.0, ..Sampler::greedy() };
-    s.seen.insert(0, 1);
+    s.hist.push(0);
     assert_eq!(s.accept(&l, 0).unwrap(), Some(1));
-    assert_eq!(s.seen.get(&1), Some(&1));
+    assert_eq!(s.hist, [0, 1]);
     // The same with a draft distribution (DFlash and external draft models).
     let mut s = Sampler { temp: 1e-3, presence: 5.0, ..Sampler::greedy() };
-    s.seen.insert(0, 1);
+    s.hist.push(0);
     assert_eq!(s.accept_dist(&l, 0, &[(0, 1.0)]).unwrap(), Some(1));
-    assert_eq!(s.seen.get(&1), Some(&1));
+    assert_eq!(s.hist, [0, 1]);
+}
+
+/// Issue 175: presence and frequency count only the last `last_n` tokens, as in llama.cpp; a token said 500 times
+/// over a long reply loses at most `presence + frequency * last_n`.
+#[test]
+fn frequency_penalty_has_a_window() {
+    let l = [1.0f32, 0.0];
+    let mut s = Sampler { frequency: 0.2, presence: 0.1, ..Sampler::greedy() };
+    s.hist = vec![0; 500];
+    assert_eq!(s.pick(&l).unwrap(), 1);  // 0 still loses 0.1 + 0.2 * 64
+    s.last_n = 2;
+    s.hist.extend([1, 1]);
+    assert_eq!(s.pick(&l).unwrap(), 0);  // only 1 1 counted now
+    s.last_n = 0;
+    s.hist = vec![0; 10];
+    assert_eq!(s.pick(&l).unwrap(), 0);  // 0 turns every penalty off
 }
 
 #[test]
@@ -188,6 +204,5 @@ fn no_penalties_inside_tool_calls() {
     assert_eq!(s.pick(&l).unwrap(), 0);  // inside: the plain logits
     s.note(9);
     assert!(!s.in_tool);
-    assert_eq!(s.seen.get(&0), Some(&1));  // the token inside the tool call was not counted
     assert_eq!(s.hist, vec![0, 1]);
 }

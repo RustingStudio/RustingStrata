@@ -54,9 +54,15 @@ float f8_e4m3_to_f32(uint x) {
 // Bytes of a row of `cols` values (a multiple of the type's block).
 uint rowb(uint cols) { return cols * SBB / 256; }
 int sb(uint x) { return int(x << 24) >> 24; }  // the low byte, signed
-const uint TQ_POW3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+// 3^n, n < 5, with no table (an array indexed by a runtime n may go to local memory).
+uint tq_pow3(uint n) { return n == 4u ? 81u : (0x1B090301u >> (8u * n)) & 255u; }
 // TQ1_0 trit n of byte v: v * 3^n in u8, then (3 q) >> 8, minus 1 (llama.cpp dequantize_row_tq1_0).
-int tq1_trit(uint v, uint n) { uint q = (v * TQ_POW3[n]) & 255u; return int((q * 3u) >> 8) - 1; }
+int tq1_trit(uint v, uint n) { uint q = (v * tq_pow3(n)) & 255u; return int((q * 3u) >> 8) - 1; }
+// Trit n of each byte of w (p = 3^n) as a byte 0..2, two bytes at a time in 16-bit lanes.
+uint trit4(uint w, uint p) {
+    uint a = ((w & 0x00ff00ffu) * p) & 0x00ff00ffu, c = (((w >> 8) & 0x00ff00ffu) * p) & 0x00ff00ffu;
+    return (((a * 3u) >> 8) & 0x00030003u) | ((((c * 3u) >> 8) & 0x00030003u) << 8);
+}
 
 // IQ1_M (T 29) or IQ1_S (19) sub-block l of block ib: grid index, scale and the sign of the 1/8 offset.
 void iq1_sub(U8 w, uint b, uint ib, uint l, out uint idx, out float dl, out bool neg) {
@@ -271,6 +277,16 @@ void qi8(U8 w, uint b, uint sub, out int q[8], out float d, out float m) {
         } else {
             uint r = e - 240;
             [[unroll]] for (uint i = 0; i < 8; i++) { uint li = r + i; q[i] = tq1_trit(u8_(w, b + 48 + (li & 3)), li >> 2); }
+        }
+    } else if (T == 143) {  // PTQ1_0, 2 blocks of 28: qs[24] five trits a byte, qh[2] four, f16 d at 26
+        uint p = b + 28 * (sub >> 4), e = (sub & 15) * 8;
+        d = ldh(w, p + 26);
+        if (e < 120) {
+            uint n = e < 80 ? e >> 4 : (e - 80) >> 3, o = p + (e < 80 ? (e & 15) : 16), pw = tq_pow3(n);
+            uint lo = trit4(ld32(w, o), pw), hi = trit4(ld32(w, o + 4), pw);
+            [[unroll]] for (uint i = 0; i < 8; i++) q[i] = int(((i < 4 ? lo : hi) >> (8 * (i & 3))) & 3u) - 1;
+        } else {
+            [[unroll]] for (uint i = 0; i < 8; i++) q[i] = tq1_trit(u8_(w, p + 24 + (i & 1)), i >> 1);
         }
     } else if (T == 35) {  // TQ2_0: 64 bytes of 2-bit codes, f16 d at 64; value (code - 1) d
         uint e = sub * 8, j = e >> 7, l = (e >> 5) & 3, m = e & 31;

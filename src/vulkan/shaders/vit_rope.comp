@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 x; uint nh; uint hd; uint m; uint mx; float ts; } p;
+
+// Qwen3-VL vision RoPE (ops::rope_vision) of the heads of token t = workgroup, x [n][nh][hd], tokens in 2x2 merge-block
+// order (token t is patch (w2 m + dx, h2 m + dy), mx blocks a row). Pairs (i, i + hd/2); the first hd/4 turn by the
+// row, the rest by the column, each section with its own exponent. ts = base^(-2 / (hd / 2)) from the host.
+void main() {
+    uint t = gl_WorkGroupID.x, half_ = p.hd / 2, sec = half_ / 2;
+    uint dx = t % p.m, dy = (t / p.m) % p.m, blk = t / (p.m * p.m);
+    uint px = (blk % p.mx) * p.m + dx, py = (blk / p.mx) * p.m + dy;
+    uint xo = t * p.nh * p.hd;
+    for (uint j = gl_LocalInvocationID.x; j < p.nh * half_; j += 256) {
+        uint h = j / half_, i = j % half_;
+        float sn, cs;
+        rope_cs(double(i < sec ? py : px), double(p.ts), i < sec ? i : i - sec, sn, cs);
+        uint r = xo + h * p.hd + i;
+        float a = p.x.v[r], b = p.x.v[r + half_];
+        p.x.v[r] = a * cs - b * sn;
+        p.x.v[r + half_] = a * sn + b * cs;
+    }
+}

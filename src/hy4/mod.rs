@@ -53,12 +53,18 @@ impl Hy4Config {
         let arr_u = |s: &str| -> anyhow::Result<Vec<u64>> {
             g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().with_context(|| k(s))).collect()
         };
-        let n_layer = u("block_count")?;
-        let n_head: Vec<usize> = arr_u("attention.head_count")?.into_iter().map(|v| v as usize).collect();
-        let swa: Vec<bool> = arr_u("attention.sliding_window_pattern")?.into_iter().map(|v| v != 0).collect();
-        let clamp_exp: Vec<f32> = g.get(&k("swiglu_clamp_exp"))?.as_arr().with_context(|| k("swiglu_clamp_exp"))?
+        // `block_count` also counts the MTP draft blocks at the end, which have no hyper-connections (#160); the
+        // per-layer arrays cover every block.
+        let n_blocks = u("block_count")?;
+        let n_nextn = g.meta.get(&k("nextn_predict_layers")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        ensure!(n_nextn < n_blocks, "nextn_predict_layers {n_nextn} is not below block_count {n_blocks}");
+        let n_layer = n_blocks - n_nextn;
+        let mut n_head: Vec<usize> = arr_u("attention.head_count")?.into_iter().map(|v| v as usize).collect();
+        let mut swa: Vec<bool> = arr_u("attention.sliding_window_pattern")?.into_iter().map(|v| v != 0).collect();
+        let mut clamp_exp: Vec<f32> = g.get(&k("swiglu_clamp_exp"))?.as_arr().with_context(|| k("swiglu_clamp_exp"))?
             .iter().map(|v| v.as_f32().context("swiglu_clamp_exp")).collect::<anyhow::Result<_>>()?;
-        ensure!(n_head.len() == n_layer && swa.len() == n_layer && clamp_exp.len() == n_layer, "per-layer metadata does not cover {n_layer} layers");
+        ensure!(n_head.len() == n_blocks && swa.len() == n_blocks && clamp_exp.len() == n_blocks, "per-layer metadata does not cover {n_blocks} blocks");
+        (n_head.truncate(n_layer), swa.truncate(n_layer), clamp_exp.truncate(n_layer));
         ensure!(u("hyper_connection.count")? == 4, "only 4 hyper-connection streams are supported");
         ensure!(u("expert_gating_func")? == 2 && u("expert_shared_count")? == 1 && u("attention.head_count_kv")? == 1, "unsupported Hy4 variant");
         let engram = if g.meta.contains_key(&k("ple.layers")) {

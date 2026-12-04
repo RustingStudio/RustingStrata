@@ -18,11 +18,14 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
 | Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
 | Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
+| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
 | GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
 | Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
 | Kolibri 1.1 Q4_K_M (43.4 GB), 561-token prompt | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [below](#kolibri-11-q4_k_m-434-gb) |
+| GigaChat 4 37B-A4B Q4_K_M (23 GB), 0.7k prompt | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [below](#gigachat-4-37b-a4b-q4_k_m) |
+| Ternary Bonsai 2 9B Q2_0 (2.6 GB), 512-token prompt | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (no PTQ1_0) | - | [below](#ternary-bonsai-2-ptq1_0-and-q2_0) |
 | Recursive Flint 39.8B UD-Q5_K_XL, 4102-token prompt | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [below](#recursive-flint-398b-ud-q5_k_xl) |
 
 ## Qwen3.6-35B-A3B UD-Q5_K_M
@@ -95,6 +98,49 @@ Not equal:
 - PolyStrata offers three sizes of Qwen3.6 (UD-Q3_K_M, UD-Q2_K_XL, UD-Q4_K_M). RustingStrata and llama.cpp take any GGUF. The Q3_K_M file was used for all three.
 - With MTP, PolyStrata is ahead of RustingStrata here (113.3 against 108.0). It was not checked why; PolyStrata's draft logic and acceptance were not read.
 - PolyStrata's engine for this model is built on llama.cpp's CUDA kernels. What else differs was not checked.
+
+## Qwen4-35B-A3B UD-Q5_K_M
+
+`Qwen4-35B-A3B-UD-Q5_K_M-0000{1,2}-of-00002.gguf` (architecture `qwen4exp`, 39.5 GB in two files), measured 2026-12-04
+on the reference machine (RTX 3060 12 GB, Ryzen 5 7600X at 6 threads capped at 4.5 GHz, 30 GB RAM, NVMe). The file
+does not fit in VRAM. RustingStrata (this release): `bench --model <file> --gpu --pp 512,8192,32768 --tg 128 --reps 2
+--ctx 33024`. llama.cpp 1579b02 (b12977), CUDA build, `llama-bench -fa 1 -t 6 -r 2`, with `--n-cpu-moe` and `-ub`
+swept per row and the best taken: pp512 `-ncmoe 28 -ub 2048 -b 2048`, pp8k and pp32k `-ncmoe 30 -ub 2048`, decode
+`-ncmoe 26` at 512 and `-ncmoe 28` at 8k and 32k. No drafts on either side in this table. tok/s:
+
+| Context | Prefill, RustingStrata | Prefill, llama.cpp | Decode, RustingStrata | Decode, llama.cpp |
+|---|---|---|---|---|
+| 512 | 554-581 | 463 (±12.6) | 69.0 | 43.6 |
+| 8192 | 1533 | 1082 | 67.5 | 43.9 |
+| 32768 | 1287 | 1196 | 64.6 | 42.3 |
+
+As servers, one streamed request (RustingStrata `serve --gpu --ctx 16384`, llama.cpp `llama-server -ngl 99
+--n-cpu-moe 28 -fa on -t 6 -c 16384`), time to first token: 1190 vs 1367 ms for a 489-token prompt, 4956 vs 8629 ms for
+a 6648-token prompt. Several clients at once (RustingStrata `--parallel 4`, llama.cpp `-np 4 -ub 512`, same 400-word
+prompts, 128 reply tokens):
+
+| Clients | TTFT, RustingStrata | TTFT, llama.cpp | Total decode, RustingStrata | Total decode, llama.cpp |
+|---|---|---|---|---|
+| 2 | 1.85 s | 2.57 s | 65.6 | 42.0 |
+| 3 | 2.70 s | 3.21 s | 70.2 | 53.1 |
+| 4 | 3.04 s | 3.70 s | 79.3 | 48.0 |
+
+With MTP drafts, one client, warm server (3 warm-up requests, then the median of 4), 400-word prompt, 256 reply
+tokens, decode tok/s: RustingStrata `serve --gpu --mtp 0/1/2` 57.2 / 61.1 / 37.1; llama.cpp `llama-server -ngl 99
+--n-cpu-moe 28 -fa on -t 6 -ub 512 -np 1 -c 16384` no draft 28.9, `--spec-type draft-mtp --spec-draft-n-max 1/2/3`
+44.7 / 39.9 / 30.0 (acceptance about 0.28 at 3). Best against best: 61.1 vs 44.7. Time to first token 1212 vs 1311 ms.
+llama-server without drafts is slower here than `llama-bench` (28.9 vs 43.6). RustingStrata gains only 7% from one
+draft, and two drafts are slower than none. An earlier run that evicted the page cache before each server read both
+engines from the drive and is not used.
+
+Vulkan, same card and command: prefill 444 / 1022 / 920 and decode 61.4 / 56.8 / 55.0 tok/s at 512 / 8192 / 32768.
+llama.cpp's Vulkan build is not measured yet.
+
+Memory, cold start (`smaps_rollup` plus `fincore` of the GGUF): RustingStrata touches 17.6-18.9 GB of the file and
+holds 0.5 GB of anonymous memory, llama.cpp 24.6-25.1 GB and 0.9 GB. VRAM 11.5 vs 10.4 GB (11.3 with MTP).
+
+Caveats: one session, two runs a row. llama.cpp's pp512 moves a lot with `-ub`, `-b` and the page cache (an earlier
+sweep gave 224 ±34, `-ub 512` 148.7); the number above is its best. The engines ran in turn, not interleaved.
 
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
@@ -372,6 +418,85 @@ no slot in VRAM into one device buffer a call), the same request and method, `se
 VRAM in use: 10.2 GB with Vulkan, 9.7 GB with CUDA. Vulkan ran first, so CUDA had the warmer page cache. Top token
 against llama.cpp's greedy tokens (48 steps): 43 and 46 with Vulkan, 44 and 46 with CUDA after the 2k and 3.8k
 prompts. Vulkan was run on the RTX 3060 only.
+
+## GigaChat 4 37B-A4B Q4_K_M
+
+`GigaChat4-37B-A4B-Q4_K_M.gguf` (architecture `gigachat4`, 23 GB), measured 2026-11-29 on the reference machine
+(RTX 3060 12 GB, Ryzen 5 7600X, 30 GB RAM, NVMe). The file does not fit in VRAM. Both engines run as servers and
+answer the same streamed `/v1/chat/completions` request with 128 reply tokens, greedy: prefill is the prompt tokens
+over the time to the first token, decode is the other 127 tokens over the rest. Each prompt is a different slice of
+the repository's docs with a different first line, so no prompt cache is reused, and its length differs from run to
+run (the range is in the table). Each server first answers a 0.5k-token request that is not counted.
+RustingStrata: `serve --model <file> --gpu --ctx 8192`, then the same with `--mtp 1`. llama.cpp: the GigaChat 4
+branch at 0541e50e2, CUDA build, `llama-server -ngl 99 --n-cpu-moe 24 -c 8192` (8.6 GB of VRAM). Mean, the range of
+the runs in brackets.
+
+| Prompt | | Prefill (tok/s) | Decode (tok/s) | Runs |
+|---|---|---|---|---|
+| 0.7k (697-765 tokens) | RustingStrata | 259.3 (233.5-317.7) | 32.3 (24.0-40.2) | 4 |
+| 0.7k (545-720) | RustingStrata `--mtp 1` | 241.0 (190.3-279.5) | 33.3 (28.9-39.7) | 4 |
+| 0.7k (573-715) | llama.cpp `--n-cpu-moe 24` | 281.5 (244.7-303.5) | 37.2 (29.9-39.8) | 4 |
+| 3.5k (3440-3896) | RustingStrata | 301.6 (297.5-307.0) | 31.8 (29.2-33.3) | 3 |
+| 3.5k (3476-3872) | RustingStrata `--mtp 1` | 279.3 (277.2-280.4) | 30.3 (26.1-37.9) | 3 |
+| 3.5k (3586-4448) | llama.cpp `--n-cpu-moe 24` | 430.5 (387.4-455.5) | 39.9 (39.6-40.3) | 3 |
+
+llama.cpp is faster on this file: by about 9% in prefill and 15% in decode at 0.7k, and by 43% and 25% at 3.5k.
+RustingStrata's decode rises over the first requests while the expert placement adapts (24.0, 30.7, 34.3, 40.2 at
+0.7k). With `--mtp 1` the drafts do not pay for their check here: decode is within the run-to-run spread of the run
+without them. In RustingStrata's prefill most of the time goes to the experts that are not in VRAM (staged to the
+card or run on the CPU); the GPU kernels take about 0.3 s of a 512-token chunk.
+
+Quality vs llama.cpp is in [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb): 625 of 640 top tokens agree over
+20 prompts.
+
+Caveats: one session, the engines in turn (RustingStrata, RustingStrata `--mtp 1`, llama.cpp), not interleaved. Other
+programs held about 11 GB of RAM, so the page cache did not keep the whole file and the first runs read experts from
+the drive. CUDA only.
+
+Prefill streaming (2026-12-01, same machine): `bench --model <file> --gpu --pp 512,3584 --tg 32 --reps 2`, release
+1.4.5 (a6329c4) plus the sections-scratch commit, against the commit that streams a chunk's missed experts through
+three VRAM slots and never evicts from a chunk. The binaries ran in turn, twice each; every number is the median of
+the per-prompt rates from `STRATA_DS_PROF` (pp512 is the warm second prompt of each run, so 2 values each). Other jobs
+kept the load average at 5-13 and about 20 GB of RAM free, and another server held about 3 GB of VRAM.
+
+| | pp512 (tok/s) | pp3584 (tok/s) | pp3584 with `STRATA_DS_CPU_SHARE=0` |
+|---|---|---|---|
+| before | 150.3, 181.4 | 308.1 (275.6-359.5) | 83.3 (78.4-88.1) |
+| streamed misses | 282.7, 346.2 | 374.4 (331.0-381.4) | 345.1 (321.9-368.2) |
+
+Decode after the prompt did not change beyond the spread (33.3 vs 32.8 tok/s at 3.5k). Parity vs llama.cpp over the
+same 20 prompts: 620 of 640 with the streaming commit, 619 of 640 for 1.4.5 in the same session.
+
+## Ternary Bonsai 2 PTQ1_0 and Q2_0
+
+PrismML's Ternary Bonsai 2 2B and 9B (architecture `qwen35`, dense, every weight in PTQ1_0 or Q2_0, inputs rotated by
+a dense Hadamard transform), measured 2026-11-29 on the reference machine (RTX 3060 12 GB). Every file fits in VRAM:
+2B PTQ1_0 429 MB, 2B Q2_0 547 MB, 9B PTQ1_0 2.0 GB, 9B Q2_0 2.6 GB. RustingStrata:
+`bench --model <file> --gpu --backend cuda|vulkan --pp 512,4096 --tg 64 --reps 2`, so decode runs after the prompt.
+llama.cpp: the GigaChat 4 branch at 0541e50e2 (it has Q2_0 and the dense rotation, not PTQ1_0), CUDA build,
+`llama-bench -ngl 99 -fa 1 -p 512,4096 -n 64`, so its decode runs at an empty context. Mean of the runs, the range in
+brackets where it is wide.
+
+| Model, file | Engine | pp512 (tok/s) | pp4096 (tok/s) | Decode (tok/s), after 512 / 4096 |
+|---|---|---|---|---|
+| 2B PTQ1_0 | RustingStrata CUDA | 3757.5 (2884.3-4630.6) | 4773.2 | 174.5 / 168.6 |
+| 2B PTQ1_0 | RustingStrata Vulkan | 4246.1 | 4583.3 | 132.2 / 127.6 |
+| 2B Q2_0 | RustingStrata CUDA | 4899.3 | 5048.1 | 285.8 / 272.8 |
+| 2B Q2_0 | RustingStrata Vulkan | 2997.4 (1208.2-4786.5) | 4963.2 | 281.7 / 269.7 |
+| 2B Q2_0 | llama.cpp CUDA | 7089 | 7207 | 288.8 (empty context) |
+| 9B PTQ1_0 | RustingStrata CUDA | 1126.7 | 1141.8 | 46.1 / 46.0 |
+| 9B PTQ1_0 | RustingStrata Vulkan | 1032.7 | 1083.5 | 33.8 / 33.2 |
+| 9B Q2_0 | RustingStrata CUDA | 1220.3 | 1263.4 | 77.3 / 74.6 |
+| 9B Q2_0 | RustingStrata Vulkan | 1150.9 | 1097.5 (1006.9-1188.1) | 75.5 / 63.4 |
+| 9B Q2_0 | llama.cpp CUDA | 2001 | 1975 | 98.0 (empty context) |
+
+llama.cpp cannot run PTQ1_0, so on these files RustingStrata is the only one of the two. On Q2_0, llama.cpp prefills
+1.4 to 1.6 times faster and decodes the 9B 1.27 times faster; the 2B decodes at the same speed. PTQ1_0 is 22% smaller
+than Q2_0 but decodes slower here: unpacking five trits from a byte costs more than reading 2-bit codes, and these
+files are small enough that bandwidth is not the limit. Quality vs llama.cpp is in
+[MODELS.md](MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0): 637 of 640 top tokens agree for each file.
+
+Caveats: two runs a cell. The first run of a cell includes warm-up, which gives the wide ranges.
 
 ## Not yet measured
 

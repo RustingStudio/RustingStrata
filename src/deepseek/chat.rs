@@ -8,9 +8,33 @@ pub fn gpu_defaults() {
     if std::env::var_os("STRATA_DS_GPU").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU", "1") } }
 }
 
+/// `gpu_defaults` for DeepSeek itself: without `--device` (STRATA_DS_DEVICES unset) it runs on every CUDA device, as
+/// `rustingstrata interface` does, so a second card adds VRAM for the expert cache instead of sitting idle.
+pub fn ds_defaults() {
+    gpu_defaults();
+    let cuda = std::env::var("STRATA_DS_BACKEND").map_or(true, |b| b == "cuda");
+    if cuda && std::env::var_os("STRATA_DS_DEVICES").is_none() {
+        let n = crate::cuda::device_uuids().len();
+        if let Some(v) = default_devices(n) { unsafe { std::env::set_var("STRATA_DS_DEVICES", v) } }
+    }
+}
+
+/// STRATA_DS_DEVICES for `n` CUDA devices: all of them, or None (the default device 0) for fewer than two.
+fn default_devices(n: usize) -> Option<String> {
+    (n > 1).then(|| (0..n).map(|d| d.to_string()).collect::<Vec<_>>().join(","))
+}
+
+#[test]
+fn every_cuda_device_by_default() {
+    assert_eq!(default_devices(0), None);
+    assert_eq!(default_devices(1), None);
+    assert_eq!(default_devices(2).as_deref(), Some("0,1"));
+    assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
+}
+
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
-    gpu_defaults();
+    ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
@@ -35,7 +59,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
 }
 
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
-    gpu_defaults();
+    ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
@@ -90,12 +114,13 @@ fn ctx_limit(g: &Gguf) -> usize {
 
 /// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
-/// ponytail: greedy only, no tools/stop strings; the KV cache is reused only when the new prompt extends the last sequence.
+/// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
-    gpu_defaults();
+    ds_defaults();
     let mut m = DsModel::new(g)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
@@ -104,13 +129,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let mut logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(Template::Ds.call_tag());
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(Template::Ds.call_tag());
         let (mut out, mut shown, mut done) = (vec![], 0, "length");
         let mut alive = std::time::Instant::now();
         for i in 0..n {
@@ -123,13 +148,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
                 let t = hold.push(&s[shown..]);
                 shown = s.len();
                 if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
+                if hold.stopped { break; }
             }
             if i + 1 < n { logits = m.step(next); }
         }
         let s = tok.decode(&out).unwrap_or_default();
         if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }
         let calls = if tools { Template::Ds.parse_calls(&hold.text, &q.tools) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else { done };
+        let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});

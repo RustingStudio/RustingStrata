@@ -6,11 +6,11 @@ A pure-Rust inference engine for GGUF models, built for MoE models that do not f
 compiled at run time with NVRTC, and the same kernels run on Vulkan: no C++ build step, no ggml. Experts that do not
 fit in VRAM run on the CPU at the same time as the GPU work, and the expert placement adapts to the routing it sees.
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Recursive Flint, Gemma 4, DeepSeek-V4.1-Flash,
-GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini and Kolibri 1.1. The architectures, the GGUF types and the notes for each model are in
+Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Recursive Flint, Gemma 4, DeepSeek-V4.1-Flash,
+GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The architectures, the GGUF types and the notes for each model are in
 [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.4.2.
+Version 1.5.0.
 
 ## Numbers
 
@@ -72,6 +72,24 @@ asks a few questions in the terminal. `rustingstrata update` replaces the binary
 only says whether one is out); `serve` prints a line at start when a newer release is out. A binary installed by a
 package manager (the AUR package) is updated with that package manager.
 
+To uninstall, delete the binary and the data folders. The models folder can be large; keep it if other tools use
+the files.
+
+- Linux: `rm ~/.local/bin/rustingstrata` (AUR: `yay -R rustingstrata-bin`), then `rm -r ~/.cache/rusting_strata`
+  (kernels, calibration, expert profiles) and `~/.local/share/rusting_strata` (downloaded models, usage stats).
+- Windows (PowerShell): delete `%LOCALAPPDATA%\Programs\RustingStrata`, `%LOCALAPPDATA%\rusting_strata` and the
+  Start menu entry, then remove the first folder from the user PATH:
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
+Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
+$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
+[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
+```
+
+`XDG_CACHE_HOME`/`XDG_DATA_HOME` or `--models-dir` move these folders; delete them where you pointed them. Models that
+the chat page found in the Hugging Face or llama.cpp cache stay there.
+
 A GPU run needs one of:
 
 - an NVIDIA driver with the CUDA NVRTC library (loaded at run time). Volta (sm_70), Turing (sm_75) and Ampere or newer
@@ -79,7 +97,8 @@ A GPU run needs one of:
   The library is found by name (`libnvrtc.so`; on Windows `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll`, on `PATH` or
   under `%CUDA_PATH%\bin`); `STRATA_NVRTC` names another file. Without it the run falls back to Vulkan.
 - a Vulkan 1.3 driver with shaderFloat64, int8/16/64 and subgroup size 32 or a fixed 64 (tested on RTX 3060, Radeon VII
-  and V100; Intel Arc lacks shaderFloat64).
+  and V100; a user runs Inkling 2 Mini on an Intel Arc B580; a driver without one of these features is refused at
+  start with the list of what it lacks).
 - for `--backend hip`: a ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`), also loaded at run time; the
   kernels are compiled for the card's `gfx` target on first use. Experimental — status, numbers and limits are in
   [docs/HIP.md](docs/HIP.md).
@@ -95,7 +114,7 @@ your models folder. Any app that takes an OpenAI-compatible address (Open WebUI,
 use `http://127.0.0.1:8080/v1`.
 
 `rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server, speed test), GPU or CPU,
-the context length and the address, prints the command these make and runs it.
+which GPUs (every NVIDIA card by default), the context length and the address, prints the command these make and runs it.
 
 With flags:
 
@@ -112,8 +131,9 @@ rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. DeepSeek, GLM, Hy4 and
-Inkling 2 open the GPU by themselves.
+Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking; `--fast-cpu` runs the
+CPU with integer kernels instead, the mode for a machine without a usable GPU (see
+[USAGE.md](docs/USAGE.md#flags)). DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
 
 ## Docs
 

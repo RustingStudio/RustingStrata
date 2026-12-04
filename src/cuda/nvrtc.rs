@@ -24,10 +24,32 @@ struct Nvrtc {
 
 /// Library names and paths to try, in order. `STRATA_NVRTC` (a path or a name) replaces the whole list.
 pub fn candidates() -> Vec<PathBuf> {
-    names(cfg!(windows), std::env::var_os("STRATA_NVRTC").map(Into::into), std::env::var_os("CUDA_PATH").map(Into::into))
+    names(cfg!(windows), std::env::var_os("STRATA_NVRTC").map(Into::into), toolkit_roots())
 }
 
-fn names(windows: bool, forced: Option<PathBuf>, cuda_path: Option<PathBuf>) -> Vec<PathBuf> {
+/// Toolkit folders to look in after the bare names: `CUDA_PATH` (set by the Windows installer), and on Linux also
+/// `CUDA_HOME`, the folder above the `nvcc` on `PATH`, `/usr/local/cuda*`, `/opt/cuda*` and `~/cuda*`. A toolkit
+/// unpacked in the home folder is not on the loader path, so a bare name never finds it (issue 41).
+fn toolkit_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["CUDA_PATH", "CUDA_HOME"].iter().filter_map(|k| std::env::var_os(k)).map(Into::into).collect();
+    if cfg!(windows) { v.truncate(1); return v; }
+    if let Some(p) = std::env::var_os("PATH") {
+        v.extend(std::env::split_paths(&p).filter(|d| d.join("nvcc").is_file()).filter_map(|d| d.parent().map(Path::to_path_buf)));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for (dir, prefix) in [(Some(PathBuf::from("/usr/local")), "cuda"), (Some(PathBuf::from("/opt")), "cuda"), (home, "cuda")] {
+        let Some(dir) = dir else { continue };
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix)).map(|e| e.path()).collect();
+        // `cuda` (the symlink to the default toolkit) first, then the newest version.
+        found.sort_by_key(|p| (p.file_name().is_some_and(|n| n != prefix), std::cmp::Reverse(p.clone())));
+        v.extend(found);
+    }
+    v.dedup();
+    v
+}
+
+fn names(windows: bool, forced: Option<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
     if let Some(p) = forced { return vec![p]; }
     let mut v: Vec<PathBuf> = cudarc::get_lib_name_candidates("nvrtc").into_iter().map(Into::into).collect();
     if windows {
@@ -35,13 +57,17 @@ fn names(windows: bool, forced: Option<PathBuf>, cuda_path: Option<PathBuf>) -> 
         const DLLS: [&str; 2] = ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll"];
         v.extend(DLLS.map(PathBuf::from));
         // The toolkit installer sets CUDA_PATH; its DLL directory (`bin`, `bin\x64` since 13) is not always on PATH.
-        if let Some(root) = cuda_path {
+        for root in &roots {
             for dir in ["bin", "bin/x64"] { for dll in DLLS { v.push(root.join(dir).join(dll)); } }
         }
     } else {
         // `libnvrtc.so` comes only with the -dev package; a runtime-only install has the versioned name, and some
         // toolkits ship only the `.alt` build (same API, issue 41).
-        for n in ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.alt.so.13", "libnvrtc.alt.so.12", "libnvrtc.alt.so"] { v.push(n.into()); }
+        const SOS: [&str; 6] = ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.alt.so.13", "libnvrtc.alt.so.12", "libnvrtc.alt.so"];
+        v.extend(SOS[1..].iter().map(PathBuf::from));
+        for root in &roots {
+            for dir in ["lib64", "lib", "targets/x86_64-linux/lib", "targets/sbsa-linux/lib"] { for so in SOS { v.push(root.join(dir).join(so)); } }
+        }
     }
     v
 }
@@ -88,7 +114,9 @@ pub fn version() -> Option<(i32, i32)> {
 
 /// The error for a machine with no usable NVRTC: names what was searched, so a wrong DLL name is visible to the user.
 pub fn missing() -> anyhow::Error {
-    let tried: Vec<String> = candidates().iter().map(|p| p.display().to_string()).collect();
+    // Toolkit paths only where the folder exists, so the list stays short.
+    let tried: Vec<String> = candidates().iter().filter(|p| p.parent().is_none_or(|d| d.as_os_str().is_empty() || d.is_dir()))
+        .map(|p| p.display().to_string()).collect();
     anyhow::anyhow!(
         "the CUDA NVRTC library is not installed or not on the library path (tried: {}); install the CUDA toolkit or its \
          NVRTC package (12.x for sm_70: 13.x dropped Volta support), or set STRATA_NVRTC to the library file",
@@ -138,13 +166,15 @@ mod tests {
     /// Issue 35: the CUDA 12.x Windows DLL, by bare name and under CUDA_PATH, must be on the list.
     #[test]
     fn windows_names_cover_cuda12_and_cuda_path() {
-        let v = names(true, None, Some(PathBuf::from("C:/cuda")));
+        let v = names(true, None, vec![PathBuf::from("C:/cuda")]);
         for want in ["nvrtc64_120_0.dll", "nvrtc64_130_0.dll", "C:/cuda/bin/nvrtc64_120_0.dll", "C:/cuda/bin/x64/nvrtc64_130_0.dll"] {
             assert!(v.contains(&PathBuf::from(want)), "{want} missing from {v:?}");
         }
-        let linux = names(false, None, Some(PathBuf::from("/opt/cuda")));
+        let linux = names(false, None, vec![PathBuf::from("/home/u/cuda-13.0")]);
         assert!(!linux.iter().any(|p| p.to_string_lossy().contains("120_0")));
-        for want in ["libnvrtc.so.13", "libnvrtc.alt.so"] { assert!(linux.contains(&PathBuf::from(want)), "{want} missing"); }
-        assert_eq!(names(true, Some(PathBuf::from("x.dll")), None), [PathBuf::from("x.dll")]);
+        for want in ["libnvrtc.so.13", "libnvrtc.alt.so", "/home/u/cuda-13.0/lib64/libnvrtc.alt.so.13"] {
+            assert!(linux.contains(&PathBuf::from(want)), "{want} missing");
+        }
+        assert_eq!(names(true, Some(PathBuf::from("x.dll")), vec![]), [PathBuf::from("x.dll")]);
     }
 }

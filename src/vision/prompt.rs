@@ -20,6 +20,17 @@ impl ImageSpan {
     pub fn n_tokens(&self) -> usize { self.width * self.height }
 }
 
+impl Prompt {
+    /// The ids a prefix cache compares: each image's first row carries its source's hash (`hashes`, one per image,
+    /// in prompt order) with the top bit set, which no vocabulary id has. A cached prefix then reaches past an
+    /// image only when the same image starts there.
+    pub fn cache_keys(&self, hashes: &[u64]) -> Vec<u32> {
+        let mut k = self.ids.clone();
+        for (s, &h) in self.images.iter().zip(hashes) { k[s.start] = 1 << 31 | (h ^ h >> 32) as u32; }
+        k
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Prompt {
     pub ids: Vec<u32>,
@@ -120,6 +131,16 @@ mod tests {
         assert_eq!(p.ids, [1, 10, 20, 20, 20, 20, 30, 2]);
         assert_eq!(p.positions, [[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 0], [2, 2, 3, 0], [2, 3, 2, 0], [2, 3, 3, 0], [4, 4, 4, 4], [5, 5, 5, 5]]);
         assert_eq!(p.images, [ImageSpan { start: 2, width: 2, height: 2 }]);
+    }
+
+    #[test]
+    fn cache_keys_tell_images_apart() {
+        let p = expand_image(&[1, 10, 20, 30, 2], 10, 30, 20, 2, 2).unwrap();
+        let (a, b) = (p.cache_keys(&[7]), p.cache_keys(&[8]));
+        assert_eq!(a[..2], p.ids[..2], "text before the image is plain ids");
+        assert!(a[2] >= 1 << 31 && a[2] != b[2], "the image's first row names its source");
+        assert_eq!(a[3..], p.ids[3..]);
+        assert_eq!(a, p.cache_keys(&[7]));
     }
 
     #[test]

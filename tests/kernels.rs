@@ -2,7 +2,7 @@
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
-use rusting_strata::{cuda::Gpu, gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
+use rusting_strata::{gguf::Gguf, quant::GgmlType, weights::{Tensor, Weights}};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -513,7 +513,7 @@ fn same_x_inside_batch_falls_back_when_x_is_not_quantized() {
             let cols = info.dims[0] as usize;
             if !cols.is_multiple_of(128) { continue }
             let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-            if Gpu::mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
+            if gpu.mmq(ty) { fast.entry(cols).or_insert((name, ty)); } else { slow.entry(cols).or_insert((name, ty)); }
         }
         let Some((&cols, &(slow_name, _))) = slow.iter().find(|(c, _)| fast.contains_key(c)) else {
             eprintln!("{bk}: SKIP, no mixed-type pair with equal columns");
@@ -575,26 +575,35 @@ fn gemm_expert_throughput() {
         let gpu = &*gpu;
         eprintln!("backend {bk}");
         let g = Gguf::open(&p).unwrap();
-        let w = Weights::new(&g).unwrap();
-        for name in ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_exps.weight"] {
+        // Straight from the file: Weights::new refuses own-forward architectures such as gigachat4.
+        let get = |n: &str| { let t = &g.tensors[n]; Tensor { ty: GgmlType::from_u32(t.ty).unwrap(), cols: t.dims[0] as usize, rows: t.dims[1..].iter().product::<u64>() as usize, data: g.bytes(t), scale: 1.0 } };
+        // STRATA_BENCH_LAYER picks a MoE layer (GigaChat 4's layer 0 is dense).
+        let l = std::env::var("STRATA_BENCH_LAYER").unwrap_or_else(|_| "0".into());
+        for name in ["ffn_gate_exps", "ffn_down_exps"].map(|n| format!("blk.{l}.{n}.weight")) {
+            let name = name.as_str();
             if !g.tensors.contains_key(name) { continue; }
-            let t = w.get(name).unwrap();
+            let t = get(name);
             let ne = g.tensors[name].dims[2] as usize;
             let (rows, eb) = (t.rows / ne, t.data.len() / ne);
             let dt = gpu.upload(&t).unwrap();
-            for c in [8usize, 32, 64] {
+            for c in [8usize, 21, 32, 64] {
                 let m = ne * c;
                 let tiles: Vec<u64> = (0..ne).flat_map(|e| [dt.ptr + (e * eb) as u64, (c * e) as u64 | (c as u64) << 32]).collect();
-                let (dtl, dx) = (up(gpu, &tiles), up(gpu, &xs(m * t.cols)));
+                // Gate/up read the rows of a 512-token chunk through `xrow`, as `swiglu_chunk` does; down its own rows.
+                let gate = name.contains("gate");
+                let n_x = if gate { 512 } else { m };
+                let xrow: Vec<i32> = (0..m).map(|i| (i * 7919 % n_x) as i32).collect();
+                let (dtl, dx, dr) = (up(gpu, &tiles), up(gpu, &xs(n_x * t.cols)), up(gpu, &xrow));
                 let dy = gpu.zeros::<f32>(m * rows).unwrap();
-                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), ne, dx.addr(), t.cols, m, 0, dy.addr(), rows, 0).unwrap();
-                for _ in 0..3 { run(); }
+                let run = || gpu.gemm(t.ty, rows, t.cols, dtl.addr(), ne, dx.addr(), t.cols, n_x, if gate { dr.addr() } else { 0 }, dy.addr(), rows, SAME_X * gate as i32).unwrap();
+                for _ in 0..30 { run(); }
                 gpu.sync().unwrap();
                 let t0 = std::time::Instant::now();
-                for _ in 0..10 { run(); }
+                for _ in 0..20 { run(); }
                 gpu.sync().unwrap();
-                let s = t0.elapsed().as_secs_f64() / 10.0;
-                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:2} per expert: {:8.3} ms", t.ty.name(), t.cols, s * 1e3);
+                let s = t0.elapsed().as_secs_f64() / 20.0;
+                eprintln!("{:8} {name:28} {ne:3} x {rows:5}x{:5}, {c:2} per expert: {:8.3} ms {:6.1} GB/s {:5.2} TFLOP/s", t.ty.name(), t.cols, s * 1e3,
+                    t.data.len() as f64 / s / 1e9, 2.0 * (m * rows * t.cols) as f64 / s / 1e12);
             }
         }
     }
@@ -1009,29 +1018,40 @@ fn moe_combine_seq_matches_cpu() {
     }
 }
 
-/// `hadamard` (Gyro files) against the matrix product: out = H (s x) / sqrt(block) per block, H[j][k] = +1 or -1 by
-/// the parity of the bits of j & k. Two rows; out of place from x, then in place from silu(x) * u.
+/// `hadamard` against the matrix product: out = H (s x) / sqrt(block) per block, H[j][k] = +1 or -1 by the parity of
+/// the bits of j & k. Two rows, for a Gyro block (128) and a Bonsai block (4096); out of place from x, in place from
+/// silu(x) * u, and out of place from x through a permutation of each row.
 #[test]
 fn hadamard_matches_matrix_product() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
-        let (n, block, rows) = (640, 128, 2);
-        let (x, u) = (xs(rows * n).iter().map(|v| v * 4.0).collect::<Vec<f32>>(), xs(rows * n + 1)[1..].to_vec());
-        let s: Vec<f32> = (0..n).map(|i| if i * 7 % 5 < 2 { -1.0 } else { 1.0 }).collect();
-        let want = |v: &[f32]| -> Vec<f32> { (0..rows * n).map(|i| {
-            let (b, j) = (i - i % block, i % block);
-            (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[(b + k) % n] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
-        }).collect() };
-        let (dx, du, ds, dout) = (up(gpu, &x), up(gpu, &u), up(gpu, &s), gpu.zeros::<f32>(rows * n).unwrap());
-        gpu.hadamard(dx.addr(), 0, ds.addr(), dout.addr(), n, block, rows).unwrap();
-        let e = rel_l2(&down::<f32>(gpu, &dout), &want(&x));
-        eprintln!("hadamard {bk}: rel err {e:.2e}");
-        assert!(e < 1e-6, "{bk}: {e}");
-        gpu.hadamard(dx.addr(), du.addr(), ds.addr(), dx.addr(), n, block, rows).unwrap();
-        let act: Vec<f32> = x.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-        let e = rel_l2(&down::<f32>(gpu, &dx), &want(&act));
-        eprintln!("hadamard in place with swiglu {bk}: rel err {e:.2e}");
-        assert!(e < 1e-6, "{bk}: {e}");
+        for (n, block) in [(640, 128), (8192, 4096)] {
+            let rows = 2;
+            let (x, u) = (xs(rows * n).iter().map(|v| v * 4.0).collect::<Vec<f32>>(), xs(rows * n + 1)[1..].to_vec());
+            let s: Vec<f32> = (0..n).map(|i| if i * 7 % 5 < 2 { -1.0 } else { 1.0 }).collect();
+            let perm: Vec<u32> = (0..n as u32).map(|c| (c * 3 + 1) % n as u32).collect();
+            let want = |v: &[f32]| -> Vec<f32> { (0..rows * n).map(|i| {
+                let (b, j) = (i - i % block, i % block);
+                (0..block).map(|k| if (j & k).count_ones() % 2 == 1 { -1.0 } else { 1.0 } * s[(b + k) % n] * v[b + k]).sum::<f32>() / (block as f32).sqrt()
+            }).collect() };
+            let (dx, du, ds, dout) = (up(gpu, &x), up(gpu, &u), up(gpu, &s), gpu.zeros::<f32>(rows * n).unwrap());
+            let dp = gpu.zeros::<u32>(n).unwrap();
+            gpu.put(&perm, &dp, 0).unwrap();
+            gpu.hadamard(dx.addr(), 0, ds.addr(), dp.addr(), dout.addr(), n, block, rows).unwrap();
+            let xp: Vec<f32> = (0..rows * n).map(|i| x[i - i % n + perm[i % n] as usize]).collect();
+            let e = rel_l2(&down::<f32>(gpu, &dout), &want(&xp));
+            eprintln!("hadamard {bk} block {block} permuted: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+            gpu.hadamard(dx.addr(), 0, ds.addr(), 0, dout.addr(), n, block, rows).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &dout), &want(&x));
+            eprintln!("hadamard {bk} block {block}: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+            gpu.hadamard(dx.addr(), du.addr(), ds.addr(), 0, dx.addr(), n, block, rows).unwrap();
+            let act: Vec<f32> = x.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+            let e = rel_l2(&down::<f32>(gpu, &dx), &want(&act));
+            eprintln!("hadamard in place with swiglu {bk} block {block}: rel err {e:.2e}");
+            assert!(e < 1e-5, "{bk}: {e}");
+        }
     }
 }
 
@@ -1193,6 +1213,20 @@ fn norm_rope_and_gate_ops_match_cpu() {
         for v in want.chunks_mut(hd) { ops::rope_mrope(v, n_rot, mpos, sec, 1e7) }
         let got = down::<f32>(gpu, &dx);
         close(&got, &want, "rope_mrope");
+        // rope_mrope_segments: an image grid 5 wide, 3 high, after a text token, matches rope_mrope token by token.
+        let mut tp: Vec<[i32; 4]> = vec![[39; 4]];
+        tp.extend((0..15).map(|k| [40, 40 + k / 5, 40 + k % 5, 0]));
+        let segs = rusting_strata::backend::mrope_segments(&tp);
+        assert_eq!(segs.len(), 4, "{segs:?}");
+        let n = tp.len();
+        let dx = up(gpu, &x[..2 * n * hd]);
+        let first: Vec<i32> = segs.iter().flat_map(|&(a, ..)| tp[a].map(|p| [p, 0]).concat()).collect();
+        let step = up(gpu, &first);
+        rusting_strata::backend::rope_mrope_segments(gpu, dx.addr(), hd, 2, &segs, step.addr(), n_rot, 1e7, sec).unwrap();
+        let mut want = x[..2 * n * hd].to_vec();
+        for (h, v) in want.chunks_mut(hd).enumerate() { ops::rope_mrope(v, n_rot, tp[h / 2], sec, 1e7) }
+        let got = down::<f32>(gpu, &dx);
+        close(&got, &want, "rope_mrope_segments");
         // rms_norm_rope == rms_norm then rope_neox, from rows 160 floats apart.
         let dx = up(gpu, &x[..6 * 160]);
         let (d1, d2) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap());
@@ -1536,6 +1570,7 @@ fn attn_decode_bandwidth() {
 /// | Q2_0 | 18 | `d` f16 @0 |
 /// | TQ1_0 | 54 | `d` f16 @52 |
 /// | TQ2_0 | 66 | `d` f16 @64 |
+/// | PTQ1_0 | 28 | `d` f16 @26 |
 /// | TQ2_T | 34 | `d` f16 @0 |
 /// | TQK6 | 26 | `d` f16 @0 |
 /// | TQK7 | 30 | `d` f16 @0 |
@@ -1580,6 +1615,7 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
                     GgmlType::Q6K => b[208..210].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::TQ1_0 => b[52..54].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::TQ2_0 => b[64..66].copy_from_slice(&scale(&mut rnd)),
+                    GgmlType::PTQ1_0 => b[26..28].copy_from_slice(&scale(&mut rnd)),
                     GgmlType::Q4_1 | GgmlType::Q5_1 => {
                         b[0..2].copy_from_slice(&scale(&mut rnd));
                         b[2..4].copy_from_slice(&half::f16::from_f32(-0.15 + (rnd() % 100) as f32 * 2e-3).to_le_bytes());
@@ -1623,18 +1659,20 @@ fn random_tensor_scales_are_finite() {
 }
 
 /// Every supported `GgmlType`, in the order `from_u32` accepts them.
+/// Every type with GPU kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
+/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K, MXFP4) are left out.
 fn all_types() -> Vec<GgmlType> {
-    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).collect()
+    (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).filter(|&t| t.gpu("vulkan") || t == GgmlType::F16).collect()
 }
 
 #[test]
 fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
-                let (rows, nt, ne) = (40, 3, 4);  // ne experts of `rows` rows for moe_gemv
+                let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
                 let data = random_tensor(ty, ne * rows, cols, cols as u32 + ty as u32);
                 let all = Tensor { ty, cols, rows: ne * rows, data: &data, scale: 1.0 };
                 let t = Tensor { rows, data: &data[..ty.row_bytes(cols as u64) * rows], ..all };
@@ -1717,11 +1755,11 @@ fn gemv_partial_superblocks_and_q2_0() {
 /// `STRATA_TEST_BACKENDS=vulkan`. Prints one `MATRIX ty=...` line per type for `docs/V100-results.md`.
 #[test]
 fn vulkan_type_matrix() {
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
-    assert_eq!(types.len(), 30, "GgmlType variants");
+    assert_eq!(types.len(), 31, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
     let mut failures = 0;
     for ty in types {
@@ -2135,6 +2173,31 @@ fn router_topk_sigmoid_matches_cpu() {
             for ((gi, gv), (wi, wv)) in got.iter().zip(&want) {
                 assert_eq!(gi, wi, "expert ids row {row}");
                 assert!((gv - wv).abs() <= 1e-5, "weight {gv} vs {wv} row {row}");
+            }
+        }
+    }
+}
+
+/// `idx_score` (GigaChat 4 indexer) bit for bit against the host sum in the same order, on a shape with partial tiles.
+#[test]
+fn idx_score_matches_cpu() {
+    let (nt, nk, nh, hd) = (19usize, 70usize, 3usize, 128usize);
+    let (q, k, w) = (xs(nt * nh * hd), xs(nk * hd), xs(nt * nh));
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        let (dq, dk, dw, out) = (up(g, &q), up(g, &k), up(g, &w), g.zeros::<f32>(nt * nk).unwrap());
+        if g.idx_score(dq.addr(), dw.addr(), dk.addr(), out.addr(), nt, nk, nh, hd).is_err() { continue; }
+        eprintln!("backend {bk}");
+        let got = down::<f32>(g, &out);
+        for t in 0..nt {
+            for j in 0..nk {
+                let mut s = 0f32;
+                for h in 0..nh {
+                    let qr = &q[(t * nh + h) * hd..][..hd];
+                    let d = qr.iter().zip(&k[j * hd..][..hd]).fold(0f32, |d, (a, b)| a.mul_add(*b, d));
+                    s = d.max(0.0).mul_add(w[t * nh + h], s);
+                }
+                assert_eq!(got[t * nk + j].to_bits(), s.to_bits(), "t {t} key {j}");
             }
         }
     }

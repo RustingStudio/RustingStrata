@@ -15,6 +15,9 @@ pub struct Request {
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
     pub proxied: bool,
+    /// `Origin` and `Access-Control-Request-Headers`, for `--cors-origin`.
+    pub origin: String,
+    pub cors_headers: String,
     pub body: Vec<u8>,
     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
     pub queued: Option<std::sync::Arc<Queued>>,
@@ -29,6 +32,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
     let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
@@ -45,11 +49,15 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => json = v.starts_with("application/json"),
             "forwarded" | "x-real-ip" => proxied = true,
+            "origin" => origin = v.to_string(),
+            "access-control-request-headers" => cors_headers = v.to_string(),
             _ if k.starts_with("x-forwarded-") => proxied = true,
             _ => {}
         }
     }
     const MAX: usize = 8 << 20;
+    // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
+    // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
     if chunked {
         // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
@@ -61,8 +69,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if n == 0 { break; }
             if n > MAX - body.len() { bail!("body too large"); }
             let at = body.len();
-            body.resize(at + n, 0);
-            r.read_exact(&mut body[at..])?;
+            r.by_ref().take(n as u64).read_to_end(&mut body)?;
+            if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
             line.clear();
             r.by_ref().take(1 << 10).read_line(&mut line)?;
             if !line.trim_end().is_empty() { bail!("bad chunk end"); }
@@ -74,10 +82,36 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         }
     } else {
         if len > MAX { bail!("body too large"); }
-        body.resize(len, 0);
-        r.read_exact(&mut body)?;
+        r.by_ref().take(len as u64).read_to_end(&mut body)?;
+        if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
-    Ok(Request { method, path, host, auth, json, proxied, body, queued: None })
+    Ok(Request { method, path, host, auth, json, proxied, origin, cors_headers, body, queued: None })
+}
+
+/// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
+pub const REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A connection read until `end`, which the accept loop sets `REQUEST_TIME` ahead (the error names that limit). Each
+/// read still waits at most 30 s for the next byte, but that alone let a client that sends a byte every 29 s hold its
+/// connection, and a place in `--max-waiting`, for as long as it liked.
+pub struct Deadline<'a> { c: &'a std::net::TcpStream, end: std::time::Instant }
+
+impl<'a> Deadline<'a> {
+    pub fn new(c: &'a std::net::TcpStream, end: std::time::Instant) -> Self { Deadline { c, end } }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        let late = || Error::new(ErrorKind::TimedOut, format!("the request did not arrive within {} s", REQUEST_TIME.as_secs()));
+        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        // `set_read_timeout` refuses a zero duration.
+        if left.is_zero() { return Err(late()); }
+        let wait = left.min(std::time::Duration::from_secs(30));
+        self.c.set_read_timeout(Some(wait))?;
+        // A read that waited for all the time left ran into `end` (Unix reports WouldBlock, Windows TimedOut).
+        self.c.read(b).map_err(|e| if wait == left && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { late() } else { e })
+    }
 }
 
 /// A slot file name (`POST /slots/{id}`): letters, digits, `-`, `_` and `.`, not starting with `.`, so it stays
@@ -115,6 +149,20 @@ pub fn too_long(prompt: usize, limit: usize) -> String {
     format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
 }
 
+/// One untimed 512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
+/// model. A MoE model larger than free RAM otherwise reads its CPU experts off the drive one page fault at a time
+/// during the first request (GigaChat 4: 33 tok/s instead of ~400); this fills the VRAM expert cache and the page
+/// cache before a request waits on them.
+pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) -> anyhow::Result<()> {
+    if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(()); }
+    let t = std::time::Instant::now();
+    let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
+    let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
+    prefill(&ids);
+    crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
+    Ok(())
+}
+
 /// Runs `f`, the prefill of a request. For a stream, whose response head is written before the call, an SSE comment
 /// goes out every 15 s until `f` returns, so a client that waits a limited time for the next byte keeps waiting
 /// through a long prompt (`f` must not write to `c`).
@@ -140,7 +188,7 @@ impl Queued {
                 // A dropped request leaves only this thread's reference: write nothing for it.
                 if *g || std::sync::Arc::strong_count(&q) == 1 { return; }
                 // Written under the lock, so `take` returns after a write in progress.
-                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(SSE_HEAD.as_bytes()) };
+                let out = if q.head.swap(true, std::sync::atomic::Ordering::Relaxed) { c.write_all(b": keep-alive\n\n") } else { c.write_all(sse_head(&c).as_bytes()) };
                 if out.is_err() { return; }
                 wait = KEEP;
             }
@@ -156,7 +204,47 @@ impl Queued {
 }
 
 /// The response head of a streamed chat.
-pub const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+pub fn sse_head(c: &std::net::TcpStream) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n", cors(c))
+}
+
+/// `--cors-origin`: the origins whose pages may call the server (`*` for any). Not set: no CORS headers.
+pub static CORS_ORIGINS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The CORS header lines (each ending in CRLF) for a request from `origin`; empty when `--cors-origin` is not set or
+/// does not name it. `requested` is the preflight's `Access-Control-Request-Headers`, allowed besides the key headers.
+pub fn cors_lines(origin: &str, requested: &str) -> String {
+    CORS_ORIGINS.get().map_or_else(String::new, |a| cors_lines_for(a, origin, requested))
+}
+
+fn cors_lines_for(allowed: &[String], origin: &str, requested: &str) -> String {
+    let o = if allowed.iter().any(|a| a == "*") { "*" } else if !origin.is_empty() && allowed.iter().any(|a| a == origin) { origin } else { return String::new() };
+    let extra = if requested.is_empty() { String::new() } else { format!(", {requested}") };
+    format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+        Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key{extra}\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\n")
+}
+
+/// The CORS lines of each open connection's request, by peer address: the response heads are written in many
+/// places, each takes its connection's lines (`cors`) once, as every connection carries one response.
+static CORS_CONNS: std::sync::Mutex<Option<std::collections::HashMap<std::net::SocketAddr, String>>> = std::sync::Mutex::new(None);
+
+/// Keeps `r`'s CORS lines for the response head of connection `c` (nothing when `--cors-origin` is not set).
+pub fn cors_keep(c: &std::net::TcpStream, r: &Request) {
+    let lines = cors_lines(&r.origin, "");
+    if lines.is_empty() { return }
+    let Ok(p) = c.peer_addr() else { return };
+    let mut m = CORS_CONNS.lock().unwrap();
+    let m = m.get_or_insert_default();
+    // ponytail: a connection whose head was never written leaves its entry; the cap bounds that.
+    if m.len() > 4096 { m.clear(); }
+    m.insert(p, lines);
+}
+
+/// The CORS lines kept for connection `c` (`cors_keep`), taken for its response head; empty without them.
+pub fn cors(c: &std::net::TcpStream) -> String {
+    if CORS_ORIGINS.get().is_none() { return String::new() }
+    c.peer_addr().ok().and_then(|p| CORS_CONNS.lock().unwrap().as_mut()?.remove(&p)).unwrap_or_default()
+}
 
 /// `alive` with the time between two comments (`None`: no stream, nothing is written).
 pub fn alive_every<T>(c: &std::net::TcpStream, every: Option<std::time::Duration>, f: impl FnOnce() -> T) -> T {
@@ -184,6 +272,33 @@ pub fn held(c: &mut impl std::io::Write, last: &mut std::time::Instant) -> bool 
 /// `Authorization` header check for `--api-key`, without an early exit on the first differing byte.
 /// The chat page of `serve`.
 pub const PAGE: &str = include_str!("web/index.html");
+
+/// The KaTeX files the chat page needs to show math in replies, by the path they are served at. Embedded like the
+/// page itself, so the server stays one file that works without the network.
+pub const KATEX: &[(&str, &str, &[u8])] = &[
+    ("katex.min.js", "application/javascript; charset=utf-8", include_bytes!("web/katex/katex.min.js")),
+    ("katex.min.css", "text/css; charset=utf-8", include_bytes!("web/katex/katex.min.css")),
+    ("fonts/KaTeX_AMS-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_AMS-Regular.woff2")),
+    ("fonts/KaTeX_Caligraphic-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Bold.woff2")),
+    ("fonts/KaTeX_Caligraphic-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Caligraphic-Regular.woff2")),
+    ("fonts/KaTeX_Fraktur-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Bold.woff2")),
+    ("fonts/KaTeX_Fraktur-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Fraktur-Regular.woff2")),
+    ("fonts/KaTeX_Main-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Bold.woff2")),
+    ("fonts/KaTeX_Main-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-BoldItalic.woff2")),
+    ("fonts/KaTeX_Main-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Italic.woff2")),
+    ("fonts/KaTeX_Main-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Main-Regular.woff2")),
+    ("fonts/KaTeX_Math-BoldItalic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-BoldItalic.woff2")),
+    ("fonts/KaTeX_Math-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Math-Italic.woff2")),
+    ("fonts/KaTeX_SansSerif-Bold.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Bold.woff2")),
+    ("fonts/KaTeX_SansSerif-Italic.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Italic.woff2")),
+    ("fonts/KaTeX_SansSerif-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_SansSerif-Regular.woff2")),
+    ("fonts/KaTeX_Script-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Script-Regular.woff2")),
+    ("fonts/KaTeX_Size1-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size1-Regular.woff2")),
+    ("fonts/KaTeX_Size2-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size2-Regular.woff2")),
+    ("fonts/KaTeX_Size3-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size3-Regular.woff2")),
+    ("fonts/KaTeX_Size4-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Size4-Regular.woff2")),
+    ("fonts/KaTeX_Typewriter-Regular.woff2", "font/woff2", include_bytes!("web/katex/fonts/KaTeX_Typewriter-Regular.woff2")),
+];
 
 /// What a chat of a model outside the main engine did, for the server's log and statistics.
 pub struct Done { pub prompt: usize, pub cached: usize, pub completion: usize, pub prefill_s: f64, pub finish: &'static str }
@@ -217,8 +332,9 @@ pub fn timings(prompt: usize, cached: usize, completion: usize, prefill_ms: f64,
 }
 
 /// Writes one response with a body.
-pub fn send(c: &mut impl std::io::Write, status: &str, ty: &str, b: &str) {
-    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
+    use std::io::Write;
+    let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{b}", b.len(), cors(c));
 }
 
 /// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
@@ -526,6 +642,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         }
         _ => bail!("reasoning_effort must be a string or a number"),
     };
+    // `reasoning_effort: "none"` turns thinking off for every family, not only those whose template reads it.
+    let think = think.or((reasoning_effort.as_deref() == Some("none")).then_some(false));
     let thinking_budget = match int("thinking_budget", 0)? {
         Some(n) => Some(n as usize),
         None => match &v["chat_template_kwargs"]["thinking_budget"] {
@@ -549,6 +667,15 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
         logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, head_sent: false })
+}
+
+impl ChatRequest {
+    /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
+    /// agent apps) that send their own temperature or top_p and cannot be told not to.
+    pub fn drop_sampling(&mut self) {
+        (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
+            self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+    }
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
@@ -720,6 +847,17 @@ fn date(secs: u64) -> String {
 
 #[cfg(test)]
 mod usage_tests {
+    /// `--cors-origin`: a listed origin is echoed, `*` allows any, another origin gets no CORS lines.
+    #[test]
+    fn cors_origins() {
+        let list = ["http://a.example".to_string(), "http://b.example".into()];
+        let l = super::cors_lines_for(&list, "http://b.example", "x-stainless-os");
+        assert!(l.starts_with("Access-Control-Allow-Origin: http://b.example\r\n") && l.contains("x-api-key, x-stainless-os\r\n") && l.contains("Vary: Origin"));
+        assert!(super::cors_lines_for(&list, "http://evil.example", "").is_empty());
+        assert!(super::cors_lines_for(&list, "", "").is_empty());
+        assert!(super::cors_lines_for(&["*".into()], "", "").starts_with("Access-Control-Allow-Origin: *\r\n"));
+    }
+
     #[test]
     fn slot_file_names_stay_in_the_folder() {
         for f in ["a.bin", "slot_0-save.bin", "x"] { assert!(super::plain_file_name(f), "{f}"); }
@@ -881,7 +1019,8 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
 /// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
-/// blocks tool messages, and `thinking: {"type": "enabled"}` turns thinking on. Images and server tools are dropped.
+/// blocks tool messages, and `thinking: {"type": "enabled"}` / `{"type": "disabled"}` turns thinking on / off.
+/// Images and server tools are dropped.
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
@@ -952,11 +1091,34 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     for (from, to) in [("max_tokens", "max_tokens"), ("temperature", "temperature"), ("top_p", "top_p"), ("min_p", "min_p"), ("top_k", "top_k"), ("stop_sequences", "stop"), ("stream", "stream")] {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
-    if j.get("thinking").get("type").as_str() == Some("enabled") {
-        out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
-        if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
-            out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+    match j.get("thinking").get("type").as_str() {
+        Some("enabled") => {
+            out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
+            if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
+                out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
+            }
         }
+        // Without this the server default (`--think`) applies, and a client could not turn thinking off.
+        Some("disabled") => out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(false))]))),
+        _ => {}
     }
     Ok(obj(out).dump().into_bytes())
+}
+
+#[cfg(test)]
+mod messages_tests {
+    use super::messages_body;
+
+    /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
+    #[test]
+    fn thinking_turns_thinking_on_and_off() {
+        let mapped = |thinking: &str| {
+            let body = format!(r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"hi"}}]{thinking}}}"#);
+            let v: serde_json::Value = serde_json::from_slice(&messages_body(body.as_bytes()).unwrap()).unwrap();
+            (v["chat_template_kwargs"]["enable_thinking"].clone(), v["thinking_budget"].clone())
+        };
+        assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
+        assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
+        assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
 }

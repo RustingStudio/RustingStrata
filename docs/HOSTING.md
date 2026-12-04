@@ -394,9 +394,10 @@ The file only grows; rotate it with logrotate (`copytruncate`, since RustingStra
   KV memory grows with it: about 650 MB at 32K for the 35B model, half that with `--kv q8`.
 - `--max-tokens` caps the reply length a request may ask for, and is the length when it asks for none. Without it a
   request may decode until the context is full, which holds the server for minutes.
-- Bodies over 8 MiB are refused, a connection that sends nothing for 30 s is closed, and a body needs a
-  `Content-Length` (a chunked upload gets `400`). nginx buffers the request by default, which covers both: a slow
-  client then holds nginx, not a RustingStrata place.
+- Bodies over 8 MiB are refused, with a `Content-Length` or chunked. A body takes memory as its bytes arrive, not
+  as its `Content-Length` claims. A connection that sends nothing for 30 s is closed, and a whole request (headers
+  and body) must arrive within 120 s, so a client that sends a byte now and then cannot hold a place. nginx buffers
+  the request by default, so a slow client still holds nginx, not a RustingStrata place.
 - A missing or wrong key (`401`), a malformed request (`400`), `GET /v1/models` and the chat page are answered as
   soon as they are read, without a place in the queue, so a scan for keys does not delay paying customers.
 - A client that disconnects stops its reply within a few tokens, so the next request in the queue starts. One that
