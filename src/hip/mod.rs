@@ -630,8 +630,12 @@ impl Gpu {
 
     fn n_cu() -> usize { *N_CU.get().unwrap_or(&64) }
 
+    /// MoE (k > 1): the k experts' rows count together for the blocks-per-CU rule. Qwen4 moe8 on gfx1201, µs at rpw
+    /// 2/4/16 (256 threads): gate/up 512x2048 Q4_K 22.5/10.8/28.4 (Vulkan 14), down 2048x512 Q6_K 14.9/30.1/15.7 and
+    /// Q5_K 15.9/15.7/17.2 (Vulkan 15, 17). The down shape (cols <= 512) is fastest at 2, not where the rule lands.
     fn rpw(rows: usize, cols: usize, k: usize) -> usize {
-        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else { Self::rpw_dense(rows, Self::gemv_block(k) as usize / 32, Self::n_cu()) };
+        let wpb = Self::gemv_block(k) as usize / 32;
+        let d = if k > 1 && cols <= 512 { 2 } else { Self::rpw_dense(rows * k, wpb, Self::n_cu()) };
         let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
         let family = std::env::var(fam).ok();
         rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
@@ -1802,6 +1806,9 @@ mod tests {
         assert_eq!((f(8192), f(12288), f(2048), f(512), f(260), f(248320)), (8, 8, 2, 1, 1, 16));
         // The cap and the floor hold on a wider card too.
         assert_eq!((Gpu::rpw_dense(1 << 20, 8, 256), Gpu::rpw_dense(0, 8, 64)), (16, 1));
+        // MoE, 8 experts: gate/up 512 rows x 2048 cols takes 4 (n_cu from the card, 64 when no Gpu was made).
+        if Gpu::n_cu() == 64 { assert_eq!(Gpu::rpw(512, 2048, 8), 4); }
+        assert_eq!(Gpu::rpw(2048, 512, 8), 2);
     }
 
     /// The whole plumbing on the device: allocate, upload, launch a real kernel, read it back. `add` is the
