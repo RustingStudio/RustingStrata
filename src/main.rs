@@ -3488,6 +3488,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
+        let mut feed = false;
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -3506,9 +3507,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
-            Runner::Slot(c) if free && smp.temp <= 0.0 => { ahead = Some(c.step(next, false)?.0); vec![next] }
+            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
+            // is emitted before it is fed (else every request's first token waits for all queued prefills).
+            Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
+        macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
+            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            _ => logits = r.step(next)?,
+        } } } }
         for t in toks {
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
@@ -3525,10 +3532,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     if !in_think && tail.contains("<think>") { in_think = true; }
                     if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
                 }
-                if emit(&s)? { stopped = true; break 'outer; }
+                if emit(&s)? { stopped = true; if feed { r.step(next)?; } break 'outer; }
                 start = out.len();
             }
         }
+        feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
             let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
             let mut close_ids = tok.encode(close_str)?;
