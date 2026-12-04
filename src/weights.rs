@@ -163,7 +163,12 @@ impl<'a> Weights<'a> {
         // (llama.cpp src/models/qwen4exp.cpp build_hc_mix). The MTP block carries them too, hence + n_nextn.
         for il in 0..c.n_layer + c.n_nextn {
             for p in ["hc_attn_", "hc_ffn_"] {
-                let Ok(di) = w.layer(il, &format!("{p}down_inject.weight")) else { continue };
+                // Only an absent tensor is skipped (other architectures); a type or shape error stops the load.
+                let di = match w.layer(il, &format!("{p}down_inject.weight")) {
+                    Ok(t) => t,
+                    Err(e) if e.to_string().starts_with("missing tensor ") => continue,
+                    Err(e) => return Err(e),
+                };
                 let (hc, rb) = (c.hc_n, di.row_bytes());
                 anyhow::ensure!(hc > 0 && di.rows > hc, "blk.{il}.{p}down_inject: {} rows for hc_n {hc}", di.rows);
                 let split_at = (di.rows - hc) * rb;
