@@ -70,6 +70,113 @@ much of the prefill used to wait on the CPU-side copies; and a prompt's depth co
 not either point. A 128k prompt costs more VRAM in
 the KV cache than a 16 GB card has left over for experts, so the run above streams most of them from host memory.
 
+## Run GigaChat 4 on a 16 GB card
+
+GigaChat 4 37B-A4B Q4_K_M (23 GB) does not fit in VRAM: the plain weights and part of the experts sit on the card, and
+the rest of the experts are streamed to it or run on the CPU. On HIP the expert cache has to be capped by hand, because
+the default budget (95% of free VRAM) fills the card:
+
+```bash
+STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
+```
+
+The default overfills the card for two reasons. `hipMalloc` rounds to 2 MiB on this card, and the cache allocates each
+expert matrix separately, so a 1.05 MiB Q4_K gate or up matrix takes 2 MiB (1.90x) and a 1.54 MiB Q6_K down matrix
+1.28x (2 MiB / 1.54 MiB is 1.30x; measured with ctypes `hipMalloc` against `mem_info_vram_used`; 4 MiB and larger
+allocations cost 1.0x). The
+cache therefore occupies about 1.6x the bytes it counts. In addition, about 1.6 GiB of scratch and state is allocated
+outside the budget. `STRATA_DS_GPU_EXPERTS=8` reached 14.5 GiB of the 16 GiB within the first prompt chunk;
+`STRATA_DS_GPU_EXPERTS=4` peaks at 7.9 GiB including 1.1 GiB held by the desktop. A pooled allocator for expert-sized
+buffers and a VRAM margin that applies to this model are separate changes.
+
+RX 9070 XT, `bench --backend hip --ctx 8192 --mtp 0 --pp 4096 --tg 4 --reps 1`, `STRATA_DS_GPU_EXPERTS=4` unless
+noted, one run each:
+
+| | pp 4096 (tok/s) | decode after it (tok/s) |
+|---|---|---|
+| MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
+| fused MLA, one-wave-a-head kernel (`mla_qpack`) | 198.4, 200.5 | 18.9 |
+| fused MLA on the matrix cores (`mla_attn_wmma`) | 338.7 | 19.9 |
+
+Without the cap, with the same kernels and the fallback, a 512-token prompt ran at 29.6 tok/s and decode at 15.5
+(`STRATA_DS_PROF`: 17.2 s for the chunk, 14.2 s of it in the experts, 96% of the missed experts on the CPU).
+
+The fallback row is the cost of the old dispatch: HIP's `mla_attn` refused the split, scaled queries that the fused
+`mla_prompt` path passes, so every prompt chunk computed the absorbed queries, scaled them on the host and read the
+heads back separately. `mla_qpack` now builds the scaled query rows on the card and the fused path runs in one round
+trip. A `rocprofv3 --kernel-trace` of two 2048-token prompts on the fallback showed 6.4 s of kernel time in 26 s of
+wall time, 5.2 s of it in `mla_attn`.
+
+CUDA's prompt kernel `mla_attn_tc` uses `m16n8k16` and keeps 32 query rows of 576 halves in shared memory, more
+than a 64 KiB block has room for beside the key tile. `mla_attn_wmma` computes the same thing on the WMMA matrix
+cores: each wave holds its slice of the queries in registers, so shared memory holds only the 32-key tile, the
+partial scores and P (48.6 KiB). It took MLA from 1.1-3.9 s to 0.4-1.1 s of each 1024-token chunk at pp 4096.
+`hip::tests::mla_attn_prompt_matches_cpu` checks it against an f64 reference (all positions, a selected key list,
+split scaled queries, key splits; largest difference 2e-5), and greedy output is identical to the one-wave-a-head
+kernel. `STRATA_MLA_SIMT=1` selects that kernel.
+
+Long prompts, same settings with `--ctx` set to fit:
+
+| | pp 32768 | pp 65536 |
+|---|---|---|
+| prefill, one-wave-a-head kernel | 162.3 tok/s | - |
+| prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
+| decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
+| prefill, indexer grid fixed | 319.4 tok/s | 274.8 tok/s |
+| decode, `idx_score_dec` | 17.4 tok/s | 16.1 tok/s |
+| prefill, `STRATA_IDX_WMMA=1` | 372.1 tok/s | - |
+| peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
+
+The experts take about 1.6 s of every 1024-token chunk at any depth. Attention reads at most 2048 keys, so what grows
+with depth is the lightning indexer, which scores every earlier key for every query, reads the scores back and
+selects the top 2048 on the host. A `rocprofv3` trace of a 16k prompt put 15.8 s of 25.6 s of kernel time in
+`idx_score`. Two dispatch errors caused most of it: the prompt grid had one block row per 16 queries where the kernel
+takes 64, so three of four rows computed nothing, and decode ran the 64-query tile for one query where CUDA uses
+`idx_score_dec`. With both fixed, the MLA part of a 1024-token chunk at 31k depth is 1.7 s (3.0 s before), and a
+decode step at 32k spends 13 ms there (38 ms before).
+
+`STRATA_IDX_WMMA=1` computes the prompt scores on the matrix cores (`idx_score_wmma`). Its products are f16, and on a
+3k-token prompt it changes the selection: against the f32 kernel, 24% of the top-2048 key sets are identical, the
+mean overlap is 99.7% and the lowest 77%, and greedy output flips at the first near-tie. It is off by default for that
+reason; CUDA computes these scores in f32.
+
+Greedy output matches `STRATA_GIGA_CPU_ATTN=1` (MLA attention on the CPU) until the first near-tie: on a 0.8k-token
+prompt the first token's two best candidates are 0.024 logits apart on the GPU and 0.037 on the CPU, and the order
+flips; a 3k-token prompt agrees for about 30 tokens. Runs are repeatable with `STRATA_DS_CPU_SHARE` fixed; the default
+adapts the CPU's share of the missed experts to timing, and the CPU computes them at a different precision, so two
+default runs can differ after a near-tie.
+
+The experts that miss the cache are split between the CPU and the card by timing (`STRATA_DS_CPU_SHARE` fixes the
+CPU's share). Each expert the card takes is copied from the mapped model file for the chunk. Without pinning, that copy
+goes through the backend's pinned ring: one CPU thread copies the bytes from the page cache into the ring and the DMA
+reads them from there, so every byte crosses the memory bus three times and competes with the CPU's own experts. A
+temporary timer per layer measured about 4 GB/s for those copies, and the CPU's share settled at about 0.6.
+
+`STRATA_DS_PIN=1` registers the experts' part of the mapped file with `hipHostRegister` at load (93 tensors, 21.2 GB,
+2.0 s), so the DMA reads the page cache directly. The copies then run at about 8 GB/s and the CPU's experts get faster
+too, because no copy competes with them. The registered pages stay locked in RAM for the life of the process, so the
+switch is off by default: it suits a machine with RAM to spare beside the file. Greedy output does not change.
+
+A larger prompt chunk (`STRATA_DS_CHUNK`, default 1024) copies each missed expert once for more tokens. At pp 4096,
+`--ctx 5120`, one run each:
+
+| | prefill (tok/s) | decode (tok/s) | peak VRAM |
+|---|---|---|---|
+| `STRATA_DS_GPU_EXPERTS=4`, chunk 1024 | 335.9 | 19.3 | 7.9 GiB |
+| budget 4, `STRATA_DS_CHUNK=1536` | 365.8, 368.9 | 19.6, 19.4 | 8.1 GiB |
+| budget 6, chunk 1024 | 338.0 | 20.7 | 11.3 GiB |
+| budget 6, chunk 1536 | 383.5 | 20.8 | 11.5 GiB |
+| budget 4, chunk 1536, `STRATA_DS_PIN=1` | 452.0 | 24.7 | 8.1 GiB |
+
+A larger cache moves fewer experts to the card than its size suggests: with budget 6 the hits rose from about 2,070 to
+3,550 a chunk, and the timing split gave the CPU a larger share of the remaining misses.
+
+With `STRATA_DS_PIN=1` and budget 4 the chunk helps up to 1536 tokens and not beyond: 422.7 tok/s at 1024, 445.8 and
+452.0 at 1536, 447.2 at 2048, 448.1 at 3072 and 411.8 at 4096 (peak VRAM 7.9 to 9.1 GiB). The CPU's share of the
+misses stays at 0.56 to 0.59, and its experts' cost grows with the tokens, so fewer copies per token do not shorten
+the chunk. A share fixed at 0.3 was no faster (452.1 at 1536, 403.5 at 4096). A chunk of more than about 1950 tokens
+gives the fused expert path a buffer of its own for the activations, because they no longer fit the shared scratch.
+
 ## How it works
 
 - `src/hip/compat.h` is prepended to `kernels.cu`: it supplies the CUDA intrinsics the source uses (`__shfl_*_sync`,
@@ -129,6 +236,12 @@ the KV cache than a 16 GB card has left over for experts, so the run above strea
 - `STRATA_HIP_TRACE=1` names every launch before it goes out (grid, block, shared memory).
 - `STRATA_HIP_GRAPH=0` runs the forward every time instead of capturing it (capture is on by default, +5% decode).
 - `STRATA_NO_GRAPH=1` turns capture off for both GPU backends.
+- `STRATA_MLA_SIMT=1` runs MLA prompt attention (GigaChat 4) on the one-wave-a-head kernel instead of
+  `mla_attn_wmma`.
+- `STRATA_IDX_WMMA=1` computes GigaChat 4's indexer scores for a prompt on the matrix cores (f16 products; changes
+  the selected keys where scores are close).
+- `STRATA_DS_PIN=1` page-locks GigaChat 4's routed experts in the mapped file (about 21 GB of RAM), so staged copies
+  are DMAs from it instead of going through the pinned ring.
 - `STRATA_HIP_WMMA=0` uses the CUDA-core multiplications in the prefill GEMM and in both products of the prefill
   attention instead of the matrix cores.
 - `STRATA_DS_FAST_KERNELS=0` runs Inkling 2 on the older attention and controller kernels (see "Faster Inkling 2
@@ -186,8 +299,11 @@ FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
 ## Next
 
 1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
-   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to).
-2. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
+   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to). A version
+   modelled on CUDA's made no difference on GigaChat 4 with `STRATA_DS_GPU_EXPERTS=4` (pp 512 156.8 vs 156.6 tok/s).
+2. GigaChat 4: the experts the CPU computes (about 70% of the missed ones, 1.6 s of every 1024-token chunk), then
+   the indexer's top-2048 selection on the card (see "Run GigaChat 4 on a 16 GB card").
+3. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
    numbers from Strata in the handoff).
 
 ## Inkling 2 decode

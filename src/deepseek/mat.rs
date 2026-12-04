@@ -922,14 +922,18 @@ pub(crate) mod dev {
                 }
             }
             let (n_tiles, ints) = (tiles.len() / 6, 2 * tiles.len());
-            if x.len() > p.x.len() / 4 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
+            if ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
+            // A chunk whose activations do not fit the scratch (more than about 1950 tokens of 2560) gets its own
+            // buffer for this call, as `rows` does, instead of each expert going through a round trip of its own.
+            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
+            let xd = xb.as_ref().unwrap_or(&p.x);
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
             // A clamp keeps the ups apart (after the down rows) for the `swiglu_clamp` launch.
             let clamp = lim > 0.0;
             let b = p.be.alloc(4 * (nt * nl + np * (nf + nl) + if clamp { np * nf } else { 0 })).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down, upr) = (nt * nl, nt * nl + np * nf, nt * nl + np * (nf + nl));
-            p.be.put(x, &p.x, 0).ok()?;
+            p.be.put(x, xd, 0).ok()?;
             p.be.put(&tiles, &p.y, 0).ok()?;
             p.be.put(&xrow, &p.y, ints).ok()?;
             p.be.put(&wts, &p.y, ints + np).ok()?;
@@ -939,12 +943,12 @@ pub(crate) mod dev {
             let run = |a: usize, b: usize| -> Option<()> {
                 let (t0, nn, p0, pn) = (tile_at[a], tile_at[b] - tile_at[a], pair_at[a], pair_at[b] - pair_at[a]);
                 if nn == 0 { return Some(()); }
-                p.be.gemm(gt, gr, gc, ia(4 * t0), nn, p.x.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
+                p.be.gemm(gt, gr, gc, ia(4 * t0), nn, xd.addr(), gc, nt, ia(ints), ya(act), nf, 0).ok()?;
                 if clamp {
-                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, p.x.addr(), uc, nt, ia(ints), ya(upr), nf, 0).ok()?;
+                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, xd.addr(), uc, nt, ia(ints), ya(upr), nf, 0).ok()?;
                     p.be.swiglu_clamp(ya(act + p0 * nf), ya(upr + p0 * nf), pn * nf, lim).ok()?;
                 } else {
-                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, p.x.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
+                    p.be.gemm(ut, ur, uc, ia(4 * (n_tiles + t0)), nn, xd.addr(), uc, nt, ia(ints), ya(act), nf, 1).ok()?;
                 }
                 p.be.gemm(dt, dr, dc, ia(4 * (2 * n_tiles + t0)), nn, ya(act), nf, np, 0, ya(down), nl, 0).ok()
             };
@@ -1524,6 +1528,11 @@ pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::A
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }
 /// Expert-budget bytes not yet used (0 without a GPU).
 pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budget_left()) }
+/// Page-lock `data` (a range of the mapped model file) for the first GPU's DMA (`Backend::pin_host`), so staged
+/// copies from it skip the pinned ring. False without a GPU or when the backend cannot.
+pub fn pin_host(data: &[u8]) -> bool {
+    dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false)))
+}
 /// (backend, resident expert slots, bytes of all uploaded weights) when the GPU path is open.
 pub fn dev_info() -> Option<(&'static str, usize, usize)> {
     dev::get().map(|d| d.lock().unwrap().info())

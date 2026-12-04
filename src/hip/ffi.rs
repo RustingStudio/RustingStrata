@@ -33,6 +33,8 @@ pub const ATTR_MAX_DYNAMIC_SHARED: c_int = 8;
 pub const ATTR_SHARED_PER_BLOCK_OPTIN: c_int = 75;
 pub const ATTR_SHARED_PER_BLOCK: c_int = 74;
 pub const ATTR_WARP_SIZE: c_int = 87;
+/// `hipDeviceAttributeMultiprocessorCount`: compute units, or half of them in WGP mode.
+pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
 
 /// Room for `hipDeviceProp_t`, which `hipGetDeviceProperties` writes whole. ROCm 7's `hipDeviceProp_tR0600` is 1472
 /// bytes; the size is not exported and changes between versions, so the buffer leaves ample room for a larger one.

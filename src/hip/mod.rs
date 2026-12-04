@@ -56,6 +56,12 @@ pub struct Gpu {
     pci: Option<String>,
     /// Opt-in shared memory per block on this device (64 KiB on RDNA).
     max_smem: usize,
+    /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
+    sms: usize,
+    /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
+    /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
+    mla_wmma: bool,
+    idx_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
@@ -113,7 +119,7 @@ macro_rules! launch {
 }
 
 /// `kernels.cu` assembled for hiprtc: the compatibility layer, the quant tables, the compile-time switches, the file.
-fn source(k_mode: u32, v_mode: u32) -> String {
+fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     use crate::quant::tables::*;
     let join = |v: Vec<String>| v.join(",");
     format!(
@@ -146,9 +152,7 @@ fn source(k_mode: u32, v_mode: u32) -> String {
         v_mode as u8,
         crate::cuda::tq_bits(k_mode),
         crate::cuda::tq_bits(v_mode),
-        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
-        // card's matrix cores misbehave).
-        (std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)) as u8,
+        hip_wmma as u8,
         GEMM_BM,
         crate::cuda::GEMM_BK,
         tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1),
@@ -195,7 +199,10 @@ impl Gpu {
         let tag = format!("{maj}.{min}");
         crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
-        let src = source(kv_k_mode, kv_v_mode);
+        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
+        // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
+        let hip_wmma = std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true);
+        let src = source(kv_k_mode, kv_v_mode, hip_wmma);
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
@@ -234,7 +241,10 @@ impl Gpu {
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
+        let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
+        let wm = hip_wmma && wmma_arch(&arch);
+        let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -568,10 +578,23 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
     let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.amdgcn", cache_key(src, arch, tag)));
-    if let Ok(b) = std::fs::read(&path) { return Ok(b) }
+    // A read that fails the ELF check is a partial write from a process that died, or two runs racing the same file:
+    // compile again instead of handing the loader a truncated object (which fails as "no kernel image is available"
+    // and silently leaves the model on the CPU).
+    if let Ok(b) = std::fs::read(&path) {
+        if b.starts_with(b"\x7fELF") { return Ok(b) }
+        crate::say!("HIP kernel cache {:016x} is not an ELF object; compiling again", cache_key(src, arch, tag));
+        let _ = std::fs::remove_file(&path);
+    }
     crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
     let b = rtc.compile(src, "kernels.cu", arch, &[])?;
-    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
+    // Written beside the target and renamed: a concurrent reader (or a kill) then sees either no file or the whole
+    // object, never a truncated one. The counter keeps two devices of one process off the same temporary file.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{:016x}.{}.{seq}.tmp", cache_key(src, arch, tag), std::process::id()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &b)).and_then(|_| std::fs::rename(&tmp, &path));
+    let _ = std::fs::remove_file(&tmp);
     Ok(b)
 }
 
@@ -593,8 +616,20 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
     free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
 }
 
-/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here.
-fn kernel_names() -> Vec<String> { crate::cuda::kernel_names(false) }
+/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here,
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
+fn kernel_names() -> Vec<String> {
+    let mut v = crate::cuda::kernel_names(false);
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack"].map(String::from));
+    v
+}
+
+/// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
+/// `STRATA_HIP_WMMA` is not 0 (`GEMM_WMMA`).
+fn wmma_arch(arch: &str) -> bool {
+    const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
+    ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
+}
 
 impl Backend for Gpu {
     fn name(&self) -> &'static str { "hip" }
@@ -879,6 +914,11 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
+        Ok(())
+    }
+
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         launch!(self, "swiglu_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), g, u, n as i32, xq);
         Ok(xq)
@@ -1100,6 +1140,54 @@ impl Backend for Gpu {
 
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         launch!(self, "moe_combine_seq", Self::grid(n * t), x, ye, wts, inv, k as i32, sh, sg, n as i32, t as i32);
+        Ok(())
+    }
+
+    /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
+    /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
+    /// which keys a query selects where scores are close (docs/HIP.md).
+    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
+        // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
+        if nt <= 4 && nh % 8 == 0 && nh <= 64 {
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
+        } else {
+            // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
+            let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };
+            launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        }
+        Ok(())
+    }
+
+    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16, which Wave32 cards (gfx11/12) do
+    /// not have; a prompt or split queries take `mla_attn_wmma` instead, the same kernel on the WMMA matrix cores.
+    /// Without WMMA (`STRATA_HIP_WMMA=0`, `STRATA_MLA_SIMT`, an unsupported shape) the one-wave-a-head kernel runs
+    /// every query count, its split or scaled queries packed into whole scaled rows by `mla_qpack` first. Key
+    /// splitting is like CUDA's.
+    fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
+        // A prompt or split queries: 32 heads a block on the matrix cores (`mla_attn_wmma`), else 4 (one wave a head).
+        let wm = (nt > 1 || qp != 0) && self.mla_wmma && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
+            && vd <= hd;
+        let packed = if !wm && (qp != 0 || qsc != 1.0) {
+            let b = self.alloc(4 * nt * nh * hd)?;
+            launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
+            Some(b)
+        } else { None };
+        let (q, qp, qsc) = match &packed { Some(b) => (b.addr(), 0u64, 1.0f32), None => (q, qp, qsc) };
+        let hb = if wm { 32 } else { 4 };
+        let smem = if wm { 2 * 32 * (hd + 8) + 4 * 2 * 32 * 33 + 2 * 32 * 40 + 4 * 64 } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
+        anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        let part = if nsp > 1 { Some(self.alloc(nt * nh * nsp * (vd + 2) * 4)?) } else { None };
+        let pa = part.as_ref().map_or(0, |b| b.addr());
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if wm { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        if wm {
+            launch!(self, "mla_attn_wmma", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
+        } else {
+            launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
+        }
+        if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
         Ok(())
     }
 
@@ -1435,6 +1523,112 @@ mod tests {
         }
     }
 
+    /// MLA prompt attention (`mla_attn` with several queries: `mla_attn_wmma` on WMMA cards) against an f64 reference
+    /// at GigaChat 4's shape (32 heads, rows of 576 = 512 latent + 64 rope, V the first 512): all positions up to the
+    /// query, a selected key list, split queries with a scale (`mla_prompt`'s form), and few queries, which split the
+    /// keys and go through `mla_combine`.
+    #[test]
+    fn mla_attn_prompt_matches_cpu() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd, vd) = (32usize, 576usize, 512usize);
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let nk = 700;
+        let kc: Vec<u16> = (0..nk * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+        let half = |h: u16| f16::from_bits(h).to_f32() as f64;
+        // (queries, selected keys a query or 0 for all up to it, split queries)
+        for (nt, sel, split) in [(40usize, 0usize, false), (40, 300, false), (37, 0, true), (3, 0, true), (2, 500, false)] {
+            let base = nk - nt;
+            let qsc = if split { 0.07f32 } else { 1.0 };
+            let qf: Vec<f32> = (0..nt * nh * hd).map(|_| rnd() * if split { 1.0 } else { 0.07 }).collect();
+            let (idx, cnt): (Vec<u32>, Vec<i32>) = if sel > 0 {
+                let mut idx = vec![0u32; nt * sel];
+                for t in 0..nt { for j in 0..sel { idx[t * sel + j] = ((j * 7 + t * 13) % (base + t + 1)) as u32; } }
+                (idx, vec![sel as i32; nt])
+            } else { (vec![], (0..nt).map(|t| (base + t + 1) as i32).collect()) };
+            let mut want = vec![0f64; nt * nh * vd];
+            for t in 0..nt {
+                let keys: Vec<usize> = (0..cnt[t] as usize).map(|j| if sel > 0 { idx[t * sel + j] as usize } else { j }).collect();
+                for h in 0..nh {
+                    let qr = &qf[(t * nh + h) * hd..][..hd];
+                    let qh: Vec<f64> = qr.iter().map(|&v| f16::from_f32(v * qsc).to_f32() as f64).collect();
+                    let s: Vec<f64> = keys.iter().map(|&k| (0..hd).map(|d| qh[d] * half(kc[k * hd + d])).sum()).collect();
+                    let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let den: f64 = e.iter().sum();
+                    for d in 0..vd {
+                        want[(t * nh + h) * vd + d] = keys.iter().zip(&e).map(|(&k, w)| w * half(kc[k * hd + d])).sum::<f64>() / den;
+                    }
+                }
+            }
+            // Split form: the first vd dims a (query, head) in q, rows vd apart; the rest from the start of a qp row, rows
+            // qps = hd apart (`mla_prompt` points qp at the rope part of its query rows).
+            let (qbuf, qpbuf): (Vec<f32>, Vec<f32>) = if split {
+                (qf.chunks_exact(hd).flat_map(|r| r[..vd].to_vec()).collect(), qf.chunks_exact(hd).flat_map(|r| { let mut v = r[vd..].to_vec(); v.resize(hd, 0.0); v }).collect())
+            } else { (qf.clone(), vec![]) };
+            let gq = g.alloc(4 * qbuf.len()).unwrap();
+            let gqp = g.alloc(4 * qpbuf.len().max(1)).unwrap();
+            let gk = g.alloc(2 * kc.len()).unwrap();
+            let gi = g.alloc(4 * idx.len().max(1)).unwrap();
+            let gc = g.alloc(4 * nt).unwrap();
+            let go = g.alloc(4 * want.len()).unwrap();
+            g.put(&qbuf, &gq, 0).unwrap();
+            if split { g.put(&qpbuf, &gqp, 0).unwrap(); }
+            g.put(&kc, &gk, 0).unwrap();
+            if sel > 0 { g.put(&idx, &gi, 0).unwrap(); }
+            g.put(&cnt, &gc, 0).unwrap();
+            let (qp, qps) = if split { (gqp.addr(), hd) } else { (0, 0) };
+            g.mla_attn(gq.addr(), gk.addr(), if sel > 0 { gi.addr() } else { 0 }, gc.addr(), go.addr(), nt, nh, hd, vd, sel,
+                       *cnt.iter().max().unwrap() as usize, qp, qps, qsc).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, want.len()).unwrap();
+            let scale = want.iter().fold(0f64, |a, &v| a.max(v.abs()));
+            let worst = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0f64, f64::max);
+            eprintln!("nt {nt} sel {sel} split {split}: max |diff| {worst:e} of max |want| {scale:e}");
+            assert!(worst < 1e-3, "nt {nt} sel {sel} split {split}: max |diff| {worst} (max |want| {scale})");
+        }
+    }
+
+    /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`, or `idx_score_wmma`
+    /// with f16 products under `STRATA_IDX_WMMA=1`) with partial query and key tiles, and two decode queries
+    /// (`idx_score_dec`). Only the scores
+    /// a query reads are compared: keys up to its own position.
+    #[test]
+    fn idx_score_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd) = (64usize, 128usize);
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for (nt, nk, tol) in [(70usize, 300usize, if gpu.idx_wmma { 3e-3f64 } else { 1e-5 }), (2, 333, 1e-5)] {
+            let q: Vec<f32> = (0..nt * nh * hd).map(|_| 2.0 * rnd()).collect();
+            let w: Vec<f32> = (0..nt * nh).map(|_| rnd() / 8.0).collect();
+            let k: Vec<f32> = (0..nk * hd).map(|_| 2.0 * rnd()).collect();
+            let (gq, gw, gk, go) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * w.len()).unwrap(), g.alloc(4 * k.len()).unwrap(), g.alloc(4 * nt * nk).unwrap());
+            g.put(&q, &gq, 0).unwrap();
+            g.put(&w, &gw, 0).unwrap();
+            g.put(&k, &gk, 0).unwrap();
+            g.idx_score(gq.addr(), gw.addr(), gk.addr(), go.addr(), nt, nk, nh, hd).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, nt * nk).unwrap();
+            let (mut worst, mut scale) = (0f64, 0f64);
+            for t in 0..nt {
+                for j in 0..=(nk - nt + t) {
+                    let want: f64 = (0..nh).map(|h| {
+                        let d: f64 = (0..hd).map(|i| q[(t * nh + h) * hd + i] as f64 * k[j * hd + i] as f64).sum();
+                        d.max(0.0) * w[t * nh + h] as f64
+                    }).sum();
+                    scale = scale.max(want.abs());
+                    worst = worst.max((got[t * nk + j] as f64 - want).abs());
+                }
+            }
+            eprintln!("nt {nt} nk {nk}: max |diff| {worst:e} of max |score| {scale:e}");
+            assert!(worst <= tol * scale, "nt {nt} nk {nk}: max |diff| {worst} of {scale}");
+        }
+    }
+
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
     #[test]
@@ -1467,7 +1661,7 @@ mod tests {
             return;
         };
         let arch = hip.arch(0).unwrap();
-        rtc.compile(&source(0, 0), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
+        rtc.compile(&source(0, 0, true), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
     }
 
     /// The gfx11 (RDNA3) WMMA branch compiles, whatever card is present: its intrinsics, operand width and
@@ -1478,6 +1672,6 @@ mod tests {
             eprintln!("skipping: no hiprtc");
             return;
         };
-        rtc.compile(&source(0, 0), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
+        rtc.compile(&source(0, 0, true), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
     }
 }

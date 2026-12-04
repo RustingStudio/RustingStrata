@@ -273,6 +273,20 @@ impl<'a> GigaChat4Model<'a> {
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
         };
+        // STRATA_DS_PIN=1: page-lock the routed experts in the mapped file, so a prompt's staged copies are DMAs from
+        // there instead of a CPU copy into the pinned ring first.
+        if std::env::var("STRATA_DS_PIN").is_ok_and(|v| v == "1") {
+            let t0 = std::time::Instant::now();
+            let (mut gb, mut ok) = (0.0, 0usize);
+            for l in &m.layers {
+                if let Ffn::Moe { gexps, uexps, dexps, .. } = &l.ffn {
+                    for x in [gexps, uexps, dexps] {
+                        if crate::deepseek::mat::pin_host(x.data) { gb += x.data.len() as f64 / 1e9; ok += 1; }
+                    }
+                }
+            }
+            crate::say!("gigachat4: pinned {gb:.2} GB of experts ({ok} tensors) in {:.1} s", t0.elapsed().as_secs_f64());
+        }
         m.reset();
         Ok(m)
     }
