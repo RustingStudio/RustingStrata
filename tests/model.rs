@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rusting_strata::{config::ModelConfig, gguf::Gguf, model::{Model, State}, ops, tokenizer::Tokenizer, weights::Weights};
 
 #[test]
 fn greedy_continuation_is_sane() {
@@ -57,6 +57,25 @@ fn qwen4_greedy_paris() {
     let mut logits = vec![];
     for t in tok.encode("The capital of France is").unwrap() { logits = m.step(&mut st, t); }
     assert_eq!(tok.decode(&[ops::argmax(&logits) as u32]).unwrap().trim(), "Paris");
+}
+
+/// A standalone MTP draft GGUF (`--spec-draft-model` layout): the target GGUF carries no `nextn_predict_layers`, so
+/// `n_nextn` is 0 there, and the hc down/inject split must still cover the companion's `blk.{n_layer}` block. With
+/// the block skipped, loading the model fails later with "missing tensor blk.{n_layer}.hc_attn_down.weight".
+#[test]
+fn qwen4_standalone_mtp_hc_split() {
+    let (Some(p), Some(mtp)) = (common::qwen4_path(), common::qwen4_mtp_path()) else { return };
+    let (g, aux) = (Gguf::open(&p).unwrap(), Gguf::open(&mtp).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.n_nextn, 0, "the target GGUF must carry no nextn block for this test");
+    let il = cfg.n_layer;
+    let w = Weights::new_with_aux(&g, Some(&aux)).unwrap();
+    for m in ["attn", "ffn"] {
+        assert!(aux.tensors.contains_key(&format!("blk.{il}.hc_{m}_down_inject.weight")),
+            "companion has no blk.{il}.hc_{m}_down_inject");
+        assert_eq!(w.get(&format!("blk.{il}.hc_{m}_down.weight")).unwrap().rows, cfg.hc_rank);
+        assert_eq!(w.get(&format!("blk.{il}.hc_{m}_inject.weight")).unwrap().rows, cfg.hc_n);
+    }
 }
 
 /// The in-file MTP block drafts the token after next: at least 40% of drafts match the main model's greedy tokens

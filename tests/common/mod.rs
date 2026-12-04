@@ -15,6 +15,15 @@ pub fn qwen4_path() -> Option<std::path::PathBuf> {
     if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 file missing"); None }
 }
 
+/// The standalone MTP draft GGUF next to the Qwen4 model (llama.cpp `--spec-draft-model` layout), or
+/// `STRATA_QWEN4_MTP`; `None` when missing. Its target GGUF carries no nextn block, so it is the layout the
+/// `nextn_predict_layers` code paths must not assume away.
+pub fn qwen4_mtp_path() -> Option<std::path::PathBuf> {
+    let p: std::path::PathBuf = std::env::var_os("STRATA_QWEN4_MTP").map(Into::into)
+        .or_else(|| qwen4_path().map(|q| q.with_file_name("mtp-Qwen4-35B-A3B-Q4_0.gguf")))?;
+    if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 MTP file missing"); None }
+}
+
 /// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
 /// counts); tests of its exact shapes and type mix skip those checks on any other.
 pub fn is_default_model(p: &std::path::Path) -> bool {
