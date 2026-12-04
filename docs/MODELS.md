@@ -68,6 +68,28 @@ answers at 618 (CPU), 615 (CUDA) and 618 (Vulkan) steps; the misses are near tie
 
 Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-ud-q5_k_m).
 
+The file differs from a Qwen3.8-Flash-Next file in three places:
+
+| | in the file | in the engine |
+|---|---|---|
+| hyper-connection weights | `hc_attn_down_inject`, `hc_ffn_down_inject`: one matrix with the `down` rows, then `hc_n` inject rows | split into `down` and `inject` at load (`weights.rs`), MTP layer included; a fused tensor of the wrong type or row count stops the load |
+| pre-tokenizer | `qwen4`: the Qwen3.5 pattern, and a pre-token that is itself in the vocabulary is one token (`ignore_merges`) | `tokenizer.rs`; `tests/qwen4_tokenizer.rs` compares it with the official `tokenizer-compat/tokenizer.json` on sample texts and on the text of every vocabulary entry (`STRATA_QWEN4_TOKENIZER`) |
+| chat template | `<think>{reasoning}</think>{answer}` with no newlines, a `tool` role, and a `Reasoning effort is set to ...` system line before the conversation | `Template::Qwen4` in `chat.rs`; the tests' expected prompts are jinja2 renders of the GGUF's template (`tools/qwen4_ref/render_template.py`) |
+
+Notes on the template:
+
+- A request's `reasoning_effort` goes to the system line. The template has `xhigh`, `high`, `low` and `off`; the
+  OpenAI names are taken as the nearest of them (`max` as `xhigh`, `medium` as `high`, `minimal` as `low`, `none` as
+  `off`), and any other value is ignored. `off` turns thinking off. Without a level, thinking on renders `high` and
+  thinking off (`--think false`, `enable_thinking: false`) renders `off`.
+- The template itself raises an error for an unknown level and for a level that contradicts `enable_thinking`. The
+  engine answers such a request: thinking is off when either of the two says so.
+- Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
+  engine's messages carry no ids.
+- The first token of the `gpu_forward_matches_cpu_reference` prompt is a near-tie on the UD-Q4_K_XL file (the CPU
+  scores two tokens 0.0004 apart, and HIP and Vulkan on an RX 9070 XT pick different ones), so the test accepts a GPU
+  choice that the CPU scores within twice the GPU's largest logit error of its own.
+
 ## GGUF types
 
 Supported GGUF types: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, TQ1_0, TQ2_0, PTQ1_0, Q2_K-Q6_K, IQ1_S, IQ1_M,

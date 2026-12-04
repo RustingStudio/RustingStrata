@@ -325,6 +325,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   `reasoning_effort: "none"`) the model itself still writes a short thinking block, in llama.cpp too. So with thinking
   off the engine makes the reply start with the answer. A request that declares tools keeps the short thinking block,
   because the tool calls get worse without it. A `reasoning_effort` in the request has priority over `enable_thinking`.
+  Qwen4 reads the level too (`xhigh`, `high`, `low`, `off`, and the OpenAI names as the nearest of them; see
+  [MODELS.md](MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb)). Its thinking is off when either the level or
+  `enable_thinking` says so.
 - The reasoning comes apart from the answer: as `reasoning_content` on `/v1/chat/completions` (also in a reply that
   ends in tool calls), and as a `thinking` block before the `text` block on `/v1/messages`. Streamed, that block's
   pieces are `thinking_delta`s, and it stops after an empty `signature_delta` (a local model has no signature).

@@ -25,7 +25,10 @@ fn gpu_forward_matches_cpu_reference() {
             let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
             let diff = got.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
             eprintln!("pos {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(w));
-            assert_eq!(ops::argmax(&got), ops::argmax(w), "pos {i}");
+            // A different argmax is allowed only where the CPU scores the GPU's choice within its own error of the
+            // CPU's: Qwen4's first token is a near-tie (CPU gap 0.0004) that HIP and Vulkan resolve differently.
+            let (ga, wa) = (ops::argmax(&got), ops::argmax(w));
+            assert!(ga == wa || w[ga] >= w[wa] - 2.0 * diff, "pos {i}: argmax {ga} vs CPU {wa} too far in CPU logits");
             assert!(diff <= tol * range, "pos {i}: {diff} vs range {range}");
         }
         eprintln!("{} tokens in {:?} (CPU {:?}), expert hits {} misses {}", ids.len(), t0.elapsed(), gm.cpu_time, gm.hits, gm.misses);
