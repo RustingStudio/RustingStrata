@@ -702,7 +702,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let reasoning_effort = match raw_effort {
         Value::Null => None,
-        Value::String(s) => Some(s.trim().to_string()),
+        // "off" is Qwen4's name for "none"; the other families know only "none".
+        Value::String(s) => Some(match s.trim() { "off" => "none", t => t }.to_string()),
         Value::Number(n) => {
             let f = n.as_f64().context("reasoning_effort must be a finite number")?;
             Some(if f == 0.0 { "0".into() } else { format!("{f}") })
@@ -742,6 +743,7 @@ impl ChatRequest {
     pub fn default_effort(&mut self, effort: Option<&str>) {
         if self.reasoning_effort.is_some() { return; }
         let Some(e) = effort else { return };
+        let e = if e == "off" { "none" } else { e };
         self.reasoning_effort = Some(e.to_string());
         if e == "none" { self.think = self.think.or(Some(false)); }
     }
@@ -1214,6 +1216,12 @@ mod messages_tests {
         let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         q.default_effort(Some("none"));
         assert_eq!(q.think, Some(false));
+        // "off" is "none", from the flag and from a request (Inkling 2 and Kolibri know only "none").
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        q.default_effort(Some("off"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#);
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("none"), Some(false)));
         let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         q.default_effort(None);
         assert_eq!((q.reasoning_effort, q.think), (None, None));
