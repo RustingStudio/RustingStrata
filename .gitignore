@@ -1,5 +1,6 @@
 /target
 
+/.omp
 /.claude/
 /AGENTS.md
 /CLAUDE.md

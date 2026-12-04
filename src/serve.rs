@@ -777,6 +777,10 @@ pub struct Stats {
     /// The loaded model answers one request at a time outside the main engine (`Queued` applies).
     #[serde(skip)]
     pub own: bool,
+    /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown;
+    /// empty while a model loads or none is loaded.
+    #[serde(skip)]
+    pub efforts: Vec<String>,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
@@ -1226,5 +1230,27 @@ mod messages_tests {
         assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
         assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
         assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::Stats;
+
+    /// `efforts` starts empty and stays out of the `GET /api/stats` JSON, so the page's panel is unchanged.
+    #[test]
+    fn efforts_stay_out_of_the_stats_json() {
+        let s = Stats::default();
+        assert!(s.efforts.is_empty());
+        assert!(serde_json::to_value(&s).unwrap().get("efforts").is_none());
+    }
+
+    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
+    #[test]
+    fn unload_clears_efforts() {
+        let mut s = Stats::default();
+        s.efforts = vec!["none".into(), "low".into()];
+        s.unload(None);
+        assert!(s.efforts.is_empty());
     }
 }
