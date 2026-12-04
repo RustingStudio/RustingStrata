@@ -343,7 +343,8 @@ impl<'a> Model<'a> {
                 let eps = f("dflash.attention.layer_norm_rms_epsilon").unwrap_or(cfg.eps);
                 let sliding_window = u("dflash.attention.sliding_window").unwrap_or(0);
                 let input_embedding_scale = f("dflash.input_embedding_scale").unwrap_or(1.0);
-                let output_multiplier = f("dflash.output_multiplier").unwrap_or(1.0);
+                // llama.cpp's converter writes the same value as `dflash.logit_scale`.
+                let output_multiplier = f("dflash.output_multiplier").or_else(|| f("dflash.logit_scale")).unwrap_or(1.0);
                 let conv_kernel_size = u("dflash.conv_kernel_size").unwrap_or(0);
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
@@ -668,7 +669,8 @@ impl<'a> Model<'a> {
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
-            Self::hc_write(&mut r, &self.moe(il, &h), &inj);
+            let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+            Self::hc_write(&mut r, &ffn, &inj);
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
