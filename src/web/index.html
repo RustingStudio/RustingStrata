@@ -163,6 +163,8 @@ details.think div { white-space: pre-wrap; }
 .tools label { display: flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; padding: 2px 8px; border: 1px solid var(--line); border-radius: 2px; }
 .tools label:has(input:checked) { color: var(--accent); border-color: var(--accent); }
 .tools input { width: auto; margin: 0; accent-color: var(--accent); }
+.tools label select { width: auto; padding: 0; border: 0; background: none; }
+.tools label:has(option:checked:not([value="off"])) { color: var(--accent); border-color: var(--accent); }
 .tools .hint { flex: 1; color: var(--muted); text-align: right; }
 .tcall { margin: 6px 0; border: 1px solid var(--line); border-radius: 2px; font-size: 12px; }
 .tcall summary { padding: 4px 8px; cursor: pointer; color: var(--muted); }
@@ -290,7 +292,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div class="tools">
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
-        <label title="The model reasons before it answers. Slower, often better on hard questions."><input id="think" type="checkbox">think</label>
+        <label title="How much the model reasons before it answers. Higher is slower, often better on hard questions; off turns thinking off.">think<select id="think"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
         <label id="toolsl" hidden title="The model may call the tools of your MCP servers. Choose them in settings."><input id="tools" type="checkbox"><span id="toolsn">tools</span></label>
         <span class="hint">Enter sends, Shift+Enter adds a line</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
@@ -502,8 +504,9 @@ function drop(sel, row = o => esc(o.textContent)) {
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
 for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
-$('think').checked = store.get('think', '0') === '1';
-$('think').onchange = () => store.set('think', $('think').checked ? '1' : '0');
+$('think').value = store.get('think', 'off');
+if (!$('think').value) $('think').value = 'off';   // an old "0"/"1" value matches no option
+$('think').onchange = () => store.set('think', $('think').value);
 $('base').textContent = location.origin + '/v1';
 const headers = () => {
   const h = { 'Content-Type': 'application/json' };
@@ -934,7 +937,7 @@ async function reply(cont, round = 0) {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
       messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
       stream: true, stream_options: { include_usage: true }, ...sampler(),
-      chat_template_kwargs: { enable_thinking: $('think').checked }, ...(ts.defs.length ? { tools: ts.defs } : {}),
+      reasoning_effort: $('think').value, ...(ts.defs.length ? { tools: ts.defs } : {}),
     }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
     const rd = r.body.getReader(), dec = new TextDecoder();
