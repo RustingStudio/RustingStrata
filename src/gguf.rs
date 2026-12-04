@@ -117,6 +117,11 @@ impl Gguf {
     }
 
     pub fn open_with_moe_options(path: &Path, moe: MoeOptions) -> anyhow::Result<Gguf> {
+        Self::open_with_ple(path, moe, std::env::var_os("STRATA_PLE").map(PathBuf::from))
+    }
+
+    /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
+    pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
         let mut g = Self::open_one(path, 0, true, moe)?;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if n > 1 {
@@ -124,12 +129,16 @@ impl Gguf {
             let tag = format!("-00001-of-{n:05}.gguf");
             let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
             for i in 1..n {
-                let mut s = Self::open_one(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)), i, true, moe)?;
+                let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
+                // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
+                if !p.exists() && let Some(q) = &ple { p = q.clone() }
+                let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
         }
-        g.add_ple(path)?;
+        g.add_ple(path, ple)?;
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow.
         #[cfg(target_os = "linux")]
@@ -143,10 +152,11 @@ impl Gguf {
     /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
     /// llama.cpp's `--ple` and Strata load it (issue #127).
-    fn add_ple(&mut self, path: &Path) -> anyhow::Result<()> {
+    fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
         const T: &str = "per_layer_token_embd.weight";
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
-        let given = std::env::var_os("STRATA_PLE").map(PathBuf::from);
+        // Not a file that was already taken as a shard.
+        let given = ple.filter(|p| !self.files.iter().any(|(m, _)| &m.1 == p));
         if !self.meta.contains_key(&format!("{arch}.ple.heads_per_ngram")) || (self.tensors.contains_key(T) && given.is_none()) { return Ok(()) }
         let file = match given {
             Some(p) => p,

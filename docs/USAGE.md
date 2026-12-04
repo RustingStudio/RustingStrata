@@ -302,7 +302,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--ple FILE` (or `STRATA_PLE`) is for Qwen3.8 Flash-Next: the GGUF with the n-gram table
   (`per_layer_token_embd.weight`), for a model file without it (a `-noPLE` file) or to take the table from another
   file. Without `--ple`, a model file with no table takes the one `.gguf` next to it whose name has `PLE` in it and
-  that holds the table; if there are none or several, the load stops and asks for `--ple`.
+  that holds the table; if there are none or several, the load stops and asks for `--ple`. It also names the shard
+  of a split model that is not in the first shard's folder (unsloth's Qwen4 files keep the table alone in the last
+  shard, so it can be on another drive).
 - `--lora PATH:SCALE` applies a LoRA adapter at runtime, see [LORA.md](LORA.md).
 - `--mcp FILE` (`serve` only, or `STRATA_MCP`) lists the MCP servers whose tools the chat page may call, see
   [Tools (MCP)](#tools-mcp).

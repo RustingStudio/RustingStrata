@@ -190,6 +190,21 @@ fn opens_split_model() {
     }
 }
 
+/// The second shard is in another folder and `--ple` names it.
+#[test]
+fn split_shard_from_ple() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("x/m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard("a", 1.5)).unwrap();
+    std::fs::write(&p2, shard("b", 2.5)).unwrap();
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(p2));
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("--ple"), "{e:#}");
+    assert_eq!(g.unwrap().tensors.len(), 2);
+}
+
 #[test]
 fn qwen4exp_config() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf");
