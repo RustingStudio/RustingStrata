@@ -465,7 +465,10 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
-            Some(s) if s.contains("Reasoning effort is set to") && s.contains("'<think>' + reasoning + '</think>' + content") => Template::Qwen4 { effort: None },
+            // Qwen4 GGUFs in the wild contain equivalent templates with different
+            // Jinja variable names (`reasoning` or `think_completion`). Match the
+            // stable protocol markers rather than one source-template expression.
+            Some(s) if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") => Template::Qwen4 { effort: None },
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
@@ -1035,6 +1038,11 @@ mod qwen4_tests {
     fn qwen4_detect() {
         let src = include_str!("../tools/qwen4_ref/template.jinja");
         assert_eq!(Template::detect(Some(src)), Template::Qwen4 { effort: None });
+        let q4_km = r#"{# Qwen4 GGUF variant #}
+{{- 'Reasoning effort is set to ' + effort + '.' -}}
+{{- '<|im_start|>assistant\\n<think>' -}}
+{{- think_completion + content -}}"#;
+        assert_eq!(Template::detect(Some(q4_km)), Template::Qwen4 { effort: None });
         assert_eq!(Template::detect(Some("{{ 'Reasoning effort is set to high' }}")), Template::Xml);
     }
 
