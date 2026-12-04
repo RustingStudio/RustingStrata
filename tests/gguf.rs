@@ -172,6 +172,29 @@ fn shard(name: &str, v: f32) -> Vec<u8> {
     b
 }
 
+/// Like `shard`, but also emits `split.no` (u16) = `no` next to `split.count`.
+fn shard_no(name: &str, v: f32, no: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    w_str(&mut b, "split.count");
+    b.extend(2u32.to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    w_str(&mut b, "split.no");
+    b.extend(2u32.to_le_bytes());
+    b.extend(no.to_le_bytes());
+    w_str(&mut b, name);
+    b.extend(1u32.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    while b.len() % 32 != 0 { b.push(0); }
+    for _ in 0..4 { b.extend(v.to_le_bytes()); }
+    b
+}
+
 #[test]
 fn opens_split_model() {
     let d = std::env::temp_dir().join(format!("strata-{}-split", std::process::id()));
@@ -190,19 +213,49 @@ fn opens_split_model() {
     }
 }
 
-/// The second shard is in another folder and `--ple` names it.
+/// The second shard is in another folder and `--ple` names it; both shards carry their real `split.no`.
 #[test]
 fn split_shard_from_ple() {
     let d = std::env::temp_dir().join(format!("strata-{}-split-ple", std::process::id()));
     std::fs::create_dir_all(d.join("x")).unwrap();
     let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("x/m-00002-of-00002.gguf"));
-    std::fs::write(&p1, shard("a", 1.5)).unwrap();
-    std::fs::write(&p2, shard("b", 2.5)).unwrap();
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    std::fs::write(&p2, shard_no("b", 2.5, 1)).unwrap();
     let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
     let g = Gguf::open_with_ple(&p1, Default::default(), Some(p2));
     std::fs::remove_dir_all(&d).ok();
     assert!(format!("{e:#}").contains("--ple"), "{e:#}");
     assert_eq!(g.unwrap().tensors.len(), 2);
+}
+
+/// A standalone n-gram GGUF (`split.no = 0`) named by `--ple` may replace a missing last shard.
+#[test]
+fn split_shard_from_ple_standalone_ngram() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple-ngram", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let p1 = d.join("m-00001-of-00002.gguf");
+    let ple = d.join("x/standalone-q8-ngram.gguf");
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    std::fs::write(&ple, shard_no("per_layer_token_embd.weight", 2.5, 0)).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ple.clone())).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.len(), 2);
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["a"])[12..16].try_into().unwrap()), 1.5);
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 2.5);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
+}
+
+/// Folder-resolved shards keep strict `split.no` validation: a wrong shard 2 is still rejected.
+#[test]
+fn rejects_wrong_folder_shard_split_no() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-bad-no", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    std::fs::write(&p2, shard_no("b", 2.5, 0)).unwrap();
+    let e = Gguf::open(&p1).err().unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("not shard 2 of 2"), "{e:#}");
 }
 
 #[test]
