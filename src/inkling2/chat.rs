@@ -581,6 +581,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
+        let d0 = m.drafts;
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
@@ -599,7 +600,12 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done };
+        let kind = crate::serve::draft_kind(
+            if m.dspark.is_some() { crate::serve::DraftModel::Dspark } else { crate::serve::DraftModel::None },
+            crate::serve::ngram_enabled(m.ngram.as_ref()),
+        );
+        let drafts = crate::serve::draft_delta(kind, d0, m.drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

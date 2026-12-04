@@ -346,6 +346,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let mut alive = std::time::Instant::now();
         // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
         let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
+        let d0 = m.drafts;
         let (out, stopped) = decode(&mut m, tok, &mut lim, logits, n, |p| {
             let mut p = p;
             if thinking {
@@ -368,7 +369,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             }).collect();
             if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
         };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done };
+        let drafts = crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), d0, m.drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

@@ -350,6 +350,87 @@ fn stats_keep_totals_across_loads() {
 }
 
 #[test]
+fn draft_kind_and_ngram_enabled_are_consistent() {
+    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::serve::{DraftModel, draft_kind, ngram_enabled};
+
+    let disabled = NgramDrafter::new(NgramConfig::default(), None).unwrap();
+    let enabled = NgramDrafter::new(
+        NgramConfig { types: vec![SpecType::NgramMod], draft_max: 3, ..Default::default() },
+        None,
+    ).unwrap();
+    assert!(!ngram_enabled(None));
+    assert!(!ngram_enabled(Some(&disabled)));
+    assert!(ngram_enabled(Some(&enabled)));
+
+    assert_eq!(draft_kind(DraftModel::DFlash, true), "FlashCascade (DFlash + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::DFlash, false), "DFlash");
+    assert_eq!(draft_kind(DraftModel::External, true), "FlashCascade (external draft + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::External, false), "external draft");
+    assert_eq!(draft_kind(DraftModel::Dspark, true), "DSpark + speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Dspark, false), "DSpark");
+    assert_eq!(draft_kind(DraftModel::Mtp, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Mtp, false), "MTP");
+    assert_eq!(draft_kind(DraftModel::None, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::None, false), "speculative");
+}
+
+#[test]
+fn draft_delta_and_format_suffix() {
+    use rusting_strata::serve::{draft_delta, format_drafts_suffix};
+
+    assert_eq!(draft_delta("MTP", (0, 0), (0, 0)), None);
+    assert_eq!(draft_delta("MTP", (50, 30), (50, 30)), None);
+    assert_eq!(draft_delta("MTP", (20, 15), (10, 5)), None);
+    assert_eq!(draft_delta("MTP", (10, 0), (15, 99)), Some(("MTP", 5, 5)));
+    assert_eq!(draft_delta("speculative ngram", (50, 30), (170, 114)), Some(("speculative ngram", 120, 84)));
+    assert_eq!(draft_delta("DFlash", (10, 5), (20, 5)), Some(("DFlash", 10, 0)));
+
+    assert_eq!(format_drafts_suffix(None), "");
+    assert_eq!(format_drafts_suffix(Some(("MTP", 0, 0))), "");
+    assert_eq!(
+        format_drafts_suffix(Some(("speculative ngram", 120, 84))),
+        ", speculative ngram drafts accepted 84/120 (70.0%)",
+    );
+    assert_eq!(
+        format_drafts_suffix(Some(("MTP", 300, 210))),
+        ", MTP drafts accepted 210/300 (70.0%)",
+    );
+    assert_eq!(
+        format_drafts_suffix(Some(("DFlash", 10, 0))),
+        ", DFlash drafts accepted 0/10 (0.0%)",
+    );
+}
+
+#[test]
+fn stats_add_drafts_accumulates_and_resets_on_unload() {
+    use rusting_strata::serve::Stats;
+
+    let mut s = Stats::default();
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
+
+    s.add_drafts("speculative ngram", 0, 0);
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
+
+    s.add_drafts("speculative ngram", 120, 84);
+    assert_eq!(s.drafts, Some((120, 84)));
+    assert_eq!(s.draft_kind, Some("speculative ngram"));
+
+    s.add_drafts("speculative ngram", 80, 95);
+    assert_eq!(s.drafts, Some((200, 164)));
+
+    let j = serde_json::to_value(&s).unwrap();
+    assert_eq!(j["drafts"], serde_json::json!([200, 164]));
+    assert!(j.get("draft_kind").is_none());
+
+    s.unload(Some("next".into()));
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
+}
+
+#[test]
 fn keys_file_and_access() {
     let users = Keys::parse("# customers\nacme  acme-0123456789abcdef  # first\n\nbeta beta-0123456789abcdef\n").unwrap();
     assert_eq!(users, [("acme".to_string(), "acme-0123456789abcdef".to_string()), ("beta".into(), "beta-0123456789abcdef".into())]);
