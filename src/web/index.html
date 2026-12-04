@@ -504,14 +504,14 @@ function drop(sel, row = o => esc(o.textContent)) {
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
 for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
+if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get('think', 'off') === '1' ? 'high' : 'off');   // the old checkbox
 $('think').value = store.get('think', 'off');
-if (!$('think').value) $('think').value = 'off';   // an old "0"/"1" value matches no option
+if (!$('think').value) $('think').value = 'off';   // a level of another model: `thinkOpts` takes it from the store
 $('think').onchange = () => store.set('think', $('think').value);
-// The think dropdown offers the loaded model's `reasoning_effort` levels (/api/models); without one it keeps these.
-const THINK_DEF = ['off', 'low', 'high', 'xhigh'];
+// The think dropdown offers the loaded model's `reasoning_effort` levels (/api/models).
 function thinkOpts(levels) {
-  const v = levels?.length ? levels : THINK_DEF;
-  const sel = store.get('think', 'off');
+  if (!levels?.length) return;   // no model in memory (none, or one that was unloaded): the list stays as it is
+  const v = levels, sel = store.get('think', 'off');
   $('think').replaceChildren(...v.map(x => opt(x, x)));
   $('think').value = v.includes(sel) ? sel : v[0];   // a saved level the model does not have becomes its first
   store.set('think', $('think').value);
@@ -946,7 +946,8 @@ async function reply(cont, round = 0) {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
       messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
       stream: true, stream_options: { include_usage: true }, ...sampler(),
-      reasoning_effort: $('think').value, ...(ts.defs.length ? { tools: ts.defs } : {}),
+      // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
+      reasoning_effort: $('think').value, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes($('think').value) }, ...(ts.defs.length ? { tools: ts.defs } : {}),
     }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
     const rd = r.body.getReader(), dec = new TextDecoder();
