@@ -2017,8 +2017,9 @@ mod tests {
             assert_eq!(base_toks, spec_toks);
 
             // Now test when external draft model has different weights (forces rejections and state rollbacks).
-            make_qwen3(&pd, 42);
-            let gd2 = Gguf::open(&pd).unwrap();
+            let rejection_draft = dir.join("draft-rejection.gguf");
+            make_qwen3(&rejection_draft, 42);
+            let gd2 = Gguf::open(&rejection_draft).unwrap();
             let m2 = Model::load_with_aux(&gt, Some(&gd2), &[]).unwrap();
             if let Ok(bk3) = crate::backend::open(None, 0) {
                 let mut gm_diff = crate::gpu_model::GpuModel::load(&m2, bk3, 64, 0, 0, 3).unwrap();

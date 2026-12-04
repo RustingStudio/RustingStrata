@@ -4484,8 +4484,10 @@ extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float t
 }
 
 // Attention of one token in two launches. Supports KV_MODE 0/1/2/3 via ldkv1_at().
-extern "C" __global__ void ink_attn(const float* q, const float* r, const float* sink, const u16* k, const u16* v,
-                                    const float* bias, float* sc, int rows, int at, int ring, int nkv, int hd, int nr, int ext, const int* pos_ptr) {
+template <int HEAD>
+__device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, const float* sink, const u16* k, const u16* v,
+        const float* bias, float* sc, int rows, int at, int ring, int nkv, int runtime_hd, int nr, int ext, const int* pos_ptr) {
+    const int hd = HEAD == 0 ? runtime_hd : HEAD;
     __shared__ float qs[128], ps[64], acc[128];
     int h = blockIdx.x, kh = h / (gridDim.x / nkv), t = threadIdx.x, lane = t & 31;
     if (pos_ptr) {
@@ -4509,7 +4511,8 @@ extern "C" __global__ void ink_attn(const float* q, const float* r, const float*
     if (hd == 64 && t < 32) { float2 v = make_float2(qs[2*t], qs[2*t+1]); tq_wht2(v, t, false); qs[2*t]=v.x; qs[2*t+1]=v.y; }
     __syncthreads();
 #endif
-    float scale = 1.f / sqrtf((float)hd);
+    // Keep the runtime scale calculation when the head stride is specialized.
+    float scale = 1.f / sqrtf((float)runtime_hd);
     for (int j = t >> 5; j < n; j += 4) {
         int i = i0 + j, dist = at - i < 0 ? at - i + rows : at - i;
         size_t kr = (size_t)i * nkv + kh;  // the cache row of this key and head: no division a value to find it
@@ -4567,6 +4570,18 @@ extern "C" __global__ void ink_attn(const float* q, const float* r, const float*
         o[1] = z;
     }
 }
+
+extern "C" __global__ void ink_attn(const float* q, const float* r, const float* sink, const u16* k, const u16* v,
+        const float* bias, float* sc, int rows, int at, int ring, int nkv, int hd, int nr, int ext, const int* pos_ptr) {
+    ink_attn_scalar<0>(q, r, sink, k, v, bias, sc, rows, at, ring, nkv, hd, nr, ext, pos_ptr);
+}
+
+#if K_MODE == 1 && V_MODE == 1
+extern "C" __global__ void ink_attn_q8_hd128(const float* q, const float* r, const float* sink, const u16* k, const u16* v,
+        const float* bias, float* sc, int rows, int at, int ring, int nkv, int hd, int nr, int ext, const int* pos_ptr) {
+    ink_attn_scalar<128>(q, r, sink, k, v, bias, sc, rows, at, ring, nkv, hd, nr, ext, pos_ptr);
+}
+#endif
 
 #if KV_MODE == 0
 // Decode attention for head_dim 128, one query per head, restructured for bandwidth. A 128-thread block owns 128 key
@@ -5216,8 +5231,8 @@ __device__ void ink_attn_prefill_sh_t(const float* q, const float* r, const floa
             bool use_new = kc_new && kp >= pos;
             size_t row = use_new ? (size_t)(kp - pos) : (size_t)(r0 + key >= ring ? r0 + key - ring : r0 + key);
             size_t off = row * kw + (size_t)kh * HD + i % HD;
-            sk[i] = ldkv1<0>(use_new ? kc_new : kc, off, HD);
-            sv[i] = ldkv1<0>(use_new ? vc_new : vc, off, HD);
+            sk[i] = ldkv1<K_MODE, TQ_KBITS>(use_new ? kc_new : kc, off, HD);
+            sv[i] = ldkv1<V_MODE, TQ_VBITS>(use_new ? vc_new : vc, off, HD);
         }
         __syncthreads();
         if (live) for (int i = max(start - k0, 0); i < n && k0 + i <= q_pos; i++) {
