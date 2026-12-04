@@ -1751,7 +1751,8 @@ impl Device {
         // `early`: the copy queue waits for the point the kernel queue had reached when the routing came back, not for
         // the kernels queued since (the resident experts' GEMMs, which do not read the staging slots): the first two
         // rounds then copy while those run instead of after them.
-        let early_mark = be.main_mark()?;
+        // Only the gemm path with misses stages anything, so only then is the mark taken.
+        let early_mark = if use_gemm && !missing.is_empty() { be.main_mark()? } else { 0 };
         let stage = |round: &[usize], first: usize, slot: &mut [i32], early: bool| -> Result<usize> {
             be.side_waits(if early { early_mark } else { be.main_mark()? })?;
             for (j, &e) in round.iter().enumerate() {
