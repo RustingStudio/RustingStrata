@@ -4027,7 +4027,7 @@ impl Serving {
                                 drop((l, hold));
                                 self.waiting.fetch_sub(1, Relaxed);
                                 if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
-                                if nx.is_some() { *next.lock().unwrap() = nx; }
+                                if let Some(action) = nx { queue_action(next, action); }
                                 if chat { *last.lock().unwrap() = Instant::now(); }
                                 live.fetch_sub(1, Relaxed);
                             });
@@ -4424,6 +4424,36 @@ fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
 }
 
 enum Action { Load(PathBuf, TcpStream), Unload(TcpStream) }
+
+/// A parallel request arrived after a model transition was already claimed. Keep the first action and give this
+/// caller an explicit response instead of silently dropping its connection.
+fn reject_pending_action(action: Action) {
+    let mut w = match action { Action::Load(_, w) | Action::Unload(w) => w };
+    let b = json!({"error": {"message": "another model load or unload is already pending", "type": "conflict"}}).to_string();
+    let _ = write!(w, "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+}
+
+fn reserve_action<T>(pending: &mut Option<T>, action: T) -> Result<(), T> {
+    if pending.is_none() { *pending = Some(action); Ok(()) } else { Err(action) }
+}
+
+fn queue_action(next: &std::sync::Mutex<Option<Action>>, action: Action) {
+    let mut pending = next.lock().unwrap();
+    if let Err(action) = reserve_action(&mut pending, action) { drop(pending); reject_pending_action(action); }
+}
+
+#[cfg(test)]
+mod pending_action_tests {
+    use super::reserve_action;
+
+    #[test]
+    fn a_second_model_action_does_not_replace_the_first() {
+        let mut pending = None;
+        assert_eq!(reserve_action(&mut pending, "first"), Ok(()));
+        assert_eq!(reserve_action(&mut pending, "second"), Err("second"));
+        assert_eq!(pending, Some("first"));
+    }
+}
 
 fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
     let b = json!({"status": "ok", "unloaded": true, "model": model}).to_string();
