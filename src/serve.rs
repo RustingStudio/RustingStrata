@@ -691,7 +691,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Some(_) => bail!("grammar and response_format do not go together"),
         None => grammar,
     };
-    // A grammar holds for the whole reply, thinking included, so thinking is off unless the request turns it on.
+    // A grammar is for the answer: thinking is off unless the request turns it on, and then the grammar holds from
+    // `</think>` on (`Constraint::after_think`).
     let think = v["chat_template_kwargs"]["enable_thinking"].as_bool().or(grammar.as_ref().map(|_| false));
     let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
     let raw_effort = if !v["reasoning_effort"].is_null() {
