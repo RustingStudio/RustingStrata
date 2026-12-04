@@ -27,6 +27,8 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 });
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
+/// The card's CU count, read once when the first `Gpu` is created: the dense GEMV sizes its launch by it.
+static N_CU: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 mod ffi;
 
@@ -446,6 +448,14 @@ impl Gpu {
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
         let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
         anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        // The dense GEMV sizes its launch by the CU count; fall back to 64 (the RX 9070 XT's) if it cannot be read.
+        // RDNA (gfx10-12) runs in WGP mode and reports WGPs, two CUs each: the RX 9070 XT reports 32 for its 64 CUs.
+        let per_mp = if ["gfx10", "gfx11", "gfx12"].iter().any(|p| arch.starts_with(p)) { 2 } else { 1 };
+        let n_cu = match hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32) {
+            Ok(n) if n > 0 => per_mp * n as usize,
+            _ => { crate::say!("hip: warning: cannot read the device's CU count, using 64"); 64 }
+        };
+        let _ = N_CU.set(n_cu);
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -608,8 +618,20 @@ impl Gpu {
         Ok((cols as i32, kname(prefix, ty) + if cols % 256 != 0 { "_p" } else { "" }))
     }
 
+    /// Rows per warp for a dense launch: about 2 blocks per CU. hc_attn_up 8192x256 Q8_0 measures 12.9/25.5/22.5/6.7/9.2
+    /// us at rpw 1/2/4/8/16 (Vulkan 8.3), and the best rpw of each measured shape is the one that gives ~2 blocks
+    /// per CU; the old row thresholds (`rows >= 65536` 8, `>= 8192` or 2048 2, else 1) missed that on small shapes.
+    fn rpw_dense(rows: usize, warps_per_block: usize, n_cu: usize) -> usize {
+        let per_block = (warps_per_block * 2 * n_cu.max(1)).max(1);
+        let q = rows / per_block;
+        if q == 0 { return 1 }
+        (1usize << (usize::BITS - 1 - q.leading_zeros())).min(16)
+    }
+
+    fn n_cu() -> usize { *N_CU.get().unwrap_or(&64) }
+
     fn rpw(rows: usize, cols: usize, k: usize) -> usize {
-        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 { 2 } else { 1 };
+        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else { Self::rpw_dense(rows, Self::gemv_block(k) as usize / 32, Self::n_cu()) };
         let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
         let family = std::env::var(fam).ok();
         rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
@@ -1771,6 +1793,16 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
+    /// (64 CUs, 8 warps per 256-thread block).
+    #[test]
+    fn rpw_dense_targets_two_blocks_per_cu() {
+        let f = |rows| Gpu::rpw_dense(rows, 8, 64);
+        assert_eq!((f(8192), f(12288), f(2048), f(512), f(260), f(248320)), (8, 8, 2, 1, 1, 16));
+        // The cap and the floor hold on a wider card too.
+        assert_eq!((Gpu::rpw_dense(1 << 20, 8, 256), Gpu::rpw_dense(0, 8, 64)), (16, 1));
+    }
 
     /// The whole plumbing on the device: allocate, upload, launch a real kernel, read it back. `add` is the
     /// simplest kernel in the file, so a failure here is the backend, not the math.
