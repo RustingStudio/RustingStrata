@@ -65,7 +65,10 @@ impl InkWorker {
                     unsafe { read_wc(at(lay.h), &mut h) };
                     let h: Vec<f32> = h[..lay.n].iter().map(|&b| f32::from_bits(b)).collect();
                     let ex = experts[ip].as_ref().expect("a mailbox run of a layer without host experts");
-                    let list: Vec<_> = (0..k).filter(|&j| (v[2 * k + j] as i32) < 0).map(|j| {
+                    // `--tail-skip`; when it drops every CPU expert, `run_experts` of nothing writes the zeros the
+                    // combine adds.
+                    let keep = crate::cpu_worker::tail_select(&v, k, k);
+                    let list: Vec<_> = (0..k).filter(|&j| (v[2 * k + j] as i32) < 0 && keep[j]).map(|j| {
                         let e = v[j] as usize;
                         (ex.gate_up.expert_host(e, ne), ex.down.expert_host(e, ne), f32::from_bits(v[k + j]), ex.gu_scale[e])
                     }).collect();

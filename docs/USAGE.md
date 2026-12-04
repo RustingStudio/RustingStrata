@@ -184,6 +184,17 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--vram-margin` MB of VRAM left free. One value applies to every device; `512,256` gives one per device in
   `--device` order, and `0:512,1:256` gives one per GPU index. On a GPU that drives no display, `--vram-margin 256` keeps more experts
   resident (+1-2% prefill); 128 runs out of memory.
+- `--tail-skip R` (off by default) trades answer quality for decode speed on a card that holds few experts: an expert
+  outside VRAM that a token ranks at R or lower among its picks (0-based, by routed weight) is neither read nor
+  computed, and its weight is dropped without rescaling the others. In a verify window (MTP or other drafts) an
+  expert is skipped only when every token that picked it ranks it that low. Experts in VRAM and prompt processing are
+  unchanged; the answers differ from the model's, so greedy output changes. With Qwen3.6's 8 picks a token,
+  `--tail-skip 6` drops at most the last two. On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, 6
+  decodes 6% faster than off and 4 decodes 10% faster, and the most likely next token changes at 5% and 7% of
+  positions; with 3 GB in VRAM the gain is 2% and 5%. The expert hit rate still counts skipped experts as misses, and
+  the run ends with a `tail skip: N of M CPU expert picks dropped` line. Main engine and Inkling 2; not with
+  `--parallel`, and on Inkling 2 not with `--fixed-experts`, which turns off the expert pool it works on. The idea is
+  PolyStrata's route tail skip.
 - `--kv q8` halves the KV cache (345 instead of 650 MB at 32K) at about 6% slower 32K decode and 14% slower 32K prefill.
   `--kv q4` and `--kv q2` store it in 4-bit and 2-bit form (about 28% and 19% of the f16 size) for very long
   contexts. Attention then reads rounded keys and values, so the output can differ from f16; q2 differs most.
