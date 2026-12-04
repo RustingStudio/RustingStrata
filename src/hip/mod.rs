@@ -1174,10 +1174,11 @@ impl Backend for Gpu {
     }
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64,
-                 mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+                 mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
-                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32);
+                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, 0u64, 0i32);
         Ok(())
     }
 

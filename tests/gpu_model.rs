@@ -1013,13 +1013,13 @@ fn slot_kv_grows() {
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
-    let g = Gguf::open(&p).unwrap();
+    let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0"); std::env::set_var("STRATA_CPU_FRAC", "0.5") };
+    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
             Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
@@ -1059,7 +1059,7 @@ fn split_batch_matches_one_part() {
         let got = run(&mut sp);
         assert!(got == want, "{bk}: split step_batch differs from one part");
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB"); std::env::remove_var("STRATA_CPU_FRAC") };
+    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
 }
 
 /// `prefill_slots` (several prompts in shared forwards, one of them continuing a saved state) against `prefill_cached`

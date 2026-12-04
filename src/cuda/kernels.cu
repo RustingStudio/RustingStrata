@@ -375,7 +375,7 @@ template <int T> __device__ __forceinline__ void deq8s(const u8* b, int sub, flo
 // row sums the same products in the same order as with R = 1. SH: deq8s (the kernel loaded the shared codebook).
 template <int T, int SBB, bool P, int NT = 1, int R = 1, bool SH = false>
 __device__ __forceinline__ void gemv_row(const u8* __restrict__ w, const float* __restrict__ x, float* y, int row, int cols,
-                                         int xst = 0, int yst = 0, float sc = 1.0f, int nr = 1, size_t rb = 0) {
+                                         int xst = 0, int yst = 0, float sc = 1.0f, int nr = 1, size_t rb = 0, bool act = false) {
     int lane = threadIdx.x & 31;
     float acc[R][NT] = {}, v[8];
     auto sb = [&](int s) {
@@ -402,7 +402,8 @@ __device__ __forceinline__ void gemv_row(const u8* __restrict__ w, const float* 
 #pragma unroll
     for (int t = 0; t < NT; t++) {
         float a = warp_sum(acc[r][t]);
-        if (lane == 0 && r < nr) y[(size_t)t * yst + row + r] = a * sc;
+        // act: hc_silu fused (silu(y * sc), sc = 1 / hc, for a matrix of scale 1: the bits of the two kernels).
+        if (lane == 0 && r < nr) y[(size_t)t * yst + row + r] = act ? silu(a * sc) : a * sc;
     }
 }
 // Trellis GEMV rows: warp w of the block takes rpw (1, 2 or 4) consecutive rows from row0 + w * rpw, with the shared
@@ -411,15 +412,15 @@ __device__ __forceinline__ void gemv_row(const u8* __restrict__ w, const float* 
 __device__ __forceinline__ void tq_rows_lut(int rpw) { if (rpw) { tq_lut_load(); __syncthreads(); } }
 template <int T, int SBB, bool P, int NT = 1>
 __device__ __forceinline__ void tq_rows(const u8* w, const float* x, float* y, int row0, int rows, int cols, int rpw,
-                                        int xst = 0, int yst = 0, float sc = 1.0f) {
+                                        int xst = 0, int yst = 0, float sc = 1.0f, bool silu_out = false) {
     int row = row0 + (threadIdx.x >> 5) * max(rpw, 1), nr = min(max(rpw, 1), rows - row);
     if (nr <= 0) return;
     size_t rb = ROWB(cols, SBB);
     const u8* wr = w + row * rb;
-    if (rpw == 0) gemv_row<T, SBB, P, NT>(wr, x, y, row, cols, xst, yst, sc);
-    else if (rpw == 4) gemv_row<T, SBB, P, NT, 4, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
-    else if (rpw == 2) gemv_row<T, SBB, P, NT, 2, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
-    else gemv_row<T, SBB, P, NT, 1, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb);
+    if (rpw == 0) gemv_row<T, SBB, P, NT>(wr, x, y, row, cols, xst, yst, sc, 1, 0, silu_out);
+    else if (rpw == 4) gemv_row<T, SBB, P, NT, 4, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb, silu_out);
+    else if (rpw == 2) gemv_row<T, SBB, P, NT, 2, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb, silu_out);
+    else gemv_row<T, SBB, P, NT, 1, true>(wr, x, y, row, cols, xst, yst, sc, nr, rb, silu_out);
 }
 
 // ---- integer path: 8 weights of a super-block as int8 (two packed words), with dequant value = d * q - m ----
@@ -1003,15 +1004,16 @@ QTYPES(DEF_DEQUANT)
 // The trellis types (is_tq) load the shared codebook, then each warp takes rpw rows (tq_rows; Gpu::gemv_cfg).
 #define DEF_FGEMV_(T, NAME, SBB, P)                                                                                   \
     extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw, \
-                                           const signed char*, long long w2, long long y2, int rows2,           \
+                                           const signed char* act, long long w2, long long y2, int rows2,       \
                                            float sc1, float sc2) {                                              \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
+        bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
-            tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc); \
-        } else if (row < rows) gemv_row<T, SBB, P>(w + row * ROWB(cols, SBB), x, y, row, cols, 0, 0, sc);       \
+            tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc, silu_out); \
+        } else if (row < rows) gemv_row<T, SBB, P>(w + row * ROWB(cols, SBB), x, y, row, cols, 0, 0, sc, 1, 0, silu_out); \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,     \
@@ -3857,6 +3859,69 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
     out[(size_t)t * n + i] = s;
 }
 
+// hc_write (plain streams) and then rms_norm_streams of the streams it wrote, in one launch with the bits of the two:
+// grid = (hc, tokens), block 512, block (c, t) on stream c of token t. It adds `out` to its stream, then runs
+// rms_norm's code on it. `out` is cleared (clear) by the last block of the token to finish (ticket counter `cnt`,
+// which that block puts back to 0), so no block clears it while another still reads it.
+extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj, const float* w, float* xn, int n, int hc,
+                                         int clear, float eps, unsigned int* cnt) {
+    int c = blockIdx.x, t = blockIdx.y;
+    float* xr = r + ((size_t)t * hc + c) * n;
+    float* ot = out + (size_t)t * n;
+    float gc = 2.0f * sigmoid(inj[t * hc + c] / (float)hc);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xr[i] += ot[i] * gc;
+    __syncthreads();
+    w += (size_t)c * n;
+    float* o = xn + ((size_t)t * hc + c) * n;
+    float s = 0.0f;
+    if (threadIdx.x < 256) {
+        int i = threadIdx.x;
+        for (; i + 768 < n; i += 1024) {
+            float a = xr[i], b = xr[i + 256], cc = xr[i + 512], d = xr[i + 768];
+            s += a * a; s += b * b; s += cc * cc; s += d * d;
+        }
+        for (; i < n; i += 256) s += xr[i] * xr[i];
+    }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    int i = threadIdx.x, bd = blockDim.x;
+    for (; i + 3 * bd < n; i += 4 * bd) {
+        float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
+        o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+    }
+    for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
+    if (!clear) return;
+    __shared__ unsigned int ticket;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) ticket = atomicAdd(cnt + t, 1u);
+    __syncthreads();
+    if (ticket != (unsigned)hc - 1) return;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) ot[j] = 0.0f;
+    if (threadIdx.x == 0) cnt[t] = 0;
+}
+
+// hc_mix (plain streams) and then quant_xq of its output in one launch, with the bits of the two: each thread mixes 8
+// values and quantizes them as quant_x maps them (4 threads a 32-value scale). grid = (n / 256 rounded up, tokens),
+// one warp a block; the int8 rows of the nt tokens then their scales at xq, as quant_xq writes them.
+extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out, int n, int hc, signed char* xq, int nt) {
+    int t = blockIdx.y, i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    unsigned m = __ballot_sync(0xffffffff, i < n);
+    if (i >= n) return;
+    size_t b = (size_t)t * hc * n + i;
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
+    for (int k = 0; k < hc; k++) {
+        float4 xa = *(const float4*)(xn + b + (size_t)k * n), xc = *(const float4*)(xn + b + (size_t)k * n + 4);
+        float4 ga = *(const float4*)(g + b + (size_t)k * n), gc = *(const float4*)(g + b + (size_t)k * n + 4);
+        a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
+        a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
+        c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
+        c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
+    }
+    float* o = out + (size_t)t * n + i;
+    *(float4*)o = a; *(float4*)(o + 4) = c;
+    quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), m);
+}
+
 // grid.y = tokens: stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc); clear: out[t] = 0 afterwards (or mHC enter/merge/leave when hc & 0x100).
 extern "C" __global__ void hc_write(float* r, float* out, const float* inj, int n, int hc, int clear) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -5688,9 +5753,14 @@ extern "C" __global__ void router_topk(const float* p, int n, int k, float extra
 // copied to the host-mapped mailbox `mb`, T stored in word 1 and the request flag raised. `mb` = 0: the cache is fully
 // resident, there is no CPU part to tell, so every mailbox store is skipped (the ids, weights, slots and wh stay valid
 // for moe_gemv/moe_combine). `pid` (may be 0): last token's ids, the next token's prefetch prediction.
+//
+// Host share (`hid` non-null, `hmin` > 0): when a token routes at least `hmin` experts that missed the cache, its last
+// such expert is computed on the GPU from host memory (moe_gemv over the pinned weights, `GpuModel::host_exp`): hid
+// holds its id (-1 elsewhere), wh its weight as for a hit, and the mailbox slot -2, which the CPU worker skips. hmin
+// >= 2 leaves the CPU at least one expert, so the request and the combine's wait stay as they are.
 extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
                                      float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
-                                     int h_off, const int* step, int T, int* pid, int sigmoid) {
+                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin) {
     __shared__ int miss;
     int lane = threadIdx.x & 31, kt = k * T;
     unsigned int seq = step[1];
@@ -5700,10 +5770,14 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
         int id;
         float w;
         topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
         if (lane < k) {
-            int o = t * k + lane, s = table[id];
-            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 ? w : 0.0f;
-            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = s; }
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
             if (pid && t == T - 1) pid[lane] = id;
             if (s < 0) miss = 1;
         }

@@ -51,6 +51,24 @@ struct Engine {
     /// Accelerate CPU generation using Q8_K activations. This can change logits and generated tokens.
     #[arg(long)]
     fast_cpu: bool,
+    /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
+    #[arg(long)]
+    arena: bool,
+    /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).
+    #[arg(long)]
+    pin: bool,
+    /// Compute some experts missing from VRAM on the CPU during prompt prefill. Can change prompt numerics.
+    #[arg(long)]
+    prefill_cpu: bool,
+    /// Fix the CPU share of missing prefill experts between 0 and 1. By default the share adapts.
+    #[arg(long, value_parser = parse_cpu_frac)]
+    cpu_frac: Option<f64>,
+    /// Let CUDA compute one expert from pinned host RAM when at least N experts miss VRAM. Requires --arena. Default 0 disables it.
+    #[arg(long, default_value_t = 0, value_name = "N", value_parser = parse_host_share)]
+    host_share: i32,
+    /// Use the two-pass CPU expert path for decode and prefill.
+    #[arg(long)]
+    no_fused: bool,
     /// GPU context length (KV cache size) in tokens. Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
@@ -463,11 +481,29 @@ fn restore_calib_env() {
     }
 }
 
+fn parse_cpu_frac(value: &str) -> Result<f64, String> {
+    value.parse().ok().filter(|v| (0.0..=1.0).contains(v))
+        .ok_or_else(|| "CPU fraction must be between 0 and 1".into())
+}
+
+fn parse_host_share(value: &str) -> Result<i32, String> {
+    value.parse().ok().filter(|&n| n == 0 || n >= 2)
+        .ok_or_else(|| "host share must be 0 or at least 2".into())
+}
+
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
         let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
         Ok((interval, self.pretty, self.graph))
     }
+
+    fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
+        Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+            arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
+            cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
+        })
+    }
+
     /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
     /// embeds the vision tower; `--mmproj none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
@@ -1699,7 +1735,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
             anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
@@ -1747,7 +1783,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
@@ -1863,7 +1899,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, mut engine } => {
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
             let ids = tok.encode(&std::fs::read_to_string(&file).with_context(|| format!("--file {}", file.display()))?)?;
@@ -1924,7 +1960,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
                 let _ = BENCH_TEXT.set(text);
             }
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -2150,7 +2186,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             engine.ds_env()?;
-            let g = Gguf::open(&model)?;
+            let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let input = if image.is_empty() { None } else {
@@ -4369,7 +4405,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = Gguf::open(model)?;
+    let g = engine.open_model(model)?;
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());

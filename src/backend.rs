@@ -111,6 +111,8 @@ pub const SAME_X: i32 = 4;
 /// that sums the products in another order than the prefill GEMM. Paths of a single request leave it clear: their bits
 /// do not change.
 pub const BATCHED: i32 = 8;
+/// Cache a MoE layer's gate/up input separately from the staged down projections on CUDA.
+pub const MOE_GATE_X: i32 = 16;
 
 /// Runs of `pos` (M-RoPE positions, one a token) in which each section stays or moves by one a token: (first token,
 /// tokens, whether section s moves). One row of an image grid is one run.
@@ -147,6 +149,15 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
+pub trait PrefillRead {
+    fn rows(&self) -> anyhow::Result<&[f32]>;
+}
+
+pub trait DeviceTimer {
+    fn stop(&mut self) -> anyhow::Result<()>;
+    fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -166,6 +177,10 @@ pub trait Backend: Send {
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
+    /// Queue a read of immutable prefill activations beside routing, when supported.
+    fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
+        Ok(None)
+    }
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()>;
     /// Zero all of `dst`.
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
@@ -175,6 +190,8 @@ pub trait Backend: Send {
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
     fn sync_freed(&self) -> anyhow::Result<()> { self.sync() }
+    /// Time work queued on the main stream. Record a stop after joining any dependent streams.
+    fn device_timer(&self) -> anyhow::Result<Option<Box<dyn DeviceTimer>>> { Ok(None) }
     /// A second queue for host-to-device copies, so they run beside the kernels (a prompt chunk's expert staging).
     /// `htod_side` queues a copy there; `side_mark`/`main_mark` record the point each queue has reached, and
     /// `main_waits`/`side_waits` hold the other queue there. A backend with one queue copies in order with its
@@ -204,6 +221,13 @@ pub trait Backend: Send {
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of every `beside` so far.
     fn beside_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
+    /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
+    fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
@@ -282,6 +306,9 @@ pub trait Backend: Send {
     /// `gemvn` that reads x pre-quantized by `quant_xq` at `xq` (0 = quantize x itself; float weights read x).
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
     /// `gemvq` of `a` into `ya` and of `b` into `yb` on the same x (columns alike; output rows `a.rows` / `b.rows` apart).
+    /// `gemvq2` of one token and then `hc_silu(ya, sc, a.rows)`, in one launch where the backend can (false: nothing
+    /// was run, the caller runs the two).
+    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _ya: u64, _yb: u64, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)
@@ -303,6 +330,12 @@ pub trait Backend: Send {
     /// bytes. `pair` = (w2, y2) also computes the same product for the matrices at byte offset w2 into the output at
     /// byte offset y2. `xq` (not 0): x pre-quantized by `quant_xq` (k / xg rows), read in place of x.
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()>;
+    /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
+    /// whose blocks wait on the link and would otherwise hold SMs the VRAM GEMVs beside them need.
+    fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
+        let _ = blocks;
+        self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq)
+    }
     /// out = the first `rows` rows of `w` as floats (a test helper).
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()>;
     /// Quantize `nt` rows of n floats (row t at x + 4 * t * x_stride bytes) for `gemvq` / `moe_gemv` into `out`:
@@ -599,6 +632,19 @@ pub trait Backend: Send {
     fn hc_silu(&self, _x: u64, _sc: f32, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// out[t] = sum over streams c of xn[t][c] * sigmoid(g[t][c]) / hc, for t < nt.
     fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
+    /// `hc_write` and then `rms_norm_streams` of the streams it wrote (into `xn`), in one launch where the backend can.
+    /// `cnt`: `nt` zeroed u32 the fused kernel uses (and leaves zero) to clear `out` after every stream read it.
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+        let _ = cnt;
+        self.hc_write(r, out, inj, n, hc, nt, clear)?;
+        self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
+    }
+    /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        self.hc_mix(xn, g, out, n, hc, nt)?;
+        if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
+        Ok(())
+    }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.
@@ -643,13 +689,25 @@ pub trait Backend: Send {
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`
     /// (0 = none) receives the last token's ids, the prediction the next token's prefetch uses.
-    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()>;
+    /// `hid`, `hmin`: the host share (see moe_route in kernels.cu); 0, 0 without one. Only CUDA takes it
+    /// (`host_share`); the others leave every missed expert to the CPU.
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()>;
     /// `mb` = 0: no CPU part. Otherwise adds the CPU result at word `y_off` of the mailbox once its done flag is `seq`.
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()>;
     /// Whether `moe_route`/`moe_combine` accept `mb = 0`, i.e. a fully resident expert cache costs the CPU worker
     /// nothing (no mailbox traffic at all). False where the kernels read the mailbox unconditionally (Vulkan).
     /// Most tokens of one `gemvn`/verify forward: 4 unless the backend's kernels take `cpu_worker::TMAX`.
     fn verify_rows(&self) -> usize { 4 }
+    /// Whether `moe_route` takes a host share and `host_register` can make host memory readable by kernels.
+    fn host_share(&self) -> bool { false }
+
+    /// Whether this range is already registered for direct host-to-device DMA.
+    fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
+
+    /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA).
+    /// The backend releases the registration on drop.
+    fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+
     fn moe_mailbox_optional(&self) -> bool { false }
 
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).

@@ -317,6 +317,15 @@ impl ExpertCache {
         }
     }
 
+    pub fn cold_experts(&self, il: usize) -> Vec<usize> {
+        let Some(lx) = self.layer(il) else { return Vec::new(); };
+        let base = il * self.n_expert;
+        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        let mut ids: Vec<_> = (0..self.n_expert).filter(|&e| lx.table[e] < 0).collect();
+        ids.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+        ids
+    }
+
     /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
     /// returned as `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer
     /// `il` computes on the GPU.

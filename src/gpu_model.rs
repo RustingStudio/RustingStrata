@@ -101,6 +101,49 @@ enum Ffn {
     Moe { router: GpuTensor, shared: Option<Shared> },
 }
 
+/// The GPU's share of the experts that missed the cache: in a layer where a token misses at least `hmin`
+/// experts, `moe_route` gives the last of them to the GPU, which runs it with `moe_gemv` over the expert's weights in
+/// pinned host memory (read over PCIe, beside the CPU worker's experts) instead of leaving it to the CPU. Needs the
+/// model file in anonymous memory (`--arena`, gguf.rs), which the backend pins (`host_register`).
+/// `--host-share N` sets `hmin` (default 0: off; with the pinned CPU pool it measured slower).
+/// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
+const HC_CNT: usize = 64;
+
+struct HostShare { hid: Buf, hmin: i32, layers: Vec<Option<HostLayer>> }
+
+/// Thread blocks of a host-share GEMV (per matrix): enough loads in flight to fill the PCIe link, few SMs held.
+const HOST_BLOCKS: usize = 8;
+
+/// One layer's expert tensors in host memory: gate and up (`up_off` bytes after gate, the same stride), down.
+#[derive(Clone, Copy)]
+struct HostLayer { gate: u64, up_off: i64, down: u64, stride_gu: usize, stride_d: usize }
+
+impl HostShare {
+    fn new(m: &Model, gpu: &dyn Backend, moe_layers: &[usize]) -> anyhow::Result<Option<HostShare>> {
+        let c = &m.cfg;
+        let hmin = m.w.g.moe.host_share;
+        let spans = m.w.g.anon_spans();
+        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
+        let mut pinned = Vec::new();
+        if gpu.host_share() { for &(p, n) in &spans { if gpu.host_register(p, n)? { pinned.push((p, n)); } } }
+        if hmin < 2 || pinned.is_empty() || c.hadamard.is_some() || !m.loras.is_empty() { return Ok(None); }
+        let inside = |d: &[u8]| pinned.iter().any(|&(p, n)| d.as_ptr() as usize >= p && d.as_ptr() as usize + d.len() <= p + n);
+        let mut layers = vec![None; c.n_layer + 1];
+        for &il in moe_layers {
+            let (Ok(g), Ok(u), Ok(d)) = (m.w.layer(il, "ffn_gate_exps.weight"), m.w.layer(il, "ffn_up_exps.weight"), m.w.layer(il, "ffn_down_exps.weight")) else { continue };
+            if g.ty != u.ty || g.data.len() != u.data.len() || !(inside(g.data) && inside(u.data) && inside(d.data)) { continue; }
+            layers[il] = Some(HostLayer {
+                gate: g.data.as_ptr() as u64, up_off: u.data.as_ptr() as i64 - g.data.as_ptr() as i64, down: d.data.as_ptr() as u64,
+                stride_gu: g.data.len() / c.n_expert, stride_d: d.data.len() / c.n_expert,
+            });
+        }
+        let n = layers.iter().flatten().count();
+        if n == 0 { return Ok(None); }
+        crate::say!("host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share)");
+        Ok(Some(HostShare { hid: gpu.zeros::<i32>(crate::cpu_worker::TMAX * c.n_expert_used)?, hmin, layers }))
+    }
+}
+
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }
 
@@ -534,6 +577,14 @@ pub struct GpuModel<'a> {
     pub mailbox_reads: std::cell::Cell<usize>,
     /// Last token's routing ids of each layer, the next token's prefetch prediction (`STRATA_MOE_PREFETCH=1`).
     pids: Option<Buf>,
+    /// The GPU's share of the missed experts, read from pinned host memory (see `HostShare`).
+    host_exp: Option<HostShare>,
+    /// `forward` lets a layer leave its last hyper-connection stream write (of "mo") to the next layer's first
+    /// hc_read, which runs it fused with its norm (`hc_write_norm`): `hc_pend` holds that buffer's address, 0 none.
+    hc_defer: std::cell::Cell<bool>,
+    hc_pend: std::cell::Cell<u64>,
+    /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32).
+    hc_cnt: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
     /// Forwards run again from a MoE combine that gave up waiting for the CPU worker (`finish`).
@@ -586,8 +637,10 @@ pub struct GpuModel<'a> {
     rows: Vec<(usize, usize)>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
-    /// Share of a batch step's missed experts that the CPU runs; the rest are staged over PCIe (`prefill_chunk`).
+    /// Share of a batch step's or prompt chunk's missed experts that the CPU runs (`prefill_chunk`).
     cpu_frac: f64,
+    /// Eligible MoE layers since the last CPU timing sample.
+    cpu_unsampled: usize,
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -1182,6 +1235,8 @@ impl<'a> GpuModel<'a> {
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
+        let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
+        let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
@@ -1215,8 +1270,8 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2268,6 +2323,14 @@ impl<'a> GpuModel<'a> {
         let x = self.x.addr();
         let vg = self.verify_gemm(nt);
         let mut res = 0;
+        // Nothing reads the stacks between layers but the next layer (no EAGLE features, no DFlash taps, no resume).
+        self.hc_defer.set(c.hc_n > 0 && from.is_none() && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|h| h.eagle.is_none()));
+        let flush = || -> anyhow::Result<()> {
+            self.hc_defer.set(false);
+            let pend = self.hc_pend.take();
+            if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
+            Ok(())
+        };
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
             if from != Some(il) {
@@ -2306,6 +2369,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
+        flush()?;
         if self.next.is_some() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
@@ -2320,7 +2384,7 @@ impl<'a> GpuModel<'a> {
                     g.quant_xq(p("hr"), ne, ne, nt, p("hq"))?;
                 }
             }
-            (None, Some(hr)) => self.hc_read(hr, x, nt, &self.hc_at())?,
+            (None, Some(hr)) => self.hc_read(hr, x, nt, &self.hc_at(), None)?,
             _ => unreachable!(),
         }
         if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
@@ -2360,22 +2424,27 @@ impl<'a> GpuModel<'a> {
 
     /// Hyper-connection read of the stacks at `r` (see `Model::hc_read`): the mixed vector into `a.h` (and `a.hq`),
     /// the injection weights into `a.inj`.
-    fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
+    /// `pre`: an `hc_write` of (`out`, `clear`) into the stacks to run first, fused with the norm.
+    fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        self.gnorm(r, hr.norm.ptr, a.xn, nt)?;
+        match pre {
+            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
+            None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
+        }
+        let mut silu_done = false;
         match &hr.inject {
             Some(inj) if a.gemm => {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, 0)?;
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
+            Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
             Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
-        g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?;
+        if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
         self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
-        g.hc_mix(a.xn, a.hg, a.h, ne, hc, nt)?;
-        if a.hq != 0 { g.quant_xq(a.h, ne, ne, nt, a.hq)?; }
+        g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
         Ok(())
     }
 
@@ -3391,7 +3460,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 match &h.hc_head {
                     Some(hr) => {
-                        self.hc_read(hr, last, 1, &self.hc_at())?;
+                        self.hc_read(hr, last, 1, &self.hc_at(), None)?;
                         g.gemvq(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), self.logits.addr(), c.n_vocab, 1)?;
                     }
                     None => {
@@ -3448,6 +3517,14 @@ impl<'a> GpuModel<'a> {
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
         if !resume {
             let ha = self.hc_at();
+            // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
+            // something else reads the stacks first.
+            let pend = self.hc_pend.take();
+            let pre = (pend != 0).then_some((pend, true));
+            if pre.is_some() && (l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
+                g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
+            }
+            let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
             if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
@@ -3465,7 +3542,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 match (&l.attn_norm, &l.hc) {
                     (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
-                    (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha)?,
+                    (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
                     _ => unreachable!(),
                 }
             }
@@ -3683,10 +3760,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 match (&l.post_norm, &l.hc) {
                     (Some(pn), _) => g.rms_norm_q(x, ne, pn.ptr, p("h"), ne, ne, nt, eps, post_hq, p("mix"))?,
-                    (None, Some(hc)) => {
-                        g.hc_write(x, p("mix"), p("inj"), ne, c.hc_n, nt, false)?;
-                        self.hc_read(&hc[1], x, nt, &ha)?;
-                    }
+                    (None, Some(hc)) => self.hc_read(&hc[1], x, nt, &ha, Some((p("mix"), false)))?,
                     _ => unreachable!(),
                 }
             }
@@ -3752,6 +3826,10 @@ impl<'a> GpuModel<'a> {
                         Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
                         None => sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq"),
                     };
+                    // The host share needs the CPU part (a mailbox) and a backend that is not resuming.
+                    let hs = self.host_exp.as_ref().filter(|_| !fast && !resume && rot.is_none())
+                        .and_then(|h| h.layers.get(il).copied().flatten().map(|l| (h.hid.addr(), h.hmin, l)));
+                    let (hid, hmin) = hs.map_or((0, 0), |(a, n, _)| (a, n));
                     // Prefetch the next layer's predicted experts while this layer runs (knob off by default).
                     if !resume { self.prefetch_next(il, &**g, cache, k)?; }
                     // The shared expert's GEMVs and swiglu share batches with the routed ones.
@@ -3774,7 +3852,7 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     }
-                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid);
+                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin);
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
@@ -3792,6 +3870,11 @@ impl<'a> GpuModel<'a> {
                         } else {
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, base + mg.off as u64, stride, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
                             g.moe_gemv(mu.ty, mu.rows, mu.cols, base + mu.off as u64, stride, slots, kt, hx, ne, k, p("ue"), None, p("hq"))?;
+                        }
+                        // The host share's gate and up beside the cached experts' (the other stream), in few blocks: its
+                        // blocks wait on PCIe, and in the usual launch shape they held the SMs the cached GEMVs needed.
+                        if let Some((hid, _, hl)) = hs {
+                            g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
                         }
                         if !sh_gemm {
                             if let Some(s) = shared { sq = sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")?; }
@@ -3813,13 +3896,19 @@ impl<'a> GpuModel<'a> {
                     let (sh, sg) = match shared { Some(s) => (p("shy"), if s.gate_inp.is_some() { p("sg") } else { 0 }), None => (0, 0) };
                     // Hyper-connections: the FFN output collects in "mo" (zero) and goes to the streams from there.
                     let fx = if l.hc.is_some() { p("mo") } else { x };
+                    if let Some((hid, _, hl)) = hs {
+                        g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
+                    }
                     g.moe_down_combine(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, k, p("ge"), p("ye"), dq,
                                         fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
                     if !self.m.loras.is_empty() {
                         let use_ge = md.ty.float_x();
                         self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, l.hc.is_some(), use_ge)?;
                     }
-                    if l.hc.is_some() { g.hc_write(x, p("mo"), p("inj"), ne, c.hc_n, nt, true)?; }
+                    // Deferred into the next layer's hc_read, where it runs fused with the norm (`hc_defer`).
+                    if l.hc.is_some() {
+                        if self.hc_defer.get() { self.hc_pend.set(p("mo")); } else { g.hc_write(x, p("mo"), p("inj"), ne, c.hc_n, nt, true)?; }
+                    }
                 }
             }
         }

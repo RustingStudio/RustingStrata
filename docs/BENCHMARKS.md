@@ -20,6 +20,7 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
 | Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, 1.8k-token prompt (RTX 2080 SUPER) | 38.5 tok/s default, 41.5-43.1 opt-in | - | Strata 43.2 | [below](#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata) |
 | GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
 | Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
@@ -180,6 +181,88 @@ llama-perplexity -m M1 -f CORPUS -c 512 --chunks 36 --kl-divergence --kl-diverge
 | Correlation of log-PPL | 99.58% |
 
 Raw logs, server logs and commands: `.posts/data/qwen38-*.{log,txt,err}`, `speed_rs*.jsonl`, `speed_llama*.jsonl`.
+
+## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS vs Strata
+
+Not the reference machine: RTX 2080 SUPER 8 GB, Ryzen 9 7945HX (16 cores), 61 GB RAM, model on btrfs with compression.
+Two-shard GGUF from ISTA-DASLab (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`, 44.9 + 28.8 GB). Strata
+0.2.24 (engine 0.1.72, source commit `03bb4f4`) built from source for sm_75 by its own `setup.sh --build --gguf-dir`,
+`--mtp off --low-ram off --context 8192`, its server with drafting off (`--spec 2 --suffix-draft 0 --lookup-max-t 0`;
+its native pack refuses `--spec` below 2; the log shows 0 of 0 drafts accepted). RustingStrata: `serve --gpu --ctx 8192
+--mtp 0`, measured from baseline `d235116` through the CPU-expert, AVX-512 and fused-kernel changes (`4dd70c8`,
+`155f6bc`, `8f59a9a`) and the follow-up prefill-balancing and transfer-overlap commits (`81b4654`, `f79d72c`).
+
+One script for both servers: a 1,801-token prompt (README text plus one instruction, a unique prefix per request so
+every request is a cold prefill), chat template with thinking off, greedy, 128 generated tokens, streaming. One
+warm-up request, then 6 to 8 measured requests per server start; decode and prefill in the steady-state rows are the
+last 3 requests (the first measured request is slower on both while the expert cache settles). The initial comparison
+measured both engines the same afternoon with nothing else on the GPU; the `f79d72c` follow-up reused the same script
+and prompt later the same day while `/usr/bin/sunshine` held ~122 MiB VRAM (so default margin fit 929 resident experts
+instead of 1,073; a second run with `--vram-margin 272` fit 1,219). Before each non-arena RustingStrata run, the page
+cache held all of shard 1 (an arena run drops it; see `--arena` in [USAGE.md](USAGE.md)).
+
+| Configuration | Resident experts | Decode | Prefill |
+|---|---:|---:|---:|
+| RustingStrata `d235116` (baseline) | — | ~35.5 tok/s | ~440 tok/s |
+| RustingStrata `4dd70c8`, default settings | — | ~38.5 tok/s | ~450 tok/s |
+| RustingStrata `4dd70c8`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 1,073 | 42.56 tok/s (42.5-42.6) | 469.5 tok/s (466-472) |
+| RustingStrata `155f6bc`, same + `STRATA_STAGE_GROUPS=6` | — | 41.5-41.7 tok/s | 470-473 tok/s (server's own count ~495) |
+| RustingStrata `f79d72c`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 929 | 41.53 tok/s (41.3-41.7) | **646.4 tok/s** (642.6-651.1; server's own count 649-658) |
+| RustingStrata `f79d72c`, same + `--vram-margin 272` | 1,219 | **43.07 tok/s** (43.0-43.1) | **645.7 tok/s** (642.5-647.3) |
+| Strata 0.2.24 | ~40% hit rate | 43.1-43.3 tok/s | 536-549 tok/s |
+
+CLI `bench` follow-ups on the same machine and model (`bench --gpu --backend cuda --ctx 8192 --mtp 0 --chunk 2048 --pp 1801 --tg 128 --prompt-file README.md`, warm page cache, same starting expert profile per pair; not directly comparable to the steady-state streaming server rows above):
+
+| Comparison | Resident experts | Decode | Prefill |
+|---|---:|---:|---:|
+| Default (no `STRATA_*`, 5 reps): `origin/main` (`0da5d11`) | 1,008 | 32.5 tok/s | 476.5 tok/s |
+| Default (no `STRATA_*`, 5 reps): `81b4654` | 1,027 | 37.6 tok/s (+16%) | 485.5 tok/s (+2%) |
+| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `origin/main`, 8 threads | 1,027 | 31.4 tok/s | 473.7 tok/s |
+| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 8 threads | 1,027 | 34.6 tok/s (+10%) | 485.5 tok/s |
+| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 16 threads | 1,027 | 38.4 tok/s | 485.1 tok/s |
+| Matched residency A/B (tuned flags, 4 reps): pre-`f79d72c` baseline | 960 | 35.5 tok/s | 580.7 tok/s |
+| Matched residency A/B (tuned flags, 4 reps): `f79d72c` | 960 | 39.7 tok/s (+12%) | 640.8 tok/s (+10%) |
+
+The historical runs above used the settings available at the measured commits. On the current branch, the tuned
+configuration is `rustingstrata serve --model MODEL.gguf --gpu --ctx 8192 --mtp 0 --arena --pin --prefill-cpu`.
+See [USAGE.md](USAGE.md#flags) for details.
+
+| CLI flag | Default | Effect |
+|---|---|---|
+| `--arena` | off | Reads shard 1 into anonymous RAM (when it fits with 6 GB free) and pins it for CUDA DMA; skips prefill `madvise` read-ahead and enables next-layer look-ahead staging. Uses ~45 GB RAM, adds ~7-11 s load time and evicts the file from page cache. |
+| `--pin` | off | Pins one CPU expert thread per physical core except the first, reserving core 0 (and its SMT sibling) for the GPU-driving thread. |
+| `--prefill-cpu` | off | Runs a share of VRAM-missed experts on the CPU during prompt prefill, balancing by CPU/GPU completion times and routed row cost; overlaps activation downloads and packs CPU outputs into one upload on CUDA. Prompt output can differ slightly from GPU-only prefill. |
+| `--cpu-frac` | adaptive | Fixes the prefill CPU expert share to `0.0`–`1.0` instead of adapting. |
+| `--no-fused` | fused on | Uses the two-pass CPU expert path for decode and prefill. |
+| `--host-share N` | `0` (off) | Experimental (CUDA, needs `--arena`): GPU computes one missed expert over PCIe when a token misses at least `N` experts. Measured slower on this machine. |
+
+Where the time goes, per token, decode (Strata's from its own `STRATA_DECODE_TIMING=1 STRATA_VERIFY_PROFILE=1`, which
+slows it a little; RustingStrata's from the CPU worker's busy time and a CUPTI kernel trace):
+
+- Both run about 6 of the 10 routed experts of a layer on the CPU (cache hit rate ~40% for Strata, ~40-43% for
+  RustingStrata depending on resident expert count).
+- CPU experts: Strata ~8.3 ms (about the machine's ~61 GB/s RAM read rate); RustingStrata dropped from 13.7 ms
+  (`d235116`) to ~9.8 ms (`4dd70c8`), and ~9.36 ms/token in the `f79d72c` CLI run (38.7% hit rate, 960 resident
+  experts, with reused decode scratch).
+- GPU up to each layer's routing: Strata ~14 ms, RustingStrata ~11.9 ms.
+- Prefill is bound by staging the experts that miss VRAM over PCIe (~41 GB for a 1.8k prompt at ~13 GB/s); both run a
+  share of them on the CPU. At `4dd70c8` copies were busy ~1.9 s and kernels ~2 s of a ~3.7 s prompt (~470 tok/s)
+  because PCIe idled during attention and DeltaNet. Adaptive early staging (`155f6bc`, `81b4654`), completion-time and
+  routed-row CPU/GPU balancing (`81b4654`, `f79d72c`), 16-token CPU prompt kernels (`8f59a9a`, `81b4654`), overlapped
+  activation reads, packed contiguous CPU output uploads, and next-layer look-ahead staging for pinned weights
+  (`f79d72c`) cut the same 1,801-token prompt to ~2.78 s (~646 tok/s), ahead of Strata 0.2.24 (536-549 tok/s).
+
+Not equal:
+
+- Resident expert counts differed across the streaming server runs (1,073 at `4dd70c8`; 929 at `f79d72c` default margin
+  with `/usr/bin/sunshine` using ~122 MiB VRAM; 1,219 at `f79d72c` with `--vram-margin 272`), so the server decode rows
+  do not isolate code changes at identical cache size (the 960-expert CLI A/B isolates `f79d72c`).
+- The opt-in rows need ~45 GB of RAM for the arena and pin threads; they were measured on this machine only.
+- Strata keeps its own expert arena in RAM; RustingStrata's default reads the mapped file.
+- Prompt token counts differ by 2 (1,803 for Strata, 1,801 for RustingStrata; different tokenizer files).
+- Prefill gains are workload-dependent: a shorter 1,217-token parity prompt with a fixed 10% CPU share (`STRATA_CPU_FRAC=0.1`) prefilled slower on `f79d72c` (251 vs 366 tok/s in one run each), while producing byte-identical greedy output for 64 tokens.
+- The CUDA int8 GEMM gate/up activation cache reuse in `f79d72c` targets Ampere and newer GPUs and was not exercised on the Turing RTX 2080 SUPER (which uses the f16 tensor-core path).
+- llama.cpp was not run on this machine.
 
 ## GLM-5.3-Flash UD-Q2_K_XL (119 GB)
 
