@@ -365,6 +365,18 @@ fn qwen4_without_down_inject_loads() {
     assert!(w.get("blk.0.hc_attn_down.weight").is_err());
 }
 
+/// A standalone MTP companion file: the target has no nextn metadata, and the companion's blk.{n_layer} is split too.
+#[test]
+fn qwen4_companion_down_inject_splits() {
+    let g = qwen4_syn("qwen4-tgt", &[("token_embd.weight", [8, 16], 0)]);
+    let aux = qwen4_syn("qwen4-mtp", &[("blk.1.hc_attn_down_inject.weight", [4, 5], 0), ("blk.1.hc_ffn_down_inject.weight", [4, 5], 0)]);
+    let w = Weights::new_with_aux(&g, Some(&aux)).unwrap();
+    for m in ["attn", "ffn"] {
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_down.weight")).unwrap().rows, 3, "{m}");
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_inject.weight")).unwrap().rows, 2, "{m}");
+    }
+}
+
 /// A fused tensor with an unknown ggml type is an error from the load, not a silently skipped layer.
 #[test]
 fn qwen4_down_inject_bad_type_fails_load() {

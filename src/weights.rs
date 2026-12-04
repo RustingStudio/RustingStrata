@@ -161,7 +161,9 @@ impl<'a> Weights<'a> {
         }
         // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
         // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
-        for il in 0..c.n_layer + c.n_nextn {
+        // A standalone MTP draft GGUF (`--mtp-model`) holds the block in the companion file: the target then has no
+        // `nextn_predict_layers`, n_nextn is 0, and blk.{n_layer} still needs the split.
+        for il in 0..c.n_layer + c.n_nextn.max(1) {
             for m in ["attn", "ffn"] {
                 // Only an absent tensor is skipped (other architectures); a type or shape error stops the load.
                 let di = match w.layer(il, &format!("hc_{m}_down_inject.weight")) {
