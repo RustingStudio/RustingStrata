@@ -2343,18 +2343,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             Err(e) => { say!("request {i}: mcp {server} {tool}: {e:#}"); reply(json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}), "502 Bad Gateway") }
                         };
                     }
-                    let mattermost = q.as_ref().ok().is_some_and(|r| r.method == "POST" && r.form && r.path.split('?').next() == Some("/api/unload"));
-                    if mattermost {
-                        let r = q.as_ref().unwrap();
-                        // Do not make Mattermost wait behind an active request. It can safely retry once the
-                        // inference work has finished; no cancellation or concurrent model drop is attempted.
-                        if k.read().unwrap().who(&r.auth).is_some_and(|who| who.admin)
-                            && (oc.load(Relaxed) > 1 || st.lock().unwrap().loading) {
-                            mattermost_reply(c, "Strata is busy with another request. No unload was performed; please try again.");
-                            oc.fetch_sub(1, Relaxed);
-                            return;
-                        }
-                    }
                     // A malformed request, a wrong key, the page and the model list are answered here, not in the queue,
                     // where without `--parallel` they would wait for the reply being generated (`handle` checks the key
                     // again: the keys may change meanwhile). The page holds no secret, so it loads without the key (it
@@ -2457,9 +2445,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // Another model replaces the one `--auto-unload` freed.
                         Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
                         Next::Wake(p) => (p, None),
-                        Next::Unload(w, response) => {
+                        Next::Unload(w) => {
                             let model = s.asleep.lock().unwrap().as_deref().map(|p| s.name(p));
-                            send_unload_reply(w, model.as_deref(), response, false);
+                            send_unload_reply(w, model.as_deref());
                             continue;
                         }
                         _ => return Ok(()),
@@ -2495,11 +2483,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         say!("unloaded {} after {} s without a chat request", p.display(), s.idle.map_or(0, |d| d.as_secs()));
                         s.sleep(p, engine.ctx);
                     }
-                    Ok(Next::Unload(w, response)) => {
+                    Ok(Next::Unload(w)) => {
                         let name = s.name(&p);
                         s.sleep(p, engine.ctx);
                         say!("unloaded {name} on request");
-                        send_unload_reply(w, Some(&name), response, true);
+                        send_unload_reply(w, Some(&name));
                     }
                     Ok(_) => return Ok(()),
                     // The load for a chat request failed (after `--auto-unload` another program may hold the VRAM now):
@@ -3719,7 +3707,7 @@ enum Next {
     /// POST /api/load asked for this model; its connection waits for the outcome.
     Load(PathBuf, TcpStream),
     /// An authenticated POST /api/unload; the outer loop answers after `serve_model` drops the runner.
-    Unload(TcpStream, UnloadResponse),
+    Unload(TcpStream),
     /// `--auto-unload`: no chat request for that long. The caller frees the model.
     Idle,
     /// A chat request came for the model that `--auto-unload` freed, or named another model the server offers; it
@@ -3771,7 +3759,7 @@ impl Serving {
             self.waiting.fetch_sub(1, Relaxed);
             if chat { last = Instant::now(); }
             if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
-            if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w, response) => Next::Unload(w, response) }; }
+            if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w) => Next::Unload(w) }; }
         }
     }
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
@@ -4049,6 +4037,8 @@ impl Serving {
                     }
                 }
                 if open && self.stopped() { say!("stopped"); open = false; }
+                // Once a load or unload is requested, stop dispatching queued requests and drain every worker before
+                // returning the action to the model loop. This keeps the runner alive through active generations.
                 if (!open || wake.is_some() || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
                 // A request that comes now stays in the queue and loads the model again.
                 if live.load(Relaxed) == 0 && self.idle.is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
@@ -4138,7 +4128,7 @@ impl Serving {
                 if s.ready() { s.run(g); }
             }
         });
-        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w, response)), _) => Next::Unload(w, response), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
+        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
 }
 
@@ -4433,29 +4423,11 @@ fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
     own
 }
 
-#[derive(Clone, Copy)]
-enum UnloadResponse { Json, Mattermost }
+enum Action { Load(PathBuf, TcpStream), Unload(TcpStream) }
 
-enum Action { Load(PathBuf, TcpStream), Unload(TcpStream, UnloadResponse) }
-
-fn mattermost_reply(mut w: TcpStream, text: &str) {
-    let b = json!({"response_type": "ephemeral", "text": text}).to_string();
+fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
+    let b = json!({"status": "ok", "unloaded": true, "model": model}).to_string();
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
-}
-
-fn send_unload_reply(w: TcpStream, model: Option<&str>, response: UnloadResponse, unloaded: bool) {
-    if matches!(response, UnloadResponse::Mattermost) {
-        let text = match (model, unloaded) {
-            (Some(_), true) => "The model has been unloaded.",
-            (Some(_), false) => "The model is already unloaded.",
-            (None, _) => "No model is loaded; nothing needed unloading.",
-        };
-        mattermost_reply(w, &text);
-    } else {
-        let b = json!({"status": "ok", "unloaded": true, "model": model}).to_string();
-        let mut w = w;
-        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
-    }
 }
 
 fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Loaded>, e: &Engine, s: &Serving, i: usize,
@@ -4482,7 +4454,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     // With a key the check is not needed (a rebinding page has no key) and would refuse a reverse proxy's Host.
     // Claude Code adds `?beta=true`.
     let route = path.split('?').next().unwrap_or_default();
-    let is_mattermost = method == "POST" && route == "/api/unload" && form;
     let keys = s.keys.read().unwrap().clone();
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     if method == "POST" && !json && !(route == "/api/unload" && (form || body.is_empty())) {
@@ -4529,18 +4500,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         }
         // The normal model thread owns the transition. Its caller answers only after the runner is dropped.
         ("POST", "/api/unload") => {
-            if is_mattermost {
-                *next = Some(Action::Unload(w, UnloadResponse::Mattermost));
-                return Ok(());
-            }
             let bad = || json!({"error": {"message": "/api/unload expects an empty JSON object", "type": "invalid_request_error"}});
-            if !body.is_empty() {
+            if !form && !body.is_empty() {
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { return send(&mut w, "400 Bad Request", bad()) };
                 if !v.as_object().is_some_and(serde_json::Map::is_empty) {
                     return send(&mut w, "400 Bad Request", bad());
                 }
             }
-            *next = Some(Action::Unload(w, UnloadResponse::Json));
+            *next = Some(Action::Unload(w));
             Ok(())
         }
         ("POST", "/api/hf/files") => {

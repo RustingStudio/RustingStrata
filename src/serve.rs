@@ -12,7 +12,7 @@ pub struct Request {
     pub host: String,
     pub auth: String,
     pub json: bool,
-    /// `application/x-www-form-urlencoded` (Mattermost custom slash commands).
+    /// `application/x-www-form-urlencoded`.
     pub form: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
