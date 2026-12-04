@@ -1701,6 +1701,71 @@ mod tests {
         assert!(fails.is_empty(), "{fails:?}");
     }
 
+    /// The decode attention's two regimes on one set of inputs. `attn_decode_gqa` (from `ATT_GQA_MIN` on) reads each
+    /// K/V row once for G query heads; `attn_decode` serves one head a block. Both are the same fp32 dots over the same
+    /// rows, so the GQA output must match the one-head output to f32 noise at any depth; this test exists because the
+    /// DFlash2 drafter (nh 32, nkv 8, G 4, hd 128) produced garbage above 2048 positions through the GQA path.
+    #[test]
+    fn attn_decode_gqa_matches_one_head_above_the_switch() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let q8 = crate::cuda::kv_q8();
+        let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for &depth in &[1500usize, 2100, 5000] {
+            let rows = depth + 8;
+            let row_w = if q8 { hd * 17 / 32 } else { hd };
+            let mk = |rnd: &mut dyn FnMut() -> f32| -> Vec<u16> {
+                let mut v = vec![0u16; rows * nkv * row_w];
+                for r in 0..rows * nkv {
+                    if q8 {
+                        for b in 0..hd / 32 {
+                            v[r * row_w + hd / 2 + b] = half::f16::from_f32((rnd().abs() + 0.05) * 0.01).to_bits();
+                            for i in 0..16 {
+                                let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
+                                v[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                            }
+                        }
+                    } else {
+                        for d in 0..hd { v[r * row_w + d] = half::f16::from_f32(rnd() * 0.1).to_bits(); }
+                    }
+                }
+                v
+            };
+            let kc = mk(&mut rnd);
+            let vc = mk(&mut rnd);
+            let pos = depth - 1;
+            let mut outs = Vec::new();
+            for gq_min in [i32::MAX, 0] {
+                let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * kc.len()).unwrap();
+                let gv = g.alloc(2 * vc.len()).unwrap();
+                // One split covers every case: ATT_SPLITS_1 (16) below the switch and ATT_SPLITS (32) above it, so the
+                // merge reads whatever the kernel wrote (a 16-split buffer under a 32-split merge reads as zeros).
+                let ns = 32;
+                let gp = g.alloc(4 * nh * ns * (hd + 2)).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(8).unwrap();
+                g.put(&q, &gq, 0).unwrap();
+                g.put(&kc, &gk, 0).unwrap();
+                g.put(&vc, &gv, 0).unwrap();
+                g.put(&[pos as i32, 0], &gs, 0).unwrap();
+                let zero = vec![0f32; nh * ns * (hd + 2)];
+                g.put(&zero, &gp, 0).unwrap();
+                g.attn_decode_gq(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gp.addr(), gs.addr(), nh, nkv, hd, scale, gq_min, 1, 0, 0).unwrap();
+                g.sync().unwrap();
+                outs.push(g.get::<f32>(&go, 0, q.len()).unwrap());
+            }
+            let d = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let mag = outs[0].iter().map(|v| v.abs()).fold(0f32, f32::max);
+            eprintln!("depth {depth}: one-head vs gqa max |diff| = {d:e}, max |out| = {mag:e}");
+            assert!(d < 1e-4 * mag.max(1.0), "depth {depth}: the two decode-attention regimes disagree: {d:e} against |out| {mag:e}");
+        }
+    }
+
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
     #[test]
