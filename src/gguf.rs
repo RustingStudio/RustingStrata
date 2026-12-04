@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::quant::GgmlType;
 
+/// The n-gram table tensor, shared by the split-shard fallback and `add_ple`.
+const PLE_TENSOR: &str = "per_layer_token_embd.weight";
+
 #[derive(Clone, Debug)]
 pub enum Value {
     U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), U64(u64), I64(i64),
@@ -123,6 +126,7 @@ impl Gguf {
     /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
     pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
         let mut g = Self::open_one(path, 0, true, moe)?;
+        let mut ple = ple;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if n > 1 {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -131,12 +135,16 @@ impl Gguf {
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
                 // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
+                // One file named by `--ple` is used at most once; a second missing shard fails in `open_one` below.
                 let from_ple = !p.exists() && ple.is_some();
-                if from_ple { p = ple.as_ref().unwrap().clone() }
+                if from_ple { p = ple.take().unwrap(); }
                 let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
-                // `--ple` may name a standalone n-gram GGUF (`split.no = 0`) used in place of a missing shard: it is not
-                // a shard of this split set, so only a file resolved from the model folder must match the shard index.
-                let standalone_ple = from_ple && s.meta.get("split.no").and_then(Value::as_u64) == Some(0);
+                // `--ple` may name a standalone n-gram GGUF (`split.no = 0`) used in place of the missing LAST shard:
+                // it is not a shard of this split set, so only a file resolved from the model folder must match the
+                // shard index. It must actually hold the n-gram table, not just declare `split.no = 0`.
+                let standalone_ple = from_ple && i + 1 == n
+                    && s.meta.get("split.no").and_then(Value::as_u64) == Some(0)
+                    && s.tensors.contains_key(PLE_TENSOR);
                 if !standalone_ple {
                     anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
                 }
@@ -159,11 +167,10 @@ impl Gguf {
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
     /// llama.cpp's `--ple` and Strata load it (issue #127).
     fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
-        const T: &str = "per_layer_token_embd.weight";
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
         // Not a file that was already taken as a shard.
         let given = ple.filter(|p| !self.files.iter().any(|(m, _)| &m.1 == p));
-        if !self.meta.contains_key(&format!("{arch}.ple.heads_per_ngram")) || (self.tensors.contains_key(T) && given.is_none()) { return Ok(()) }
+        if !self.meta.contains_key(&format!("{arch}.ple.heads_per_ngram")) || (self.tensors.contains_key(PLE_TENSOR) && given.is_none()) { return Ok(()) }
         let file = match given {
             Some(p) => p,
             None => {
@@ -171,11 +178,11 @@ impl Gguf {
                 let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
                     .filter(|p| p.file_name() != path.file_name() && p.extension().is_some_and(|e| e == "gguf")
                         && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("ple"))
-                        && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(T)))
+                        && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(PLE_TENSOR)))
                     .collect();
                 found.sort();
                 match found.len() {
-                    0 => bail!("{}: this file has no n-gram table ({T}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
+                    0 => bail!("{}: this file has no n-gram table ({PLE_TENSOR}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
                     1 => found.pop().unwrap(),
                     _ => bail!("{}: several n-gram table files next to the model ({}); choose one with --ple", path.display(),
                         found.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(", ")),
@@ -183,10 +190,10 @@ impl Gguf {
             }
         };
         let mut s = Self::open_one(&file, self.files.len(), true, self.moe)?;
-        let t = s.tensors.remove(T).with_context(|| format!("{}: no tensor {T}", file.display()))?;
-        crate::say!("n-gram table: {T} from {}", file.display());
+        let t = s.tensors.remove(PLE_TENSOR).with_context(|| format!("{}: no tensor {PLE_TENSOR}", file.display()))?;
+        crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
         self.files.append(&mut s.files);
-        self.tensors.insert(T.into(), t);
+        self.tensors.insert(PLE_TENSOR.into(), t);
         Ok(())
     }
 
@@ -251,7 +258,7 @@ impl Gguf {
         // not count toward the model's size in RAM: with it, a model whose weights fit was taken for one that does
         // not, and the experts placed on the GPU were dropped from the page cache, so a later miss on one read it
         // from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
-        if !tensors.is_empty() && tensors.keys().all(|n| n == "per_layer_token_embd.weight") {
+        if !tensors.is_empty() && tensors.keys().all(|n| n == PLE_TENSOR) {
             crate::weights::unmapped(mmap.0.len());
             mmap.2 = false;
         }
