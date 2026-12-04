@@ -1569,6 +1569,16 @@ impl Backend for Gpu {
         }
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
     }
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 256, "attn_prefill_gather: head_dim {hd} unsupported (256 only)");
+        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    fn has_qsa_gather(&self) -> bool { true }
 
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
         launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps);
@@ -2210,6 +2220,122 @@ mod tests {
             assert!(d < 1e-4 * mag.max(1.0), "depth {depth}: the two decode-attention regimes disagree: {d:e} against |out| {mag:e}");
         }
     }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference computed from the same q8 cache words: the
+    /// q8 dequant (`ldkv`'s M == 1: q * d rounded once to f16), fp32 dots over ascending dims and ascending cells, and
+    /// the softmax's rescale. The gather's claim is exactly that order, so the gate is tight (1e-4, f32 noise). The
+    /// masked tile path is run on the same inputs only to print the gap: it rounds q and the softmax weights to f16
+    /// (its own masked and unmasked branches differ by the same amount), so bit-exact parity with it is not a
+    /// property a plain-fp32 gather can have; see the line below.
+    #[test]
+    fn attn_prefill_gather_matches() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        // The cache layout is the build's (f16 unless STRATA_KV_Q8 is set): the gather and the reference both read
+        // it back through ldkv's matching branch.
+        let q8 = crate::cuda::kv_q8();
+        let (nh, nkv, hd, t) = (24usize, 2usize, 256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        let rows = t * nkv;
+        let row_w = if q8 { hd * 17 / 32 } else { hd };
+        let mut kc = vec![0u16; rows * row_w];
+        let mut vc = vec![0u16; rows * row_w];
+        for dst in [&mut kc, &mut vc] {
+            for r in 0..rows {
+                if q8 {
+                    for b in 0..hd / 32 {
+                        dst[r * row_w + hd / 2 + b] = half_q8((rnd().abs() + 0.05) * 0.01);
+                        for i in 0..16 {
+                            let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
+                            dst[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                        }
+                    }
+                } else {
+                    for d in 0..hd { dst[r * row_w + d] = half_q8(rnd() * 0.1); }
+                }
+            }
+        }
+        let h2 = |buf: &[u16], r: usize, kh: usize, d: usize| -> f32 {
+            let row = (r * nkv + kh) * row_w;
+            if q8 {
+                let sc = half::f16::from_bits(buf[row + hd / 2 + d / 32]).to_f32();
+                let w = buf[row + (d / 32) * 16 + ((d % 32) / 2)];
+                let qv = if d & 1 == 0 { (w & 0xff) as i8 } else { (w >> 8) as i8 };
+                half::f16::from_f32(qv as f32 * sc).to_f32()
+            } else { half::f16::from_bits(buf[row + d]).to_f32() }
+        };
+        // Cell lists: whole 4-cell blocks (the mask's granularity), ascending, up to sst's 2052 cells; row 0 keeps its
+        // block 0 so no row has an empty list (qsa_select never writes one).
+        let sst = 1 + 2052 + 4;
+        let nbs = (t / 4 + 1).div_ceil(32);
+        let mw = (nbs + 1).div_ceil(32);
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }  // a dense row (qsa_select's count -1)
+            let cells: Vec<i32> = (0..=r as i32 / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= r as i32).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        // CPU reference: fp32 dots in the gather's order, then the online softmax's final normalization.
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=r as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let mut sc = vec![0f32; n];
+                for (j, &c) in cells.iter().enumerate() {
+                    let mut a = 0f32;
+                    for d in 0..hd { a += qrow[d] * h2(&kc, c as usize, kh, d); }
+                    sc[j] = a * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let mut a = 0f32;
+                    for (j, &c) in cells.iter().enumerate() { a += e[j] * h2(&vc, c as usize, kh, d); }
+                    cpu[r * nh * hd + h * hd + d] = a / den;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap());
+        let gs = g.alloc(4).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[0i32], &gs, 0).unwrap();
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let rel = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        // The masked tile path on the same cells (mask bits for their 4-cell blocks), for the printed comparison.
+        let mut mask = vec![0u32; t.next_multiple_of(64) * mw];
+        for r in 0..t {
+            if sel[r * sst] < 0 { for c in 0..=r { mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); } continue; }
+            for j in 0..sel[r * sst] as usize { let c = sel[r * sst + 1 + j] as usize; mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); }
+        }
+        let (gm, gt) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&mask, &gm, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), 0, gt.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
+        let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
+        eprintln!("gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e} ({} of {} values differ)",
+                  wg, wt, rel(&gather, &tile), gather.iter().zip(&tile).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), q.len());
+        assert!(wg < 1e-4, "gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})");
+    }
+
+    fn half_q8(f: f32) -> u16 { half::f16::from_f32(f).to_bits() }
 
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
