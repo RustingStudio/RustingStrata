@@ -18,7 +18,7 @@ Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 | Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
 | Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
 | Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
-| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP; 44.7 with MTP, cold, 1 client) | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
+| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
 | GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
 | DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
@@ -125,10 +125,13 @@ prompts, 128 reply tokens):
 | 3 | 2.70 s | 3.21 s | 70.2 | 53.1 |
 | 4 | 3.04 s | 3.70 s | 79.3 | 48.0 |
 
-With MTP drafts, one client, cold server (first requests after load), 256 reply tokens: RustingStrata `--mtp 0/1/2`
-31.0 / 34.6 / 38.2 tok/s; llama.cpp no draft 32.7, `--spec-type draft-mtp --spec-draft-n-max 1/2/3` 44.7 / 33.5 /
-35.1. llama.cpp with one MTP draft was the fastest in that cold run. Warm (after the placement adapts) and without
-drafts, RustingStrata gave 58.2 and llama.cpp 39.7; the warm MTP comparison is not measured yet.
+With MTP drafts, one client, warm server (3 warm-up requests, then the median of 4), 400-word prompt, 256 reply
+tokens, decode tok/s: RustingStrata `serve --gpu --mtp 0/1/2` 57.2 / 61.1 / 37.1; llama.cpp `llama-server -ngl 99
+--n-cpu-moe 28 -fa on -t 6 -ub 512 -np 1 -c 16384` no draft 28.9, `--spec-type draft-mtp --spec-draft-n-max 1/2/3`
+44.7 / 39.9 / 30.0 (acceptance about 0.28 at 3). Best against best: 61.1 vs 44.7. Time to first token 1212 vs 1311 ms.
+llama-server without drafts is slower here than `llama-bench` (28.9 vs 43.6). RustingStrata gains only 7% from one
+draft, and two drafts are slower than none. An earlier run that evicted the page cache before each server read both
+engines from the drive and is not used.
 
 Vulkan, same card and command: prefill 444 / 1022 / 920 and decode 61.4 / 56.8 / 55.0 tok/s at 512 / 8192 / 32768.
 llama.cpp's Vulkan build is not measured yet.
