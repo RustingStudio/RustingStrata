@@ -290,6 +290,14 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   which the system takes back when it needs the memory), so the load after an unload is faster than the first one.
   The saved conversation (prompt cache) goes with the model: the first request after a load prefills its whole
   prompt.
+- `POST /api/unload` (admin key; empty body or `{}`) frees the current model through the same lifecycle, without stopping
+  the server or changing its options. It returns `{"status":"ok","unloaded":true,"model":"<model name>"}` after
+  cleanup; if no model has been loaded it returns the same status with `"model":null`. Repeating it while asleep is
+  safe. The next valid chat request loads the remembered model again, even when `--auto-unload` is not set. Requests
+  already running finish before the unload; health and model-list polling do not wake the model.
+- The same route accepts `application/x-www-form-urlencoded` posts with the same admin key in the HTTP Authorization
+  header; the form body may be empty. Form requests receive the same JSON response. Active inference requests finish
+  before the unload, without interrupting generation.
 - `--alias prism` (`serve`) is the model name in `/v1/models` and in the replies, whatever file is loaded (default: the
   file name), so clients set up for `prism` keep working when another model is loaded. Calibration and the expert
   profile stay per file.

@@ -147,6 +147,9 @@ fn parses_request() {
     assert!(q.stream && q.think.is_none());
     assert_eq!(q.max_tokens, Some(7));
     assert_eq!((q.temperature, q.top_k, q.top_p, q.seed), (Some(0.7), None, Some(0.8), Some(5)));
+    let raw = "POST /api/unload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 0\r\n\r\n";
+    let form_request = read_request(&mut raw.as_bytes()).unwrap();
+    assert!(form_request.form && !form_request.json, "form content type is recognized");
     assert!(chat_request(br#"{"messages":[]}"#).is_err());
     let t = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f"}}}}]{extra}}}"#).as_bytes()).map(|q| q.tool_calls);
     assert!(t("").unwrap() && t(r#","tool_choice":"auto""#).unwrap() && !t(r#","tool_choice":"none""#).unwrap());
@@ -504,7 +507,7 @@ fn serve_without_a_model() {
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
+        .arg("--models-dir").arg(&dir).current_dir(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
     // The status line and body of one request.
     let get = |raw: &str| -> (String, String) {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
@@ -518,6 +521,12 @@ fn serve_without_a_model() {
     let req = |method: &str, path: &str, key: &str| {
         get(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))
     };
+    let unload = |key: &str| {
+        get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"))
+    };
+    let malformed_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnope"));
+    let empty_form_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"));
+    let empty_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Length: 0\r\n\r\n"));
     let (s, b) = req("GET", "/health", "");
     assert!(s.contains("503") && b.contains("no model"), "{s} {b}");
     let (s, b) = req("POST", "/v1/chat/completions", "wrong");
@@ -529,6 +538,32 @@ fn serve_without_a_model() {
     assert!(s.contains("200") && b.contains(r#""n_ctx":"#), "llama-server props: {s} {b}");
     let (s, b) = req("GET", "/api/stats", "acme-0123456789abcdef");
     assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
+    let (s, b) = unload("acme-0123456789abcdef");
+    assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
+    let (s, b) = unload("wrong");
+    assert!(s.contains("401") && b.contains("invalid_api_key"), "{s} {b}");
+    let (s, b) = malformed_unload();
+    assert!(s.contains("400") && b.contains("invalid_request_error"), "{s} {b}");
+    let no_auth = get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"));
+    assert!(no_auth.0.contains("401"), "form posts follow the existing admin authentication policy: {no_auth:?}");
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""status":"ok""#) && b.contains(r#""model":null""#), "empty form unload: {s} {b}");
+    let (s, b) = empty_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "empty body unload: {s} {b}");
+    // An incomplete peer connection must not block an idle unload.
+    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+    slow.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{}}").as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null""#), "{s} {b}");
+    drop(slow);
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null""#), "{s} {b}");
+    for _ in 0..2 {
+        let (s, b) = unload("root-0123456789abcdef");
+        assert!(s.contains("200") && b.contains(r#""unloaded":true"#) && b.contains(r#""model":null"#), "{s} {b}");
+    }
+    assert!(req("GET", "/health", "").1.contains("no model"), "unloading with no model changes no state");
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("strata_up"));
     assert!(get("GARBAGE\r\n\r\n").0.contains("400"));
     // Slot files: admin only, and 501 without --slot-save-path.
@@ -979,6 +1014,138 @@ fn serve_auto_unload_loads_again_on_a_chat() {
     let _ = p.wait();
     let (first, second) = result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
     for r in [first, second] { assert!(r.contains("200 OK") && r.contains("\"choices\""), "--parallel {parallel}: {r}"); }
+    }
+}
+
+/// A manual admin unload works without `--auto-unload`, waits for model cleanup, and the next chat reloads the same
+/// model and alias. Exercise both serving loops; GPU/model-gated like `serve_auto_unload_loads_again_on_a_chat`.
+#[test]
+fn serve_manual_unload_loads_again_on_a_chat() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    for parallel in ["1", "2"] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", &addr,
+                "--api-key", "root-0123456789abcdef", "--alias", "manual-test"])
+            .spawn().unwrap();
+        let send = |raw: String| -> String {
+            let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+            let _ = c.write_all(raw.as_bytes());
+            let mut s = String::new();
+            let _ = c.read_to_string(&mut s);
+            s
+        };
+        let health = || send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
+        let form_unload = || {
+            send(format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        };
+        let malformed_unload = || send(format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"));
+        let body = r#"{"model":"manual-test","messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
+        let chat = || send(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let mut until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
+            if want(&health()) { return true; }
+            assert!(p.try_wait().unwrap().is_none(), "server exited");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            false
+        });
+        let result = (|| -> Result<(), String> {
+            if !until(&|h| h.starts_with("HTTP/1.1 200")) { return Err("server did not become healthy".into()) }
+            let first = chat();
+            if !first.contains("200 OK") || !first.contains("\"choices\"") { return Err(format!("first chat failed: {first}")) }
+            let bad = malformed_unload();
+            if !bad.contains("400 Bad Request") || health().contains("\"unloaded\":true") { return Err(format!("malformed unload changed state: {bad}")) }
+            let u = form_unload();
+            if !u.contains("200 OK") || !u.contains("\"unloaded\":true") || !u.contains("manual-test") {
+                return Err(format!("form unload failed: {u}"));
+            }
+            let repeat = form_unload();
+            if !repeat.contains("200 OK") || !repeat.contains("\"unloaded\":true") || !repeat.contains("manual-test") {
+                return Err(format!("repeat form unload failed: {repeat}"));
+            }
+            if !health().contains("\"unloaded\":true") { return Err("health did not report unloaded".into()) }
+            let second = chat();
+            if !second.contains("200 OK") || !second.contains("\"choices\"") { return Err(format!("reload chat failed: {second}")) }
+            if parallel == "2" {
+                // The scheduler must finish active generation before releasing the model, while avoiding an
+                // accept-time connection-count check that can reject harmless polling requests.
+                let chat_body = r#"{"model":"manual-test","messages":[{"role":"user","content":"Write a long, detailed essay about the history of mathematics. Continue until you reach the token limit."}],"max_tokens":400}"#.to_string();
+                let chat_addr = addr.clone();
+                let (chat_tx, chat_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<String> {
+                        let mut c = std::net::TcpStream::connect(&chat_addr)?;
+                        c.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                        write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat_addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{chat_body}", chat_body.len())?;
+                        let mut response = String::new();
+                        c.read_to_string(&mut response)?;
+                        Ok(response)
+                    })();
+                    let _ = chat_tx.send(result);
+                });
+                let mut generating = false;
+                for _ in 0..500 {
+                    let stats = send(format!("GET /api/stats HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nConnection: close\r\n\r\n"));
+                    generating = stats.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok())
+                        .is_some_and(|v| v["busy"].as_u64().unwrap_or(0) > 0);
+                    if generating { break; }
+                    if chat_rx.try_recv().is_ok() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !generating { return Err("concurrent chat did not enter generation".into()) }
+                let unload_addr = addr.clone();
+                let (unload_tx, unload_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<String> {
+                        let mut c = std::net::TcpStream::connect(&unload_addr)?;
+                        c.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                        c.write_all(format!("POST /api/unload HTTP/1.1\r\nHost: {unload_addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes())?;
+                        let mut response = String::new();
+                        c.read_to_string(&mut response)?;
+                        Ok(response)
+                    })();
+                    let _ = unload_tx.send(result);
+                });
+                let early = unload_rx.recv_timeout(std::time::Duration::from_millis(100));
+                let (chat, unload) = match early {
+                    Ok(unload) => {
+                        let stats = send(format!("GET /api/stats HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nConnection: close\r\n\r\n"));
+                        let busy = stats.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok())
+                            .is_some_and(|v| v["busy"].as_u64().unwrap_or(0) > 0);
+                        if busy { return Err(format!("unload returned while a chat was still running: {}", unload.unwrap_or_default())); }
+                        let chat = chat_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| format!("chat did not finish: {e}"))?
+                            .map_err(|e| format!("concurrent chat failed: {e}"))?;
+                        (chat, unload.map_err(|e| format!("unload failed: {e}"))?)
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let chat = chat_rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|e| format!("chat did not finish: {e}"))?
+                            .map_err(|e| format!("concurrent chat failed: {e}"))?;
+                        let unload = unload_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| format!("unload did not finish after chat: {e}"))?
+                            .map_err(|e| format!("unload failed: {e}"))?;
+                        (chat, unload)
+                    }
+                    Err(e) => return Err(format!("unload worker failed: {e}")),
+                };
+                if !chat.contains("200 OK") || !chat.contains("\"choices\"") { return Err(format!("concurrent chat failed: {chat}")) }
+                if !unload.contains("200 OK") || !unload.contains("\"unloaded\":true") || !health().contains("\"unloaded\":true") {
+                    return Err(format!("unload did not wait for concurrent generation: {unload}"));
+                }
+            }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
     }
 }
 
