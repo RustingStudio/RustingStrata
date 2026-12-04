@@ -23,7 +23,7 @@ For inference, `--graph` (requires `--pretty`) adds side-by-side, four-row Brail
 
 The panel reports prefill and decode progress, sampled throughput and elapsed time. Prefill excludes cached prompt tokens and shows an ETA only when the amount of remaining work is known. Decode reports generated-token throughput without an ETA. Calibration uses a completion bar with percent, remaining sample count and ETA, then shows measured prefill/decode rates and draft acceptance for each sample.
 
-Set `--status-interval` from `100ms` through `5s` (default `500ms`), or set `STRATA_STATUS_INTERVAL`; a command-line value takes precedence. Engine config objects accept `status_interval`, `pretty`, and `graph` keys.
+Set `--status-interval` from `100ms` through `5s` (default `500ms` with `--pretty`, `2s` for the plain speed logs), or set `STRATA_STATUS_INTERVAL`; a command-line value takes precedence. Engine config objects accept `status_interval`, `pretty`, and `graph` keys.
 
 Interactive chat and `generate` show live prefill while generated text streams to stdout; their completed decode rate is printed after the response. `serve` shows both phases live. With `serve --parallel`, the single panel reports aggregate rates and the number of active requests. When the server is idle, it stays visible with weighted average and last-request prefill/decode rates and available draft-acceptance and expert-hit summaries. The inline panel is disabled when stderr is not a terminal or `TERM=dumb`; the default timestamped logs remain available unless `--pretty` was selected.
 

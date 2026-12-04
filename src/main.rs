@@ -493,7 +493,7 @@ fn parse_host_share(value: &str) -> Result<i32, String> {
 
 impl Engine {
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
-        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+        let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
         Ok((interval, self.pretty, self.graph))
     }
 
@@ -817,9 +817,11 @@ impl Engine {
     }
 }
 
-fn configured_status_interval(cli: Option<Duration>, env: Option<&str>) -> anyhow::Result<Duration> {
+fn configured_status_interval(cli: Option<Duration>, env: Option<&str>, pretty: bool) -> anyhow::Result<Duration> {
     if let Some(interval) = cli { return Ok(interval); }
-    env.map(parse_status_interval).transpose().map(|v| v.unwrap_or(Duration::from_millis(500))).map_err(anyhow::Error::msg)
+    // The plain speed lines keep the 2 s step they had before the panel.
+    let default = Duration::from_millis(if pretty { 500 } else { 2000 });
+    env.map(parse_status_interval).transpose().map(|v| v.unwrap_or(default)).map_err(anyhow::Error::msg)
 }
 
 fn parse_status_interval(s: &str) -> Result<Duration, String> {
@@ -848,10 +850,11 @@ mod status_interval_tests {
     }
 
     #[test]
-    fn defaults_to_500ms_and_cli_overrides_the_environment() {
-        assert_eq!(configured_status_interval(None, None).unwrap(), Duration::from_millis(500));
-        assert_eq!(configured_status_interval(None, Some("1s")).unwrap(), Duration::from_secs(1));
-        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad")).unwrap(), Duration::from_millis(250));
+    fn defaults_to_500ms_with_the_panel_and_cli_overrides_the_environment() {
+        assert_eq!(configured_status_interval(None, None, true).unwrap(), Duration::from_millis(500));
+        assert_eq!(configured_status_interval(None, None, false).unwrap(), Duration::from_secs(2));
+        assert_eq!(configured_status_interval(None, Some("1s"), false).unwrap(), Duration::from_secs(1));
+        assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad"), false).unwrap(), Duration::from_millis(250));
     }
 }
 
@@ -2045,7 +2048,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
-            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref())?;
+            let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
             term::live(false, interval, pretty, graph);
             set_kv_env_for(&kv, None, None)?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
