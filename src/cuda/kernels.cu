@@ -6681,6 +6681,121 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 
+// ---- QSA gather prefill (head_dim 256) ----
+// grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
+// cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the block's cost is flat
+// in depth instead of sweeping the tile range. The structure is attn_decode_t's sel consumption (cell-list loads
+// through ldkv, per-lane slices, warp-summed scores, online softmax in chunks of C cells) with attn_prefill_t's
+// geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
+// K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
+// the output rotated, and the HIP backend does not offer them).
+template <int G>
+__device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
+                                                      float* out, const int* step, int nh, int nkv, float scale,
+                                                      const int* sel, int sst) {
+    constexpr int hd = 256, PER = 8, C = 32, W = 4, J = C / W;  // cells per chunk, per warp
+    extern __shared__ float ga_sm[];
+    float* sq = ga_sm;                  // G * hd query values
+    float* sacc = sq + G * hd;          // W * hd block partials of the epilogue
+    float* ss = sacc + W * hd;          // G * C scores of the chunk, then their weights
+    float* sc = ss + G * C;             // G rescale factors
+    float* sm = sc + G;                 // G running maxima
+    float* sl = sm + G;                 // G running sums
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0], dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    auto cell = [&](int i) { return dense ? i : s[1 + i]; };
+    for (int i = tid; i < G * hd; i += 128) sq[i] = q[(size_t)qi * nh * hd + kvh * G * hd + i];
+    if (tid < G) { sm[tid] = -INFINITY; sl[tid] = 0.0f; }
+    __syncthreads();
+    float acc[G][PER];
+    for (int i = 0; i < G; i++)
+        for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += C) {
+        // This warp's J cells of the chunk: each lane the 8 dims at lane * 8 (ascending dims, as attn_decode_t).
+        unsigned kr[J][PER / 2];
+        float kf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            for (int d = 0; d < PER / 2; d++) kr[j][d] = 0;
+            if (t < n) {
+                size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]);
+            }
+            for (int d = 0; d < PER; d++) kf[j][d] = hraw(kr[j], d);
+        }
+#pragma unroll
+        for (int j = 0; j < J; j++)
+#pragma unroll
+            for (int i = 0; i < G; i++) {
+                float s = 0.0f;
+                for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
+                s = warp_sum(s);
+                int t = c0 + w * J + j;
+                if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
+            }
+        __syncthreads();
+        // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
+        for (int i = w; i < G; i += W) {
+            float mn = fmaxf(sm[i], warp_max(ss[i * C + lane]));
+            float cs = sm[i] == -INFINITY ? 0.0f : expf(sm[i] - mn);
+            float e = expf(ss[i * C + lane] - mn);
+            ss[i * C + lane] = e;
+            float l = sl[i] * cs + warp_sum(e);
+            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < G; i++)
+            for (int d = 0; d < PER; d++) acc[i][d] *= sc[i];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int t = c0 + w * J + j;
+            if (t >= n) continue;
+            unsigned vr[PER / 2];
+            size_t r = ((size_t)cell(t) * nkv + kvh) * hd + lane * PER;
+            ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr);
+            float e[G];
+            for (int i = 0; i < G; i++) e[i] = ss[i * C + w * J + j];
+#pragma unroll
+            for (int i = 0; i < G; i++)
+                for (int d = 0; d < PER; d++) acc[i][d] += e[i] * hraw(vr, d);
+        }
+        __syncthreads();
+    }
+    // Epilogue: sum the four warps' cell partials, normalize as attn_prefill_t does (inv = sc / den, no sink here).
+#pragma unroll
+    for (int i = 0; i < G; i++) {
+        for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
+        __syncthreads();
+        float inv = sl[i] > 0.0f ? 1.0f / sl[i] : 0.0f;
+        for (int x = tid; x < hd; x += 128) {
+            float o = sacc[x] + sacc[hd + x] + sacc[2 * hd + x] + sacc[3 * hd + x];
+            float gate = qg ? sigmoid(qg[(size_t)qi * nh * 2 * hd + (kvh * G + i) * 2 * hd + hd + x]) : 1.0f;
+            out[(size_t)qi * nh * hd + (kvh * G + i) * hd + x] = o * inv * gate;
+        }
+        __syncthreads();
+    }
+}
+// QSA cell lists only exist for hd = 256; the launcher bails on anything else. G is the query group of a KV head
+// (nh / nkv): a switch rather than a runtime loop, so the per-thread accumulator stays in registers.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const float* q, const u16* kc, const u16* vc,
+                                                                     const float* qg, float* out, const int* step, int T,
+                                                                     int nh, int nkv, float scale, const int* sel, int sst) {
+    switch (nh / nkv) {
+        case 1: attn_prefill_gather_t<1>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 2: attn_prefill_gather_t<2>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 4: attn_prefill_gather_t<4>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 8: attn_prefill_gather_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 12: attn_prefill_gather_t<12>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 16: attn_prefill_gather_t<16>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        default: __trap();
+    }
+}
+
+
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
 // position. A query row scores each complete block by sum over its 4 heads of relu(q . k) / sqrt(128) and attends to
