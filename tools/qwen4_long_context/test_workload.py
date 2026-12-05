@@ -1,14 +1,27 @@
 import hashlib
 from contextlib import nullcontext
 import json
+import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from check_code import check
+from run import monitor
 from workload import make_request, stream
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_gpu_timeout_keeps_memory_and_error_in_one_sample(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        timeout = subprocess.TimeoutExpired("nvidia-smi", 15)
+        counters = subprocess.CompletedProcess([], 0, stdout='{"working_set_bytes": 123}')
+        samples = []
+        with patch("run.subprocess.run", side_effect=[counters, timeout]):
+            monitor(123, samples, stop, "pwsh", "nvidia-smi")
+        self.assertEqual(samples, [{"working_set_bytes": 123, "seconds_from_first_sample": 0.0,
+                                    "error": str(timeout)}])
+
     def test_text_sent_to_server(self):
         hashes = {
             64: "058ffd475e8fa01db5b0edf081bafdb5d40dd40363293c2882a897fbe03de0df",

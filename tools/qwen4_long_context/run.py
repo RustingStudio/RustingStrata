@@ -40,6 +40,7 @@ def monitor(pid, samples, stop, pwsh, nvidia_smi):
     script = COUNTERS.replace("PIDVALUE", str(pid))
     first_sample = None
     while not stop.is_set():
+        sample = {}
         try:
             # Absolute pwsh.exe; the script contains only the static counters and an OS-issued PID.
             result = subprocess.run([pwsh, "-NoProfile", "-Command", script],  # nosec B603
@@ -49,14 +50,14 @@ def monitor(pid, samples, stop, pwsh, nvidia_smi):
             if first_sample is None:
                 first_sample = now
             sample["seconds_from_first_sample"] = round(now - first_sample, 3)
-            samples.append(sample)
             # Absolute nvidia-smi.exe and fixed telemetry fields.
             gpu = subprocess.run([nvidia_smi, "--query-gpu=memory.used,memory.free,clocks.current.sm,"  # nosec B603
                                   "clocks.current.memory,power.draw", "--format=csv,noheader"],
                                  check=True, capture_output=True, text=True, timeout=15)
             sample["nvidia_smi"] = gpu.stdout.strip()
         except (OSError, subprocess.SubprocessError, ValueError) as err:
-            samples.append({"error": str(err)})
+            sample["error"] = str(err)
+        samples.append(sample)
         stop.wait(10)
 
 
