@@ -417,7 +417,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <select id="model" aria-label="Model"></select>
     <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
     <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="file">files</button>
-    <div id="status" role="status">connecting…</div>
+    <div id="status" class="work" role="status">connecting…</div>
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <form id="form">
@@ -428,7 +428,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
         <label title="How much the model reasons before it answers. Higher is slower, often better on hard questions; off turns thinking off.">think<select id="think"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-        <label id="toolsl" hidden title="The model may call the tools of your MCP servers. Choose them in settings."><input id="tools" type="checkbox"><span id="toolsn">tools</span></label>
+        <label id="toolsl" hidden title="The model may call the tools of your MCP servers. Choose them in the run panel."><input id="tools" type="checkbox"><span id="toolsn">tools</span></label>
         <label title="Answer the next message twice and show both side by side: A with the model and settings in use, B with the ones you choose"><input id="cmpon" type="checkbox">compare</label>
         <span class="hint">Enter sends, Shift+Enter adds a line</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
@@ -439,8 +439,85 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   <button id="sbar" type="button" aria-label="Server details" title="Server details"></button>
 </div>
 
-<aside id="panel" aria-label="Server">
+<aside id="dock" aria-label="Side panel">
+<div class="docktabs" role="tablist" aria-label="Side panel">
+  <button role="tab" data-dock="files" type="button" aria-selected="false" data-ic="file">files</button>
+  <button role="tab" data-dock="run" type="button" aria-selected="false" data-ic="sliders">run</button>
+  <button role="tab" data-dock="server" type="button" aria-selected="false" data-ic="server">server</button>
+  <button id="fclose" class="act only" type="button" aria-label="Close files" title="Close" data-ic="x"></button>
+  <button id="rclose" class="act only" type="button" aria-label="Close run settings" title="Close" data-ic="x"></button>
   <button id="pclose" class="act only" type="button" aria-label="Close details" title="Close" data-ic="x"></button>
+</div>
+<div id="fpanel" role="tabpanel" aria-label="Files">
+  <header>
+    <button id="fnew" class="act" type="button" data-ic="plus">new</button>
+    <button id="fup" class="act" type="button" data-ic="up">upload</button>
+    <input id="fupfile" type="file" multiple hidden>
+  </header>
+  <p class="note" id="fnote"></p>
+  <div id="flist"></div>
+  <div id="fview" hidden>
+    <div class="fbar">
+      <b id="fname"></b>
+      <button id="fedit" class="act" type="button" data-ic="edit">edit</button>
+      <button id="fsave" class="act" type="button" data-ic="check">save</button>
+      <button id="fdown" class="act" type="button" data-ic="down">download</button>
+      <button id="fdel" class="act danger" type="button" data-ic="trash">delete</button>
+      <button id="fback" class="act only" type="button" aria-label="Back to the list" title="Back to the list" data-ic="prev"></button>
+    </div>
+    <div id="fbody"></div>
+  </div>
+</div>
+<div id="run" role="tabpanel" aria-label="Run settings">
+  <div id="tab-chat">
+    <h4>Replies</h4>
+    <label for="preset">preset</label>
+    <div class="row">
+      <select id="preset" aria-label="Preset"></select>
+      <button id="papply" type="button" data-ic="check">apply</button>
+      <button id="pdel" class="danger" type="button" data-ic="trash">delete</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="pname" placeholder="name for the current values" autocomplete="off" aria-label="Preset name">
+      <button id="psave" type="button" data-ic="plus">save</button>
+    </div>
+    <label for="csystem">instructions for this chat only (empty: use the ones below)</label>
+    <textarea id="csystem" rows="3"></textarea>
+    <label for="system">instructions for every chat (system prompt)</label>
+    <textarea id="system" rows="4" placeholder="You are a helpful assistant."></textarea>
+    <div class="row" style="gap:20px">
+      <div><label for="temp">temperature <output id="temp-o"></output></label><input id="temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
+      <div><label for="topp">top_p <output id="topp-o"></output></label><input id="topp" type="range" min="0" max="1" step="0.01" value="0"></div>
+      <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
+    </div>
+    <div class="row">
+      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
+      <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
+    </div>
+    <label for="stop">stop strings, one per line (at most 16)</label>
+    <textarea id="stop" rows="2"></textarea>
+    <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
+  </div>
+  <div id="tab-tools">
+    <h4>Tools</h4>
+    <label>Run commands and files</label>
+    <div class="srv"><label style="display:flex;align-items:center;gap:6px"><input id="sbxon" type="checkbox" style="width:auto;flex:none"><span>sandbox (run_command, write_file)</span></label></div>
+    <p class="note" id="sbxnote">looking for Docker…</p>
+    <div class="row"><button id="sbxsetup" class="primary" type="button" hidden data-ic="down">set up</button></div>
+    <label>MCP servers</label>
+    <div id="mcplist"></div>
+    <p class="note" id="mcpnote"></p>
+    <div class="row"><button id="mcpreload" type="button" data-ic="regen">read the file again and restart servers</button></div>
+    <label>Options</label>
+    <div class="row" style="gap:20px">
+      <label style="display:flex;align-items:center;gap:6px"><input id="mcpauto" type="checkbox" style="width:auto;flex:none">run tools without asking</label>
+      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
+      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
+    </div>
+    <p class="note">A tool can read and change things outside this page. Without "run tools without asking", every call waits for your answer.</p>
+  </div>
+</div>
+<div id="panel" role="tabpanel" aria-label="Server">
   <section>
     <h3>Model <span class="state" id="state">Offline</span></h3>
     <div class="name" id="mname">No model loaded</div>
@@ -473,36 +550,12 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <h3>This computer <small id="threads"></small></h3>
     <div id="meters"></div>
   </section>
-</aside>
-
-<aside id="fpanel" aria-label="Files">
-  <header>
-    <h3>Files</h3>
-    <button id="fnew" class="act" type="button" data-ic="plus">new</button>
-    <button id="fup" class="act" type="button" data-ic="up">upload</button>
-    <input id="fupfile" type="file" multiple hidden>
-    <button id="fclose" class="act only" type="button" aria-label="Close files" title="Close" data-ic="x"></button>
-  </header>
-  <p class="note" id="fnote"></p>
-  <div id="flist"></div>
-  <div id="fview" hidden>
-    <div class="fbar">
-      <b id="fname"></b>
-      <button id="fedit" class="act" type="button" data-ic="edit">edit</button>
-      <button id="fsave" class="act" type="button" data-ic="check">save</button>
-      <button id="fdown" class="act" type="button" data-ic="down">download</button>
-      <button id="fdel" class="act danger" type="button" data-ic="trash">delete</button>
-      <button id="fback" class="act only" type="button" aria-label="Back to the list" title="Back to the list" data-ic="prev"></button>
-    </div>
-    <div id="fbody"></div>
-  </div>
+</div>
 </aside>
 
 <dialog id="dlg" aria-label="Settings">
   <header role="tablist">
     <button role="tab" data-tab="models" aria-selected="true" type="button">models</button>
-    <button role="tab" data-tab="chat" aria-selected="false" type="button">replies</button>
-    <button role="tab" data-tab="tools" aria-selected="false" type="button">tools</button>
     <button role="tab" data-tab="conn" aria-selected="false" type="button">connection and data</button>
     <button class="ghost" id="close" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </header>
@@ -548,51 +601,6 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
   </div>
-  <div class="tab" id="tab-chat" hidden>
-    <label for="preset">preset</label>
-    <div class="row">
-      <select id="preset" aria-label="Preset"></select>
-      <button id="papply" type="button" data-ic="check">apply</button>
-      <button id="pdel" class="danger" type="button" data-ic="trash">delete</button>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <input id="pname" placeholder="name for the current values" autocomplete="off" aria-label="Preset name">
-      <button id="psave" type="button" data-ic="plus">save</button>
-    </div>
-    <label for="csystem">instructions for this chat only (empty: use the ones below)</label>
-    <textarea id="csystem" rows="3"></textarea>
-    <label for="system">instructions for every chat (system prompt)</label>
-    <textarea id="system" rows="4" placeholder="You are a helpful assistant."></textarea>
-    <div class="row" style="gap:20px">
-      <div><label for="temp">temperature <output id="temp-o"></output></label><input id="temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
-      <div><label for="topp">top_p <output id="topp-o"></output></label><input id="topp" type="range" min="0" max="1" step="0.01" value="0"></div>
-      <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
-    </div>
-    <div class="row">
-      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
-      <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
-    </div>
-    <label for="stop">stop strings, one per line (at most 16)</label>
-    <textarea id="stop" rows="2"></textarea>
-    <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
-  </div>
-  <div class="tab" id="tab-tools" hidden>
-    <label>Run commands and files</label>
-    <div class="srv"><label style="display:flex;align-items:center;gap:6px"><input id="sbxon" type="checkbox" style="width:auto;flex:none"><span>sandbox (run_command, write_file)</span></label></div>
-    <p class="note" id="sbxnote">looking for Docker…</p>
-    <div class="row"><button id="sbxsetup" class="primary" type="button" hidden data-ic="down">set up</button></div>
-    <label>MCP servers</label>
-    <div id="mcplist"></div>
-    <p class="note" id="mcpnote"></p>
-    <div class="row"><button id="mcpreload" type="button" data-ic="regen">read the file again and restart servers</button></div>
-    <label>Options</label>
-    <div class="row" style="gap:20px">
-      <label style="display:flex;align-items:center;gap:6px"><input id="mcpauto" type="checkbox" style="width:auto;flex:none">run tools without asking</label>
-      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
-      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
-    </div>
-    <p class="note">A tool can read and change things outside this page. Without "run tools without asking", every call waits for your answer.</p>
-  </div>
   <div class="tab" id="tab-conn" hidden>
     <label for="tint">color theme</label>
     <select id="tint"><option value="auto">follow the model</option><option value="green">green</option><option value="purple">purple</option><option value="blue">blue</option><option value="gray">gray</option><option value="gemma">multicolor</option></select>
@@ -636,6 +644,7 @@ const IC = {
   image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
   prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
   cmp: '<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/>',
+  server: '<rect x="4" y="4" width="16" height="7" rx="1"/><rect x="4" y="13" width="16" height="7" rx="1"/><path d="M8 7.5h.01M8 16.5h.01"/>',
   file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>', down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
 };
 const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
@@ -699,7 +708,7 @@ async function api(path, body, signal) {
   if (!r.ok) throw new Error(j.error?.message || r.statusText);
   return j;
 }
-const status = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
+const status = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : t.endsWith('…') ? 'work' : ''; };
 
 // MCP tools. The server runs them (GET /api/mcp, POST /api/mcp/call); which are on is kept in this browser.
 let mcp = { servers: [] };
@@ -782,15 +791,35 @@ for (const id of ['mcpauto', 'tools']) { $(id).checked = store.get(id, '') === '
 for (const id of ['mcprounds', 'mcpmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => store.set(id, $(id).value); }
 
 // Panels and dialog.
-$('sbar').onclick = () => document.body.classList.toggle('showpanel');
-$('pclose').onclick = () => document.body.classList.remove('showpanel');
-document.addEventListener('keydown', e => { if (e.key === 'Escape') document.body.classList.remove('showpanel', 'showside'); });
-$('menu').onclick = () => document.body.classList.toggle('showside');
-function tab(name) {
-  for (const b of document.querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', b.dataset.tab === name);
-  for (const t of document.querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + name;
+// The right panel shows one of files (body class showfiles), run settings (showrun) and the server (showpanel).
+const DOCK = { files: 'showfiles', run: 'showrun', server: 'showpanel' };
+function dock(name) {
+  document.body.classList.remove(...Object.values(DOCK));
+  if (name === 'files') return filesOpen();
+  if (name) document.body.classList.add(DOCK[name]);
 }
-for (const b of document.querySelectorAll('[role=tab]')) b.onclick = () => tab(b.dataset.tab);
+for (const b of document.querySelectorAll('[data-dock]')) b.onclick = () => dock(b.dataset.dock);
+new MutationObserver(() => {
+  const on = Object.keys(DOCK).find(k => document.body.classList.contains(DOCK[k]));
+  for (const b of document.querySelectorAll('[data-dock]')) b.setAttribute('aria-selected', b.dataset.dock === on);
+  store.set('dock', on || '');
+}).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+$('sbar').onclick = () => { document.body.classList.toggle('showpanel'); document.body.classList.remove('showrun'); };
+$('pclose').onclick = () => document.body.classList.remove('showpanel');
+$('rclose').onclick = () => document.body.classList.remove('showrun');
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  document.body.classList.remove('showpanel', 'showside');
+  if (!e.target.closest?.('#run textarea, #run input')) document.body.classList.remove('showrun');
+});
+$('menu').onclick = () => document.body.classList.toggle('showside');
+// A click on the dark backdrop of the narrow-screen chat list closes it.
+document.addEventListener('click', e => { if (e.target === document.body && document.body.classList.contains('showside')) document.body.classList.remove('showside'); });
+function tab(name) {
+  for (const b of $('dlg').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', b.dataset.tab === name);
+  for (const t of $('dlg').querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + name;
+}
+for (const b of $('dlg').querySelectorAll('[role=tab]')) b.onclick = () => tab(b.dataset.tab);
 const openSettings = name => { tab(name); if (!$('dlg').open) $('dlg').showModal(); };
 $('settings').onclick = () => openSettings('models');
 $('close').onclick = () => $('dlg').close();
@@ -984,7 +1013,7 @@ presetList();
 let nextSystem = '';   // per-chat instructions typed before the chat exists
 const sysMark = () => { $('csys').style.color = $('csystem').value.trim() ? 'var(--accent)' : ''; };
 $('csystem').oninput = () => { if (cur) { cur.system = $('csystem').value; save(); } else nextSystem = $('csystem').value; sysMark(); };
-$('csys').onclick = () => { openSettings('chat'); $('csystem').focus(); };
+$('csys').onclick = () => { dock('run'); $('csystem').focus(); };
 
 // Export and import.
 const download = (name, text, type) => { const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
@@ -1098,7 +1127,7 @@ function list() {
     it.append(a, ren, del);
     box.append(it);
   }
-  if (!box.childElementCount) box.append(el('div', 'day', q ? 'No chats match.' : 'Chats you start show up here.'));
+  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : 'No chats yet. The ones you start show up here.'));
 }
 let found = null, findTimer = 0;   // ids of the chats on disk whose file has the search text
 $('find').oninput = () => {
@@ -1291,7 +1320,7 @@ function fview(mode) {
 }
 // Opens the panel, and file `path` in it.
 function filesOpen(path) {
-  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel');
+  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel', 'showrun');
   files();
   if (path) fopen(path);
 }
@@ -1354,8 +1383,9 @@ document.addEventListener('click', async e => {
 function body(node, m, live) {
   const thinking = live && !m.content;
   const label = thinking ? 'thinking…' : m.thinkS ? `thought ${secs(m.thinkS)}` : 'thought';
-  const think = m.think ? `<details class="think"${thinking ? ' open' : ''}><summary>${label}</summary><div>${esc(m.think)}</div></details>` : '';
+  const think = m.think ? `<details class="think${thinking ? ' live" open' : '"'}><summary><span>${label}</span></summary><div>${esc(m.think)}</div></details>` : '';
   node.innerHTML = think + md(m.content);
+  node.classList.remove('caret');
   if (!live) return;
   const lastEl = node.lastElementChild;
   (lastEl && !lastEl.matches('details') ? (lastEl.matches('ul, ol') ? lastEl.lastElementChild : lastEl.matches('.code') ? lastEl.querySelector('code') : lastEl) : node).classList.add('caret');
@@ -1365,7 +1395,7 @@ function body(node, m, live) {
 function vers(m, pick) {
   const s = kids(cur, m.up), i = s.indexOf(m);
   if (s.length < 2 || pick === false) return null;
-  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { pick ? pick(s[k]) : goto(cur, s[k].nid); save(); show(); } };
+  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { flashFrom = s[k].nid; flash.add(s[k].nid); pick ? pick(s[k]) : goto(cur, s[k].nid); save(); show(); } };
   const a = act('prev', '', 'Previous version'), b = act('next', '', 'Next version');
   a.disabled = !i; b.disabled = i === s.length - 1; a.onclick = () => go(i - 1); b.onclick = () => go(i + 1);
   d.append(a, el('span', '', `${i + 1}/${s.length}`), b);
@@ -1380,8 +1410,8 @@ function vers(m, pick) {
 function metaLine(m, isLast, pick) {
   const d = el('div', 'meta'), v = vers(m, pick);
   if (v) d.append(v);
-  for (const t of m.meta || []) d.append(el('span', '', esc(t)));
-  const btn = (icon, label, fn) => { const b = act(icon, label); if (fn) b.onclick = fn; d.append(b); return b; };
+  if (pick !== false) for (const t of m.meta || []) d.append(el('span', '', esc(t)));   // compare shows the speed in its column header
+  const btn = (icon, label, fn) => { const b = act(icon, '', label); if (fn) b.onclick = fn; d.append(b); return b; };
   if (m.role === 'user') btn('edit', 'edit', () => edit(m, d.parentElement));
   else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
   // A user message at the end (after a branch or a delete) can be answered.
@@ -1424,16 +1454,34 @@ function show() {
   box.replaceChildren();
   const p = path(cur);
   if (!p.length) {
-    const h = el('div', 'hello'), ready = $('model').value;
-    h.innerHTML = ready ? '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>'
-      : '<h2>no model loaded</h2><p>Pick a model in the list at the top, or download one.</p>';
-    const chips = el('div', 'chips');
-    if (ready) for (const s of suggestions) { const b = el('button'); b.type = 'button'; b.textContent = s; b.onclick = () => send(s); chips.append(b); }
-    else { const b = el('button', 'primary'); b.type = 'button'; b.textContent = 'Download a model'; b.onclick = () => openSettings('models'); chips.append(b); }
+    const ready = $('model').value, h = el('div', 'hello' + (offline ? ' bad' : '')), chips = el('div', 'chips');
+    const go = (text, fn, cls) => { const b = el('button', cls); b.type = 'button'; b.textContent = text; b.onclick = fn; chips.append(b); };
+    if (offline) {
+      h.innerHTML = '<h2>server not reachable</h2><p>The page cannot reach rustingstrata. Check that the server still runs, then try again.</p>';
+      go('Try again', () => { status('connecting…'); models(); }, 'primary');
+    } else if (!ready) {
+      h.innerHTML = known.length ? '<h2>no model loaded</h2><p>Choose a model in the list at the top. It loads into memory once and stays there.</p>'
+        : '<h2>no models yet</h2><p>Download a model from Hugging Face, or load a .gguf file you already have.</p>';
+      if (known.length) go('Choose a model', () => $('model').nextElementSibling.querySelector('.dropbtn').click(), 'primary');
+      else go('Download a model', () => openSettings('models'), 'primary');
+    } else {
+      h.innerHTML = '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>';
+      const can = el('ul', 'can');
+      for (const [b, t] of [['Ask and write', 'Markdown, code, tables and math come out formatted.'], ['Attach images', 'With a model that reads them: "image" below.'],
+        ['Run commands', 'Turn on tools: the model works in a folder of its own, see "files".'], ['Compare', 'Answer twice, side by side, with another model or settings.']]) {
+        const li = el('li'), x = el('b'); x.textContent = b; li.append(x, t); can.append(li);
+      }
+      h.append(can);
+      for (const s of suggestions) go(s, () => send(s));
+    }
     h.append(chips);
     box.append(h);
     return;
   }
+  // Messages and versions shown just now ease in; a redraw of the same ones does not (`isNew`).
+  const fi = p.findIndex(n => n.nid === flashFrom);
+  if (fi >= 0) for (const n of p.slice(fi)) flash.add(n.nid);
+  flashFrom = null;
   // A turn open in compare shows its two versions instead of the one on the path; the turns after it follow below.
   const end = p.at(-1);
   let from = 0;
@@ -1448,32 +1496,50 @@ function show() {
   $('chat').scrollTop = $('chat').scrollHeight;
 }
 // Draws messages into `box`. `end` is the last message of the active path; `pick` goes to `vers`.
+// Each user message is a card; the steps of a reply (answers, tool calls, their results) share one card.
 function draw(box, list, end, pick) {
+  let card = null;
+  const head = (cls, who, m) => {
+    const c = el('div', 'msg ' + cls), h = el('div', 'mhead'), b = el('b'), t = el('time');
+    b.textContent = who; h.append(b);
+    if (m.at) { t.textContent = new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); t.dateTime = new Date(m.at).toISOString(); h.append(t); }
+    c.append(h); box.append(c); return c;
+  };
   list.forEach((m, i) => {
+    const fresh = isNew(m);
     if (m.role === 'user') {
-      const w = el('div', 'umsg'), d = el('div', 'u'); d.textContent = m.content;
+      card = null;
+      const c = head('you', 'you', m), w = el('div', 'umsg' + (m === end ? ' last' : '')), d = el('div', 'u'); d.textContent = m.content;
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
       w.append(d, metaLine(m, m === end, pick));
-      box.append(w); return;
+      c.append(w); if (fresh) c.classList.add('enter'); return;
     }
+    const start = !card;
+    if (start) { card = head('bot', m.model ? modelLabel(m.model, known.map(x => x.id)) : 'model', m); if (fresh) card.classList.add('enter'); }
+    const put = x => { card.append(x); if (fresh && !start) x.classList.add('enter'); };
     if (m.role === 'tool') {
       const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), pre = el('pre');
       const call = list.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
       s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
       pre.textContent = (call ? call.args + '\n\n' : '') + m.content;
-      d.append(s, pre); box.append(d);
-      if (m.files?.length) box.append(chips(m.files));
+      d.append(s, pre); put(d);
+      if (m.files?.length) put(chips(m.files));
       return;
     }
     // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
-    if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
-    const a = el('div', 'a' + (m.error ? ' error' : '')), b = el('div', 'body');
+    if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick), d = el('div', 'meta'); if (v) { d.append(v); put(d); } return; }
+    const a = el('div', 'a' + (m.error ? ' error' : '') + (m === end ? ' last' : '')), b = el('div', 'body');
     a.dataset.nid = m.nid;
     if (m.error) b.textContent = m.content; else body(b, m, false);
     a.append(b, metaLine(m, m === end, pick));
-    box.append(a);
+    put(a);
   });
 }
+// Nodes drawn before do not ease in again. New ones are those made in the last seconds, and the ones a version switch
+// brought in (`flash`, `flashFrom`: from there to the end of the path).
+const seen = new Set(), flash = new Set();
+let flashFrom = null, offline = false;
+const isNew = m => { const n = flash.delete(m.nid) || (!seen.has(m.nid) && Date.now() - m.at < 4000); seen.add(m.nid); return n; };
 let diffs = false;   // compare marks the words that differ
 // Versions `a` (on the active path) and `b` of the turn under user message `u`, side by side. Each column has its own
 // switcher and a header: model, the settings that differ from the other column, speed. Column B's choice is `u.cmp`.
@@ -1501,6 +1567,7 @@ function compare(u, [a, b], end) {
     cols.append(c);
   });
   w.append(bar, cols);
+  if (isNew({ nid: `cmp ${u.nid} ${a.nid} ${b.nid}`, at: Date.now() })) w.classList.add('enter');
   return w;
 }
 $('new').onclick = () => { halt(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
@@ -1531,8 +1598,8 @@ async function reply(cont, round = 0, set = runSet()) {
   const history = wire(path(chat), m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
   if (!cont) add(chat, m);
   show();
-  const b = $('msgs').lastElementChild.querySelector('.body');
-  $('msgs').lastElementChild.querySelector('.meta')?.remove();
+  const last = [...$('msgs').querySelectorAll('.a')].at(-1), b = last.querySelector('.body');
+  last.querySelector('.meta')?.remove();
   if (cont) body(b, m, true); else b.innerHTML = '<span class="caret"></span>';
   busy = new AbortController();
   $('send').innerHTML = ic('stop') + 'stop';
@@ -1599,7 +1666,7 @@ async function reply(cont, round = 0, set = runSet()) {
   if (m.calls?.length) {
     const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value, results = [];
     if (err || finish !== 'tool_calls') {}
-    else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in settings, tools.`, true);
+    else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in run, tools.`, true);
     else {
       busy = new AbortController();
       $('send').innerHTML = ic('stop') + 'stop';
@@ -1844,7 +1911,12 @@ $('tint').value = store.get('tint', 'auto'); $('tint').sync(); tint();
 $('tint').onchange = () => { store.set('tint', $('tint').value); tint(); };
 async function models() {
   let j;
-  try { j = await api('/api/models'); } catch (e) { status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true); return; }
+  try { j = await api('/api/models'); } catch (e) {
+    status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true);
+    if (e.message === 'Failed to fetch' && !offline) { offline = true; if (!path(cur).length) show(); }
+    return;
+  }
+  if (offline) { offline = false; status(''); }
   known = j.models;
   listed = true; showOpts(j.options); tint();
   thinkOpts(j.reasoning_effort);
@@ -2164,6 +2236,7 @@ function selftest() {
 if (location.hash === '#selftest') selftest();
 
 show();
+if (matchMedia('(min-width: 1100px)').matches && DOCK[store.get('dock', '')]) dock(store.get('dock', ''));   // the panel open last time
 models();
 poll(true);
 stats();
