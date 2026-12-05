@@ -194,3 +194,50 @@ fn batched_prefill_matches_steps() {
     let next = ops::argmax(&want) as u32;
     assert!(m.step(&mut a, next) == m.step(&mut b, next), "the step after prefill differs");
 }
+
+/// `batched_prefill_matches_steps` for qwen4exp (hyper-connections, PLE, QSA, experts grouped across the chunk).
+/// QSA's top_k is lowered to 8 cells so the selection runs inside both chunks, including on tokens whose own
+/// indexer key the chunk appended.
+#[test]
+fn qwen4exp_batched_prefill_matches_steps() {
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    m.cfg.idx_top_k = 8;
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+    let ids = &tok.encode(&text).unwrap()[..39];
+    let (mut a, mut b) = (State::new(&m.cfg), State::new(&m.cfg));
+    let want = ids.iter().map(|&t| m.step(&mut a, t)).last().unwrap();
+    let mut fed = 0;
+    let got = m.prefill(&mut b, ids, &mut |n| fed += n);
+    assert_eq!(fed, ids.len());
+    assert_eq!((a.pos, a.rope_pos, a.ple_prev), (b.pos, b.rope_pos, b.ple_prev));
+    fn same_bits(xs: &[f32], ys: &[f32]) -> bool {
+        xs.iter().map(|x| x.to_bits()).eq(ys.iter().map(|y| y.to_bits()))
+    }
+    assert!(same_bits(&want, &got), "prefill logits differ from the steps'");
+    assert!(same_bits(&a.ple_hist, &b.ple_hist), "PLE history differs");
+    use rusting_strata::model::LayerState::*;
+    for (il, (one, batch)) in a.layers.iter().zip(&b.layers).enumerate() {
+        let equal = match (one, batch) {
+            (Recurrent { conv, s }, Recurrent { conv: bc, s: bs }) => same_bits(conv, bc) && same_bits(s, bs),
+            (Attn { k, v, ik }, Attn { k: bk, v: bv, ik: bik }) => same_bits(k, bk) && same_bits(v, bv) && same_bits(ik, bik),
+            _ => false,
+        };
+        assert!(equal, "prefill state differs at layer {il}");
+    }
+    let next = ops::argmax(&want) as u32;
+    assert!(same_bits(&m.step(&mut a, next), &m.step(&mut b, next)), "the step after prefill differs");
+
+    // Exercise a second PLE layer using the same weights. Both layers advance the same history ring.
+    let layer = (0..m.cfg.n_layer).find(|&il| m.w.layer(il, "ple_key.weight").is_ok()).unwrap();
+    let other = (layer + 1) % m.cfg.n_layer;
+    for name in ["ple_key", "ple_value", "ple_norm_key", "ple_norm_query", "ple_norm_conv", "ple_conv1d"] {
+        let w = m.w.layer(layer, &format!("{name}.weight")).unwrap();
+        m.w.built.insert(format!("blk.{other}.{name}.weight"), w);
+    }
+    let want = ids[..2].iter().map(|&t| m.step(&mut a, t)).last().unwrap();
+    let got = m.prefill(&mut b, &ids[..2], &mut |_| {});
+    assert!(same_bits(&want, &got) && same_bits(&a.ple_hist, &b.ple_hist), "shared PLE history diverged");
+}

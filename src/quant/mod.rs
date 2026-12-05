@@ -95,11 +95,15 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
         for (y, b) in dst.iter_mut().zip(src.chunks_exact(4)) { *y = f32::from_le_bytes(b.try_into().unwrap()); }
         return;
     }
+    // BF16 likewise (Qwen4's PLE key and value, the QSA indexer): keep the conversion in a vectorizable row loop.
+    if ty == BF16 {
+        for (y, b) in dst.iter_mut().zip(src.chunks_exact(2)) { *y = bf16::from_le_bytes([b[0], b[1]]).to_f32(); }
+        return;
+    }
     for (blk, y) in src.chunks_exact(bb).zip(dst.chunks_exact_mut(be)) {
         match ty {
-            F32 => y[0] = f32::from_le_bytes(blk.try_into().unwrap()),
+            F32 | BF16 => unreachable!("decoded above"),
             F16 => y[0] = h(blk, 0),
-            BF16 => y[0] = bf16::from_le_bytes([blk[0], blk[1]]).to_f32(),
             F8E4M3 => y[0] = f8_e4m3_to_f32(blk[0]),
             Q1_0 => unpack_q1_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             PQ2_0 => unpack_q2_0(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),

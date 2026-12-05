@@ -105,8 +105,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   load to a 2-bit layout whose codes unpack with a shift and a mask, read in tiles of 8 rows when decoding and of 2 rows
   by 4 tokens when prefilling: Ternary Bonsai 2.5 27B on that CPU decodes 1.7 tok/s instead of 0.7 and prefills 2.5
   tok/s instead of 1.8. The copy is 34/28 of the file's size in RAM (6.3 GB for the 27B); `STRATA_PTQ1_REPACK=0` keeps
-  the file's layout. Models with hyper-connections or sparse attention
-  (`qwen4exp`, `sensenova_loop`) prefill token by token. A `--lora` adapter stays a run-time correction on this path, see
+  the file's layout. For `qwen4exp`, tokens that route to the same expert share its weights during batched prefill.
+  Models with multiple PLE layers and SenseNova-Loop (`sensenova_loop`) prefill token by token. A `--lora` adapter stays a run-time correction on this path, see
   [LORA.md](LORA.md). Applies to the Qwen-family forward; DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore it.
 - `--ctx` KV cache size in tokens (default 4096). For Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it is the prompt plus reply limit instead, and the default is the context the model was trained on; their caches grow with the text.
 - `--mtp [N]` speculative decoding with the model's draft head. Greedy tokens stay the same; sampling keeps its
@@ -148,8 +148,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   every draft is accepted), 35.1 and 35.6 with the DSpark file (285 of 294 drafts accepted); Vulkan 22.8 and 27.0
   without drafts, 51.1 and 56.2 with the lookup, 29.2 and 30.4 with the DSpark file. The batched check rounds
   differently from one-token decoding, so greedy output can differ at a near tie.
-- `--chunk`, `--threads` prefill chunk size and CPU expert threads. On a GPU `--threads` defaults to the physical
-  core count (SMT siblings only add contention; on the 6-core/12-thread reference machine 6 beats 12 by ~20%).
+- `--chunk`, `--threads` prefill chunk size and CPU expert threads. On Linux, GPU and `--fast-cpu` runs default to the physical
+  core count when no explicit or calibrated thread count is available (SMT siblings only add contention; on the 6-core/12-thread reference machine 6 beats 12 by ~20%).
   Without `--chunk`, a GPU load that runs VRAM out with the default (4096) or calibrated chunk halves it down to
   512 and loads again, saying which chunk it took; a `--chunk` given on the command line is kept and fails as before.
   `rustingstrata calibrate` measures the best chunk, draft count and short-prompt threshold and later runs read them
