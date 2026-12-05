@@ -178,6 +178,7 @@ impl Gguf {
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
     /// llama.cpp's `--ple` and Strata load it (issue #127).
     fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
+        if ple.as_ref().is_some_and(|p| p.as_os_str() == "none") { return Ok(()); }
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
         // Not a file that was already taken as a shard.
         let given = ple.filter(|p| !self.files.iter().any(|(m, _)| &m.1 == p));
@@ -217,6 +218,12 @@ impl Gguf {
     pub fn file_of(&self, t: &TensorInfo) -> (&Path, u64) {
         let (m, o) = &self.files[t.file];
         (&m.1, (*o as u64) + t.offset)
+    }
+
+    /// The external file `per_layer_token_embd.weight` was loaded from, if any.
+    pub fn ple_file(&self) -> Option<&Path> {
+        let t = self.tensors.get(PLE_TENSOR)?;
+        (t.file > 0).then(|| self.file_of(t).0)
     }
 
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.

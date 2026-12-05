@@ -345,6 +345,69 @@ impl CalibSetup {
     }
 }
 
+fn set_ple_env(ple: Option<&Path>) {
+    unsafe {
+        match ple {
+            Some(p) => std::env::set_var("STRATA_PLE", p),
+            None => std::env::remove_var("STRATA_PLE"),
+        }
+    }
+}
+
+const BLOCKED_ENV_VARS: &[&str] = &["STRATA_API_KEY", "STRATA_ALLOWED_HOSTS", "STRATA_MCP"];
+
+fn valid_env_name(k: &str) -> bool {
+    k.starts_with("STRATA_")
+        && k.len() > "STRATA_".len()
+        && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !BLOCKED_ENV_VARS.contains(&k)
+}
+
+fn parse_env_updates(v: &serde_json::Value) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    if v["env"].is_null() { return Ok(Vec::new()); }
+    let obj = v["env"].as_object().context("env must be an object mapping STRATA_* names to string or null")?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, val) in obj {
+        anyhow::ensure!(valid_env_name(k), "env variable {k:?} is not a settable STRATA_* variable");
+        if val.is_null() {
+            out.push((k.clone(), None));
+        } else if let Some(s) = val.as_str() {
+            out.push((k.clone(), if s.is_empty() { None } else { Some(s.to_string()) }));
+        } else {
+            anyhow::bail!("env variable {k:?} value must be a string or null");
+        }
+    }
+    Ok(out)
+}
+
+fn apply_env_updates(updates: &[(String, Option<String>)]) -> Vec<(String, Option<std::ffi::OsString>)> {
+    let mut saved = Vec::with_capacity(updates.len());
+    for (k, val) in updates {
+        saved.push((k.clone(), std::env::var_os(k)));
+        unsafe {
+            match val {
+                Some(s) => std::env::set_var(k, s),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    saved
+}
+
+fn restore_env_updates(saved: Vec<(String, Option<std::ffi::OsString>)>) {
+    for (k, val) in saved.into_iter().rev() {
+        unsafe {
+            match val {
+                Some(s) => std::env::set_var(&k, s),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
+
+fn current_strata_env() -> BTreeMap<String, String> {
+    std::env::vars().filter(|(k, _)| valid_env_name(k)).collect()
+}
 /// `serve` options for a server that other people use (docs/HOSTING.md).
 #[derive(clap::Args, Clone, Debug)]
 struct Hosting {
@@ -678,34 +741,128 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value.
+    /// `chunk`, `mmproj`, `ple`, and advanced options); a field that is absent or null keeps its value.
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
             if v[k].is_null() { return Ok(None); }
             let n = v[k].as_u64().filter(|n| (lo..=hi).contains(n)).with_context(|| format!("{k} must be a whole number from {lo} to {hi}"))?;
             Ok(Some(n as usize))
         };
+        let opt_num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<Option<usize>>> {
+            if v[k].is_null() { return Ok(None); }
+            if v[k].as_str() == Some("") { return Ok(Some(None)); }
+            let n = v[k].as_u64().filter(|n| (lo..=hi).contains(n)).with_context(|| format!("{k} must be a whole number from {lo} to {hi} (or empty for auto)"))?;
+            Ok(Some(Some(n as usize)))
+        };
+        let opt_bool = |k: &str| -> anyhow::Result<Option<bool>> {
+            if v[k].is_null() { return Ok(None); }
+            Ok(Some(v[k].as_bool().with_context(|| format!("{k} must be true or false"))?))
+        };
+        let opt_path = |k: &str, allow_none: bool| -> anyhow::Result<Option<Option<PathBuf>>> {
+            if v[k].is_null() { return Ok(None); }
+            let s = v[k].as_str().with_context(|| format!("{k} must be a path string"))?.trim();
+            if s.is_empty() { return Ok(Some(None)); }
+            if allow_none && s == "none" { return Ok(Some(Some(PathBuf::from("none")))); }
+            let p = PathBuf::from(s);
+            anyhow::ensure!(p.exists(), "{k} path does not exist: {}", p.display());
+            Ok(Some(Some(p)))
+        };
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
-        if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
-        if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        if !v["vram_margin"].is_null() {
+            if let Some(n) = v["vram_margin"].as_u64() {
+                anyhow::ensure!(n <= (1 << 20), "vram_margin must be a whole number from 0 to {}", 1u64 << 20);
+                e.vram_margin = vec![n.to_string()];
+            } else if let Some(s) = v["vram_margin"].as_str() {
+                let parts: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                anyhow::ensure!(!parts.is_empty(), "vram_margin must not be empty");
+                e.vram_margin = parts;
+            } else {
+                anyhow::bail!("vram_margin must be a number or comma-separated string");
+            }
+        }
+        if let Some(n) = opt_num("mtp", 0, 8)? { e.mtp = n; }
+        if let Some(n) = opt_num("chunk", 0, 1 << 20)? { e.chunk = n; }
         if let Some(n) = num("parallel", 1, 255)? {
             // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
             if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
             e.parallel = n;
         }
-        if !v["device"].is_null() {
-            // As `--device` takes it: `0` or `0,1`.
-            e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
-                .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
-        }
+        if let Some(n) = opt_num("short", 0, 1 << 20)? { e.short = n; }
+        if let Some(n) = opt_num("threads", 1, 1024)? { e.threads = n; }
         if !v["kv"].is_null() {
-            // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
+            // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line unless k/v are also set.
             e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
             (e.k, e.v) = (None, None);
         }
+        for (field, slot) in [("k", &mut e.k), ("v", &mut e.v)] {
+            if !v[field].is_null() {
+                let s = v[field].as_str().with_context(|| format!("{field} must be a string"))?.trim();
+                if s.is_empty() { *slot = None; }
+                else {
+                    anyhow::ensure!(["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"].contains(&s), "{field} must be f16, q8, q4, q2, turbo4, turbo3 or turbo2");
+                    *slot = Some(s.into());
+                }
+            }
+        }
+        if !v["backend"].is_null() {
+            let s = v["backend"].as_str().context("backend must be a string")?.trim();
+            if s.is_empty() { e.backend = None; }
+            else {
+                anyhow::ensure!(["cuda", "vulkan", "hip"].contains(&s), "backend must be cuda, vulkan or hip");
+                e.backend = Some(s.into());
+            }
+        }
+        if !v["device"].is_null() {
+            // As `--device` takes it: `0` or `0,1`.
+            let s = v["device"].as_str().context("device must be GPU indexes separated by commas, such as 0 or 0,1")?.trim();
+            let devs: Vec<usize> = s.split(',').map(|x| x.trim().parse::<usize>()).collect::<Result<_, _>>().context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
+            anyhow::ensure!(!devs.is_empty(), "device must not be empty");
+            e.device = devs;
+        }
+        if !v["split"].is_null() {
+            let s = v["split"].as_str().context("split must be a string")?.trim();
+            if s.is_empty() { e.split = None; }
+            else {
+                let _ = split_arg(Some(s), e.device.len())?;
+                e.split = Some(s.into());
+            }
+        }
+        if let Some(p) = opt_path("mmproj", true)? { e.mmproj = p; }
+        if let Some(p) = opt_path("ple", true)? { e.ple = p; }
+        if let Some(p) = opt_path("mtp_model", false)? { e.mtp_model = p; }
+        if let Some(p) = opt_path("draft_model", false)? { e.draft_model = p; }
+        if let Some(n) = num("ram_margin", 0, 1 << 20)? { e.ram_margin = n; }
+        if let Some(n) = num("max_ram", 0, 1 << 20)? { e.max_ram = n; }
+        if !v["cpu_frac"].is_null() {
+            if v["cpu_frac"].as_str() == Some("") { e.cpu_frac = None; }
+            else {
+                let f = v["cpu_frac"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f)).context("cpu_frac must be a number from 0 to 1 (or empty for auto)")?;
+                e.cpu_frac = Some(f);
+            }
+        }
+        if let Some(n) = num("host_share", 0, 256)? { e.host_share = n as i32; }
+        if let Some(n) = num("tail_skip", 0, 64)? { e.tail_skip = n; }
+        if let Some(b) = opt_bool("prefill_cpu")? { e.prefill_cpu = b; }
+        if let Some(b) = opt_bool("arena")? { e.arena = b; }
+        if let Some(b) = opt_bool("pin")? { e.pin = b; }
+        if let Some(b) = opt_bool("no_fused")? { e.no_fused = b; }
+        if let Some(b) = opt_bool("fast_cpu")? { e.fast_cpu = b; }
+        if let Some(b) = opt_bool("fixed_experts")? { e.fixed_experts = b; }
+        if let Some(b) = opt_bool("llama_numerics")? { e.llama_numerics = b; }
+        if let Some(b) = opt_bool("preserve_thinking")? { e.preserve_thinking = b; }
+        if let Some(b) = opt_bool("think_default")? { e.think_default = b; }
+        if let Some(n) = num("thinking_budget", 0, 1 << 20)? { e.thinking_budget = n; }
+        if !v["spec_type"].is_null() {
+            let s = v["spec_type"].as_str().context("spec_type must be a string")?.trim();
+            let _ = rusting_strata::ngram::SpecType::parse_list(s)?;
+            e.spec_type = s.into();
+        }
+        if let Some(n) = num("spec_draft_n_max", 1, 16)? { e.spec_draft_n_max = n; }
+        if let Some(n) = num("spec_ngram_size_n", 1, 1024)? { e.spec_ngram_size_n = n; }
+        if let Some(n) = num("spec_ngram_size_m", 1, 1024)? { e.spec_ngram_size_m = n; }
+        if let Some(n) = num("spec_ngram_min_hits", 1, 65535)? { e.spec_ngram_min_hits = n as u16; }
         if !v["status_interval"].is_null() {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
         }
@@ -716,6 +873,7 @@ impl Engine {
             // Accept the old key in API load bodies for existing clients.
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
         }
+        let _ = parse_env_updates(v)?;
         Ok(e)
     }
 
@@ -2713,6 +2871,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
+            // Per-GGUF mmproj/ple overrides so switching models never leaks one model's projector or PLE table onto another.
+            let mut aux_map: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+            if let Some((ref p, _)) = next && (engine.mmproj.is_some() || engine.ple.is_some()) {
+                aux_map.insert(p.clone(), (engine.mmproj.clone(), engine.ple.clone()));
+            }
             loop {
                 let (p, mut w) = match next.take() {
                     Some(x) => x,
@@ -2724,7 +2887,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     },
                 };
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx) = (engine.clone(), rusting_strata::CTX.load(Relaxed));
+                let (old, old_ctx, old_aux) = (engine.clone(), rusting_strata::CTX.load(Relaxed), aux_map.clone());
+                let (saved_mmproj, saved_ple) = aux_map.get(&p).cloned().unwrap_or((None, None));
+                engine.mmproj = saved_mmproj;
+                engine.ple = saved_ple;
+                let mut saved_env = Vec::new();
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
                     engine = engine.with(&o)?;
@@ -2732,6 +2899,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                    saved_env = apply_env_updates(&parse_env_updates(&o)?);
+                }
+                set_ple_env(engine.ple.as_deref());
+                if engine.mmproj.is_some() || engine.ple.is_some() {
+                    aux_map.insert(p.clone(), (engine.mmproj.clone(), engine.ple.clone()));
+                } else {
+                    aux_map.remove(&p);
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
@@ -2769,8 +2943,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
                         engine = old;
+                        aux_map = old_aux;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                        set_ple_env(engine.ple.as_deref());
+                        restore_env_updates(saved_env);
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
@@ -3990,7 +4167,7 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
+struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf, ple_file: Option<PathBuf> }
 
 /// What `serve` keeps across model loads.
 struct Serving {
@@ -4324,7 +4501,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, name, path } = l;
+        let Loaded { r, tok, tpl, name, path, ple_file } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -4345,10 +4522,10 @@ impl Serving {
                         Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, name, path, ple_file, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), ple_file.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, name, path, ple_file };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -4612,7 +4789,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf() };
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf(), ple_file: g.ple_file().map(Path::to_path_buf) };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -4834,14 +5011,52 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // The model `--auto-unload` freed counts as loaded: a chat loads it again.
             let asleep = s.asleep.lock().unwrap().clone();
             let efforts = s.stats.lock().unwrap().efforts.clone();
-            let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(), "loaded": l.as_ref().is_some_and(|l| l.path == p) || asleep.as_ref() == Some(&p)})).collect();
+            let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| {
+                let is_loaded = l.as_ref().is_some_and(|l| l.path == p) || asleep.as_ref() == Some(&p);
+                let has_img = if l.as_ref().is_some_and(|l| l.path == p) { e.mmproj_for(&p).is_some() } else { vision::find_sibling(&p).is_some() || vision::embedded(&p).is_some() };
+                json!({"id": id, "bytes": n, "image": has_img, "loaded": is_loaded})
+            }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
-            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
-                "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
-                "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
-                "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
+            let st_backend = s.stats.lock().unwrap().backend.clone();
+            let st_ctx_train = s.stats.lock().unwrap().ctx_train;
+            let mmproj_eff = l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string());
+            let ple_eff = l.as_ref().and_then(|l| l.ple_file.as_ref()).map(|p| p.display().to_string());
+            let short_eff = l.as_ref().and_then(|l| match &l.r { Runner::Gpu(g) => Some(g.short), _ => None }).or(e.short).unwrap_or(32);
+            let threads_eff = e.threads.or_else(physical_cores);
+            let kv_eff = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).ok();
+            let mut options = serde_json::Map::new();
+            let mut add = |v: serde_json::Value| if let serde_json::Value::Object(m) = v { options.extend(m); };
+            add(json!({
+                "ctx": e.ctx, "kv": e.kv, "k": e.k.as_deref().unwrap_or(""), "v": e.v.as_deref().unwrap_or(""),
+                "kv_effective": kv_eff.map(|(k, v)| if k == v { k } else { format!("{k}/{v}") }),
+                "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
+                "parallel": e.parallel, "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
+                "short": e.short, "short_effective": short_eff,
+                "threads": e.threads, "threads_effective": threads_eff,
+                "backend": e.backend.as_deref().unwrap_or(""), "backend_effective": st_backend,
+                "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+                "split": e.split.as_deref().unwrap_or(""),
+                "mmproj": l.as_ref().and_then(|_| e.mmproj.as_ref()).map(|p| p.display().to_string()).unwrap_or_default(),
+                "mmproj_effective": mmproj_eff,
+                "ple": l.as_ref().and_then(|_| e.ple.as_ref()).map(|p| p.display().to_string()).unwrap_or_default(),
+                "ple_effective": ple_eff,
+            }));
+            add(json!({
+                "ram_margin": e.ram_margin, "max_ram": e.max_ram, "ram_cap_mb": e.ram_cap().map(|b| b >> 20),
+                "cpu_frac": e.cpu_frac, "host_share": e.host_share, "tail_skip": e.tail_skip,
+                "prefill_cpu": e.prefill_cpu, "arena": e.arena, "pin": e.pin, "no_fused": e.no_fused,
+                "fast_cpu": e.fast_cpu, "fixed_experts": e.fixed_experts, "llama_numerics": e.llama_numerics,
+                "preserve_thinking": e.preserve_thinking, "think_default": e.think_default, "thinking_budget": e.thinking_budget,
+                "spec_type": e.spec_type, "spec_draft_n_max": e.spec_draft_n_max,
+                "spec_ngram_size_n": e.spec_ngram_size_n, "spec_ngram_size_m": e.spec_ngram_size_m, "spec_ngram_min_hits": e.spec_ngram_min_hits,
+                "mtp_model": e.mtp_model.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                "draft_model": e.draft_model.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                "gpu": e.gpu, "ctx_train": st_ctx_train,
+                "env": current_strata_env(),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
-                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
+                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &st_backend, &e.device).exists())
+            }));
+            let options = serde_json::Value::Object(options);
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
         // Answered once the model has loaded (or failed to).
@@ -4871,6 +5086,52 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             match hf::list(&repo) {
                 Ok(f) => send(&mut w, "200 OK", json!({"files": f.into_iter().map(|(f, n)| json!({"file": f, "bytes": n})).collect::<Vec<_>>()})),
                 Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})),
+            }
+        }
+        ("POST", "/api/fs") => {
+            let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+            let req = v["path"].as_str().map(str::trim).filter(|p| !p.is_empty());
+            let show_hidden = v["hidden"].as_bool().unwrap_or(false);
+            let default_dir = l.as_ref().and_then(|l| l.path.parent().map(Path::to_path_buf)).filter(|d| d.is_dir())
+                .unwrap_or_else(|| if s.dir.is_dir() { s.dir.clone() } else { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")) });
+            let mut dir = match req {
+                Some(p) => {
+                    let pb = PathBuf::from(p);
+                    if pb.is_file() { pb.parent().map(Path::to_path_buf).unwrap_or(default_dir) } else { pb }
+                }
+                None => default_dir,
+            };
+            if let Ok(canon) = std::fs::canonicalize(&dir) { dir = canon; }
+            match std::fs::read_dir(&dir) {
+                Ok(rd) => {
+                    let mut entries: Vec<(bool, String, PathBuf, u64)> = Vec::new();
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if !show_hidden && name.starts_with('.') { continue; }
+                        let p = ent.path();
+                        let Ok(meta) = std::fs::metadata(&p) else { continue };
+                        let is_dir = meta.is_dir();
+                        if !is_dir && !name.to_ascii_lowercase().ends_with(".gguf") { continue; }
+                        entries.push((is_dir, name, p, if is_dir { 0 } else { meta.len() }));
+                    }
+                    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())));
+                    let mut roots: Vec<serde_json::Value> = Vec::new();
+                    if s.dir.is_dir() { roots.push(json!({"label": "Models", "path": s.dir})); }
+                    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).filter(|p| p.is_dir()) {
+                        roots.push(json!({"label": "Home", "path": h}));
+                    }
+                    #[cfg(windows)]
+                    for letter in b'A'..=b'Z' {
+                        let r = PathBuf::from(format!("{}:\\", letter as char));
+                        if r.exists() { roots.push(json!({"label": format!("{}:", letter as char), "path": r})); }
+                    }
+                    #[cfg(not(windows))]
+                    roots.push(json!({"label": "/", "path": "/"}));
+                    let parent = dir.parent().map(|p| p.display().to_string());
+                    let items: Vec<_> = entries.into_iter().map(|(is_dir, name, p, bytes)| json!({"name": name, "path": p, "dir": is_dir, "bytes": bytes})).collect();
+                    send(&mut w, "200 OK", json!({"path": dir, "parent": parent, "roots": roots, "entries": items}))
+                }
+                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{}: {err}", dir.display()), "type": "invalid_request_error"}})),
             }
         }
         // llama-server's slot files (`--slot-save-path`).
@@ -5508,6 +5769,39 @@ mod flag_tests {
             serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn env_and_aux_paths_validate_and_restore() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+        let n = e.with(&serde_json::json!({"mmproj": "none", "ple": "none", "short": 64, "threads": 4, "kv": "turbo4-3", "k": "q8", "v": ""})).unwrap();
+        assert_eq!(n.mmproj.as_deref(), Some(std::path::Path::new("none")));
+        assert_eq!(n.ple.as_deref(), Some(std::path::Path::new("none")));
+        assert_eq!((n.short, n.threads, n.kv.as_str(), n.k.as_deref(), n.v.as_deref()), (Some(64), Some(4), "turbo4-3", Some("q8"), None));
+        let cleared = n.with(&serde_json::json!({"mmproj": "", "ple": "", "short": "", "threads": ""})).unwrap();
+        assert_eq!((cleared.mmproj, cleared.ple, cleared.short, cleared.threads), (None, None, None, None));
+
+        // Env var validation & blocking
+        assert!(e.with(&serde_json::json!({"env": {"STRATA_TEST_WEBUI_KNOB": "1"}})).is_ok());
+        for bad in [
+            serde_json::json!({"env": {"STRATA_API_KEY": "secret"}}),
+            serde_json::json!({"env": {"STRATA_ALLOWED_HOSTS": "*"}}),
+            serde_json::json!({"env": {"STRATA_MCP": "/etc/passwd"}}),
+            serde_json::json!({"env": {"PATH": "/tmp"}}),
+            serde_json::json!({"env": {"STRATA_bad": "1"}}),
+        ] {
+            assert!(e.with(&bad).is_err(), "{bad}");
+        }
+
+        // Apply & restore roundtrip
+        let key = "STRATA_TEST_WEBUI_KNOB";
+        let updates = super::parse_env_updates(&serde_json::json!({"env": {key: "42"}})).unwrap();
+        let saved = super::apply_env_updates(&updates);
+        assert_eq!(std::env::var(key).as_deref(), Ok("42"));
+        super::restore_env_updates(saved);
+        assert!(std::env::var_os(key).is_none());
     }
 
     #[test]
