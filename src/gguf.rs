@@ -411,6 +411,17 @@ fn swapped_rows<'a>(st: &StTensor<'a>, name: &str) -> anyhow::Result<StTensor<'s
     Ok(StTensor { shape: vec![st.shape[1], st.shape[0]], dtype: st.dtype.clone(), raw: Box::leak(out.into_boxed_slice()) })
 }
 
+/// Whether a selector codebook of safetensors shape `shape` has to be transposed so that one GGUF row is one
+/// vocabulary entry over `rank`: `[vocab, rank]` is already that way, `[rank, vocab]` is not. The rank decides, not
+/// which side is longer, so a square or small-vocabulary codebook is not guessed.
+fn codebook_needs_transpose(shape: &[u64], rank: u64, name: &str) -> anyhow::Result<bool> {
+    match shape {
+        [_, r] if *r == rank => Ok(false),
+        [r, _] if *r == rank => Ok(true),
+        _ => bail!("{name}: shape {shape:?} has no side of the selector rank {rank}"),
+    }
+}
+
 fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
     use half::{bf16, f16};
     use rayon::prelude::*;
@@ -725,15 +736,14 @@ pub fn convert_safetensors_dflash_to_gguf(
     let mut push_t = |hf_name: &str, gguf_name: String, dst_ty: u32| -> anyhow::Result<()> {
         let st = tensors.get(hf_name).with_context(|| format!("{}: missing DFlash tensor {hf_name}", st_path.display()))?;
         let gguf_dims: Vec<u64> = st.shape.iter().copied().rev().collect();
-        // The incoai DFlash2 checkpoints store the selector codebooks vocabulary-major (`[vocab, rank]`); the loader
-        // reads one vocabulary entry as one GGUF row over the rank, so those are laid out rank-major here. Every other
-        // DFlash checkpoint stores them rank-major already.
-        let codebook_swapped = hf_name.starts_with("candidate_selector.") && st.shape.len() == 2 && st.shape[0] > st.shape[1];
+        // The loader reads one vocabulary entry as one GGUF row over the rank. The incoai DFlash2 checkpoints store
+        // the codebooks that way (`[vocab, rank]`); one stored `[rank, vocab]` is transposed.
+        let codebook_swapped = hf_name.ends_with("_codebook") && codebook_needs_transpose(&st.shape, selector_rank as u64, hf_name)?;
         let gguf_dims: Vec<u64> = if codebook_swapped { st.shape.clone() } else { gguf_dims };
         let cols = *gguf_dims.first().unwrap_or(&0) as usize;
         let ty = if matches!(dst_ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0) && cols % 32 != 0 { GGML_TYPE_BF16 } else { dst_ty };
         let data = if codebook_swapped {
-            // Transpose first, then quantize: the quantizer's row is the rank, and writes it in `gguf_dims` order.
+            // Transpose first, then quantize: the quantizer's row is then the rank, as `gguf_dims` says.
             let t = swapped_rows(st, hf_name)?;
             convert_st_tensor(&t, hf_name, ty)?
         } else { convert_st_tensor(st, hf_name, ty)? };
@@ -917,6 +927,26 @@ mod tests {
         b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
         b.resize(b.len() + off, 0);
         std::fs::write(path, &b).unwrap();
+    }
+
+    /// A codebook is transposed only when stored rank-first; the rank, not the longer side, decides, so a square or
+    /// small-vocabulary codebook keeps its rows. A shape without the rank is an error.
+    #[test]
+    fn codebook_orientation_follows_the_rank() {
+        assert!(!codebook_needs_transpose(&[248320, 256], 256, "c").unwrap());
+        assert!(codebook_needs_transpose(&[256, 248320], 256, "c").unwrap());
+        assert!(!codebook_needs_transpose(&[64, 128], 128, "c").unwrap());
+        assert!(!codebook_needs_transpose(&[128, 128], 128, "c").unwrap());
+        assert!(codebook_needs_transpose(&[128, 64], 128, "c").unwrap());
+        assert!(codebook_needs_transpose(&[256, 100, 3], 256, "c").is_err());
+        assert!(codebook_needs_transpose(&[100, 300], 256, "c").is_err());
+        // The transpose itself: [2, 3] BF16 becomes [3, 2] with element (i, j) at (j, i).
+        let raw: Vec<u8> = (0u16..6).flat_map(|v| v.to_le_bytes()).collect();
+        let st = StTensor { shape: vec![2, 3], dtype: "BF16".into(), raw: &raw };
+        let t = swapped_rows(&st, "c").unwrap();
+        assert_eq!(t.shape, vec![3, 2]);
+        let got: Vec<u16> = t.raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(got, vec![0, 3, 1, 4, 2, 5]);
     }
 
     /// Only the three `*_exps` kinds are expert tensors; dense weights, norms and the n-gram table are not.
