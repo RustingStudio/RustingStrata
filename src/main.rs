@@ -4509,7 +4509,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
         (st.backend, st.device, st.ctx, st.slots) = match &r {
-            Runner::Gpu(g) => (g.gpu.name().into(), g.gpu.device(), engine.ctx, g.slots()),
+            Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
@@ -4580,8 +4580,9 @@ impl Drop for OwnState {
 }
 
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
-    s.vram = g.gpu.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64));
-    s.experts = g.cache.as_ref().map(|_| (g.hits as u64, g.misses as u64));
+    // Over every device of a layer split (issue #205).
+    s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
+    s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
 }
 
