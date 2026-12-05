@@ -628,6 +628,16 @@ impl Engine {
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        if let Some(n) = num("parallel", 1, 255)? {
+            // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
+            if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
+            e.parallel = n;
+        }
+        if !v["device"].is_null() {
+            // As `--device` takes it: `0` or `0,1`.
+            e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
+                .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
+        }
         if !v["kv"].is_null() { e.kv = v["kv"].as_str().filter(|k| ["f16", "q8", "q4", "q2"].contains(k)).context("kv must be f16, q8, q4 or q2")?.into(); }
         if !v["status_interval"].is_null() {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
@@ -2621,7 +2631,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 });
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
-                dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
@@ -2665,7 +2675,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
                     Ok(Next::Idle) => {
-                        say!("unloaded {} after {} s without a chat request", p.display(), s.idle.map_or(0, |d| d.as_secs()));
+                        say!("unloaded {} after {} s without a chat request", p.display(), s.idle.lock().unwrap().map_or(0, |d| d.as_secs()));
                         s.sleep(p, engine.ctx);
                     }
                     Ok(_) => return Ok(()),
@@ -3926,8 +3936,8 @@ struct Serving {
     stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
     /// Load options of the last /api/load (`Engine::with`), applied before the next model loads.
     opts: std::sync::Mutex<serde_json::Value>,
-    /// `--auto-unload`: the model is freed after this long without a chat request.
-    idle: Option<Duration>,
+    /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
+    idle: std::sync::Mutex<Option<Duration>>,
     /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
     /// fails), and the chat request that waits for a load (answered once the model has loaded).
     asleep: std::sync::Mutex<Option<PathBuf>>,
@@ -3979,7 +3989,7 @@ impl Serving {
             let (c, q, i, hold) = match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(200)), Ok) {
                 Ok(x) => x,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stopped() => { say!("stopped"); return Next::Stop }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if l.is_some() && self.idle.is_some_and(|d| last.elapsed() >= d) => return Next::Idle,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if l.is_some() && self.idle.lock().unwrap().is_some_and(|d| last.elapsed() >= d) => return Next::Idle,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Next::Stop,
             };
@@ -4278,7 +4288,7 @@ impl Serving {
                 if open && self.stopped() { say!("stopped"); open = false; }
                 if (!open || wake.is_some() || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
                 // A request that comes now stays in the queue and loads the model again.
-                if live.load(Relaxed) == 0 && self.idle.is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
+                if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
                 s.take(&jobs, s.wait());
                 for j in std::mem::take(&mut s.slot_jobs) {
                     match j {
@@ -4743,6 +4753,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(), "loaded": l.as_ref().is_some_and(|l| l.path == p) || asleep.as_ref() == Some(&p)})).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
+                "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+                "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
@@ -4753,6 +4765,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
             if let Err(err) = e.with(&v["options"]) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
+            let idle = &v["options"]["auto_unload"];
+            if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
             // `path` names a file outside the models folder; it joins the list.
             let path = v["path"].as_str().map(PathBuf::from);
             if let Some(p) = &path && let Err(err) = s.add(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
@@ -4761,6 +4776,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // `calibrate: true` measures the model first; it travels with the options to the load loop.
                     let mut o = v["options"].clone();
                     if v["calibrate"] == true { if !o.is_object() { o = json!({}); } o["calibrate"] = true.into(); }
+                    if let Some(n) = idle.as_u64() { *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n)); }
                     *s.opts.lock().unwrap() = o; *next = Some((p, w)); Ok(())
                 }
                 None => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no model {id:?} in {}", s.dir.display()), "type": "not_found"}})),
@@ -5398,7 +5414,14 @@ mod flag_tests {
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
-        for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1})] {
+        let n = e.with(&serde_json::json!({"parallel": 3, "device": "1, 0"})).unwrap();
+        assert_eq!((n.parallel, &n.device[..]), (3, &[1, 0][..]));
+        let mut slots = n.clone();
+        slots.mtp = Some(0);
+        assert_eq!(slots.with(&serde_json::json!({"parallel": 1})).unwrap().mtp, None);
+        assert_eq!(slots.with(&serde_json::json!({"parallel": 1, "mtp": 2})).unwrap().mtp, Some(2));
+        for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
+            serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
     }

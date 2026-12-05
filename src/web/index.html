@@ -380,6 +380,11 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="number" min="0" step="64"></div>
       <div><label for="echunk">prefill chunk, tokens</label><input id="echunk" type="number" min="0" step="256"></div>
     </div>
+    <div class="row">
+      <div><label for="eparallel">parallel slots</label><input id="eparallel" type="number" min="1" max="255" step="1"></div>
+      <div><label for="edevice">GPUs (such as 0 or 0,1)</label><input id="edevice" type="text" inputmode="numeric"></div>
+      <div><label for="eunload">auto unload, seconds (0: never)</label><input id="eunload" type="number" min="0" step="60"></div>
+    </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
   </div>
@@ -1107,12 +1112,12 @@ let known = [], hfFiles = [];   // models on this computer; files of the Hugging
 drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known)) : esc(o.textContent); });
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles)) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk' };
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' ? $(id).value : Number($(id).value);
+  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' || id === 'edevice' ? $(id).value : Number($(id).value);
   return o;
 }
 function showOpts(o) {

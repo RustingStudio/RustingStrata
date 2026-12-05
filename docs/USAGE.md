@@ -50,8 +50,10 @@ Messages can be edited and resent, deleted, regenerated, and a reply that stoppe
 hand can be continued. Settings hold the sampler values (`temperature`, `top_p`, `top_k`, `seed`, stop strings, max
 tokens; empty fields leave the server's flags in effect), named presets, instructions for one chat, and export of chats
 as Markdown or JSON and import of a JSON export. The models tab also holds load options (`--ctx`, `--kv`, `--cache-ram`,
-`--vram-margin`, `--mtp`, `--chunk`): "apply and reload" loads the model again with them, and they stay until the server
-restarts (`POST /api/load` takes them as `options`, admin key only). For a GPU model with no calibration file the
+`--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device`, `--auto-unload`): "apply and reload" loads the model again
+with them, and they stay until the server restarts (`POST /api/load` takes them as `options`, admin key only: `parallel`,
+`device` as a string such as `"0,1"`, `auto_unload` in seconds with 0 for never). `--threads` is not there: the thread
+pool is made once, at the first load. For a GPU model with no calibration file the
 page says so and offers "calibrate", which measures the model and loads it with the result (`POST /api/load` with
 `"calibrate": true`). The accent color follows the loaded model's
 family (Qwen purple, DeepSeek blue, Gemma multicolor, Flint and GLM gray, anything else green); "color theme" in the
