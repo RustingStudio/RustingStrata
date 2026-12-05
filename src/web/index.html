@@ -1447,7 +1447,7 @@ async function load(id, calibrate, path) {
     ok = true;
   } catch (e) { e.name === 'AbortError' ? status('Stopped. The server still finishes loading ' + label + '.') : status(e.message, true); }
   $('model').disabled = $('send').disabled = false; $('model').sync();
-  models(); stats();
+  await models(); stats();   // waited for: a reply right after a load records the picker's model and think level
   return ok;
 }
 $('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
