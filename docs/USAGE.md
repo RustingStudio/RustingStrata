@@ -56,19 +56,34 @@ is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
 - GGUF files in the Hugging Face cache (`~/.cache/huggingface/hub`, `HF_HUB_CACHE`, `HF_HOME`) and in llama.cpp's
   cache (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
 - Downloads from Hugging Face. Set `HF_TOKEN` for gated repos.
-- A `.gguf` file by the full path the server sees. In a container that is a path inside the container.
+- A `.gguf` file by the full path the server sees (or picked through the **browse** button). In a container that is a
+  path inside the container.
 
 Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
 checks.
 
-The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. `--threads`
-is not there: the thread pool is made once, at the first load. For a GPU model with no calibration file the page
-offers "calibrate".
+The **models** tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device`,
+`--auto-unload`, and per-model `--mmproj` and `--ple` paths (each with a **browse** button). Active `mmproj` and `ple`
+attachments and their **unload** buttons appear on the currently loaded model and stay scoped to that model when
+switching models. "Apply and reload" loads the model again with the changed options, which stay until the server
+restarts. For a GPU model with no calibration file the page offers "calibrate".
+
+The **advanced** tab exposes auto-computed and advanced engine parameters (`--short`, `--threads`, `--backend`,
+`--split`, `--k`/`--v`, RAM limits, CPU/GPU split, speculative decoding, thinking defaults, and runtime flags) with
+effective-value hints, a "reset auto" button, and an editor for `STRATA_*` environment variables (server auth/hosting
+variables `STRATA_API_KEY`, `STRATA_ALLOWED_HOSTS`, and `STRATA_MCP` cannot be changed through the API).
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
-`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `status_interval`, `pretty` and `graph`.
+`"options"`: `ctx`, `kv`, `k`, `v`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
+`"0,1"`, `auto_unload` in seconds (0 for never), `mmproj` and `ple` (a path, `""` for auto, or `"none"` to unload),
+`short`, `threads`, `backend`, `split`, `ram_margin`, `max_ram`, `cpu_frac`, `host_share`, `tail_skip`, `prefill_cpu`,
+`arena`, `pin`, `no_fused`, `fast_cpu`, `fixed_experts`, `llama_numerics`, `preserve_thinking`, `think_default`,
+`thinking_budget`, `spec_type`, `spec_draft_n_max`, `spec_ngram_size_n`, `spec_ngram_size_m`, `spec_ngram_min_hits`,
+`mtp_model`, `draft_model`, `status_interval`, `pretty`, `graph`, and `env` (an object mapping `STRATA_*` names to a
+string value or `null`/`""` to unset).
+
+`POST /api/fs` (admin key only) lists directories and `.gguf` files under `"path"` (with optional `"hidden": true`) for
+the chat page's file browser.
 
 ### Tools (MCP)
 
@@ -324,6 +339,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
+| `POST /api/fs` | List directories and `.gguf` files on the server (admin key only). See [Chat page](#chat-page). |
 | `GET /health` | See [HOSTING.md](HOSTING.md). |
 
 ### Request fields
