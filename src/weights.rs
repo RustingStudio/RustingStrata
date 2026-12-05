@@ -454,13 +454,29 @@ pub fn trim_working_set() {
 
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
+    // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
+    // it the model on a hard disk was read a page fault at a time while it decoded.
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Range { va: usize, n: usize }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
+        }
+        let r = Range { va: p & !4095, n: p + n - (p & !4095) };
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+    }
     // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
     // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
-    let (mut a, end) = (p & !4095, p + n);
-    while a < end {
-        let l = (end - a).min(128 << 10);
-        madvise(a, l, 3);
-        a += l;
+    #[cfg(not(windows))]
+    {
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
     }
 }
 
