@@ -671,8 +671,12 @@ impl Backend for Gpu {
             if last == ffi::HIP_SUCCESS {
                 // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
                 let mut dev: *mut c_void = std::ptr::null_mut();
-                let ok = unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } == ffi::HIP_SUCCESS;
-                self.pinned.write().unwrap().push((pa, pb, if ok { dev as u64 } else { 0 }));
+                // Without a device address the range is not counted as registered: unregister it, the ring stages it.
+                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
+                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
+                    return Ok(false);
+                }
+                self.pinned.write().unwrap().push((pa, pb, dev as u64));
                 return Ok(true);
             }
         }
