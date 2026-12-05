@@ -115,6 +115,18 @@ must be installed and running. The settings show a "set up" button that builds t
 - `STRATA_SANDBOX_NET=1` turns the network on. `STRATA_SANDBOX_IMAGE` names another image; "set up" then pulls it.
 - Do not give a command anything secret: the model sees its output.
 
+Projects group chats. A project's chats share its instructions, which go before each chat's own system prompt, and
+one folder: `workspaces/<project id>`, kept until the project is deleted. A project can use a folder on this computer
+instead. Commands then change the real files there, so pick a folder you can lose or have a copy of. Every `.git`
+in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
+or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
+anything in it. The folder must exist. It cannot be the
+disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
+as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
+page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
+shows at most 1000 files. Deleting a project keeps its chats, outside any project. Projects are kept in `projects/`
+beside `chats/`. The routes are `GET /api/projects`, `POST /api/project` and `POST /api/project/delete`.
+
 The routes are `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
 `GET /api/sandbox/file`, `POST /api/sandbox/file` and `POST /api/sandbox/delete`. They are guarded like the MCP routes:
 with keys set they need the admin key, without keys they answer only this computer. Behind a reverse proxy or a tunnel

@@ -117,6 +117,45 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .foot { padding: 8px 10px 10px; border-top: 1px solid var(--line); display: flex; }
 .foot button { flex: 1; justify-content: flex-start; }
 
+/* Projects: a bordered block in the chat list, and the page of one project */
+#projs { margin: 10px 10px 0; border: 1px solid var(--line); background: var(--bg); }
+#projs > header { display: flex; align-items: center; justify-content: space-between; padding: 2px 2px 2px 9px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid var(--line); }
+#projs > header button { padding: 3px; border-color: transparent; background: none; }
+#projs > header button:hover { color: var(--accent); border-color: var(--accent); }
+#plist { max-height: 28vh; overflow-y: auto; padding: 2px 3px; }
+#plist .item a { display: flex; gap: 8px; }
+#plist .item a span { overflow: hidden; text-overflow: ellipsis; }
+#plist .item a small { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+#plist .note { margin: 5px 6px 6px; }
+.pview { width: 100%; max-width: 680px; margin: 4vh auto 16px; display: grid; gap: 10px; animation: rise var(--mid) var(--ease); }
+.pview > .ptitle { display: flex; align-items: center; gap: 6px; }
+.pview > .ptitle::before { content: ">"; color: var(--muted); font-weight: 700; }
+.pview .pname { font-size: 16px; font-weight: 700; color: var(--accent); border-color: transparent; background: none; padding: 3px 6px; }
+.pview .pname:hover { border-color: var(--line); }
+.pview > .note { margin: -4px 0 4px 22px; }
+.pview .srv { margin: 0; border-left-color: var(--accent); }
+.pview .srv > header { position: relative; font-size: 12px; }
+.pview .srv > header > b { color: var(--ink); text-transform: lowercase; }
+.pview .srv > header .drop { flex: 0 1 280px; margin-left: auto; }
+.pview .srv > header .drop + .state { margin-left: 0; }
+.pview .srv > header .info { align-self: center; height: 20px; border: 1px solid var(--line); }
+.pview .srv > header .tip { left: auto; right: 0; }
+.pview textarea { display: block; min-height: 88px; resize: vertical; border-width: 1px 0 0; }
+.pview .prow { display: flex; gap: 6px; padding: 0 10px 8px; }
+.pview .prow input { flex: 1; }
+.pview .srv > .note.warn { margin: 0 10px 10px; padding: 6px 9px; color: var(--ink); border-left: 2px solid var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+.pview .srv > .note.warn b { color: var(--bad); }
+.pchats { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.pchats button { justify-content: space-between; gap: 12px; border: 0; border-bottom: 1px solid var(--line); background: none; padding: 6px 10px; text-align: left; }
+.pchats button:last-child { border-bottom: 0; }
+.pchats button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pchats button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.pchats small { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pview .pfoot { display: flex; justify-content: flex-end; }
+#top .ptag .dropbtn span::before { content: "project "; color: var(--muted); }
+#top .ptag.set .dropbtn { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+@media (max-width: 760px) { #top .ptag .dropbtn span::before { content: ""; } #top .ptag { max-width: 30vw; } }
+
 /* Conversation */
 #main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 #top { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
@@ -428,6 +467,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     RustingStrata
   </div>
   <button id="new" type="button" data-ic="plus">new chat</button>
+  <section id="projs" aria-label="Projects" hidden>
+    <header>projects<button id="pnew" class="act only" type="button" aria-label="New project" title="New project" data-ic="plus"></button></header>
+    <div id="plist"></div>
+  </section>
   <input id="find" type="search" placeholder="search chats" aria-label="Search chats">
   <div id="list"></div>
   <div class="foot">
@@ -439,6 +482,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   <div id="top">
     <button id="menu" class="ghost" type="button" aria-label="Chats"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     <select id="model" aria-label="Model"></select>
+    <select id="cproj" aria-label="Project of this chat"></select>
     <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
     <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="file">files</button>
     <div id="status" class="work" role="status">connecting…</div>
@@ -903,7 +947,7 @@ function cut(chat, nid) {
 // A new chat holding a copy of the active path up to `nid`.
 function branch(chat, nid) {
   const p = path(chat), nodes = structuredClone(p.slice(0, p.findIndex(n => n.nid === nid) + 1));
-  return { id: chatId(), title: chat.title + ' (branch)', at: Date.now(), system: chat.system, nodes, leaf: nodes.at(-1)?.nid ?? null };
+  return { id: chatId(), title: chat.title + ' (branch)', at: Date.now(), system: chat.system, project: chat.project, nodes, leaf: nodes.at(-1)?.nid ?? null };
 }
 // One version of a turn: reply `v` and what follows it (by `pick`) up to the next user message, such as a reply that
 // called tools, the results and the answer after them.
@@ -1000,11 +1044,12 @@ async function diskStart() {
     if (!chatOk(c.id)) c.id = chatId();
     const there = index.find(x => x.id === c.id);
     if (there && there.at >= c.at) continue;
-    try { await api('/api/chat', c); if (!there) index.push({ id: c.id, title: c.title, at: c.at }); else there.at = c.at; } catch { ok = false; }
+    try { await api('/api/chat', c); if (!there) index.push({ id: c.id, title: c.title, at: c.at, project: c.project }); else there.at = c.at; } catch { ok = false; }
   }
   if (!ok) { status('Some chats could not be moved to this computer\'s disk; they stay in this browser', true); return; }
   try { localStorage.removeItem('strata.chats'); } catch {}
   disk = true;
+  await projLoad();
   $('chatsl').textContent = 'Chats (kept on the server\'s disk)';
   const want = cur?.id || store.get('cur', '');
   chats = index;
@@ -1018,6 +1063,120 @@ function forget(c) {
   dirty.delete(c.id);
   if (disk) api('/api/chat/delete', { id: c.id }).catch(e => status('Could not delete the chat: ' + e.message, true));
   api('/api/sandbox/delete', { chat: c.id }).catch(() => {});
+}
+
+// Projects, only with the disk store: `{id, name, at, system, folder?}` (GET /api/projects). A chat's `project` names
+// one. Its chats get the project's instructions before their own, and share one folder of files: the project's
+// (`wsKey`), a folder the server keeps or, when `folder` is set, that folder on this computer.
+let projects = [], proj = store.get('proj', '');   // the project the chat list shows; '' for all chats
+const wsKey = c => c.project || c.id;
+const projOf = c => projects.find(p => p.id === c?.project);
+const inProj = (c, id) => !id || c.project === id;
+const sysJoin = (a, b) => [a, b].map(s => (s || '').trim()).filter(Boolean).join('\n\n');
+const projNow = () => (disk && projects.find(p => p.id === proj)) || null;
+const fkey = () => cur ? wsKey(cur) : projNow()?.id || '';   // the folder the files panel shows
+async function projLoad() { try { projects = (await api('/api/projects')).projects; } catch { projects = []; } }
+// Saves project `p`; '' or the server's refusal.
+const projSave = p => api('/api/project', p).then(() => '', e => e.message);
+function projPick(id) { halt(); proj = id; store.set('proj', id); cur = null; save(); show(); document.body.classList.remove('showside'); }
+function projList() {
+  $('projs').hidden = !disk;
+  if (!disk) return;
+  const row = (id, name, n) => {
+    const it = el('div', 'item' + (proj === id ? ' on' : '')), a = el('a', '', `<span>${esc(name)}</span><small>${n}</small>`);
+    a.href = '#'; a.onclick = e => { e.preventDefault(); projPick(id); }; it.append(a); return it;
+  };
+  $('plist').replaceChildren(...(projects.length ? [row('', 'all chats', chats.length), ...projects.map(p => row(p.id, p.name, chats.filter(c => c.project === p.id).length))]
+    : [el('p', 'note', 'Group chats that share instructions and files.')]));
+}
+$('pnew').onclick = async () => {
+  const p = { id: chatId(), name: 'New project', at: Date.now(), system: '' }, e = await projSave(p);
+  if (e) return status('Could not make the project: ' + e, true);
+  projects.unshift(p); projPick(p.id);
+  const n = document.querySelector('.pview .pname'); n?.focus(); n?.select();
+};
+// The project of the open chat, in the top bar: the chat moves in or out of a project here.
+drop($('cproj'));
+function projTag() {
+  const s = $('cproj'), box = s.nextElementSibling;
+  box.hidden = !(disk && cur && projects.length);
+  if (box.hidden) return;
+  s.replaceChildren(opt('none', 'none'), ...projects.map(p => opt(p.id, p.name)));
+  s.value = projOf(cur) ? cur.project : 'none'; s.sync();
+  box.classList.add('ptag'); box.classList.toggle('set', s.value !== 'none');
+}
+$('cproj').onchange = () => {
+  if (!cur) return;
+  const v = $('cproj').value;
+  if (v === 'none') delete cur.project; else cur.project = v;
+  if (proj) { proj = v === 'none' ? '' : v; store.set('proj', proj); }   // the list follows the chat
+  fview(null); save(); show();
+};
+// The page of project `p`: name, instructions, where its files live, its files and chats.
+function projView(p) {
+  const v = el('div', 'pview'), mine = chats.filter(c => c.project === p.id).sort((a, b) => b.at - a.at);
+  const card = (title, ...rest) => { const c = el('div', 'srv p' + title), h = el('header'), b = el('b'); b.textContent = title; h.append(b, ...rest); c.append(h); return c; };
+  const later = (() => { let t = 0; return () => { clearTimeout(t); t = setTimeout(async () => { const e = await projSave(p); if (e) status('Could not save the project: ' + e, true); }, 400); }; })();
+  const title = el('div', 'ptitle'), name = el('input', 'pname');
+  name.value = p.name; name.maxLength = 80; name.setAttribute('aria-label', 'Project name');
+  name.oninput = () => { p.name = name.value.trim() || 'Untitled project'; later(); projList(); };
+  title.append(name);
+  const hint = el('p', 'note', 'Chats you start here share these instructions and one folder of files. Type below to start one.');
+  // Instructions.
+  const sys = el('textarea'); sys.value = p.system || ''; sys.placeholder = 'For example: You help with the code in this folder. Answer briefly.';
+  sys.setAttribute('aria-label', 'Instructions for every chat in this project');
+  sys.oninput = () => { p.system = sys.value; later(); };
+  const ins = card('instructions', el('span', 'state', 'go before each chat\'s own')); ins.append(sys);
+  // Folder: one the server keeps, or one on this computer.
+  const kind = el('select'); kind.setAttribute('aria-label', 'Where the files live');
+  kind.append(opt('own', 'a folder the server keeps'), opt('real', 'a folder on this computer'));
+  kind.value = p.folder ? 'real' : 'own';
+  const tip = el('button', 'info', 'i<span class="tip" role="tooltip"><b>folder</b>By default the server keeps a folder for the project in its own store, and deletes it with the project. A folder on this computer is used in place: commands run in it inside the sandbox and see only that folder. It is never deleted, not even with the project. Home, its hidden folders, system folders and folders another project uses cannot be chosen.</span>');
+  tip.type = 'button'; tip.setAttribute('aria-label', 'About the folder');
+  const fold = card('folder', kind, tip), path = el('input'), use = act('check', 'use', 'Use this folder'), msg = el('p', 'note');
+  path.value = p.folder || ''; path.placeholder = '/full/path/to/a/folder'; path.setAttribute('aria-label', 'Full path of the folder'); path.spellcheck = false;
+  const row = el('div', 'prow'); row.append(path, use);
+  const warn = el('p', 'note warn', '<b>The model can change, add and delete any file in this folder, including scripts you run later.</b> Git history is read-only to it. Use a folder you can check with git diff before you run anything in it.');
+  const shown = () => {
+    const real = kind.value === 'real';
+    row.hidden = warn.hidden = !real;
+    msg.className = 'note'; msg.textContent = real ? (p.folder ? 'In use: ' + p.folder : 'Not set yet: type the full path and press use.') : 'Kept by the server. Deleted with the project.';
+  };
+  const setFolder = async f => {
+    const e = await projSave({ ...p, folder: f });
+    if (e) { msg.className = 'note bad'; msg.textContent = e; return; }
+    await projLoad(); show();
+  };
+  kind.onchange = () => { shown(); if (kind.value === 'own' && p.folder) setFolder(''); };
+  use.onclick = () => path.value.trim() && setFolder(path.value.trim());
+  path.onkeydown = e => { if (e.key === 'Enter') use.click(); };
+  fold.append(msg, row, warn);
+  // Files.
+  const fcount = el('span', 'state', '…'), fbtn = act('file', 'open files', 'Open the files of this project');
+  fbtn.onclick = () => filesOpen();
+  const fl = card('files', fcount, fbtn);
+  sfetch('/api/sandbox/files?chat=' + p.id).then(r => r.json()).then(j => { fcount.textContent = j.files.length === 1 ? '1 file' : j.files.length + ' files'; fcount.classList.add('ready'); },
+    e => { fcount.textContent = e.busy ? 'a command is running' : 'cannot list'; fcount.classList.toggle('busy', !!e.busy); fcount.classList.toggle('bad', !e.busy); });
+  // Chats.
+  const cl = card('chats', el('span', 'state', mine.length === 1 ? '1 chat' : mine.length + ' chats')), box = el('div', 'pchats');
+  for (const c of mine) {
+    const b = el('button', '', `<span>${esc(c.title)}</span><small>${esc(new Date(c.at).toLocaleDateString())}</small>`); b.type = 'button';
+    b.onclick = async () => { try { await opened(c); } catch (e) { return status('Could not open the chat: ' + e.message, true); } cur = c; store.set('cur', c.id); show(); };
+    box.append(b);
+  }
+  if (mine.length) cl.append(box); else cl.append(el('p', 'note', 'No chats yet.'));
+  // Delete.
+  const del = act('trash', 'delete project', 'Delete this project'); del.classList.add('danger');
+  del.onclick = async () => {
+    if (!confirm(`Delete the project "${p.name}"? Its chats stay, without a project. ` + (p.folder ? 'The folder on this computer is not touched.' : 'Its files are deleted.'))) return;
+    try { await api('/api/project/delete', { id: p.id }); } catch (e) { return status('Could not delete the project: ' + e.message, true); }
+    for (const c of chats) if (c.project === p.id) delete c.project;
+    projects = projects.filter(x => x !== p); projPick('');
+  };
+  const foot = el('div', 'pfoot'); foot.append(del);
+  v.append(title, hint, ins, fold, fl, cl, foot);
+  drop(kind); shown();
+  return v;
 }
 
 // Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
@@ -1150,6 +1309,7 @@ function list() {
   let last = '';
   for (const c of [...chats].sort((a, b) => b.at - a.at)) {
     // On disk, chats not opened yet are searched by the server (`found`).
+    if (!inProj(c, projNow()?.id)) continue;
     const has = m => m.content.toLowerCase().includes(q), hit = q && c.nodes?.find(has);
     if (q && !c.title.toLowerCase().includes(q) && !hit && !(!c.nodes && found?.has(c.id))) continue;
     const d = day(c.at);
@@ -1171,7 +1331,7 @@ function list() {
     it.append(a, ren, del);
     box.append(it);
   }
-  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : 'No chats yet. The ones you start show up here.'));
+  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : projNow() ? 'No chats in this project yet.' : 'No chats yet. The ones you start show up here.'));
 }
 let found = null, findTimer = 0;   // ids of the chats on disk whose file has the search text
 $('find').oninput = () => {
@@ -1315,13 +1475,13 @@ const fq = (c, p) => `/api/sandbox/file?chat=${c}&path=${encodeURIComponent(p)}`
 let fretry = 0;
 async function files() {
   if (!fopenp()) return;
-  const c = cur;
-  $('fnew').disabled = $('fup').disabled = !c;
-  if (fsel && fsel.chat !== c?.id) fview(null);
-  if (!c) { $('flist').replaceChildren(); return fnote('Each chat has its own folder of files. Send a first message, then add files here.'); }
+  const k = fkey();
+  $('fnew').disabled = $('fup').disabled = !k;
+  if (fsel && fsel.chat !== k) fview(null);
+  if (!k) { $('flist').replaceChildren(); return fnote('Each chat has its own folder of files. Send a first message, then add files here.'); }
   try {
-    const j = await (await sfetch('/api/sandbox/files?chat=' + c.id)).json();
-    if (c !== cur) return;
+    const j = await (await sfetch('/api/sandbox/files?chat=' + k)).json();
+    if (k !== fkey()) return;
     fnote(j.files.length ? '' : 'No files yet. Upload or make one here, or let the model write them (turn on tools). A branched chat starts with no files.');
     $('flist').replaceChildren(...j.files.map(f => {
       const b = el('button', 'fitem', `<span>${esc(f.path)}</span><small>${kb(f.bytes)}</small>`); b.type = 'button';
@@ -1333,13 +1493,13 @@ async function files() {
   }
 }
 async function fopen(path) {
-  const c = cur;
+  const k = fkey();
   let blob;
-  try { blob = await (await sfetch(fq(c.id, path))).blob(); } catch (e) { return fbusy(e); }
-  if (c !== cur) return;
+  try { blob = await (await sfetch(fq(k, path))).blob(); } catch (e) { return fbusy(e); }
+  if (k !== fkey()) return;
   let text;
   if (fkind(path) !== 'image' && blob.size <= 2 << 20) try { text = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer()); } catch {}
-  fsel = { chat: c.id, path, blob, text, kind: fkind(path), saved: true };
+  fsel = { chat: k, path, blob, text, kind: fkind(path), saved: true };
   fnote(''); fview('view');
 }
 // Shows `fsel`: mode 'view' or 'edit', or null for the list.
@@ -1373,12 +1533,12 @@ async function fwrite(f, body) {
   try { await sfetch('/api/sandbox/file', { chat: f.chat, path: f.path, ...body }); return true; } catch (e) { fbusy(e); return false; }
 }
 async function fupload(list) {
-  const c = cur;
-  if (!c) return;
+  const k = fkey();
+  if (!k) return;
   for (const f of list) {
     if (f.size > 32 << 20) { fnote(`${f.name} is over 32 MB.`, true); continue; }
     const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.slice(fr.result.indexOf(',') + 1)); fr.readAsDataURL(f); });
-    if (!await fwrite({ chat: c.id, path: f.name }, { base64: b64 })) return;
+    if (!await fwrite({ chat: k, path: f.name }, { base64: b64 })) return;
   }
   files();
 }
@@ -1403,8 +1563,8 @@ $('fdel').onclick = async () => {
 };
 $('fnew').onclick = () => {
   const p = prompt('Name of the new file', 'notes.txt')?.trim();
-  if (!p || !cur) return;
-  fsel = { chat: cur.id, path: p, text: '', kind: fkind(p) }; fview('edit');
+  if (!p || !fkey()) return;
+  fsel = { chat: fkey(), path: p, text: '', kind: fkind(p) }; fview('edit');
 };
 $('fup').onclick = () => $('fupfile').click();
 $('fupfile').onchange = e => { fupload([...e.target.files]); e.target.value = ''; };
@@ -1418,9 +1578,9 @@ document.addEventListener('click', async e => {
   if (!b || !cur) return;
   const box = b.closest('.code'), text = box.querySelector('code').textContent, lang = box.querySelector('header span').textContent;
   const ext = EXT[lang] || (/^[a-z0-9]{1,8}$/.test(lang) ? lang : 'txt');
-  if (b.classList.contains('cprev')) { filesOpen(); fsel = { chat: cur.id, path: 'preview.' + ext, text, kind: 'page' }; fview('view'); return; }
+  if (b.classList.contains('cprev')) { filesOpen(); fsel = { chat: wsKey(cur), path: 'preview.' + ext, text, kind: 'page' }; fview('view'); return; }
   const p = prompt('Save in this chat\'s files as', 'snippet.' + ext)?.trim();
-  if (p && await fwrite({ chat: cur.id, path: p }, { content: text })) filesOpen(p);
+  if (p && await fwrite({ chat: wsKey(cur), path: p }, { content: text })) filesOpen(p);
 });
 
 // Thinking is shown folded above the answer.
@@ -1492,11 +1652,12 @@ function delMsg(m) {
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
 function show() {
-  list(); files();
+  list(); files(); projList(); projTag();
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
   const box = $('msgs');
   box.replaceChildren();
   const p = path(cur);
+  if (!cur && projNow()) { box.append(projView(projNow())); return; }
   if (!p.length) {
     const ready = $('model').value, h = el('div', 'hello' + (offline ? ' bad' : '')), chips = el('div', 'chips');
     const go = (text, fn, cls) => { const b = el('button', cls); b.type = 'button'; b.textContent = text; b.onclick = fn; chips.append(b); };
@@ -1635,7 +1796,7 @@ function wire(msgs, open) {
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
 // `set` (from `runSet`) gives the settings of this reply only; by default the current ones.
 async function reply(cont, round = 0, set = runSet()) {
-  const chat = cur, sys = chat.system?.trim() || (set.system ?? $('system').value).trim();
+  const chat = cur, sys = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
   delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set };
   if (cont) m.content = m.content.trimEnd();
@@ -1753,10 +1914,10 @@ async function runTool(chat, c, ts = toolset(), signal, cap = +$('mcpmax').value
       const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, signal);
       Object.assign(out, { content: r.content, error: r.is_error });
     } else if (at.tool === 'run_command') {
-      const r = await api('/api/sandbox/run', { chat: chat.id, command: String(args.command ?? ''), ...(args.timeout_seconds ? { timeout_seconds: +args.timeout_seconds } : {}) }, signal);
+      const r = await api('/api/sandbox/run', { chat: wsKey(chat), command: String(args.command ?? ''), ...(args.timeout_seconds ? { timeout_seconds: +args.timeout_seconds } : {}) }, signal);
       Object.assign(out, { content: sandboxText(r), error: false, files: r.files.map(f => f.path) });
     } else {
-      const r = await api('/api/sandbox/file', { chat: chat.id, path: String(args.path ?? ''), content: String(args.content ?? '') }, signal);
+      const r = await api('/api/sandbox/file', { chat: wsKey(chat), path: String(args.path ?? ''), content: String(args.content ?? '') }, signal);
       Object.assign(out, { content: `Wrote ${args.path} (${r.bytes} bytes).`, error: false, files: [String(args.path)] });
     }
   } catch (e) { out.content = 'The tool failed: ' + e.message; }
@@ -1807,7 +1968,7 @@ function send(text) {
   const images = pendingImages.splice(0);
   renderPreview();
   if (!text && !images.length) return;
-  if (!cur) { cur = { id: chatId(), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, nodes: [], leaf: null }; nextSystem = ''; chats.push(cur); }
+  if (!cur) { cur = { id: chatId(), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, nodes: [], leaf: null, ...(projNow() ? { project: proj } : {}) }; nextSystem = ''; chats.push(cur); }
   const u = add(cur, { role: 'user', content: text, images });
   cur.at = Date.now();
   save();
@@ -2273,6 +2434,12 @@ function selftest() {
       const good = swap([], () => merge(v1([{ ...c, id: 'abcdef12' }]), true) === 1 && chats[0].id === 'abcdef12');
       return re && keep && good;
     }],
+    ['files of a chat in a project are the project\'s', () => wsKey({ id: 'chat01', project: 'proj01' }) === 'proj01' && wsKey({ id: 'chat01' }) === 'chat01' && wsKey({ id: 'chat01', project: null }) === 'chat01'],
+    ['project filter', () => {
+      const cs = [{ id: 'a', project: 'p1' }, { id: 'b' }, { id: 'c', project: 'p2' }];
+      return cs.filter(c => inProj(c, 'p1')).map(c => c.id).join() === 'a' && cs.filter(c => inProj(c, '')).length === 3 && cs.filter(c => inProj(c, undefined)).length === 3;
+    }],
+    ['project instructions go first', () => sysJoin(' Use the repo. ', 'Be brief.') === 'Use the repo.\n\nBe brief.' && sysJoin('', 'Be brief.') === 'Be brief.' && sysJoin(undefined, ' ') === '' && sysJoin('P', '') === 'P'],
     ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
