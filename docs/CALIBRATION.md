@@ -137,10 +137,11 @@ layer split, and `--split` is ignored with a note.
 | `--dry-run` | off | print the plan, take no measurements |
 | `--out DIR` | — | also write the full sample trace |
 | `--mtp-model` / `--draft-model` | — | measure with that draft file loaded |
+| `--ple FILE` | — | n-gram table GGUF or a split-model shard in another folder (`STRATA_PLE`) |
 | `--ctx`, `--kv` | 4096, f16 | conditions of the measurement, not searched |
 
 `--model` also accepts a folder: every `.gguf` in it and its subfolders is calibrated with the same flags; a model
-that fails is reported and the rest go on. `--mtp-model` and `--draft-model` need a single model file.
+that fails is reported and the rest go on. `--mtp-model`, `--draft-model` and `--ple` need a single model file.
 
 ## The `spec` subcommand
 

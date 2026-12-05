@@ -1400,6 +1400,10 @@ enum Cmd {
         /// calibrate the drafts with it.
         #[arg(long)]
         draft_model: Option<PathBuf>,
+        /// N-gram table GGUF (`per_layer_token_embd`) or a split-model shard kept in another folder, as `--ple` of
+        /// the runs (`STRATA_PLE`).
+        #[arg(long)]
+        ple: Option<PathBuf>,
 
         /// Hard cap on benchmark samples: the search stops when this many have been taken, or earlier when it has
         /// converged. One sample benchmarks the whole workload matrix (all --pp lengths of one task).
@@ -1547,6 +1551,8 @@ enum CalibrateSub {
         mtp: Vec<usize>,
         #[arg(long)]
         draft_model: Option<PathBuf>,
+        #[arg(long)]
+        ple: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
         #[arg(long, value_delimiter = ',', default_value = "0")]
@@ -1715,6 +1721,18 @@ fn cli_command() -> clap::Command {
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
 
+/// Resolve `--ple` from the matched subcommand chain, letting a nested subcommand (`calibrate spec --ple`) win over
+/// an outer one (`calibrate --ple`).
+fn find_ple(m: &clap::ArgMatches) -> Option<&PathBuf> {
+    let mut cur = m;
+    let mut found = None;
+    while let Some((_, sm)) = cur.subcommand() {
+        if let Ok(Some(p)) = sm.try_get_one::<PathBuf>("ple") { found = Some(p); }
+        cur = sm;
+    }
+    found
+}
+
 fn start() -> anyhow::Result<()> {
     let m = cli_command().get_matches_from(expand_preset(std::env::args_os().collect())?);
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
@@ -1722,7 +1740,7 @@ fn start() -> anyhow::Result<()> {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
-    if let Some((_, sm)) = m.subcommand() && let Ok(Some(p)) = sm.try_get_one::<PathBuf>("ple") {
+    if let Some(p) = find_ple(&m) {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("STRATA_PLE", p) };
     }
@@ -2089,7 +2107,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
             }
         }
-        Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model,
+        Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, lora, gpu: _, mtp_model, draft_model, ple,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
@@ -2099,7 +2117,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
             if split.is_some() { say!("note: --split is ignored by calibrate; measurements use the free-VRAM split"); }
 
-            if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, backend,
+            if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, ple: spec_ple, backend,
                                              device, ctx, vram_margin, kv, pp, tg, reps, samples, seed, out, dry_run }) = sub {
                 let mut s = CalibSettings::new(model);
                 s.backend = backend; s.device = device; s.vram_margin = vram_margin; s.kv = kv;
@@ -2107,6 +2125,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 s.mtp_values = mtp; s.pp = vec![pp]; s.tg = tg; s.reps = reps; s.samples = samples;
                 s.seed = seed; s.out = out; s.dry_run = dry_run;
                 s.aux = draft_model.map(|p| ("--draft-model", p));
+                s.ple = spec_ple.or(ple);
                 ensure_spec_defaults(&mut s);
                 return calibrate_spec(&s);
             }
@@ -2120,6 +2139,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.chunk_values = chunk_values.unwrap_or_else(|| vec![256, 512, 1024, 2048, 4096]);
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
+            settings.ple = ple;
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
             settings.tg = tg; settings.tasks = task;
             settings.seed = seed; settings.dry_run = dry_run; settings.timeout = timeout; settings.minutes = minutes; settings.out = out;
@@ -2129,6 +2149,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let list = rusting_strata::serve::list_models(&model);
             anyhow::ensure!(!list.is_empty(), "no .gguf models in {}", model.display());
             anyhow::ensure!(settings.aux.is_none(), "--mtp-model and --draft-model belong to one model: give --model a file");
+            anyhow::ensure!(settings.ple.is_none(), "--ple belongs to one model: give --model a file");
             let mut failed = vec![];
             for (k, (id, path, _)) in list.iter().enumerate() {
                 say!("calibrate {}/{}: {id}", k + 1, list.len());
@@ -2665,7 +2686,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
                     vram_margins(&engine.vram_margin, &engine.device)
-                        .and_then(|mb| calibrate(&p, engine.aux_model_path(), engine.ctx, &mb.into_iter().map(|mb| mb << 20).collect::<Vec<_>>(), engine.backend.as_deref(), &engine.device,
+                        .and_then(|mb| calibrate(&p, engine.aux_model_path(), engine.ple.as_deref(), engine.ctx, &mb.into_iter().map(|mb| mb << 20).collect::<Vec<_>>(), engine.backend.as_deref(), &engine.device,
                             split_arg(engine.split.as_deref(), engine.device.len())?))
                 } else { Ok(()) };
                 match cal.and_then(|()| serve_model(&p, engine.clone(), &s, &mut w)) {
@@ -3053,6 +3074,8 @@ struct CalibSettings {
     kv: String,
     /// (flag, path): an MTP head or a draft model used for every measurement.
     aux: Option<(&'static str, PathBuf)>,
+    /// N-gram table GGUF or split-model shard kept in another folder (`--ple`).
+    ple: Option<PathBuf>,
     ctx: usize,
     samples: usize,
     reps: usize,
@@ -3077,7 +3100,7 @@ impl CalibSettings {
     fn new(model: PathBuf) -> Self {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(),
-            aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
+            aux: None, ple: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
@@ -3192,6 +3215,54 @@ fn parse_drafts(v: &serde_json::Value, stdout: &str) -> (usize, usize) {
     (0, 0)
 }
 
+fn calib_bench_command(
+    exe: &Path,
+    s: &CalibSettings,
+    knobs: &Knobs,
+    pps: &[usize],
+    reps: usize,
+    json: &Path,
+    prompt: Option<&Path>,
+) -> Command {
+    let chunk = knobs.i("chunk").unwrap_or(4096);
+    let short = knobs.i("short").unwrap_or(32);
+    // In a spec sweep the mtp knob holds an index into --mtp; in the main search it is the value itself.
+    let mtp = if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
+              else { s.mtp_values[knobs.i("mtp").unwrap_or(0).min(s.mtp_values.len() - 1)] };
+    let mut c = Command::new(exe);
+    c.arg("bench")
+        .arg("--model").arg(&s.model)
+        .arg("--gpu")
+        .arg("--pp").arg(pps.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+        .arg("--tg").arg(s.tg.to_string())
+        .arg("--reps").arg(reps.to_string())
+        .arg("--ctx").arg(s.ctx.to_string())
+        .arg("--kv").arg(&s.kv)
+        .arg("--chunk").arg(chunk.to_string())
+        .arg("--mtp").arg(mtp.to_string())
+        .arg("--short").arg(short.to_string())
+        .arg("--device").arg(s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","))
+        .arg("--json-out").arg(json);
+    if let Some(b) = &s.backend { c.arg("--backend").arg(b); }
+    if let Some((flag, p)) = &s.aux { c.arg(flag).arg(p); }
+    if let Some(p) = &s.ple { c.arg("--ple").arg(p); }
+    if let Some(p) = prompt { c.arg("--prompt-file").arg(p); }
+    if !s.vram_margin.is_empty() { c.arg("--vram-margin").arg(s.vram_margin.join(",")); }
+    // The architectures outside the main engine read their chunk from the environment at prefill time.
+    c.env("STRATA_DS_CHUNK", chunk.to_string());
+    c.env("STRATA_GLM_CHUNK", chunk.to_string());
+    c.env("STRATA_G4_CHUNK", chunk.to_string());
+    if !s.spec_types.is_empty() {
+        let ti = knobs.i("spec_type").unwrap_or(0).min(s.spec_types.len() - 1);
+        let di = knobs.i("draft_max").unwrap_or(0).min(s.draft_max.len() - 1);
+        let ni = knobs.i("ngram_n").unwrap_or(0).min(s.ngram_n.len() - 1);
+        c.arg("--spec-type").arg(s.spec_types[ti].clone());
+        c.arg("--spec-draft-n-max").arg(s.draft_max[di].to_string());
+        c.arg("--spec-ngram-size-n").arg(s.ngram_n[ni].to_string());
+    }
+    c
+}
+
 /// One measurement sample: run `bench` as a child process with the candidate knobs applied, then read its JSON.
 /// Using the public bench command as the measurement channel is what makes calibration work with every architecture:
 /// there is one code path that times a prompt and a decode, and calibration never duplicates it.
@@ -3201,45 +3272,7 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     let json = dir.join(format!("bench-{}-{id}.json", std::process::id()));
     let prompt = calib_prompt(task, &dir)?;
     let exe = std::env::current_exe().context("finding this executable")?;
-    let chunk = knobs.i("chunk").unwrap_or(4096);
-    let short = knobs.i("short").unwrap_or(32);
-    // In a spec sweep the mtp knob holds an index into --mtp; in the main search it is the value itself.
-    let mtp = if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
-              else { s.mtp_values[knobs.i("mtp").unwrap_or(0).min(s.mtp_values.len() - 1)] };
-
-    let build = |reps: usize| {
-        let mut c = Command::new(&exe);
-        c.arg("bench")
-            .arg("--model").arg(&s.model)
-            .arg("--gpu")
-            .arg("--pp").arg(pps.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
-            .arg("--tg").arg(s.tg.to_string())
-            .arg("--reps").arg(reps.to_string())
-            .arg("--ctx").arg(s.ctx.to_string())
-            .arg("--kv").arg(&s.kv)
-            .arg("--chunk").arg(chunk.to_string())
-            .arg("--mtp").arg(mtp.to_string())
-            .arg("--short").arg(short.to_string())
-            .arg("--device").arg(s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","))
-            .arg("--json-out").arg(&json);
-        if let Some(b) = &s.backend { c.arg("--backend").arg(b); }
-        if let Some((flag, p)) = &s.aux { c.arg(flag).arg(p); }
-        if let Some(p) = &prompt { c.arg("--prompt-file").arg(p); }
-        if !s.vram_margin.is_empty() { c.arg("--vram-margin").arg(s.vram_margin.join(",")); }
-        // The architectures outside the main engine read their chunk from the environment at prefill time.
-        c.env("STRATA_DS_CHUNK", chunk.to_string());
-        c.env("STRATA_GLM_CHUNK", chunk.to_string());
-        c.env("STRATA_G4_CHUNK", chunk.to_string());
-        if !s.spec_types.is_empty() {
-            let ti = knobs.i("spec_type").unwrap_or(0).min(s.spec_types.len() - 1);
-            let di = knobs.i("draft_max").unwrap_or(0).min(s.draft_max.len() - 1);
-            let ni = knobs.i("ngram_n").unwrap_or(0).min(s.ngram_n.len() - 1);
-            c.arg("--spec-type").arg(s.spec_types[ti].clone());
-            c.arg("--spec-draft-n-max").arg(s.draft_max[di].to_string());
-            c.arg("--spec-ngram-size-n").arg(s.ngram_n[ni].to_string());
-        }
-        c
-    };
+    let build = |reps: usize| calib_bench_command(&exe, s, knobs, pps, reps, &json, prompt.as_deref());
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
     let out = run_capped(build(s.reps), s.timeout, &dir, id + 1)?;
     if !out.success {
@@ -3521,10 +3554,19 @@ fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Opti
     (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
 }
 
+/// Open a model for calibration, passing an explicit `--ple` path when configured and otherwise falling back to
+/// `STRATA_PLE` via `Gguf::open`.
+fn open_calib_gguf(model: &Path, ple: Option<&Path>) -> anyhow::Result<Gguf> {
+    match ple {
+        Some(p) => Gguf::open_with_ple(model, rusting_strata::gguf::MoeOptions::default(), Some(p.to_path_buf())),
+        None => Gguf::open(model),
+    }
+}
+
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
-    let g = Gguf::open(&s.model)?;
+    let g = open_calib_gguf(&s.model, s.ple.as_deref())?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
     let space = build_space(&arch, s, has_mtp);
@@ -3625,7 +3667,7 @@ fn spec_baseline(s: &CalibSettings) -> Knobs {
 fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     backend::check_devices(s.backend.as_deref(), &s.device)?;
     check_workload_ctx(s)?;
-    let g = Gguf::open(&s.model)?;
+    let g = open_calib_gguf(&s.model, s.ple.as_deref())?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
     let space = spec_space(s);
     let workloads: Vec<Workload> = s.tasks.iter().map(|t| Workload::new(s.pp[0], s.tg, t)).collect();
@@ -3673,11 +3715,11 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compatibility wrapper used by the chat page's calibrate button and by any code calling the old six-argument
-/// function. It maps the previous defaults onto the v2 workflow.
-fn calibrate(model: &Path, aux: Option<&Path>, ctx: usize, margin: &[usize], kind: Option<&str>, device: &[usize], _split: Option<Vec<f64>>) -> anyhow::Result<()> {
+/// Compatibility wrapper used by the chat page's calibrate button. It maps the previous defaults onto the v2 workflow.
+fn calibrate(model: &Path, aux: Option<&Path>, ple: Option<&Path>, ctx: usize, margin: &[usize], kind: Option<&str>, device: &[usize], _split: Option<Vec<f64>>) -> anyhow::Result<()> {
     let mut s = CalibSettings::new(model.to_path_buf());
     s.aux = aux.map(|p| ("--draft-model", p.to_path_buf()));
+    s.ple = ple.map(Path::to_path_buf);
     s.ctx = ctx;
     s.backend = kind.map(str::to_string);
     s.device = device.to_vec();
@@ -5775,15 +5817,16 @@ mod calibrate_cli_tests {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "--model", "m.gguf", "--samples", "7", "--reps", "2",
             "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048", "--task", "user:prompts.txt",
-            "--seed", "9", "--dry-run",
+            "--seed", "9", "--dry-run", "--ple", "/other/m-00002-of-00002.gguf",
         ]).unwrap();
         match cli.cmd.unwrap() {
-            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, task, seed, dry_run, sub, .. } => {
+            Cmd::Calibrate { samples, reps, pp, tg, chunk_values, task, seed, dry_run, ple, sub, .. } => {
                 assert_eq!((samples, reps, tg, seed), (7, 2, 16, 9));
                 assert_eq!(pp, vec![128, 512]);
                 assert_eq!(chunk_values, Some(vec![1024, 2048]));
                 assert_eq!(task, vec!["user:prompts.txt"]);
                 assert!(dry_run);
+                assert_eq!(ple, Some(PathBuf::from("/other/m-00002-of-00002.gguf")));
                 assert!(sub.is_none());
             }
             _other => panic!("wrong command"),
@@ -5793,13 +5836,14 @@ mod calibrate_cli_tests {
     #[test]
     fn cli_parses_the_spec_subcommand() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--tasks", "prose,coding",
-            "--spec-types", "none,ngram-simple,ngram-mod", "--draft-max", "4,8", "--ngram-n", "3,6",
-            "--samples", "5", "--dry-run",
+            "rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--ple", "/other/engram.gguf",
+            "--tasks", "prose,coding", "--spec-types", "none,ngram-simple,ngram-mod",
+            "--draft-max", "4,8", "--ngram-n", "3,6", "--samples", "5", "--dry-run",
         ]).unwrap();
         match cli.cmd.unwrap() {
-            Cmd::Calibrate { sub: Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, samples, dry_run, .. }), .. } => {
+            Cmd::Calibrate { sub: Some(CalibrateSub::Spec { model, ple, tasks, spec_types, draft_max, ngram_n, samples, dry_run, .. }), .. } => {
                 assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(ple, Some(PathBuf::from("/other/engram.gguf")));
                 assert_eq!(tasks, vec!["prose", "coding"]);
                 assert_eq!(spec_types, vec!["none", "ngram-simple", "ngram-mod"]);
                 assert_eq!((draft_max, ngram_n, samples), (vec![4, 8], vec![3, 6], 5));
@@ -5807,6 +5851,98 @@ mod calibrate_cli_tests {
             }
             _other => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn find_ple_resolves_calibrate_and_spec_subcommands() {
+        let pick = |args: &[&str]| {
+            let m = cli_command().try_get_matches_from(args).unwrap();
+            find_ple(&m).cloned()
+        };
+        assert_eq!(
+            pick(&["rustingstrata", "calibrate", "--model", "m.gguf", "--ple", "/other/s2.gguf"]),
+            Some(PathBuf::from("/other/s2.gguf")),
+        );
+        assert_eq!(
+            pick(&["rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--ple", "/other/s2.gguf"]),
+            Some(PathBuf::from("/other/s2.gguf")),
+        );
+        assert_eq!(
+            pick(&["rustingstrata", "calibrate", "--ple", "/outer/s.gguf", "spec", "--model", "m.gguf"]),
+            Some(PathBuf::from("/outer/s.gguf")),
+        );
+        assert_eq!(
+            pick(&["rustingstrata", "calibrate", "--ple", "/outer/s.gguf", "spec", "--model", "m.gguf", "--ple", "/inner/s.gguf"]),
+            Some(PathBuf::from("/inner/s.gguf")),
+        );
+        assert_eq!(pick(&["rustingstrata", "calibrate", "--model", "m.gguf"]), None);
+    }
+
+    #[test]
+    fn calib_bench_command_forwards_ple_flag() {
+        let mut s = CalibSettings::new(PathBuf::from("qwen4-00001-of-00002.gguf"));
+        let knobs = Knobs::default();
+        let exe = Path::new("rustingstrata");
+        let json = Path::new("out.json");
+        let without: Vec<String> = calib_bench_command(exe, &s, &knobs, &[512], 2, json, None)
+            .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!without.iter().any(|a| a == "--ple"), "{without:?}");
+
+        s.ple = Some(PathBuf::from("/other/qwen4-00002-of-00002.gguf"));
+        let with: Vec<String> = calib_bench_command(exe, &s, &knobs, &[512], 2, json, None)
+            .get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = with.iter().position(|a| a == "--ple").expect("--ple forwarded to bench");
+        assert_eq!(with.get(i + 1).map(String::as_str), Some("/other/qwen4-00002-of-00002.gguf"));
+    }
+
+    #[test]
+    fn open_calib_gguf_resolves_split_shard_from_ple() {
+        fn w_str(b: &mut Vec<u8>, s: &str) {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        }
+        fn make_shard(tensor: &str, split_no: u16, arch: Option<&str>) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes()); // 1 tensor
+            b.extend((2u64 + u64::from(arch.is_some())).to_le_bytes());
+            if let Some(a) = arch {
+                w_str(&mut b, "general.architecture");
+                b.extend(8u32.to_le_bytes());
+                w_str(&mut b, a);
+            }
+            w_str(&mut b, "split.count");
+            b.extend(2u32.to_le_bytes());
+            b.extend(2u16.to_le_bytes());
+            w_str(&mut b, "split.no");
+            b.extend(2u32.to_le_bytes());
+            b.extend(split_no.to_le_bytes());
+            w_str(&mut b, tensor);
+            b.extend(1u32.to_le_bytes());
+            b.extend(4u64.to_le_bytes());
+            b.extend(0u32.to_le_bytes()); // F32
+            b.extend(0u64.to_le_bytes());
+            while b.len() % 32 != 0 { b.push(0); }
+            for v in [1.0f32, 2.0, 3.0, 4.0] { b.extend(v.to_le_bytes()); }
+            b
+        }
+        let d = std::env::temp_dir().join(format!("strata-{}-calib-ple", std::process::id()));
+        let other = d.join("engram");
+        std::fs::create_dir_all(&other).unwrap();
+        let shard1 = d.join("qwen4-00001-of-00002.gguf");
+        let shard2 = other.join("qwen4-00002-of-00002.gguf");
+        std::fs::write(&shard1, make_shard("blk.0.attn_norm.weight", 0, Some("qwen4"))).unwrap();
+        std::fs::write(&shard2, make_shard("per_layer_token_embd.weight", 1, None)).unwrap();
+
+        let err = Gguf::open_with_ple(&shard1, rusting_strata::gguf::MoeOptions::default(), None).err().unwrap();
+        assert!(format!("{err:#}").contains("--ple"), "{err:#}");
+        let g = open_calib_gguf(&shard1, Some(&shard2)).unwrap();
+        assert_eq!(g.get("general.architecture").unwrap().as_str(), Some("qwen4"));
+        assert!(g.tensors.contains_key("blk.0.attn_norm.weight"));
+        assert!(g.tensors.contains_key("per_layer_token_embd.weight"));
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
