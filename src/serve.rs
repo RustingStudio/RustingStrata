@@ -738,14 +738,17 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
 }
 
 impl ChatRequest {
-    /// `serve --reasoning-effort`: the effort of a request that names none; "none" turns its thinking off, as it does
-    /// in a request.
+    /// `serve --reasoning-effort`: the effort of a request that names none; skipped when the request turned thinking
+    /// off (`enable_thinking: false`, Anthropic `thinking.type: "disabled"`, or a grammar), and a default of "none",
+    /// "off", or 0 does not turn off a request that explicitly asked for thinking.
     pub fn default_effort(&mut self, effort: Option<&str>) {
-        if self.reasoning_effort.is_some() { return; }
+        if self.reasoning_effort.is_some() || self.think == Some(false) { return; }
         let Some(e) = effort else { return };
         let e = if e == "off" { "none" } else { e };
+        let off = e == "none" || e.parse::<f32>().is_ok_and(|n| n == 0.0);
+        if off && self.think == Some(true) { return; }
         self.reasoning_effort = Some(e.to_string());
-        if e == "none" { self.think = self.think.or(Some(false)); }
+        if e == "none" { self.think = Some(false); }
     }
 
     /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
@@ -1225,6 +1228,47 @@ mod messages_tests {
         let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         q.default_effort(None);
         assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
+
+    /// `--reasoning-effort` must not re-enable thinking on requests that disabled it (`enable_thinking: false`,
+    /// Anthropic `thinking.type: "disabled"`, or `response_format`/`grammar`), and `--reasoning-effort none|off|0`
+    /// must not override an explicit `enable_thinking: true` or Anthropic `thinking.type: "enabled"`.
+    #[test]
+    fn server_default_effort_respects_request_thinking_switch() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let anth = |b: &str| super::chat_request(&messages_body(b.as_bytes()).unwrap()).unwrap();
+
+        // Request explicitly turns thinking off (or uses response_format without enable_thinking: true).
+        for mut q in [
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#),
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#),
+            anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}"#),
+        ] {
+            q.default_effort(Some("high"));
+            assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
+            assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
+            assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+        }
+
+        // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
+        for srv in ["none", "off", "0", "0.0"] {
+            for mut q in [
+                req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#),
+                anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":256}}"#),
+            ] {
+                q.default_effort(Some(srv));
+                assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(true)), "server default {srv}");
+                let (_, q4_think) = crate::chat::Template::Qwen4 { effort: None }.with_effort(q.reasoning_effort.as_deref(), q.think);
+                assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
+                assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
+                assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+            }
+        }
+
+        // A non-zero server default still supplies the effort level when the request enables thinking.
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#);
+        q.default_effort(Some("low"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("low"), Some(true)));
     }
 
     /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
