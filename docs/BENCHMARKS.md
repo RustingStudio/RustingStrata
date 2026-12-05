@@ -143,18 +143,7 @@ holds 0.5 GB of anonymous memory, llama.cpp 24.6-25.1 GB and 0.9 GB. VRAM 11.5 v
 Caveats: one session, two runs a row. llama.cpp's pp512 moves a lot with `-ub`, `-b` and the page cache (an earlier
 sweep gave 224 ±34, `-ub 512` 148.7); the number above is its best. The engines ran in turn, not interleaved.
 
-## Qwen4-35B-A3B UD-Q4_K_M at 64K to 512K
-
-Community benchmark on the contributor’s RTX 4070 Ti 12 GB workstation (i5-14600KF, 64 GiB RAM, Windows CUDA, v1.5.1). One client reads a registry, calls a tool with three checksums and writes a function on the next turn. Q8 KV, MTP 1. Median (min–max) over three fresh processes per window.
-
-| Window / chunk | Cold input | Prefill (tok/s) | Cold TTFT (s) | Valid code decode (tok/s) | Checks passed |
-|---|---:|---:|---:|---:|---:|
-| 64K / 4096 | 64,226 | 1679 (736–1693) | 38.47 (38.17–87.69) | 69.8 (62.2–72.2) | 3/3 |
-| 128K / 4096 | 130,305 | 1437 (1434–1463) | 90.94 (89.39–91.22) | 62.2 (61.4–69.0) | 3/3 |
-| 256K / 4096 | 260,679 | 1129 (1124–1138) | 231.44 (229.58–232.38) | 57.4 (57.0–57.8) | 3/3 |
-| 512K / 2048 | 522,606 | 694 (691–694) | 753.80 (753.39–757.11) | 44.8 (43.9–45.6) | 2/3 |
-
-The 512K runs used chunk 2048 after chunk 4096 failed the 512 MiB VRAM reserve check. One 512K code reply contained an incorrect function followed by a correction and failed the single-function check. The deployed 256K confirmation is separate from the controlled series. llama.cpp was not benchmarked in this experiment. [Individual runs, memory, correctness checks and reproduction](qwen4-long-context-results.md).
+[Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](qwen4-long-context-results.md).
 
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
