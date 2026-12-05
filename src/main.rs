@@ -1544,7 +1544,7 @@ enum Cmd {
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
         tg: usize,
-        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
+        /// Prefill chunk sizes to search, comma-separated. [default: 1024,2048,4096]
         #[arg(long, value_delimiter = ',')]
         chunk_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
@@ -2250,7 +2250,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            settings.chunk_values = chunk_values.unwrap_or_else(|| vec![256, 512, 1024, 2048, 4096]);
+            if let Some(v) = chunk_values { settings.chunk_values = v; }
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3274,7 +3274,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: vec![1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
         }
@@ -3573,13 +3573,6 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
         // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
         if default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
-        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
-        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
-        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
-        if default_chunk <= s.ctx {
-            let (p, d) = (s.pp.iter().max().copied().unwrap_or(0) as f64, default_chunk as f64);
-            chunks.retain(|&c| c == d || p >= d && (c < d || p > d));
-        }
         if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
         chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         space.push(KnobSpec::new("chunk", chunks, false));
@@ -6400,14 +6393,13 @@ mod calibrate_cli_tests {
     }
 
     #[test]
-    fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
+    fn chunk_values_are_searched_as_given() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
-        (s.pp, s.ctx) = (vec![512], 8192);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
-        (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
-        s.pp = vec![6000];
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        // Default list with the default workloads (longest pp 2048, below the 4096 default chunk).
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0]);
+        // An explicit list is kept even when every workload is shorter than the default chunk; the default is added.
+        (s.pp, s.chunk_values) = (vec![512], vec![512, 1024]);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [512.0, 1024.0, 4096.0]);
     }
 
     #[test]
