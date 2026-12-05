@@ -3521,6 +3521,8 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
     }).collect();
     say!("calibrate {arch}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
+    // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
+    if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
