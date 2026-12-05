@@ -130,7 +130,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
 - `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
   it whose name has `PLE` in it. With none or several, the load stops and asks for `--ple`. The flag also names the
-  shard of a split model that is in another folder. See [MODELS.md](MODELS.md).
+  shard of a split model that is in another folder. With your own table in `--ple`, the shard that held the old
+  table can be deleted: the load skips the one missing shard. See [MODELS.md](MODELS.md).
 
 ### Context and memory
 

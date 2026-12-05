@@ -134,20 +134,19 @@ impl Gguf {
             let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
-                // A shard kept in another folder (unsloth's Qwen4 has the n-gram table alone in the last one): `--ple` names it.
-                // One file named by `--ple` is used at most once; a second missing shard fails in `open_one` below.
+                // A missing shard and `--ple`: the file is that shard kept in another folder (unsloth's Qwen4 has the
+                // n-gram table alone in the last one), or another file with the table, and then the shard is skipped.
+                // One `--ple` file stands in for one shard; a second missing shard fails in `open_one` below.
                 let from_ple = !p.exists() && ple.is_some();
                 if from_ple { p = ple.take().unwrap(); }
-                let mut s = Self::open_one(&p, i, true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
-                // `--ple` may name a standalone n-gram GGUF (`split.no = 0`) used in place of the missing LAST shard:
-                // it is not a shard of this split set, so only a file resolved from the model folder must match the
-                // shard index. It must actually hold the n-gram table, not just declare `split.no = 0`.
-                let standalone_ple = from_ple && i + 1 == n
-                    && s.meta.get("split.no").and_then(Value::as_u64) == Some(0)
-                    && s.tensors.contains_key(PLE_TENSOR);
-                if !standalone_ple {
-                    anyhow::ensure!(s.meta.get("split.no").and_then(Value::as_u64).is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                let mut s = Self::open_one(&p, g.files.len(), true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                let no = s.meta.get("split.no").and_then(Value::as_u64);
+                if from_ple && no != Some(i as u64) && s.tensors.contains_key(PLE_TENSOR) {
+                    crate::say!("shard {} of {n} is missing, skipped", i + 1);
+                    g.take_ple(s, &p)?;
+                    continue;
                 }
+                anyhow::ensure!(no.is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
@@ -193,7 +192,12 @@ impl Gguf {
                 }
             }
         };
-        let mut s = Self::open_one(&file, self.files.len(), true, self.moe)?;
+        let s = Self::open_one(&file, self.files.len(), true, self.moe)?;
+        self.take_ple(s, &file)
+    }
+
+    /// Takes the n-gram table, and only it, from the opened `file`.
+    fn take_ple(&mut self, mut s: Gguf, file: &Path) -> anyhow::Result<()> {
         let t = s.tensors.remove(PLE_TENSOR).with_context(|| format!("{}: no tensor {PLE_TENSOR}", file.display()))?;
         crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
         self.files.append(&mut s.files);

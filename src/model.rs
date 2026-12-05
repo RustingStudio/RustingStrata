@@ -523,6 +523,10 @@ impl<'a> Model<'a> {
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
+            // A table from `--ple` can be made for another model: every row a token can ask for must be in it.
+            let need = ple.off.iter().zip(&ple.vocab).map(|(o, v)| o.saturating_add(*v)).max().unwrap_or(0);
+            anyhow::ensure!(t.cols == cfg.n_embd_ple && t.rows as u64 >= need,
+                "the n-gram table is {} x {}, this model needs {} x {need} (wrong --ple file?)", t.cols, t.rows, cfg.n_embd_ple);
             Some(ple)
         } else {
             w.get("output_norm.weight")?;

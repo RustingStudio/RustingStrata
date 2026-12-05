@@ -239,7 +239,7 @@ fn split_shard_from_ple() {
     assert_eq!(g.tensors.len(), 3);
 }
 
-/// A standalone n-gram GGUF (`split.no = 0`, no `split.count`) named by `--ple` may replace a missing last shard.
+/// A missing shard is skipped when `--ple` names a file with the n-gram table that is not that shard.
 #[test]
 fn split_shard_from_ple_standalone_ngram() {
     let d = std::env::temp_dir().join(format!("strata-{}-split-ple-ngram", std::process::id()));
@@ -256,18 +256,22 @@ fn split_shard_from_ple_standalone_ngram() {
     assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
 }
 
-/// The standalone exemption is for the last shard only: a middle shard cannot be an n-gram file.
+/// The skipped shard can be any one of them, and the later shards still load.
 #[test]
-fn rejects_standalone_ple_for_middle_shard() {
+fn skips_a_missing_middle_shard_with_ple() {
     let d = std::env::temp_dir().join(format!("strata-{}-split-ple-middle", std::process::id()));
     std::fs::create_dir_all(d.join("x")).unwrap();
-    let p1 = d.join("m-00001-of-00003.gguf");
+    let (p1, p3) = (d.join("m-00001-of-00003.gguf"), d.join("m-00003-of-00003.gguf"));
     let ple = d.join("x/standalone-q8-ngram.gguf");
     std::fs::write(&p1, shard_meta("a", 1.5, Some(3), Some(0))).unwrap();
+    std::fs::write(&p3, shard_meta("c", 3.5, Some(3), Some(2))).unwrap();
     std::fs::write(&ple, shard_meta("per_layer_token_embd.weight", 2.5, None, Some(0))).unwrap();
-    let e = Gguf::open_with_ple(&p1, Default::default(), Some(ple)).err().unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ple.clone())).unwrap();
     std::fs::remove_dir_all(&d).ok();
-    assert!(format!("{e:#}").contains("not shard 2 of 3"), "{e:#}");
+    assert_eq!(g.tensors.len(), 3);
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["c"])[12..16].try_into().unwrap()), 3.5);
+    assert_eq!(g.file_of(&g.tensors["c"]).0, p3.as_path());
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
 }
 
 /// `split.no = 0` alone is not enough: the `--ple` file must actually hold the n-gram table.
@@ -284,18 +288,19 @@ fn rejects_ple_without_ngram_tensor() {
     assert!(format!("{e:#}").contains("not shard 2 of 2"), "{e:#}");
 }
 
-/// A `--ple` file with a wrong non-zero `split.no` is rejected like any other wrong shard.
+/// A table file cut from another split set (any `split.no`, other tensors in it) gives only its table.
 #[test]
-fn rejects_ple_with_wrong_split_no() {
+fn ple_from_another_split_set_gives_only_its_table() {
     let d = std::env::temp_dir().join(format!("strata-{}-split-ple-bad-no", std::process::id()));
     std::fs::create_dir_all(d.join("x")).unwrap();
     let p1 = d.join("m-00001-of-00002.gguf");
-    let ple = d.join("x/wrong-ple.gguf");
+    let ple = d.join("x/other-00003-of-00003.gguf");
     std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
-    std::fs::write(&ple, shard_meta("per_layer_token_embd.weight", 2.5, None, Some(2))).unwrap();
-    let e = Gguf::open_with_ple(&p1, Default::default(), Some(ple)).err().unwrap();
+    std::fs::write(&ple, shard_meta("per_layer_token_embd.weight", 2.5, Some(3), Some(2))).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ple.clone())).unwrap();
     std::fs::remove_dir_all(&d).ok();
-    assert!(format!("{e:#}").contains("not shard 2 of 2"), "{e:#}");
+    assert_eq!(g.tensors.len(), 2);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
 }
 
 /// One `--ple` file is consumed once: a second missing shard fails with an actionable message.
