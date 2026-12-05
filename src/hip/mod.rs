@@ -80,6 +80,11 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// region while the card reads the previous one (expert streaming in prefill).
     staging: Mutex<Staging>,
+    blas: Option<ffi::Blas>,
+    att_kv: std::cell::RefCell<Option<Buf>>,
+    att_q: std::cell::RefCell<Option<Buf>>,
+    att_s: std::cell::RefCell<Option<Buf>>,
+    att_inv: std::cell::RefCell<Option<Buf>>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -177,6 +182,55 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
+
+    fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
+        let mut b = cell.borrow_mut();
+        if b.as_ref().map(|buf| buf.len() < bytes).unwrap_or(true) {
+            *b = None;
+            *b = Some(self.alloc(bytes)?);
+        }
+        Ok(b.as_ref().unwrap().addr())
+    }
+
+    fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let kv_bytes = rows * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_h", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0), q, q16, (t * nh * hd) as i32, scale);
+        let qb = (ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, ATT_QB).min(t).max(1);
+        let s = self.blas_buf(&self.att_s, nh * qb * ((pos + t + 7) & !7) * 2)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 4)?;
+        for q0 in (0..t).step_by(qb) {
+            let (b, l) = (qb.min(t - q0), pos + q0 + qb.min(t - q0));
+            let lp = (l + 7) & !7;
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, l, b, hd, 1.0,
+                                     k16 + ((h / (nh / nkv)) * hd * 2) as u64, n, q16 + ((q0 * nh + h) * hd * 2) as u64, nh * hd,
+                                     0.0, sh, lp)?;
+            }
+            launch!(self, "att_softmax", cfg(((b * nh).div_ceil(8) as u32, 1), 256, 0),
+                    s, inv + (q0 * nh * 4) as u64, qb as i32, lp as i32, pos as i32, q0 as i32, nh as i32, (b * nh) as i32,
+                    qm, mw as i32);
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, b, l, 1.0,
+                                     v16 + ((h / (nh / nkv)) * hd * 2) as u64, n, sh, lp, 0.0,
+                                     out + ((q0 * nh + h) * hd * 4) as u64, nh * hd)?;
+            }
+            launch!(self, "att_scale", cfg(((b * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                    out + (q0 * nh * hd * 4) as u64, inv + (q0 * nh * 4) as u64,
+                    if qg == 0 { 0 } else { qg + (q0 * nh * 2 * hd * 4) as u64 },
+                    nh as i32, hd as i32, (b * nh * hd) as i32);
+        }
+        Ok(())
+    }
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
@@ -251,8 +305,13 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        let rdna2 = arch.starts_with("gfx103");
+        let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
+            .then(|| ffi::Blas::open().ok()).flatten()
+            .filter(|b| b.set_stream(stream).is_ok());
+        if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default() })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -569,6 +628,11 @@ const GRAPHS_MAX: usize = 32;
 const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
+
+const ATT_QB: usize = 1024;
+const ATT_S_BYTES: usize = 768 << 20;
+static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ATT_DENSE_MAX: usize = 32768;
 const RING_MIN: usize = 256 << 10;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
@@ -1184,6 +1248,23 @@ impl Backend for Gpu {
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
         Ok(())
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
+        if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
+            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+                Ok(()) => return Ok(()),
+                Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+                    crate::say!("hipblas attention: {e:#}; the flash kernel takes over");
+                }
+                Err(_) => {}
+            }
+        }
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
     }
 
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
