@@ -317,9 +317,9 @@ pub fn setup() -> R<()> {
 
 /// The `docker run` arguments for one command: no network (unless `net`), read-only root, no capabilities, no new
 /// privileges, a non-root user, CPU, memory, process and /tmp limits, files up to 32 MB, and a kill inside the
-/// container `timeout` + 2 seconds in, in case this process is gone by then. With `git` (the folder has a `.git`), that
-/// `.git` is mounted read-only: a command cannot add a hook or a config that git on this computer would run later.
-pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, git: bool, timeout: u64, command: &str) -> Vec<String> {
+/// container `timeout` + 2 seconds in, in case this process is gone by then. `git` (from [`git_mount`]) is the folder's
+/// `.git`, mounted read-only: a command cannot add a hook or a config that git on this computer would run later.
+pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, git: Option<&Path>, timeout: u64, command: &str) -> Vec<String> {
     let mut a: Vec<String> = ["run", "--rm", "--init", "--pull", "never", "--name", name].map(String::from).into();
     if !net { a.extend(["--network", "none"].map(String::from)); }
     let (u, g) = user.unwrap_or((65534, 65534));
@@ -330,10 +330,31 @@ pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>,
         "--env", "HOME=/tmp", "--stop-timeout", "1",
     ].map(String::from));
     a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace")]);
-    if git { a.extend(["--mount".into(), format!("type=bind,\"src={src}/.git\",dst=/workspace/.git,readonly")]); }
+    if let Some(g) = git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",dst=/workspace/.git,readonly", g.to_string_lossy().replace('"', "\"\""))]); }
     a.extend([image.into(), "/bin/sh".into(), "-c".into(),
         format!("ulimit -f 65536; (sleep {}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"", timeout + 2), "sh".into(), command.into()]);
     a
+}
+
+/// The `.git` of folder `ws` to mount read-only: a real folder or file directly in `ws`, by its real path. None when
+/// there is none. Refused when it is a link: docker would mount what the link points to, anywhere on this computer.
+pub fn git_mount(ws: &Path) -> R<Option<PathBuf>> {
+    let g = ws.join(".git");
+    let Ok(m) = std::fs::symlink_metadata(&g) else { return Ok(None) };
+    if m.file_type().is_symlink() { return bad("this folder's .git is a link, remove it first"); }
+    if !m.is_dir() && !m.is_file() { return Ok(None); }
+    let (c, w) = (std::fs::canonicalize(&g).ok(), std::fs::canonicalize(ws).ok());
+    Ok(c.filter(|c| w.is_some_and(|w| c.parent() == Some(w.as_path()))))
+}
+
+/// Removes `.git` from `ws` when it was not there before a command (`had`): in a folder on this computer git would
+/// later run its hooks and config. Links are removed, never followed. True when something was removed.
+fn drop_new_git(ws: &Path, had: bool) -> bool {
+    let g = ws.join(".git");
+    let Ok(m) = std::fs::symlink_metadata(&g) else { return false };
+    if had { return false; }
+    let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
+    true
 }
 
 /// Runs `command` for `chat` in a new container: `{exit_code, stdout, stderr, timed_out, truncated, files}`, where
@@ -342,6 +363,7 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     if command.trim().is_empty() || command.len() > MAX_COMMAND { return bad("command must be 1 to 16384 bytes"); }
     if command.contains('\0') { return bad("command has a NUL byte"); }
     let ws = workspace(root, chat)?;
+    let real = !ws.starts_with(root.join("workspaces"));   // a folder on this computer
     // Held until the container is gone: `exec` returns only after that.
     let _busy = Busy::run(&lock_key(&ws))?;
     std::fs::create_dir_all(&ws).map_err(|e| ("500 Internal Server Error", format!("{}: {e}", ws.display())))?;
@@ -355,16 +377,22 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     let net = std::env::var("STRATA_SANDBOX_NET").as_deref() == Ok("1");
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
-    let git = std::fs::symlink_metadata(ws.join(".git")).is_ok();
-    let args = docker_args(&name, &image(), &ws, user, net, git, secs, command);
+    let git = git_mount(&ws)?;
+    let had = std::fs::symlink_metadata(ws.join(".git")).is_ok();
+    let args = docker_args(&name, &image(), &ws, user, net, git.as_deref(), secs, command);
     crate::detail!("sandbox: docker {}", args.join(" "));
     let started = Instant::now();
     // A few seconds more than the command's own time: a new container takes a moment to start.
     let o = exec(&args, None, Duration::from_secs(secs + 5), MAX_OUTPUT, Some(&name), stop).map_err(|e| ("502 Bad Gateway", e))?;
     // 137: killed by the timer inside the container.
     let timed_out = o.late || (o.code == Some(137) && started.elapsed() >= Duration::from_secs(secs));
+    let mut err = String::from_utf8_lossy(&o.err).into_owned();
+    if real && drop_new_git(&ws, had) {
+        if !err.is_empty() && !err.ends_with('\n') { err.push('\n'); }
+        err.push_str(".git cannot be made in a folder on this computer: it was removed\n");
+    }
     let files: Vec<_> = changed(&before, &list(&ws)).into_iter().map(|e| json!({"path": e.path, "bytes": e.bytes})).collect();
-    Ok(json!({"exit_code": if o.late { None } else { o.code }, "stdout": String::from_utf8_lossy(&o.out), "stderr": String::from_utf8_lossy(&o.err),
+    Ok(json!({"exit_code": if o.late { None } else { o.code }, "stdout": String::from_utf8_lossy(&o.out), "stderr": err,
         "timed_out": timed_out, "truncated": o.cut, "files": files}))
 }
 
@@ -517,6 +545,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn git_mounts_only_a_real_git() {
+        let t = std::env::temp_dir().join(format!("strata-sbx-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let ws = |n: &str| { let w = t.join(n); std::fs::create_dir_all(&w).unwrap(); std::fs::canonicalize(w).unwrap() };
+        let (none, dir, file, link) = (ws("none"), ws("dir"), ws("file"), ws("link"));
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        std::fs::write(file.join(".git"), "gitdir: /elsewhere").unwrap();
+        std::os::unix::fs::symlink("/etc", link.join(".git")).unwrap();
+        assert_eq!(git_mount(&none).unwrap(), None);
+        assert_eq!(git_mount(&dir).unwrap(), Some(dir.join(".git")));
+        assert_eq!(git_mount(&file).unwrap(), Some(file.join(".git")));
+        assert_eq!(git_mount(&link).unwrap_err().1, "this folder's .git is a link, remove it first");
+        // A .git a command made is removed (a link without following it); one that was there stays.
+        assert!(!drop_new_git(&dir, true) && dir.join(".git").exists());
+        assert!(drop_new_git(&dir, false) && !dir.join(".git").exists());
+        assert!(drop_new_git(&link, false) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
+        assert!(!drop_new_git(&none, false));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn real_folder_refusals() {
         // The store outside /tmp: a folder around the store is refused for that reason alone.
         let root = std::env::current_dir().unwrap().join(format!("target/strata-sbx-refuse-{}", std::process::id()));
@@ -587,7 +637,7 @@ mod tests {
 
     #[test]
     fn docker_args_lock_the_container_down() {
-        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, false, 20, "echo hi");
+        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, None, 20, "echo hi");
         let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         for (k, v) in [("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges:true"), ("--user", "1000:1000"), ("--pull", "never"),
             ("--pids-limit", "128"), ("--memory", "512m"), ("--memory-swap", "512m"), ("--cpus", "1"), ("--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"),
@@ -598,11 +648,11 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--privileged" || x.contains("docker.sock")));
         assert_eq!(a.last().unwrap(), "echo hi");
         assert!(a[a.len() - 3].contains("sleep 22"));
-        let open = docker_args("n", "img", Path::new("/w"), None, true, false, 20, "x");
+        let open = docker_args("n", "img", Path::new("/w"), None, true, None, 20, "x");
         assert!(!open.iter().any(|x| x == "--network") && open.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
         // A folder with .git: it is mounted again, read-only, after the folder itself; without one, only the folder.
         assert_eq!(a.iter().filter(|x| *x == "--mount").count(), 1);
-        let g = docker_args("n", "img", Path::new("/w,s"), None, false, true, 20, "x");
+        let g = docker_args("n", "img", Path::new("/w,s"), None, false, Some(Path::new("/w,s/.git")), 20, "x");
         let m: Vec<_> = g.windows(2).filter(|w| w[0] == "--mount").map(|w| w[1].as_str()).collect();
         assert_eq!(m, ["type=bind,\"src=/w,s\",dst=/workspace", "type=bind,\"src=/w,s/.git\",dst=/workspace/.git,readonly"]);
     }

@@ -70,6 +70,20 @@ fn runs_a_real_container() {
     eprintln!(".git write: {g}");
     assert_ne!(g["stdout"], "0\n", "{g}");
     assert!(!real.join(".git/hooks/pre-commit").exists() && real.join("ok.txt").exists());
+    // A .git the command makes in a folder on this computer is removed after it: a folder, or a link.
+    std::fs::remove_dir_all(real.join(".git")).unwrap();
+    let m = run(&root, "proj0real", "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit", None, &|| false).unwrap();
+    eprintln!("new .git: {m}");
+    assert!(std::fs::symlink_metadata(real.join(".git")).is_err() && m["stderr"].as_str().unwrap().contains(".git cannot be made"), "{m}");
+    let l = run(&root, "proj0real", "ln -s /etc .git", None, &|| false).unwrap();
+    assert!(std::fs::symlink_metadata(real.join(".git")).is_err(), "{l}");
+    // A .git link that is there anyway (made on this computer): no command runs.
+    std::os::unix::fs::symlink("/etc", real.join(".git")).unwrap();
+    let e = run(&root, "proj0real", "cat .git/hostname", None, &|| false).unwrap_err();
+    assert_eq!(e.1, "this folder's .git is a link, remove it first");
+    // A managed folder may keep a .git it makes.
+    let k = run(&root, chat, "mkdir .git", None, &|| false).unwrap();
+    assert!(ws.join(".git").is_dir(), "{k}");
     let _ = std::fs::remove_dir_all(&real);
     let _ = std::fs::remove_dir_all(&root);
 }
