@@ -727,6 +727,9 @@ impl GpuModel<'_> {
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
+                    // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
+                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
+                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
@@ -754,7 +757,6 @@ impl GpuModel<'_> {
                         _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
@@ -765,9 +767,8 @@ impl GpuModel<'_> {
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
                     if qsel.0 != 0 {
-                        // head_dim 256 with no sink or window on this model; a batch step keeps the mask path (its KV
-                        // lives in the per-row table, not this slot's cache, and rows never take the gather gate).
-                        anyhow::ensure!(hd == 256 && sink_addr == 0 && win == 0, "QSA gather prefill: head_dim {hd}, sink or window");
+                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                        // table, not this slot's cache, and rows never take the gather gate).
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
                     } else {

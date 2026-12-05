@@ -405,6 +405,12 @@ pub(crate) fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
     2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
 }
 
+/// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
+/// kernel's switch names. Prefill keeps the tile sweep for any other layer rather than reach the kernel's trap.
+pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool {
+    hd == 256 && nkv > 0 && nh % nkv == 0 && matches!(nh / nkv, 1 | 2 | 4 | 8 | 12 | 16)
+}
+
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
 /// chunk's `G * C` scores and weights, and the `G` rescale / max / sum words. The single place that knows the layout;
 /// the kernel's `ga_sm` carves the same buffer in the same order.
@@ -2219,6 +2225,16 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    /// The gather gate names exactly the kernel's query groups at head_dim 256; anything else keeps the tile sweep.
+    #[test]
+    fn gather_gate_follows_the_kernel_switch() {
+        for g in [1, 2, 4, 8, 12, 16] { assert!(super::attn_prefill_gather_fits(4 * g, 4, 256), "G {g}"); }
+        for g in [3, 6, 32] { assert!(!super::attn_prefill_gather_fits(4 * g, 4, 256), "G {g}"); }
+        assert!(!super::attn_prefill_gather_fits(16, 2, 128));
+        assert!(!super::attn_prefill_gather_fits(10, 4, 256));
+        assert!(!super::attn_prefill_gather_fits(16, 0, 256));
+    }
+
     #[test]
     fn prune_ptx_drops_only_stale_ptx() {
         let d = std::env::temp_dir().join(format!("strata_prune_{}", std::process::id()));
