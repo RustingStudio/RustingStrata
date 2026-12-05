@@ -958,10 +958,10 @@ impl GpuModel<'_> {
                                     let rows = super::QSA_ROWS.min(t - r0);
                                     if gather {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
-                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, win)?;
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
                                     } else {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, win)?;
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
