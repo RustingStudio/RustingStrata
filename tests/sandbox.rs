@@ -64,6 +64,12 @@ fn runs_a_real_container() {
     let r = run(&root, "proj0real", "printf made > made.txt", None, &|| false).unwrap();
     assert_eq!(r["files"], json!([{"path": "made.txt", "bytes": 4}]), "{r}");
     assert_eq!(std::fs::read(real.join("made.txt")).unwrap(), b"made");
+    // Its .git is read-only in the container: no hook git on this computer would run later.
+    std::fs::create_dir_all(real.join(".git/hooks")).unwrap();
+    let g = run(&root, "proj0real", "echo x > .git/hooks/pre-commit; echo $?; echo y > ok.txt", None, &|| false).unwrap();
+    eprintln!(".git write: {g}");
+    assert_ne!(g["stdout"], "0\n", "{g}");
+    assert!(!real.join(".git/hooks/pre-commit").exists() && real.join("ok.txt").exists());
     let _ = std::fs::remove_dir_all(&real);
     let _ = std::fs::remove_dir_all(&root);
 }

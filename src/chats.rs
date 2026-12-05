@@ -63,13 +63,13 @@ pub fn delete(root: &Path, dir: &str, id: &str) -> R<()> {
 }
 
 /// Saves a project. A `folder` (a folder on this computer the project's commands work in) must pass
-/// `sandbox::real_folder`; it is kept as its full real path.
+/// `sandbox::project_folder` (no other project's folder overlaps it); it is kept as its full real path.
 pub fn project_write(root: &Path, p: &Value) -> R<()> {
     let mut p = p.clone();
     match &p["folder"] {
         Value::Null => {}
         Value::String(f) if f.is_empty() => {}
-        Value::String(f) => { let r = crate::sandbox::real_folder(root, f)?; p["folder"] = r.to_string_lossy().into(); }
+        Value::String(f) => { let r = crate::sandbox::project_folder(root, p["id"].as_str().unwrap_or_default(), f)?; p["folder"] = r.to_string_lossy().into(); }
         _ => return Err(("400 Bad Request", "folder must be a path".into())),
     }
     write(root, PROJECTS, &p)
@@ -160,11 +160,17 @@ mod tests {
         assert!(project_write(&root, &json!({"id": "proj0003", "folder": 5})).is_err());
         assert!(project_write(&root, &p("BAD", 3, "")).is_err());
         // A real folder is kept as its full path; deleting its project leaves it alone.
-        let real = std::env::temp_dir().join(format!("strata-projects-real-{}", std::process::id()));
+        let real = std::env::temp_dir().join(format!("strata-projects-real-{}/r", std::process::id()));
         std::fs::create_dir_all(real.join("sub")).unwrap();
         std::fs::write(real.join("keep.txt"), "k").unwrap();
         project_write(&root, &p("proj0003", 3, &format!("{}/sub/..", real.display()))).unwrap();
         assert_eq!(read(&root, PROJECTS, "proj0003").unwrap()["folder"], std::fs::canonicalize(&real).unwrap().to_string_lossy().as_ref());
+        // Another project cannot take the same folder, one inside it or one around it.
+        std::fs::create_dir_all(real.join("in")).unwrap();
+        for f in [real.clone(), real.join("in"), real.join("..")] {
+            assert_eq!(project_write(&root, &p("proj0004", 4, &f.to_string_lossy())).unwrap_err().1, "another project already uses this folder");
+        }
+        project_write(&root, &p("proj0003", 5, &real.to_string_lossy())).unwrap();
         std::fs::create_dir_all(root.join("workspaces/proj0003")).unwrap();
         project_delete(&root, "proj0003").unwrap();
         assert!(real.join("keep.txt").exists() && !root.join("workspaces/proj0003").exists());
@@ -179,6 +185,6 @@ mod tests {
         assert_eq!(read(&root, CHATS, "chat0002").unwrap()["project"], "proj0002");
         assert_eq!(projects(&root).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&real);
+        let _ = std::fs::remove_dir_all(real.parent().unwrap());
     }
 }
