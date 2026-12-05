@@ -520,9 +520,8 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     if fits_ram() || ONCE.is_completed() { return; }
     let (Ok(p), Ok(m)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return };
     if btrfs_compressed_in(&p, &m) && !uncompressed_file(&p) {
-        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and the model does not fit in RAM, so \
-            every page read again from the drive is decompressed first (about 2x the CPU expert time in issue #168). Copy it into a \
-            folder with `chattr +m` (no compression) or `chattr +C` (no copy-on-write), or onto another file system.", path.display()));
+        ONCE.call_once(|| crate::say!("note: {} is on a btrfs mount with compression and does not fit in RAM, so reading it from the drive is slow. \
+            Copy it into a folder with `chattr +m` or `chattr +C`, or onto another file system.", path.display()));
     }
 }
 

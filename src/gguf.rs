@@ -156,8 +156,12 @@ impl Gguf {
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow.
         #[cfg(target_os = "linux")]
-        if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
-            crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
+        if crate::weights::fits_ram() && !crate::weights::net_fs(path) && {
+            // A command can open the file twice (once to look at the architecture): say it once per file.
+            static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
+        } {
+            crate::say!("reading {} MB of {} into the page cache in the background",
                 g.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
         }
         Ok(g)
