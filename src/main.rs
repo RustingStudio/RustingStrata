@@ -240,6 +240,9 @@ struct Engine {
     /// Sequences in GPU memory at once (`serve --parallel`).
     #[arg(skip)]
     parallel: usize,
+    /// `mtp_model` was found next to the model, not given: drafts stay at the calibrated count, else 0.
+    #[arg(skip)]
+    mtp_auto: bool,
     /// Multimodal projector (mmproj) GGUF used by `--image` (default: an `mmproj*.gguf` next to the model; `none`
     /// loads no projector).
     #[arg(long)]
@@ -572,11 +575,19 @@ impl Engine {
         Ok((interval, self.pretty, self.graph))
     }
 
-    fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
+    fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
         })?;
+        // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
+        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+            && let Some(p) = find_mtp_head(path, &g) {
+            say!("MTP head: {}", p.display());
+            self.mtp_model = Some(p);
+            self.mtp_auto = true;
+        }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
@@ -766,7 +777,7 @@ impl Engine {
             }
         } else if m.draft_model.is_some() && self.mtp.is_none() {
             self.mtp = Some(4);
-        } else if (self.mtp_model.is_some() || self.draft_model.is_some()) && self.mtp.is_none() {
+        } else if (self.mtp_model.is_some() || self.draft_model.is_some()) && !self.mtp_auto && self.mtp.is_none() {
             self.mtp = Some(1);
         } else if ngram_cfg.is_enabled() && self.mtp.is_none() {
             self.mtp = Some(0);
@@ -3393,6 +3404,32 @@ fn model_has_mtp(g: &Gguf, aux: bool) -> bool {
     nextn > 0 || g.meta.keys().any(|k| k.starts_with("dflash.") || k.starts_with("eagle3."))
 }
 
+/// An MTP head GGUF (`Gguf::is_mtp_head`) next to `model` that fits its architecture and width: `mtp-<model file
+/// name>` first, else the only head in the folder. Several heads and none named for the model: none is taken.
+fn find_mtp_head(model: &Path, g: &Gguf) -> Option<PathBuf> {
+    let arch = g.get("general.architecture").ok()?.as_str()?;
+    let key = |h: &Gguf, k: &str| h.get(&format!("{arch}.{k}")).ok().and_then(|v| v.as_u64());
+    let fits = |h: &Gguf| h.is_mtp_head() && h.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| a == arch)
+        && match (key(h, "embedding_length"), key(g, "embedding_length")) { (Some(a), Some(b)) => a == b, _ => true };
+    let dir = model.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name() != model.file_name() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|p| Gguf::head(p).is_ok_and(|h| fits(&h)))
+        .collect();
+    found.sort();
+    pick_mtp_head(model, found)
+}
+
+/// `find_mtp_head`'s choice among the heads `found` next to `model`.
+fn pick_mtp_head(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
+    let want = format!("mtp-{}", model.file_name()?.to_str()?).to_lowercase();
+    match found.iter().position(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase() == want)) {
+        Some(i) => Some(found.swap_remove(i)),
+        None if found.len() == 1 => found.pop(),
+        None => None,
+    }
+}
+
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
@@ -3604,6 +3641,12 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+    // The head file next to a model without one is measured too, as `--mtp-model`, the way later runs find it.
+    let with_head;
+    let s = match (s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
+        Some(p) => { say!("MTP head: {}", p.display()); with_head = CalibSettings { aux: Some(("--mtp-model", p)), ..s.clone() }; &with_head }
+        None => s,
+    };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
     let space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
@@ -5438,7 +5481,8 @@ mod preset_tests {
 
 #[cfg(test)]
 mod flag_tests {
-    use super::{calibrated_split, resolve_flags, vram_margins};
+    use super::{calibrated_split, pick_mtp_head, resolve_flags, vram_margins};
+    use std::path::{Path, PathBuf};
     use clap::Parser;
 
     #[test]
@@ -5561,6 +5605,17 @@ mod flag_tests {
         // A model with a head keeps its drafts.
         let (n, _, k) = resolve_flags(true, 1, 3, 1).unwrap();
         assert!(n.is_empty() && k == 3);
+    }
+
+    /// The head named for the model wins; else the only head is taken, and of several unnamed heads none.
+    #[test]
+    fn mtp_head_named_for_the_model_wins() {
+        let m = Path::new("/m/Qwen-Q4_K_M.gguf");
+        let p = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(pick_mtp_head(m, p(&["/m/a-mtp.gguf", "/m/MTP-qwen-q4_k_m.gguf"])), Some("/m/MTP-qwen-q4_k_m.gguf".into()));
+        assert_eq!(pick_mtp_head(m, p(&["/m/mtp-Q8_0.gguf"])), Some("/m/mtp-Q8_0.gguf".into()));
+        assert_eq!(pick_mtp_head(m, p(&["/m/mtp-Q8_0.gguf", "/m/mtp-BF16.gguf"])), None);
+        assert_eq!(pick_mtp_head(m, vec![]), None);
     }
 
     #[test]

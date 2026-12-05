@@ -210,7 +210,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--chunk N` | calibrated, else 4096 | Prefill chunk in tokens (GPU). |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
-| `--mtp-model PATH` | none | Takes the MTP head from a companion GGUF. |
+| `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
 | `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. |

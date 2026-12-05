@@ -502,12 +502,12 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
 }
 
 /// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
-/// `--draft-model` (a DFlash drafter) takes: the list leaves those out (issue #211). A file whose header does not
-/// read stays listed, so loading it says why.
+/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// A file whose header does not read stays listed, so loading it says why.
 fn loads(p: &Path) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
-    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash")
+    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's

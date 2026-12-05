@@ -276,6 +276,11 @@ impl Gguf {
     /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
     pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
+    /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
+    pub fn is_mtp_head(&self) -> bool {
+        self.tensors.keys().any(|k| k.contains(".nextn.eh_proj.")) && !self.tensors.keys().any(|k| k.starts_with("blk.0."))
+    }
+
     fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
@@ -984,6 +989,18 @@ mod tests {
         for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"] { assert!(is_expert(n), "{n}"); }
         for n in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
             "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] { assert!(!is_expert(n), "{n}"); }
+    }
+
+    /// A file with the nextn block and no layer 0 is an MTP head; a model that carries its own head is not.
+    #[test]
+    fn mtp_head_is_the_nextn_block_alone() {
+        let p = std::env::temp_dir().join(format!("strata-{}-mtp.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.40.nextn.eh_proj.weight", 64), ("blk.40.attn_norm.weight", 64)]);
+        let head = Gguf::head(&p).unwrap().is_mtp_head();
+        write_gguf(&p, &[("blk.0.attn_norm.weight", 64), ("blk.40.nextn.eh_proj.weight", 64)]);
+        let full = Gguf::head(&p).unwrap().is_mtp_head();
+        std::fs::remove_file(&p).unwrap();
+        assert!(head && !full);
     }
 
     /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
