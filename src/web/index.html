@@ -1364,7 +1364,7 @@ const KNOWN_ENV = [
   ['STRATA_STATUS_INTERVAL', 'status refresh interval (e.g. 500ms, 2s)'],
 ];
 $('envkeys').replaceChildren(...KNOWN_ENV.map(([k, h]) => opt(k, `${k} — ${h}`)));
-let envState = {}, envDirty = {};
+let envState = {}, envDirty = {}, advResetPending = false;
 function renderEnv() {
   const merged = { ...envState };
   for (const [k, v] of Object.entries(envDirty)) {
@@ -1416,6 +1416,7 @@ function engineOpts() {
     else if (ty === 'optfloat') o[k] = el.value === '' ? '' : Number(el.value);
     else if (el.value !== '') o[k] = Number(el.value);
   }
+  if (advResetPending) o.reset_auto = true;
   if (Object.keys(envDirty).length) o.env = { ...envDirty };
   return o;
 }
@@ -1444,13 +1445,9 @@ const applyAndReload = noteId => {
 $('eapply').onclick = () => applyAndReload('enote');
 $('advapply').onclick = () => applyAndReload('advnote');
 $('advreset').onclick = () => {
-  for (const id of ['eshort', 'ethreads', 'ebackend', 'esplit', 'ek', 'ev', 'ecpufrac', 'echunk', 'emtp',
-    'erammargin', 'emaxram', 'ehostshare', 'etailskip', 'espec', 'especmax', 'especn', 'especm', 'espechits',
-    'emtpmodel', 'edraftmodel', 'ethinkbudget']) {
-    setv(id, ''); $(id).dataset.dirty = 1;
-  }
-  for (const id of ['ebackend', 'ek', 'ev']) $(id).sync();
-  $('advnote').textContent = 'Auto fields cleared. Click "apply and reload" to apply.';
+  advResetPending = true;
+  for (const id in EO) if (id !== 'mmproj' && id !== 'ple') delete $(id).dataset.dirty;
+  $('advnote').textContent = 'Reset to startup CLI/auto defaults queued. Click "apply and reload" to apply.';
 };
 $('ecalb').onclick = () => { const m = known.find(m => m.loaded); if (m) { $('dlg').close(); load(m.id, true); } };
 // The accent colour: by hand, or from the loaded model's family (green when it is not a known one).
@@ -1520,7 +1517,7 @@ async function load(id, calibrate, path) {
     await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }); status('');
     if (path) { store.set('paths', JSON.stringify([path, ...paths().filter(p => p !== path)].slice(0, 8))); $('path').value = ''; showPaths(); }
     for (const i in EO) if (!calibrate || i === 'emtp' || i === 'echunk') delete $(i).dataset.dirty;
-    if (!calibrate) envDirty = {};
+    if (!calibrate) { envDirty = {}; advResetPending = false; }
   } catch (e) { status(e.message, true); }
   $('model').disabled = $('send').disabled = false; $('model').sync();
   models(); stats();
@@ -1876,11 +1873,11 @@ function selftest() {
       $('mmproj').value = prev; if (was) $('mmproj').dataset.dirty = was; else delete $('mmproj').dataset.dirty;
       return o.mmproj === '/tmp/test-mmproj.gguf';
     }],
-    ['advreset clears numeric and device defaults', () => {
-      $('advreset').click(); $('edevice').value = ''; $('edevice').dataset.dirty = 1;
+    ['advreset queues reset_auto without clobbering CLI defaults', () => {
+      $('advreset').click();
       const o = engineOpts();
-      for (const id in EO) delete $(id).dataset.dirty;
-      return o.ram_margin === '' && o.max_ram === '' && o.thinking_budget === '' && o.spec_draft_n_max === '' && o.device === '0';
+      advResetPending = false;
+      return o.reset_auto === true && o.ctx === undefined && o.kv === undefined && o.device === undefined;
     }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);

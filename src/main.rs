@@ -2884,6 +2884,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
+            // Startup CLI engine state so WebUI "reset auto" restores CLI flags instead of clobbering them.
+            let (cli_engine, cli_ctx) = (engine.clone(), rusting_strata::CTX.load(Relaxed));
             // Per-GGUF mmproj/ple overrides so switching models never leaks one model's projector or PLE table onto another.
             let mut aux_map: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
             if let Some((ref p, _)) = next && (engine.mmproj.is_some() || engine.ple.is_some()) {
@@ -2906,6 +2908,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 engine.ple = saved_ple;
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
+                    if o["reset_auto"] == true {
+                        let (m, pl) = (engine.mmproj.clone(), engine.ple.clone());
+                        engine = cli_engine.clone();
+                        engine.mmproj = m;
+                        engine.ple = pl;
+                        rusting_strata::CTX.store(cli_ctx, Relaxed);
+                    }
                     engine = engine.with(&o)?;
                     // The models outside the main engine read their limit here (`ctx_limit`).
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
@@ -5029,7 +5038,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
             let st_backend = s.stats.lock().unwrap().backend.clone();
             let st_ctx_train = s.stats.lock().unwrap().ctx_train;
-            let mmproj_eff = l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string());
+            let mmproj_eff = l.as_ref().and_then(|l| e.mmproj_for(&l.path)).filter(|p| p.as_os_str() != "none").map(|p| p.display().to_string());
             let ple_eff = l.as_ref().and_then(|l| {
                 if e.ple.as_ref().is_some_and(|p| p.as_os_str() == "none") { None }
                 else { e.ple.as_ref().or(l.ple_file.as_ref()).map(|p| p.display().to_string()) }
@@ -5808,7 +5817,12 @@ mod flag_tests {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
 
-        // Apply & restore roundtrip
+        // `mmproj_for` with `"none"` returns None so `mmproj_effective` never exposes `"none"`.
+        assert_eq!(n.mmproj_for(std::path::Path::new("model.gguf")), None);
+
+        // Apply & restore roundtrip (serialized with ENV_LOCK so parallel tests never race on process env).
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let key = "STRATA_TEST_WEBUI_KNOB";
         let updates = super::parse_env_updates(&serde_json::json!({"env": {key: "42"}})).unwrap();
         let saved = super::apply_env_updates(&updates);

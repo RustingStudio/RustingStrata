@@ -225,7 +225,7 @@ impl Gguf {
 
     /// The external file `per_layer_token_embd.weight` was loaded from, if any.
     pub fn ple_file(&self) -> Option<&Path> {
-        self.ple_file.as_deref()
+        self.ple_file.as_deref().or_else(|| self.tensors.get(PLE_TENSOR).filter(|t| t.file > 0).map(|t| self.file_of(t).0))
     }
 
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
