@@ -1204,7 +1204,7 @@ $('lookup').onclick = async () => {
   try {
     const j = await api('/api/hf/files', { repo: repo() });
     hfFiles = j.files;
-    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${modelName(f.file)}  ${gb(f.bytes)}`)));
+    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${f.file.replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, '')}  ${gb(f.bytes)}`)));
     $('pick').hidden = !j.files.length;
     dlnote(j.files.length ? 'Smaller files run faster, larger ones answer better. Q4_K_M is a good start.' : 'No .gguf files in ' + repo(), !j.files.length);
   } catch (e) { dlnote(e.message, true); }
