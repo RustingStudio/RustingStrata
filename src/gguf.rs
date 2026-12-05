@@ -142,8 +142,10 @@ impl Gguf {
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
         // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
         // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
+        // Not when the model exceeds RAM: locked pages could not be reclaimed, and `weights::cold` relies on that.
         if std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") {
-            g.mlock_experts();
+            if crate::weights::fits_ram() { g.mlock_experts(); }
+            else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
         }
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow.
@@ -215,15 +217,17 @@ impl Gguf {
     }
 
     /// Locks the expert tensors' mapped pages (`mlock`), so memory pressure cannot reclaim them while a prompt streams
-    /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed; the locks last until the
-    /// process exits. Best effort: a failure says a warning and returns, it does not abort the model load.
+    /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed, and then the ranges locked
+    /// before it are released again; the locks last until the process exits. Best effort: a failure says a warning
+    /// and returns, it does not abort the model load.
     pub fn mlock_experts(&self) -> usize {
         let ranges = self.expert_ranges();
         let mut locked = 0usize;
         for (i, &(file, start, len)) in ranges.iter().enumerate() {
             if crate::weights::mlock(start, len) != 0 {
-                crate::say!("warning: expert pages: mlock of {} MB in file {file} (range {}/{}) failed: {}; {} MB locked before it (STRATA_MLOCK_EXPERTS)",
+                crate::say!("warning: expert pages: mlock of {} MB in file {file} (range {}/{}) failed: {}; the {} MB locked before it are released (STRATA_MLOCK_EXPERTS)",
                     len >> 20, i + 1, ranges.len(), std::io::Error::last_os_error(), locked >> 20);
+                for &(_, s, n) in &ranges[..i] { crate::weights::munlock(s, n); }
                 return 0;
             }
             locked += len;
