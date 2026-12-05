@@ -1078,9 +1078,11 @@ $('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isCompo
 $('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; };
 
 // Models: the server's models folder; picking one loads it (the request returns once loaded).
+// A model file's name as the page shows it: without folder, `.gguf`, and a split model's `-00001-of-0000N` (issue #210).
+const modelName = id => id.split(/[\\/]/).pop().replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, '');
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
-  const n = m.id.split('/').pop().replace(/\.gguf$/i, ''), t = [];
+  const n = modelName(m.id), t = [];
   const size = n.match(/(?:^|[-_.])(\d+(?:\.\d+)?)[bB](?=$|[-_.])/), quant = n.match(/(?:^|[-_.])((?:I?Q\d|TQ\d)[A-Za-z0-9_]*|BF16|F16|F32)(?=$|[-.])/i);
   if (rec) t.push('<i class="rec">recommended</i>');
   if (size) t.push(`<i>${size[1]}B</i>`);
@@ -1100,7 +1102,7 @@ function fit(bytes) {
 }
 function modelRow(m, rec) {
   const [cls, text] = fit(m.bytes);
-  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(m.id.split('/').pop().replace(/\.gguf$/i, ''))}</b><span class="sz">${gb(m.bytes)}</span>`
+  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(modelName(m.id))}</b><span class="sz">${gb(m.bytes)}</span>`
     + `<span class="tags">${tags(m, rec)}</span><span class="fit ${cls}" title="Estimate from the file size">${text}</span></span>`;
 }
 // The largest model that fits the graphics card, else the smallest that fits in memory (least spill to RAM).
@@ -1134,7 +1136,7 @@ $('eapply').onclick = () => {
 };
 $('ecalb').onclick = () => { const m = known.find(m => m.loaded); if (m) { $('dlg').close(); load(m.id, true); } };
 // The accent colour: by hand, or from the loaded model's family (green when it is not a known one).
-const family = id => { const n = id.split('/').pop().toLowerCase(); return /qwen/.test(n) ? 'purple' : /deepseek/.test(n) ? 'blue' : /gemma/.test(n) ? 'gemma' : /flint|glm/.test(n) ? 'gray' : 'green'; };
+const family = id => { const n = modelName(id).toLowerCase(); return /qwen/.test(n) ? 'purple' : /deepseek/.test(n) ? 'blue' : /gemma/.test(n) ? 'gemma' : /flint|glm/.test(n) ? 'gray' : 'green'; };
 function tint() {
   // Until the model list arrives, the last colour stays (no green flash on every page load).
   const m = known.find(m => m.loaded), t = $('tint').value !== 'auto' ? $('tint').value : m ? family(m.id) : listed ? 'green' : store.get('tintnow', 'green');
@@ -1153,7 +1155,7 @@ async function models() {
   thinkOpts(j.reasoning_effort);
   const loaded = j.models.find(m => m.loaded), top = best(known);
   $('model').replaceChildren(...(loaded ? [] : [opt('', j.models.length ? 'choose a model' : 'no models yet')]),
-    ...j.models.map(m => opt(m.id, `${m.id.split(/[\\/]/).pop().replace(/\.gguf$/i, '')}  ${gb(m.bytes)}`)));
+    ...j.models.map(m => opt(m.id, `${modelName(m.id)}  ${gb(m.bytes)}`)));
   $('model').value = loaded ? loaded.id : '';
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top));
@@ -1171,7 +1173,8 @@ async function models() {
 async function load(id, calibrate, path) {
   $('model').value = id;
   $('model').disabled = $('send').disabled = true; $('model').sync();
-  status(calibrate ? 'Calibrating ' + id + '… a few minutes' : 'Loading ' + id + '… large models take a minute');
+  const label = modelName(id);
+  status(calibrate ? 'Calibrating ' + label + '… a few minutes' : 'Loading ' + label + '… large models take a minute');
   stats();
   try {
     // Calibration replaces chunk and MTP, so the page's values for them are not sent with it.
@@ -1201,7 +1204,7 @@ $('lookup').onclick = async () => {
   try {
     const j = await api('/api/hf/files', { repo: repo() });
     hfFiles = j.files;
-    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${f.file}  ${gb(f.bytes)}`)));
+    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${modelName(f.file)}  ${gb(f.bytes)}`)));
     $('pick').hidden = !j.files.length;
     dlnote(j.files.length ? 'Smaller files run faster, larger ones answer better. Q4_K_M is a good start.' : 'No .gguf files in ' + repo(), !j.files.length);
   } catch (e) { dlnote(e.message, true); }
@@ -1366,6 +1369,10 @@ function selftest() {
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
+    ['split model name hides shard suffix', () => modelName('hf/AtomicChat/Qwen4-GGUF/Q6_K/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf') === 'Qwen4-35B-A3B-Uncensored-AD-Q6_K'
+      && modelName('C:\\models\\Big-Q4_K_M-00001-of-00002.gguf') === 'Big-Q4_K_M'
+      && modelName('small.Q4.gguf') === 'small.Q4'
+      && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')],
     ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
