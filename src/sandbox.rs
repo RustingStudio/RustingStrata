@@ -1,0 +1,406 @@
+//! Commands a model runs for the chat page, each in a new locked-down container (the `docker` CLI), and the files of
+//! each chat. A chat's files are a host folder, `workspaces/<chat id>`, mounted at `/workspace`; the file routes
+//! read it with `std::fs` and never follow a link a command made.
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_COMMAND: usize = 16 << 10;
+const MAX_OUTPUT: usize = 64 << 10;
+const MAX_FILE: u64 = 32 << 20;
+const MAX_FILES: usize = 1000;
+const DEFAULT_TIMEOUT: u64 = 20;
+const MAX_TIMEOUT: u64 = 60;
+/// Built from the embedded Dockerfile by `setup`. Change the tag when the Dockerfile changes.
+pub const DEFAULT_IMAGE: &str = "rustingstrata-sandbox:1";
+const DOCKERFILE: &str = include_str!("sandbox.Dockerfile");
+
+/// A refusal: HTTP status and a plain message.
+pub type Fail = (&'static str, String);
+type R<T> = Result<T, Fail>;
+fn bad<T>(m: &str) -> R<T> { Err(("400 Bad Request", m.into())) }
+
+/// The image commands run in [`DEFAULT_IMAGE`; `STRATA_SANDBOX_IMAGE`].
+pub fn image() -> String { std::env::var("STRATA_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_IMAGE.into()) }
+
+/// A chat id as the page makes them: 6 to 40 of `a-z0-9`.
+pub fn chat_ok(id: &str) -> bool { (6..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) }
+
+/// A relative file path with `/` between parts: no empty, `.` or `..` part, no NUL, no `\` or `:` (a Windows root, drive
+/// or stream), no Windows device name.
+pub fn path_ok(p: &str) -> bool {
+    let device = |c: &str| {
+        let s = c.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit())
+    };
+    !p.is_empty() && p.len() <= 512 && !p.contains(['\0', '\\', ':', '\n', '\r'])
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !device(c))
+}
+
+/// The folder of a chat under `root` (it may not exist yet).
+pub fn workspace(root: &Path, chat: &str) -> R<PathBuf> {
+    if !chat_ok(chat) { return bad("chat id must be 6 to 40 letters a-z and digits"); }
+    Ok(root.join("workspaces").join(chat))
+}
+
+/// `rel` under `ws`, refused when it is not a plain relative path or when a folder on the way is a link. The last
+/// part may be a link: `read` refuses it, `write` replaces it, `delete` removes the link itself.
+pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
+    if !path_ok(rel) { return bad("file path must be relative, without .. or a drive"); }
+    let mut p = ws.to_path_buf();
+    for c in rel.split('/') {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) { return bad("file path goes through a link"); }
+        p.push(c);
+    }
+    Ok(p)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry { pub path: String, pub bytes: u64, pub modified: u64 }
+
+/// The files under `ws` (links are skipped, not followed), sorted, at most `MAX_FILES`.
+pub fn list(ws: &Path) -> Vec<Entry> {
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Entry>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            if out.len() >= MAX_FILES { return; }
+            let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(String::from)) else { continue };
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if t.is_dir() && depth < 32 { walk(&e.path(), &path, depth + 1, out); }
+            else if t.is_file() && let Ok(m) = e.metadata() {
+                let modified = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                out.push(Entry { path, bytes: m.len(), modified });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ws, "", 0, &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Files in `after` that are new or whose size or time differs from `before`.
+pub fn changed(before: &[Entry], after: &[Entry]) -> Vec<Entry> {
+    after.iter().filter(|a| !before.iter().any(|b| b == *a)).cloned().collect()
+}
+
+pub fn read(ws: &Path, rel: &str) -> R<Vec<u8>> {
+    let p = inside(ws, rel)?;
+    let missing = || ("404 Not Found", format!("no file {rel}"));
+    if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) { return Err(missing()); }
+    let f = std::fs::File::open(&p).map_err(|_| missing())?;
+    let m = f.metadata().map_err(|_| missing())?;
+    if !m.is_file() { return Err(missing()); }
+    // The file opened must be the one checked: a command running meanwhile may have put a link in its place.
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        if !std::fs::symlink_metadata(&p).is_ok_and(|n| n.is_file() && n.ino() == m.ino() && n.dev() == m.dev()) { return bad("file path goes through a link"); }
+    }
+    if m.len() > MAX_FILE { return Err(("413 Content Too Large", "the file is over 32 MB".into())); }
+    let mut b = Vec::new();
+    f.take(MAX_FILE).read_to_end(&mut b).map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+    Ok(b)
+}
+
+/// Writes through a new file renamed into place, so a link at `rel` is replaced, never written through.
+pub fn write(ws: &Path, rel: &str, b: &[u8]) -> R<u64> {
+    if b.len() as u64 > MAX_FILE { return Err(("413 Content Too Large", "the file is over 32 MB".into())); }
+    let p = inside(ws, rel)?;
+    let io = |e: std::io::Error| ("500 Internal Server Error", format!("{rel}: {e}"));
+    let dir = p.parent().unwrap();
+    std::fs::create_dir_all(dir).map_err(io)?;
+    inside(ws, rel)?;
+    let tmp = dir.join(format!(".strata-{}.tmp", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(b)).and_then(|_| std::fs::rename(&tmp, &p));
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r.map_err(io)?;
+    Ok(b.len() as u64)
+}
+
+/// Deletes one file or folder, or the whole workspace without `rel`. A link is removed, not followed.
+pub fn delete(ws: &Path, rel: Option<&str>) -> R<()> {
+    let p = match rel { Some(r) => inside(ws, r)?, None => ws.to_path_buf() };
+    let r = match std::fs::symlink_metadata(&p) {
+        Err(_) => return if rel.is_some() { Err(("404 Not Found", "no such file".into())) } else { Ok(()) },
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+        Ok(_) => std::fs::remove_file(&p),
+    };
+    r.map_err(|e| ("500 Internal Server Error", e.to_string()))
+}
+
+/// What a finished process left.
+struct Out { code: Option<i32>, out: Vec<u8>, err: Vec<u8>, cut: bool, late: bool }
+
+/// Runs `docker args`: output past `cap` bytes per stream is read and dropped; past `limit` or when `stop` says so,
+/// the container `name` is removed and the docker client killed.
+fn exec(args: &[String], input: Option<&[u8]>, limit: Duration, cap: usize, name: Option<&str>, stop: &dyn Fn() -> bool) -> Result<Out, String> {
+    let mut child = Command::new("docker").args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Docker is not installed".to_string() } else { format!("cannot start docker: {e}") })?;
+    if let (Some(i), Some(mut w)) = (input, child.stdin.take()) { let _ = w.write_all(i); }
+    let drain = |r: Box<dyn Read + Send>| std::thread::spawn(move || {
+        let mut r = r;
+        let mut b = Vec::new();
+        let _ = r.by_ref().take(cap as u64 + 1).read_to_end(&mut b);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        let cut = b.len() > cap;
+        b.truncate(cap);
+        (b, cut)
+    });
+    let (o, e) = (drain(Box::new(child.stdout.take().unwrap())), drain(Box::new(child.stderr.take().unwrap())));
+    let end = Instant::now() + limit;
+    let (mut late, mut n) = (false, 0u32);
+    let status = loop {
+        if let Ok(Some(s)) = child.try_wait() { break Some(s); }
+        // `stop` (a closed connection) is looked at every 0.5 s.
+        n += 1;
+        if Instant::now() >= end || (n % 10 == 0 && stop()) {
+            late = Instant::now() >= end;
+            if let Some(name) = name { let _ = Command::new("docker").args(["rm", "-f", name]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let ((out, a), (err, b)) = (o.join().unwrap_or_default(), e.join().unwrap_or_default());
+    Ok(Out { code: status.and_then(|s| s.code()), out, err, cut: a || b, late: late || status.is_none() })
+}
+
+fn last_line(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no message").to_string()
+}
+
+fn docker(args: &[&str], secs: u64) -> Result<Out, String> {
+    exec(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None, Duration::from_secs(secs), MAX_OUTPUT, None, &|| false)
+}
+
+/// `{available, ready, image, error}`: docker answers, and the image is there.
+pub fn status() -> Value {
+    let image = image();
+    let err = match docker(&["version", "--format", "{{.Server.Version}}"], 15) {
+        Err(e) => Some(e),
+        Ok(o) if o.late => Some("Docker does not answer".into()),
+        Ok(o) if o.code != Some(0) => Some(format!("Docker does not answer: {}", last_line(&o.err))),
+        Ok(_) => None,
+    };
+    let ready = err.is_none() && docker(&["image", "inspect", "--format", "{{.Id}}", &image], 15).is_ok_and(|o| o.code == Some(0));
+    json!({"available": err.is_none(), "ready": ready, "image": image, "error": err})
+}
+
+/// Builds the runner image from the embedded Dockerfile, or pulls `STRATA_SANDBOX_IMAGE`. Takes minutes.
+pub fn setup() -> R<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let image = image();
+    let args: Vec<String> = if image == DEFAULT_IMAGE { vec!["build".into(), "-t".into(), image.clone(), "-".into()] } else { vec!["pull".into(), image.clone()] };
+    let o = exec(&args, (image == DEFAULT_IMAGE).then_some(DOCKERFILE.as_bytes()), Duration::from_secs(3600), MAX_OUTPUT, None, &|| false)
+        .map_err(|e| ("502 Bad Gateway", e))?;
+    if o.code != Some(0) { return Err(("502 Bad Gateway", format!("could not make the image {image}: {}", last_line(&o.err)))); }
+    Ok(())
+}
+
+/// The `docker run` arguments for one command: no network (unless `net`), read-only root, no capabilities, no new
+/// privileges, a non-root user, CPU, memory, process and /tmp limits, files up to 32 MB, and a kill inside the
+/// container `timeout` + 2 seconds in, in case this process is gone by then.
+pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, timeout: u64, command: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["run", "--rm", "--init", "--pull", "never", "--name", name].map(String::from).into();
+    if !net { a.extend(["--network", "none"].map(String::from)); }
+    let (u, g) = user.unwrap_or((65534, 65534));
+    let src = ws.to_string_lossy().replace('"', "\"\"");
+    a.extend([
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--pids-limit", "128", "--memory", "512m",
+        "--memory-swap", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--workdir", "/workspace",
+        "--env", "HOME=/tmp", "--stop-timeout", "1",
+    ].map(String::from));
+    a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace"), image.into(), "/bin/sh".into(), "-c".into(),
+        format!("ulimit -f 65536; (sleep {}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"", timeout + 2), "sh".into(), command.into()]);
+    a
+}
+
+/// Runs `command` for `chat` in a new container: `{exit_code, stdout, stderr, timed_out, truncated, files}`, where
+/// `files` are those the command created or changed.
+pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &dyn Fn() -> bool) -> R<Value> {
+    if command.trim().is_empty() || command.len() > MAX_COMMAND { return bad("command must be 1 to 16384 bytes"); }
+    if command.contains('\0') { return bad("command has a NUL byte"); }
+    let ws = workspace(root, chat)?;
+    std::fs::create_dir_all(&ws).map_err(|e| ("500 Internal Server Error", format!("{}: {e}", ws.display())))?;
+    let ws = std::path::absolute(&ws).unwrap_or(ws);
+    // Files belong to the user who runs the server: the owner of the folder just made.
+    #[cfg(unix)]
+    let user = { use std::os::unix::fs::MetadataExt; std::fs::metadata(&ws).ok().map(|m| (m.uid(), m.gid())).filter(|u| u.0 != 0) };
+    #[cfg(not(unix))]
+    let user = None;
+    let secs = timeout.unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
+    let net = std::env::var("STRATA_SANDBOX_NET").as_deref() == Ok("1");
+    let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let before = list(&ws);
+    let args = docker_args(&name, &image(), &ws, user, net, secs, command);
+    crate::detail!("sandbox: docker {}", args.join(" "));
+    let started = Instant::now();
+    // A few seconds more than the command's own time: a new container takes a moment to start.
+    let o = exec(&args, None, Duration::from_secs(secs + 5), MAX_OUTPUT, Some(&name), stop).map_err(|e| ("502 Bad Gateway", e))?;
+    // 137: killed by the timer inside the container.
+    let timed_out = o.late || (o.code == Some(137) && started.elapsed() >= Duration::from_secs(secs));
+    let files: Vec<_> = changed(&before, &list(&ws)).into_iter().map(|e| json!({"path": e.path, "bytes": e.bytes})).collect();
+    Ok(json!({"exit_code": if o.late { None } else { o.code }, "stdout": String::from_utf8_lossy(&o.out), "stderr": String::from_utf8_lossy(&o.err),
+        "timed_out": timed_out, "truncated": o.cut, "files": files}))
+}
+
+/// A route this module answers.
+pub fn route(method: &str, route: &str) -> bool {
+    matches!((method, route), ("GET", "/api/sandbox" | "/api/sandbox/files" | "/api/sandbox/file")
+        | ("POST", "/api/sandbox/setup" | "/api/sandbox/run" | "/api/sandbox/file" | "/api/sandbox/delete"))
+}
+
+/// The value of `key` in the query string, percent-decoded.
+pub fn query(path: &str, key: &str) -> Option<String> {
+    let v = path.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))?;
+    let (b, mut out, mut i) = (v.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'%' => { out.push(u8::from_str_radix(v.get(i + 1..i + 3)?, 16).ok()?); i += 3; }
+            b'+' => { out.push(b' '); i += 1; }
+            c => { out.push(c); i += 1; }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A type a browser will not run as a page or script: images it can show, text, else bytes.
+pub fn content_type(path: &str) -> &'static str {
+    let ext = path.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+    match ext.as_str() {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp",
+        "txt" | "md" | "csv" | "tsv" | "json" | "py" | "rs" | "js" | "ts" | "c" | "h" | "cpp" | "go" | "java" | "sh" | "toml" | "yaml" | "yml"
+        | "log" | "html" | "htm" | "svg" | "css" | "xml" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Answers one sandbox request (the caller has checked who may ask): status, the head lines after the status line
+/// (each ending in CRLF) and the body. `stop` tells a run that the client has gone.
+pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn() -> bool) -> (&'static str, String, Vec<u8>) {
+    let js = |st: &'static str, v: Value| (st, "Content-Type: application/json\r\n".to_string(), v.to_string().into_bytes());
+    let route = path.split('?').next().unwrap_or_default();
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let r: R<(&'static str, String, Vec<u8>)> = (|| Ok(match (method, route) {
+        ("GET", "/api/sandbox") => js("200 OK", status()),
+        ("POST", "/api/sandbox/setup") => { setup()?; js("200 OK", json!({"ready": true})) }
+        ("POST", "/api/sandbox/run") => js("200 OK", run(root, &s("chat"), &s("command"), v["timeout_seconds"].as_u64(), stop)?),
+        ("GET", "/api/sandbox/files") => {
+            let ws = workspace(root, &query(path, "chat").unwrap_or_default())?;
+            js("200 OK", json!({"files": list(&ws).into_iter().map(|e| json!({"path": e.path, "bytes": e.bytes, "modified": e.modified})).collect::<Vec<_>>()}))
+        }
+        ("GET", "/api/sandbox/file") => {
+            let (ws, rel) = (workspace(root, &query(path, "chat").unwrap_or_default())?, query(path, "path").unwrap_or_default());
+            let b = read(&ws, &rel)?;
+            // nosniff and the sandbox policy: a file a model wrote never runs script in the page's origin.
+            ("200 OK", format!("Content-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nContent-Disposition: attachment\r\n", content_type(&rel)), b)
+        }
+        ("POST", "/api/sandbox/file") => {
+            let ws = workspace(root, &s("chat"))?;
+            let b = match (v["content"].as_str(), v["base64"].as_str()) {
+                (Some(t), _) => t.as_bytes().to_vec(),
+                (None, Some(b)) => { use base64::Engine; base64::engine::general_purpose::STANDARD.decode(b).or_else(|_| bad("base64 does not decode"))? }
+                _ => return bad("give content or base64"),
+            };
+            js("200 OK", json!({"bytes": write(&ws, &s("path"), &b)?}))
+        }
+        ("POST", "/api/sandbox/delete") => {
+            let ws = workspace(root, &s("chat"))?;
+            delete(&ws, v["path"].as_str())?;
+            js("200 OK", json!({"deleted": true}))
+        }
+        _ => js("404 Not Found", json!({"error": {"message": "no such route", "type": "not_found_error"}})),
+    }))();
+    r.unwrap_or_else(|(st, m)| {
+        let ty = if st.starts_with('4') { "invalid_request_error" } else { "server_error" };
+        js(st, json!({"error": {"message": m, "type": ty}}))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_and_paths() {
+        for id in ["abc123", "k3j4h5g6f7d8s9a0", &"a".repeat(40)] { assert!(chat_ok(id), "{id}"); }
+        for id in ["", "abc12", "ABC123", "abc-123", "../etc", "abc 123", &"a".repeat(41)] { assert!(!chat_ok(id), "{id}"); }
+        for p in ["a.txt", "src/main.py", "a/b/c.d", ".hidden", "cone.txt/com10"] { assert!(path_ok(p), "{p}"); }
+        for p in ["", "/etc/passwd", "../x", "a/../x", "a//b", "a/./b", "a/", "x\0y", "a\\b", "C:/x", "C:x", "\\\\srv\\s", "a:stream",
+            "NUL", "con.txt", "a/COM1", "lpt9.log", "a\nb", &"a".repeat(513)] { assert!(!path_ok(p), "{p:?}"); }
+        assert_eq!(query("/f?chat=abc123&path=a%2Fb+c.txt", "path").as_deref(), Some("a/b c.txt"));
+        assert_eq!(query("/f?chat=abc123", "path"), None);
+        assert_eq!(query("/f?path=%zz", "path"), None);
+        for p in ["a.html", "b.SVG", "c.htm", "d.xhtml", "e", "f.pdf"] { assert!(!content_type(p).contains("html") && !content_type(p).contains("svg"), "{p}"); }
+    }
+
+    #[test]
+    fn files_round_trip_and_diff() {
+        let ws = std::env::temp_dir().join(format!("strata-sandbox-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        assert_eq!(write(&ws, "a/b.txt", b"hi").unwrap(), 2);
+        assert_eq!(read(&ws, "a/b.txt").unwrap(), b"hi");
+        let before = list(&ws);
+        assert_eq!(before.iter().map(|e| (e.path.as_str(), e.bytes)).collect::<Vec<_>>(), [("a/b.txt", 2)]);
+        write(&ws, "c.txt", b"x").unwrap();
+        write(&ws, "a/b.txt", b"hello").unwrap();
+        let ch: Vec<_> = changed(&before, &list(&ws)).into_iter().map(|e| e.path).collect();
+        assert_eq!(ch, ["a/b.txt", "c.txt"]);
+        assert!(changed(&list(&ws), &list(&ws)).is_empty());
+        assert_eq!(read(&ws, "nope").unwrap_err().0, "404 Not Found");
+        assert_eq!(read(&ws, "a").unwrap_err().0, "404 Not Found");
+        delete(&ws, Some("a")).unwrap();
+        assert_eq!(list(&ws).len(), 1);
+        delete(&ws, None).unwrap();
+        assert!(!ws.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_never_followed() {
+        let base = std::env::temp_dir().join(format!("strata-sandbox-link-{}", std::process::id()));
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), ws.join("f")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("d")).unwrap();
+        assert!(read(&ws, "f").is_err());
+        assert!(read(&ws, "d/secret").is_err());
+        assert!(write(&ws, "d/new", b"x").is_err());
+        assert!(!outside.join("new").exists());
+        assert!(list(&ws).is_empty());
+        // Writing at a link's name replaces the link; deleting a link removes the link.
+        write(&ws, "f", b"x").unwrap();
+        assert!(std::fs::symlink_metadata(ws.join("f")).unwrap().is_file());
+        delete(&ws, Some("d")).unwrap();
+        assert!(outside.join("secret").exists());
+        delete(&ws, None).unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("secret")).unwrap(), "s");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn docker_args_lock_the_container_down() {
+        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, 20, "echo hi");
+        let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
+        for (k, v) in [("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges:true"), ("--user", "1000:1000"), ("--pull", "never"),
+            ("--pids-limit", "128"), ("--memory", "512m"), ("--memory-swap", "512m"), ("--cpus", "1"), ("--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"),
+            ("--mount", "type=bind,\"src=/w,s\",dst=/workspace"), ("--name", "n")] {
+            assert!(has(k, v), "{k} {v}: {a:?}");
+        }
+        for f in ["--read-only", "--rm", "--init"] { assert!(a.iter().any(|x| x == f), "{f}"); }
+        assert!(!a.iter().any(|x| x == "--privileged" || x.contains("docker.sock")));
+        assert_eq!(a.last().unwrap(), "echo hi");
+        assert!(a[a.len() - 3].contains("sleep 22"));
+        let open = docker_args("n", "img", Path::new("/w"), None, true, 20, "x");
+        assert!(!open.iter().any(|x| x == "--network") && open.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
+    }
+}

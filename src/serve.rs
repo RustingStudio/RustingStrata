@@ -24,7 +24,7 @@ pub struct Request {
 }
 
 /// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
-/// are present). Headers are capped at 64 KiB and the body at 8 MiB.
+/// are present). Headers are capped at 64 KiB and the body at 8 MiB (256 MiB for a saved chat, 48 MiB for a sandbox file).
 pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
     let mut h = r.take(64 << 10);
     let mut line = String::new();
@@ -55,7 +55,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             _ => {}
         }
     }
-    const MAX: usize = 8 << 20;
+    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more.
+    let max: usize = match path.split('?').next().unwrap_or_default() { "/api/chat" => 256 << 20, "/api/sandbox/file" => 48 << 20, _ => 8 << 20 };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
     // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
@@ -67,7 +68,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
             let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
             if n == 0 { break; }
-            if n > MAX - body.len() { bail!("body too large"); }
+            if n > max - body.len() { bail!("body too large"); }
             let at = body.len();
             r.by_ref().take(n as u64).read_to_end(&mut body)?;
             if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
@@ -81,7 +82,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
         }
     } else {
-        if len > MAX { bail!("body too large"); }
+        if len > max { bail!("body too large"); }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
