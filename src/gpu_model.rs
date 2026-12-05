@@ -4477,7 +4477,25 @@ mod tests {
     fn no_cache_has_no_fast_path_bytes() {
         fn _uses(g: &GpuModel) -> (bool, usize) { (g.expert_fast_path(), g.expert_bytes_per_token()) }
     }
-    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP device), one slot of 2048 positions whose
+    /// Device 0 of HIP, else of CUDA; `None` (skip, with both reasons) when neither opens. A HIP error of any kind
+    /// skips: in one process HIP does not open again after a Vulkan test (`backend::open(None, ..)` on an AMD card)
+    /// ran between two HIP ones (`hipInit`: no ROCm-capable device).
+    fn test_device(name: &str) -> Option<Box<dyn crate::backend::Backend>> {
+        let hip = match crate::hip::Gpu::new(0) {
+            Ok(g) => return Some(Box::new(g)),
+            Err(e) => e,
+        };
+        match crate::cuda::Gpu::new(0) {
+            Ok(g) => Some(Box::new(g)),
+            Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
+                eprintln!("{name}: no HIP or CUDA device, skipping (hip: {hip:#}; cuda: {e:#})");
+                None
+            }
+            Err(e) => panic!("{name}: CUDA device 0: {e:#}"),
+        }
+    }
+
+    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP or CUDA device), one slot of 2048 positions whose
     /// attention K/V starts at `KV_START` and grows (`STRATA_KV_GROW_MOE`, so an MoE grows too). Expert placement and
     /// the prefill's CPU share are fixed, so two runs of one prompt compute the same bits.
     fn with_growing_slot(name: &str, f: impl FnOnce(&mut GpuModel<'_>)) { with_growing_slot_ctx(name, 2048, f) }
@@ -4488,7 +4506,7 @@ mod tests {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = std::env::var_os("STRATA_MODEL") else { return eprintln!("{name}: STRATA_MODEL unset, skipping") };
         let Ok(g) = crate::gguf::Gguf::open(p.as_ref()) else { return eprintln!("{name}: {} is not a readable GGUF, skipping", std::path::Path::new(&p).display()) };
-        let Ok(gpu) = crate::hip::Gpu::new(0) else { return eprintln!("{name}: no HIP device, skipping") };
+        let Some(gpu) = test_device(name) else { return };
         let m = crate::model::Model::load(&g).unwrap();
         // SAFETY: LOCK serializes the tests that set these; no other library test reads them.
         unsafe {
@@ -4496,7 +4514,7 @@ mod tests {
             std::env::set_var("STRATA_FIXED_EXPERTS", "1");
             std::env::set_var("STRATA_CPU_FRAC", "0.5");
         }
-        let gm = GpuModel::load(&m, Box::new(gpu), ctx, 256, 3000 << 20, 0);
+        let gm = GpuModel::load(&m, gpu, ctx, 256, 3000 << 20, 0);
         unsafe { std::env::remove_var("STRATA_KV_GROW_MOE"); std::env::remove_var("STRATA_FIXED_EXPERTS") }
         let mut gm = gm.unwrap();
         gm.adapt_every = 0;
