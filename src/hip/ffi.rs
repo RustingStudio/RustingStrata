@@ -318,6 +318,9 @@ impl Rtc {
             std::ffi::CString::new("-O3")?,
             std::ffi::CString::new("--std=c++17")?,
         ];
+        if arch.starts_with("gfx10") {
+            opts.push(std::ffi::CString::new("-mno-wavefrontsize64")?);
+        }
         for dir in self.include_dirs() { opts.push(std::ffi::CString::new(format!("-I{}", dir.display()))?); }
         for e in extra { opts.push(std::ffi::CString::new(*e)?); }
         let ptrs: Vec<*const c_char> = opts.iter().map(|o| o.as_ptr()).collect();
