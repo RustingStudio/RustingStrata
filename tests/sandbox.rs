@@ -1,6 +1,6 @@
 //! The sandbox with a real container. Needs docker; pulls `alpine:3.21` if it is missing. Skipped, with a note, when
 //! docker does not answer.
-use rusting_strata::sandbox::{delete, read, run, setup, status, workspace};
+use rusting_strata::sandbox::{answer, delete, read, run, setup, status, workspace};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,19 @@ fn runs_a_real_container() {
     assert!(t.elapsed() < Duration::from_secs(10));
     let left = std::process::Command::new("docker").args(["ps", "-aq", "--filter", &format!("name=strata-sandbox-{chat}")]).output().unwrap();
     assert!(left.stdout.is_empty(), "containers left: {}", String::from_utf8_lossy(&left.stdout));
+    // While a command runs, the file routes of its chat wait (409); after it they answer.
+    let q = format!("/api/sandbox/file?chat={chat}&path=out/f.txt");
+    let r2 = root.clone();
+    let h = std::thread::spawn(move || run(&r2, chat, "sleep 3", None, &|| false).unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    let during = answer(&root, "GET", &q, b"", &|| false);
+    eprintln!("file read during a run: {} {}", during.0, String::from_utf8_lossy(&during.2));
+    assert_eq!(during.0, "409 Conflict");
+    assert_eq!(run(&root, chat, "true", None, &|| false).err().unwrap().0, "409 Conflict");
+    h.join().unwrap();
+    let after = answer(&root, "GET", &q, b"", &|| false);
+    eprintln!("file read after it: {} {}", after.0, String::from_utf8_lossy(&after.2));
+    assert_eq!((after.0, after.2.as_slice()), ("200 OK", &b"abc"[..]));
     let big = run(&root, chat, "yes | head -c 200000", None, &|| false).unwrap();
     assert_eq!((big["truncated"].as_bool(), big["stdout"].as_str().unwrap().len()), (Some(true), 65536));
     delete(&ws, None).unwrap();

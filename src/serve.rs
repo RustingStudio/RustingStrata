@@ -24,8 +24,12 @@ pub struct Request {
 }
 
 /// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
-/// are present). Headers are capped at 64 KiB and the body at 8 MiB (256 MiB for a saved chat, 48 MiB for a sandbox file).
-pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
+/// are present). Headers are capped at 64 KiB and the body at 8 MiB.
+pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> { read_request_with(r, &|_| false) }
+
+/// [`read_request`], but a saved chat may be 256 MiB and a sandbox file 48 MiB when `big` passes the request's head
+/// (its body still empty): the caller's guard, so a stranger cannot make the server hold that much.
+pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
     let mut h = r.take(64 << 10);
     let mut line = String::new();
     h.read_line(&mut line)?;
@@ -55,8 +59,14 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             _ => {}
         }
     }
-    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more.
-    let max: usize = match path.split('?').next().unwrap_or_default() { "/api/chat" => 256 << 20, "/api/sandbox/file" => 48 << 20, _ => 8 << 20 };
+    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+    // but only from someone the guard lets in.
+    let mut q = Request { method, path, host, auth, json, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let max: usize = match q.path.split('?').next().unwrap_or_default() {
+        "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
+        "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
+        _ => 8 << 20,
+    };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
     // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
@@ -86,7 +96,8 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
-    Ok(Request { method, path, host, auth, json, proxied, origin, cors_headers, body, queued: None })
+    q.body = body;
+    Ok(q)
 }
 
 /// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
