@@ -1235,6 +1235,12 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
         u32 sc1 = __shfl_sync(0xffffffff, b1, 8 * t + 4 + tp);  // B[2tp+8][2t+1], B[2tp+9][2t+1]
         // The four k values 2tp, 2tp+1, 2tp+8, 2tp+9 of A (row g in ar, row g+8 in ar8) and of B (column 2t in
         // bc, column 2t+1 in bc1), low half first.
+#if STRATA_HIP && MMA_AMD == 1 && __has_builtin(__builtin_amdgcn_fdot2)
+        c[0] = strata_hip::fdot2(sa0, sb0, c[0]); c[0] = strata_hip::fdot2(sa2, sb1, c[0]);
+        c[1] = strata_hip::fdot2(sa0, sc0, c[1]); c[1] = strata_hip::fdot2(sa2, sc1, c[1]);
+        c[2] = strata_hip::fdot2(sa1, sb0, c[2]); c[2] = strata_hip::fdot2(sa3, sb1, c[2]);
+        c[3] = strata_hip::fdot2(sa1, sc0, c[3]); c[3] = strata_hip::fdot2(sa3, sc1, c[3]);
+#else
         float ar[4] = {h2f((u16)sa0), h2f((u16)(sa0 >> 16)), h2f((u16)sa2), h2f((u16)(sa2 >> 16))};
         float ar8[4] = {h2f((u16)sa1), h2f((u16)(sa1 >> 16)), h2f((u16)sa3), h2f((u16)(sa3 >> 16))};
         float bc[4] = {h2f((u16)sb0), h2f((u16)(sb0 >> 16)), h2f((u16)sb1), h2f((u16)(sb1 >> 16))};
@@ -1246,6 +1252,7 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
             c[2] = fmaf(ar8[i], bc[i], c[2]);
             c[3] = fmaf(ar8[i], bc1[i], c[3]);
         }
+#endif
     }
 #endif
 #else
@@ -1528,6 +1535,9 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
 
 #ifndef GEMM_BM
 #define GEMM_BM 128
+#endif
+#ifndef MMA_AMD
+#define MMA_AMD 0
 #endif
 #ifndef GEMM_BK
 #define GEMM_BK 64
