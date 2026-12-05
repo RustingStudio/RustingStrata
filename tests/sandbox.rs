@@ -56,5 +56,14 @@ fn runs_a_real_container() {
     let big = run(&root, chat, "yes | head -c 200000", None, &|| false).unwrap();
     assert_eq!((big["truncated"].as_bool(), big["stdout"].as_str().unwrap().len()), (Some(true), 65536));
     delete(&ws, None).unwrap();
+    // A project with a folder on this computer: its commands run in that folder and the files stay there.
+    let real = std::env::temp_dir().join(format!("strata-sandbox-real-{}", std::process::id()));
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(root.join("projects")).unwrap();
+    std::fs::write(root.join("projects/proj0real.json"), json!({"folder": real}).to_string()).unwrap();
+    let r = run(&root, "proj0real", "printf made > made.txt", None, &|| false).unwrap();
+    assert_eq!(r["files"], json!([{"path": "made.txt", "bytes": 4}]), "{r}");
+    assert_eq!(std::fs::read(real.join("made.txt")).unwrap(), b"made");
+    let _ = std::fs::remove_dir_all(&real);
     let _ = std::fs::remove_dir_all(&root);
 }

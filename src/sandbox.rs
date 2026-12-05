@@ -1,6 +1,6 @@
 //! Commands a model runs for the chat page, each in a new locked-down container (the `docker` CLI), and the files of
-//! each chat. A chat's files are a host folder, `workspaces/<chat id>`, mounted at `/workspace`; the file routes
-//! read it with `std::fs` and never follow a link a command made.
+//! each chat. A chat's files are a host folder, `workspaces/<chat id>` (or its project's, see `workspace`), mounted at
+//! `/workspace`; the file routes read it with `std::fs` and never follow a link a command made.
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -82,10 +82,29 @@ pub fn path_ok(p: &str) -> bool {
         && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !device(c))
 }
 
-/// The folder of a chat under `root` (it may not exist yet).
+/// The folder of a chat or project under `root` (it may not exist yet): `workspaces/<key>`, or the folder on this
+/// computer that project `key` names (`projects/<key>.json`), checked again each time.
 pub fn workspace(root: &Path, chat: &str) -> R<PathBuf> {
     if !chat_ok(chat) { return bad("chat id must be 6 to 40 letters a-z and digits"); }
-    Ok(root.join("workspaces").join(chat))
+    let p: Value = std::fs::read(root.join("projects").join(format!("{chat}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    match p["folder"].as_str() {
+        Some(f) if !f.is_empty() => real_folder(root, f),
+        _ => Ok(root.join("workspaces").join(chat)),
+    }
+}
+
+/// `f` as a folder on this computer a project may work in: a full path to a folder that exists, not the disk root,
+/// not the home folder itself, and not the store `root` or anything inside it or around it. Links are resolved.
+pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
+    if !Path::new(f).is_absolute() { return bad("folder must be a full path"); }
+    let c = std::fs::canonicalize(f).or_else(|_| bad("no such folder"))?;
+    if !c.is_dir() { return bad("not a folder"); }
+    if c.parent().is_none() { return bad("the disk root cannot be a project folder"); }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|h| std::fs::canonicalize(h).ok());
+    if home.as_deref() == Some(c.as_path()) { return bad("the home folder itself cannot be a project folder"); }
+    let store = std::fs::canonicalize(root).or_else(|_| std::path::absolute(root)).unwrap_or_else(|_| root.to_path_buf());
+    if c.starts_with(&store) || store.starts_with(&c) { return bad("the server's own folder cannot be a project folder"); }
+    Ok(c)
 }
 
 /// `rel` under `ws`, refused when it is not a plain relative path or when a folder on the way is a link. The last
@@ -103,13 +122,15 @@ pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub path: String, pub bytes: u64, pub modified: u64 }
 
-/// The files under `ws` (links are skipped, not followed), sorted, at most `MAX_FILES`.
+/// The files under `ws` (links are skipped, not followed; so are `.git`, `node_modules` and `target`), sorted, at
+/// most `MAX_FILES`.
 pub fn list(ws: &Path) -> Vec<Entry> {
     fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Entry>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             if out.len() >= MAX_FILES { return; }
             let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(String::from)) else { continue };
+            if t.is_dir() && matches!(name.as_str(), ".git" | "node_modules" | "target") { continue; }
             let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             if t.is_dir() && depth < 32 { walk(&e.path(), &path, depth + 1, out); }
             else if t.is_file() && let Ok(m) = e.metadata() {
@@ -374,6 +395,8 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn(
         }
         ("POST", "/api/sandbox/delete") => {
             let ws = workspace(root, &s("chat"))?;
+            // A folder on this computer is never emptied whole; its files one at a time are fine.
+            if v["path"].is_null() && !ws.starts_with(root.join("workspaces")) { return bad("a folder on this computer is never deleted whole"); }
             delete(&ws, v["path"].as_str())?;
             js("200 OK", json!({"deleted": true}))
         }
@@ -400,6 +423,44 @@ mod tests {
         assert_eq!(query("/f?chat=abc123", "path"), None);
         assert_eq!(query("/f?path=%zz", "path"), None);
         for p in ["a.html", "b.SVG", "c.htm", "d.xhtml", "e", "f.pdf"] { assert!(!content_type(p).contains("html") && !content_type(p).contains("svg"), "{p}"); }
+    }
+
+    #[test]
+    fn project_folders() {
+        let t = std::env::temp_dir().join(format!("strata-sbx-proj-{}", std::process::id()));
+        let (root, real) = (t.join("store"), t.join("real"));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(real.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("projects")).unwrap();
+        std::fs::write(real.join("a.txt"), "a").unwrap();
+        std::fs::write(real.join("node_modules/x/b.js"), "b").unwrap();
+        std::fs::write(real.join(".git/HEAD"), "h").unwrap();
+        // A plain key and a project without a folder: the managed folder.
+        assert_eq!(workspace(&root, "proj0001").unwrap(), root.join("workspaces/proj0001"));
+        std::fs::write(root.join("projects/proj0001.json"), json!({"folder": ""}).to_string()).unwrap();
+        assert_eq!(workspace(&root, "proj0001").unwrap(), root.join("workspaces/proj0001"));
+        // A project with a folder on this computer: that folder, with the heavy folders left out of the list.
+        let rc = std::fs::canonicalize(&real).unwrap();
+        std::fs::write(root.join("projects/proj0002.json"), json!({"folder": rc}).to_string()).unwrap();
+        assert_eq!(workspace(&root, "proj0002").unwrap(), rc);
+        assert_eq!(list(&rc).iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        // Refused: the disk root, home, the store, inside it, around it, a file, a relative path; checked again on use.
+        let home = std::env::var("HOME").unwrap();
+        for f in ["/".to_string(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
+            real.join("a.txt").display().to_string(), "real".into()] { assert!(real_folder(&root, &f).is_err(), "{f}"); }
+        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": "/"}).to_string()).unwrap();
+        assert!(workspace(&root, "proj0003").is_err());
+        // The whole folder is never deleted through the route; one file is.
+        let no = || false;
+        let del = |b: Value| answer(&root, "POST", "/api/sandbox/delete", b.to_string().as_bytes(), &no).0;
+        assert_eq!(del(json!({"chat": "proj0002"})), "400 Bad Request");
+        assert_eq!(del(json!({"chat": "proj0002", "path": "a.txt"})), "200 OK");
+        assert!(rc.exists() && !rc.join("a.txt").exists() && rc.join(".git/HEAD").exists());
+        std::fs::create_dir_all(root.join("workspaces/proj0001")).unwrap();
+        assert_eq!(del(json!({"chat": "proj0001"})), "200 OK");
+        assert!(!root.join("workspaces/proj0001").exists());
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

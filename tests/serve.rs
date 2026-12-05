@@ -842,6 +842,62 @@ fn serve_mcp_routes() {
     r.unwrap();
 }
 
+/// The project routes: admin only; a project's chats share its folder; deleting it keeps its chats and a real folder.
+#[test]
+fn serve_project_routes() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-serve-projects-{}", std::process::id()));
+    let real = std::env::temp_dir().join(format!("strata-serve-projects-real-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
+        .arg("--models-dir").arg(&dir).arg("--mcp").arg(dir.join("mcp.json")).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let req = |method: &str, path: &str, key: &str, body: &str| -> (String, serde_json::Value) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), serde_json::from_str(body).unwrap_or_default())
+    };
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ok = |m: &str, p: &str, b: serde_json::Value| { let (st, v) = req(m, p, root, &b.to_string()); assert!(st.contains("200"), "{p} {st} {v}"); v };
+        ok("POST", "/api/project", serde_json::json!({"id": "proj0001", "name": "Site", "at": 1, "system": "Use tabs."}));
+        assert!(req("GET", "/api/projects", acme, "").0.contains("403"));
+        assert_eq!(ok("GET", "/api/projects", serde_json::json!(null))["projects"][0]["name"], "Site");
+        ok("POST", "/api/chat", serde_json::json!({"id": "chat0001", "title": "c", "at": 2, "project": "proj0001"}));
+        assert_eq!(ok("GET", "/api/chats", serde_json::json!(null))["chats"][0]["project"], "proj0001");
+        // The project key reaches the project's folder from the file routes.
+        ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0001", "path": "a.txt", "content": "A"}));
+        assert!(dir.join("workspaces/proj0001/a.txt").exists());
+        // A real folder: the store and the disk root are refused, a test folder is used and never emptied whole.
+        for f in ["/".to_string(), dir.display().to_string()] {
+            assert!(req("POST", "/api/project", root, &serde_json::json!({"id": "proj0002", "at": 3, "folder": f}).to_string()).0.contains("400"), "{f}");
+        }
+        ok("POST", "/api/project", serde_json::json!({"id": "proj0002", "name": "Real", "at": 3, "folder": real}));
+        ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0002", "path": "b.txt", "content": "B"}));
+        assert!(real.join("b.txt").exists());
+        assert!(req("POST", "/api/sandbox/delete", root, r#"{"chat": "proj0002"}"#).0.contains("400"));
+        ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0002"}));
+        assert!(real.join("b.txt").exists());
+        // Deleting a project deletes its managed folder; its chat stays, without a project.
+        ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0001"}));
+        assert!(!dir.join("workspaces/proj0001").exists());
+        assert!(ok("GET", "/api/chat?id=chat0001", serde_json::json!(null)).get("project").is_none());
+        assert_eq!(ok("GET", "/api/projects", serde_json::json!(null))["projects"], serde_json::json!([]));
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&real);
+    r.unwrap();
+}
+
 /// Without an API key the MCP routes answer only a loopback peer that names a loopback host and came through no proxy.
 #[test]
 fn keyless_mcp_routes_refuse_a_proxy() {
