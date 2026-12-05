@@ -249,9 +249,9 @@ pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_s
 fn parse_kv_mode(s: &str) -> u32 {
     match s {
         "q2" => 3, "q4" => 2, "q8" => 1,
-        "turbo4" | "turboquant" => 4,
-        "turbo3" => 5,
-        "turbo2" => 6,
+        "turbo4" | "turboquant" | "4" => 4,
+        "turbo3" | "3" => 5,
+        "turbo2" | "2" => 6,
         _ => 0,
     }
 }
@@ -260,9 +260,9 @@ pub fn kv_k_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_K") { return parse_kv_mode(&s); }
     if let Ok(s) = std::env::var("STRATA_KV") {
         return match s.as_str() {
-            "turbo4-3" | "turbo4v3" => 4, "turbo4-2" | "turbo4v2" => 4,
-            "turbo3-2" | "turbo3v2" => 5,
-            other => parse_kv_mode(other),
+            "turbo4v3" | "turbo4v2" => 4, "turbo3v2" => 5,
+            // "a-b" is a K/V pair ("f16-q8", the legacy "turbo4-3"): each side through the name table.
+            other => match other.split_once('-') { Some((k, _)) => parse_kv_mode(k), None => parse_kv_mode(other) },
         };
     }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
@@ -272,9 +272,8 @@ pub fn kv_v_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_V") { return parse_kv_mode(&s); }
     if let Ok(s) = std::env::var("STRATA_KV") {
         return match s.as_str() {
-            "turbo4-3" | "turbo4v3" => 5, "turbo4-2" | "turbo4v2" => 6,
-            "turbo3-2" | "turbo3v2" => 6,
-            other => parse_kv_mode(other),
+            "turbo4v3" | "turbo3v2" => 5, "turbo4v2" => 6,
+            other => match other.split_once('-') { Some((_, v)) => parse_kv_mode(v), None => parse_kv_mode(other) },
         };
     }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
