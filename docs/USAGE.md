@@ -204,7 +204,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
-- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size. The other turbo types are narrower.
+- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size (72 B per 128 values). `turbo3` packs in 3 bits,
+  50 B per 128 values; the other turbo types are narrower. A composite name (`turbo4-3`, `turbo3-2`) pairs a K and a V
+  half, and a `turbo3` half is 3-bit like `turbo3`, not 4-bit.
 - Every type but `f16` rounds keys and values, so the output can differ.
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
 - Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.

@@ -111,10 +111,14 @@ float tq_group_reduce(float cs, uint slot) {
 }
 // Store one rotated, quantized value. Active lanes join the reduction; inactive ones contribute no energy and write nothing.
 void tq_put(U16 c, uint e, uint hd, float x, float norm, bool valid, uint bits, uint slot) {
-    // Centroids are calibrated for a 128-value WHT group. A 64-value group has twice the variance, so scale
-    // the norm by sqrt(128 / group) on store and keep the corrected norm in the same scaled units.
-    uint gw = hd >= 128u ? 128u : hd;
-    float qnorm = norm * sqrt_(fdiv(128.0, float(gw)));
+    float qnorm = norm;
+    if (bits == 3u) {
+        // The 3-bit centroids are calibrated for a unit-L2 128-value WHT group; a 64-value group has twice that
+        // variance, so scale the norm by sqrt(128 / group) on store and keep the corrected norm in the same scaled
+        // units. Other bit widths keep the unscaled norm, so turbo4/turbo2 store the values they did before.
+        uint gw = hd >= 128u ? 128u : hd;
+        qnorm = norm * sqrt_(fdiv(128.0, float(gw)));
+    }
     int q = tq_nearest(bits, fdiv(x, qnorm));
     uint we = e % hd, g = we >> 7u, w = we & 127u;
     float cen = tq_centroid(bits, q);
@@ -122,7 +126,7 @@ void tq_put(U16 c, uint e, uint hd, float x, float norm, bool valid, uint bits, 
     if (bits == 3u) {
         // 2-bit code plane plus 1-bit sign plane, then one corrected fp16 norm per 128 values: 50 B per group.
         uint mag = uint(q & 3), sign = uint(q >> 2);
-        uint r = e / hd * (3u * hd / 8u + hd / 64u);
+        uint r = e / hd * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
         uint m4 = mag | (subgroupShuffleXor(mag, 1u) << 2) | (subgroupShuffleXor(mag, 2u) << 4) | (subgroupShuffleXor(mag, 3u) << 6);
         uint s8 = sign | (subgroupShuffleXor(sign, 1u) << 1) | (subgroupShuffleXor(sign, 2u) << 2)
                 | (subgroupShuffleXor(sign, 3u) << 3) | (subgroupShuffleXor(sign, 4u) << 4)
@@ -142,7 +146,7 @@ void tq_put(U16 c, uint e, uint hd, float x, float norm, bool valid, uint bits, 
 float tq_ldkv(U16 c, uint off, uint hd, uint bits) {
     uint we = off % hd;
     if (bits == 3u) {
-        uint r = off / hd * (3u * hd / 8u + hd / 64u);
+        uint r = off / hd * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
         float norm = float(uint16BitsToHalf(c.v[(r + 3u * hd / 8u) / 2u + (we >> 7u)]));
         uint m = (uint(U8(uint64_t(c)).v[r + we / 4u]) >> (2u * (we & 3u))) & 3u;
         uint s = (uint(U8(uint64_t(c)).v[r + hd / 4u + we / 8u]) >> (we & 7u)) & 1u;
@@ -157,7 +161,7 @@ float tq_ldkv(U16 c, uint off, uint hd, uint bits) {
 uint tq_ldkv2(U16 c, uint off, uint hd, uint bits) {
     uint a0 = off % hd;
     if (bits == 3u) {
-        uint r = off / hd * (3u * hd / 8u + hd / 64u);
+        uint r = off / hd * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
         uint lo = f2h(tq_ldkv(c, off, hd, bits));
         uint a1 = (off + 1u) % hd;
         float n1 = float(uint16BitsToHalf(c.v[(r + 3u * hd / 8u) / 2u + (a1 >> 7u)]));
