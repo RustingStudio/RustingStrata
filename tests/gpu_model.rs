@@ -522,6 +522,22 @@ fn prefill_cached_reuses_history() {
         gm.owner = 0;
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!((r, &got), (h2.len(), &want_h2), "owner 0 parked");
+
+        // Two system prompts in turn (issue #213): a new conversation restarts after its own system prompt, though the
+        // slot's stash holds the other one.
+        let (c, d) = (enc("<|im_start|>system\nYou are a history tutor. Answer in one sentence.<|im_end|>\n"),
+                      enc("<|im_start|>system\nYou are a chemistry tutor. Answer in three sentences.<|im_end|>\n"));
+        let lakes = enc("<|im_start|>user\nAnd lakes?<|im_end|>\n");
+        gm.cache_ram = 256 << 20; // room for both system prompts next to the conversations parked above
+        let turn = |s: &[u32], h: &[u32]| ([s, h].concat(), [s, h, &tail[..]].concat());
+        let ((c1, qc1), (d1, qd1), (c2, qc2), (d2, qd2)) = (turn(&c, &h1), turn(&d, &h1), turn(&c, &lakes), turn(&d, &lakes));
+        let (want_c, want_d) = (fresh(&mut gm, &[&c, &lakes, &tail]), fresh(&mut gm, &[&d, &lakes, &tail]));
+        assert_eq!(gm.prefill_cached(&qc1, c.len(), c1.len()).unwrap().1, 0);
+        assert_eq!(gm.prefill_cached(&qd1, d.len(), d1.len()).unwrap().1, 0);
+        let (got, r) = gm.prefill_cached(&qc2, c.len(), c2.len()).unwrap();
+        assert_eq!((r, &got), (c.len(), &want_c), "first system prompt again");
+        let (got, r) = gm.prefill_cached(&qd2, d.len(), d2.len()).unwrap();
+        assert_eq!((r, &got), (d.len(), &want_d), "second system prompt again");
     }
 }
 

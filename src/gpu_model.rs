@@ -175,9 +175,13 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
 /// rows of its positions in each attention layer.
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy> }
+/// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
+/// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
+#[derive(Clone)]
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
+#[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
@@ -1881,13 +1885,19 @@ impl<'a> GpuModel<'a> {
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt).
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
-        let mut p = Some(self);
+        let mut p = Some(&mut *self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
             (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
             p = q.next.as_deref_mut();
+        }
+        // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
+        // two would otherwise read each from scratch.
+        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+            pk.sys = true;
+            self.insert_parked(pk);
         }
         Ok(())
     }
@@ -1925,11 +1935,13 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
     }
 
-    fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+    fn insert_parked(&mut self, mut pk: Parked) {
+        // A system-prompt state stays when a longer conversation that starts with it is parked.
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.owner == pk.owner && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
@@ -2124,7 +2136,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts });
+            loaded.push(Parked { ids, owner, parts, sys: false });
         }
         Ok(loaded)
     }
