@@ -27,4 +27,5 @@ Raw results of single runs:
 - [m6-results.md](m6-results.md): v1.0 gate run against llama.cpp.
 - [V100-results.md](V100-results.md): V100 parity and benchmarks, written by `tools/bench_v100.sh`.
 - [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
-- [Qwen4 long-context results](qwen4-long-context-results.md): controlled tool-calling and code-generation benchmarks from 64K to 512K on a 12 GB RTX 4070 Ti, with the workload and per-run measurements.
+- [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
+  64K to 512K context on an RTX 4070 Ti 12 GB.
