@@ -333,6 +333,53 @@ body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel)
 .thumb { position: relative; width: 64px; height: 64px; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; border: 1px solid var(--line); }
 .thumb button { position: absolute; top: -7px; right: -7px; width: 18px; height: 18px; padding: 0; line-height: 1; background: var(--surface); border-color: var(--line); }
+/* Slash commands: the list above the composer, the goal and loop bars, the context meter, a summary card. */
+.box { position: relative; }
+#cmdlist { top: auto; bottom: calc(100% + 4px); left: -1px; right: -1px; width: auto; max-width: none; max-height: 46vh; }
+.crow { display: grid; grid-template-columns: 31ch minmax(0, 1fr); gap: 2px 16px; width: 100%; align-items: baseline; }
+.crow b { color: var(--accent); font-weight: 700; }
+@container (max-width: 640px) { .crow { grid-template-columns: minmax(0, 1fr); } }
+.crow i { font-style: normal; font-weight: 400; color: var(--muted); }
+.crow span { color: var(--muted); font-size: 12px; }
+.crow.mine b::after { content: "yours"; margin-left: 8px; padding: 0 5px; border: 1px solid var(--line); color: var(--muted); font-size: 10px; font-weight: 400; vertical-align: 1px; }
+#bars { max-width: 780px; margin: 0 auto 6px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.strip { display: flex; align-items: center; gap: 10px; min-height: 28px; padding-right: 3px; border: 1px solid var(--line); border-left: 0; background: var(--raised); font-size: 12px; box-shadow: var(--shadow); animation: rise var(--fast) var(--ease); }
+.strip > b { align-self: stretch; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.strip.run > b::before { content: ""; width: 6px; height: 6px; background: currentColor; animation: blink 1s steps(2) infinite; }
+.strip.done > b { background: var(--muted); }
+.strip > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip > small { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; padding: 0 2px; }
+.strip > small + small { padding-left: 10px; border-left: 1px solid var(--line); }
+.strip .act { border-color: transparent; background: none; }
+.strip .act:hover:not(:disabled) { border-color: var(--line); background: var(--surface); }
+#ctxm { gap: 7px; font-variant-numeric: tabular-nums; }
+#ctxm .cbar { display: block; width: 34px; height: 4px; background: var(--line); }
+#ctxm .cbar i { display: block; height: 100%; background: currentColor; transition: width .4s ease; }
+.tools > #ctxm.hot { color: var(--num); border-color: var(--num); }
+.tools > #ctxm.over { color: var(--bad); border-color: var(--bad); }
+#ctxm:hover .tip, #ctxm:focus-visible .tip { display: block; animation: pop var(--fast) var(--ease); }
+@container (max-width: 640px) { .tools { flex-wrap: wrap; } #ctxm .cbar { display: none; } }
+.msg.old { opacity: .5; transition: opacity var(--fast); }
+.msg.old:hover { opacity: .85; }
+.cpt { padding: 0; border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--surface); }
+.cpt > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 4px 4px 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cpt > header b { align-self: stretch; display: flex; align-items: center; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.cpt > header .act { margin-left: auto; border-color: transparent; background: none; }
+.cpt summary { padding: 5px 12px; border-top: 1px solid var(--line); cursor: pointer; color: var(--muted); font-size: 12px; list-style: none; transition: color var(--fast); }
+.cpt summary::-webkit-details-marker { display: none; }
+.cpt summary::before { content: "+ "; color: var(--accent); } .cpt details[open] summary::before { content: "- "; }
+.cpt summary:hover { color: var(--accent); }
+.cpt .a { padding: 8px 14px 10px; border-top: 1px dashed var(--line); }
+.say { border-left: 2px solid var(--accent); }
+.say dl { display: grid; margin: 0; grid-template-columns: max-content 1fr; gap: 3px 16px; font-size: 12px; }
+.say dt { color: var(--accent); } .say dd { text-align: left; white-space: normal; color: var(--muted); }
+.srv > .f { padding: 2px 10px 10px; border-top: 1px solid var(--line); }
+.tab .srv > header label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--ink); cursor: pointer; }
+.srv > header > span:not(.tags):not(.state) { font-size: 13px; }
+.t.cmd { display: flex; align-items: center; gap: 10px; }
+.t.cmd b { color: var(--accent); white-space: nowrap; }
+.t.cmd small { flex: 1; min-width: 0; margin: 0 !important; }
+.t.cmd .act { border-color: transparent; background: none; }
 
 /* Status bar: always visible; a click opens the details drawer. */
 #sbar { display: flex; justify-content: flex-start; gap: 18px; width: 100%; min-height: 24px; flex: none; padding: 3px 12px; border: 0; border-top: 1px solid var(--line); background: var(--bg); color: var(--muted); font-size: 12px; text-align: left; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
@@ -445,8 +492,9 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <form id="form">
+    <div id="bars" hidden></div>
     <div class="box">
-      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="message" aria-label="Message"></textarea></div>
+      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="message, or / for commands" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
       <div id="preview" hidden></div>
       <div class="tools">
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
@@ -454,7 +502,8 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
         <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>The model may run commands and write files in this chat's folder, and call the tools of your MCP servers. Choose which under "run", Tools. Each call asks you first unless you turn that off there.</span></button></span>
         <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
-        <span class="hint">Enter sends, Shift+Enter adds a line</span>
+        <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
+        <span class="hint">Enter sends, Shift+Enter adds a line, / for commands</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
       </div>
       <div id="cmprow" class="choose" hidden></div>
@@ -592,6 +641,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
 <dialog id="dlg" aria-label="Settings">
   <header role="tablist">
     <button role="tab" data-tab="models" aria-selected="true" type="button">models</button>
+    <button role="tab" data-tab="chatset" aria-selected="false" type="button">chat</button>
     <button role="tab" data-tab="conn" aria-selected="false" type="button">connection and data</button>
     <button class="ghost" id="close" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </header>
@@ -636,6 +686,41 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
+  </div>
+  <div class="tab" id="tab-chatset" hidden>
+    <div class="srv">
+      <header><label><input id="acon" type="checkbox"><span>compact by itself</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
+      <p class="note">When a chat fills the context window up to the mark, the model first sums up the older messages, then your message goes. The old messages stay on screen.</p>
+      <div class="f">
+        <div class="row">
+          <div><label for="acpct">at, % of the context window</label><input id="acpct" type="number" min="10" max="99" step="5" value="80"></div>
+          <div><label for="ackeep">last messages kept as they are</label><input id="ackeep" type="number" min="0" max="20" step="1" value="2"></div>
+        </div>
+        <label for="acextra">extra instructions for the summary (also for /compact)</label>
+        <textarea id="acextra" rows="2" placeholder="Keep every file name and command."></textarea>
+      </div>
+    </div>
+    <div class="srv">
+      <header><span>goal and loop</span><span class="tags"><i>/goal</i><i>/loop</i></span></header>
+      <div class="f">
+        <div class="row">
+          <div><label for="goalmax">goal: most replies before it stops</label><input id="goalmax" type="number" min="1" max="200" step="1" value="10"></div>
+          <div><label for="loopmax">loop with no count: most rounds</label><input id="loopmax" type="number" min="1" max="500" step="1" value="20"></div>
+        </div>
+      </div>
+    </div>
+    <div class="srv">
+      <header><span>your commands</span><span class="tags"><i>$ARGS</i></span></header>
+      <p class="note">Type /name and some text in the message box: the prompt is sent, with $ARGS replaced by that text.</p>
+      <div id="cmdrows"></div>
+      <div class="f">
+        <div class="row">
+          <div style="flex:0 0 12em"><label for="cname">name</label><input id="cname" placeholder="review" autocomplete="off" spellcheck="false"></div>
+          <div><label for="ctext">prompt</label><input id="ctext" placeholder="Review this code and list the bugs: $ARGS" autocomplete="off"></div>
+        </div>
+        <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="cnote" style="flex:1;margin:0"></p><button id="csave" type="button" data-ic="plus">save</button></div>
+      </div>
+    </div>
   </div>
   <div class="tab" id="tab-conn" hidden>
     <label for="tint">color theme</label>
@@ -1061,7 +1146,7 @@ $('csys').onclick = () => { dock('run'); $('csystem').focus(); };
 // Export and import.
 const download = (name, text, type) => { const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
 const pack = list => JSON.stringify({ version: 2, chats: list }, null, 1);
-const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
+const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : m.compact ? `**summary of the chat so far:**\n\n${m.content}` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
 // Takes chats from an export file (version 1: msgs, version 2: nodes); an existing chat is replaced only by a newer one.
 // Throws on any other file. Every node's parent must come before it, so a file cannot make a loop. With `reid` (the disk
 // store), a chat whose id the server would refuse gets a new one. The chats taken are marked to be saved.
@@ -1497,6 +1582,8 @@ function show() {
   const box = $('msgs');
   box.replaceChildren();
   const p = path(cur);
+  bars(); ctxShow();
+  dim = new Set(p.slice(0, view(p).start).map(n => n.nid));   // in the summary: dimmed
   if (!p.length) {
     const ready = $('model').value, h = el('div', 'hello' + (offline ? ' bad' : '')), chips = el('div', 'chips');
     const go = (text, fn, cls) => { const b = el('button', cls); b.type = 'button'; b.textContent = text; b.onclick = fn; chips.append(b); };
@@ -1547,10 +1634,12 @@ function draw(box, list, end, pick) {
     const c = el('div', 'msg ' + cls), h = el('div', 'mhead'), b = el('b'), t = el('time');
     b.textContent = who; h.append(b);
     if (m.at) { t.textContent = new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); t.dateTime = new Date(m.at).toISOString(); h.append(t); }
+    if (dim.has(m.nid)) c.classList.add('old');
     c.append(h); box.append(c); return c;
   };
   list.forEach((m, i) => {
     const fresh = isNew(m);
+    if (m.compact) { card = null; box.append(compactCard(m, fresh)); return; }
     if (m.role === 'user') {
       card = null;
       const c = head('you', 'you', m), w = el('div', 'umsg' + (m === end ? ' last' : '')), d = el('div', 'u'); d.textContent = m.content;
@@ -1633,13 +1722,16 @@ function wire(msgs, open) {
   });
 }
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
-// `set` (from `runSet`) gives the settings of this reply only; by default the current ones.
-async function reply(cont, round = 0, set = runSet()) {
-  const chat = cur, sys = chat.system?.trim() || (set.system ?? $('system').value).trim();
+// `set` (from `runSet`) gives the settings of this reply only; by default the current ones. With `sum` {extra, keep,
+// before} the reply is a summary of the chat instead (`compact`): a node {compact, keep, n} that later requests start from.
+async function reply(cont, round = 0, set = runSet(), sum) {
+  const chat = cur, base = chat.system?.trim() || (set.system ?? $('system').value).trim();
   delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
-  const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set };
+  const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
+  const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
   if (cont) m.content = m.content.trimEnd();
-  const history = wire(path(chat), m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
+  const history = wire(msgs, m).concat(sum ? [{ role: 'user', content: SUMQ + (sum.extra ? '\n\n' + sum.extra : '') }] : []);
+  const ts = !cont && !sum && $('tools').checked ? toolset() : { defs: [], by: {} };
   if (!cont) add(chat, m);
   show();
   const last = [...$('msgs').querySelectorAll('.a')].at(-1), b = last.querySelector('.body');
@@ -1702,7 +1794,13 @@ async function reply(cont, round = 0, set = runSet()) {
       const gen = (performance.now() - first) / 1000, k = usage.completion_tokens;
       m.meta = [`${k} tok`, ...(k > 1 ? [`${((k - 1) / gen).toFixed(1)} tok/s`] : []), `ttft ${secs((first - t0) / 1000)}`];
     }
+    if (usage) m.used = usage.prompt_tokens + usage.completion_tokens;   // the context this chat fills now
   }
+  // A summary that failed, was stopped or was cut leaves the chat as it was.
+  if (sum && (err || finish !== 'stop' || !m.content.trim())) {
+    unlink(chat, m, pick0);
+    if (!err) status('The summary did not finish. Nothing changed.', finish !== 'abort');
+  } else if (sum && usage) { m.used = usage.completion_tokens; m.tokens = [sum.before || usage.prompt_tokens, usage.completion_tokens]; }
   // Tool round: run each call, add its result as a tool message and ask again. A call that was not run (stopped,
   // refused by the round limit, a reply cut inside the call) must not stay in the history without its result, so
   // the calls are dropped then.
@@ -1777,9 +1875,10 @@ function sandboxText(r) {
   return t.join('\n');
 }
 let flow = null;   // AbortController of a run of replies (`runs`); "stop" ends the whole run
-const halt = () => { busy?.abort(); flow?.abort(); };
+const halt = () => { busy?.abort(); flow?.abort(); loopStop(); };
 // Answers user message `u` once per job {model, set}, one after the other. A job with another model loads it first (one
 // model fits in memory at a time); the model loaded last stays loaded. With two versions made, the turn opens in compare.
+// Returns false when it was stopped.
 async function runs(u, jobs) {
   const chat = cur, f = flow = new AbortController(), made = [];
   for (const j of jobs) {
@@ -1797,21 +1896,42 @@ async function runs(u, jobs) {
     if (f.signal.aborted) break;
   }
   if (flow === f) flow = null;
-  if (made.length < 2) return;
+  if (made.length < 2) return !f.signal.aborted;
   goto(chat, made[0].nid); u.cmp = made[1].nid;
   save(chat);
   if (chat === cur) show();
+  return !f.signal.aborted;
 }
-function send(text) {
-  if (busy) return;
+const fresh = title => { cur = { id: chatId(), title, at: Date.now(), system: nextSystem, nodes: [], leaf: null }; nextSystem = ''; chats.push(cur); };
+// Sends `text` and answers it, after an auto compact when the chat is full enough. While the chat has a goal that is not
+// met, it goes on by itself. `auto`: the page sent it (a goal or loop round). Returns whether the last reply ended normally.
+async function send(text, auto) {
+  if (busy) return false;
   const images = pendingImages.splice(0);
   renderPreview();
-  if (!text && !images.length) return;
-  if (!cur) { cur = { id: chatId(), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, nodes: [], leaf: null }; nextSystem = ''; chats.push(cur); }
-  const u = add(cur, { role: 'user', content: text, images });
-  cur.at = Date.now();
+  if (!text && !images.length) return false;
+  if (!await autoCompact()) {
+    if (!auto) { $('input').value = text; pendingImages = images; renderPreview(); }
+    if (!$('status').classList.contains('bad')) status('Not sent: the summary did not finish. Send again, or turn off auto compact in settings, chat.', true);
+    return false;
+  }
+  if (!cur) fresh(text.slice(0, 60) || 'image');
+  const chat = cur, g = chat.goal;
+  if (g && !auto) g.round = 0;   // a message of yours starts the goal's rounds again
+  const u = add(chat, { role: 'user', content: text, images });
+  chat.at = Date.now();
   save();
-  runs(u, $('cmpon').checked && cmpC ? [{ model: cmpA }, cmpC.get()] : [{}]);
+  const m = await runs(u, $('cmpon').checked && cmpC ? [{ model: cmpA }, cmpC.get()] : [{}]) && path(chat).at(-1);
+  const ok = !!m && m.role === 'assistant' && !m.error && m.finish !== 'abort';
+  if (!ok || !g || g.done || chat.goal !== g || chat !== cur) return ok;
+  g.round++;
+  if (goalMet(m.content)) {
+    m.content = goalCut(m.content); (m.meta ||= []).push('goal met'); g.done = true;
+    save(chat); show(); status('Goal met'); return ok;
+  }
+  save(chat); bars();
+  if (g.round >= g.max) { status(`The goal is not met after ${g.max} replies. Send a message to go on.`); return ok; }
+  return send('Continue toward the goal.', true);
 }
 // A new reply to the user message of `m`'s turn, beside the replies it has (versions of that turn). `job` {model, set}
 // makes it with another model or settings (`chooser().get()`).
@@ -1852,11 +1972,269 @@ $('form').onsubmit = e => {
   if (busy) { halt(); return; }
   const t = $('input').value.trim();
   if (!t && !pendingImages.length) return;
-  $('input').value = ''; $('input').style.height = '';
-  send(t);
+  const c = parse(t);
+  if (c.bad) return status(`No command /${c.bad}. Type /help.`);
+  $('input').value = ''; $('input').style.height = ''; cmdShow();
+  c.cmd ? c.cmd.run(c.arg) : send(c.text);
 };
-$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); } };
-$('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; };
+$('input').onkeydown = e => {
+  const k = e.key, n = cmdHits.length;
+  if (!$('cmdlist').hidden && n) {
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); cmdSel = (cmdSel + (k === 'ArrowDown' ? 1 : n - 1)) % n; return cmdShow(); }
+    if (k === 'Escape') { e.preventDefault(); e.stopPropagation(); cmdShut = $('input').value; return cmdShow(); }
+    // Enter on a name typed in full runs it; otherwise Enter, like Tab, completes the name.
+    const c = cmdHits[cmdSel];
+    if ((k === 'Tab' || k === 'Enter' && !e.shiftKey) && $('input').value !== '/' + c.name) { e.preventDefault(); return cmdPick(c); }
+  }
+  if (k === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); }
+};
+$('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; cmdSel = 0; cmdShow(); };
+
+// Slash commands. Text that starts with "/" and a known name runs the command; "//" sends the rest as it is.
+// The parts of a request: from the last summary on the path (a `compact` node), its `keep` messages before it (from a
+// user turn) and what follows; `start` is where that part begins (the nodes before it are in the summary).
+function view(p) {
+  const i = p.findLastIndex(n => n.compact);
+  if (i < 0) return { start: 0, summary: '', msgs: p };
+  let s = Math.max(0, i - (p[i].keep || 0));
+  while (s < i && p[s].role !== 'user') s++;
+  return { start: s, summary: p[i].content, msgs: [...p.slice(s, i), ...p.slice(i + 1)].filter(n => !n.compact) };
+}
+// The system message and messages of a request for `chat`: `base` (the system prompt), then the summary and the goal.
+function prompt(chat, base, p = path(chat)) {
+  const v = view(p), g = chat.goal && !chat.goal.done && chat.goal.text;
+  const sys = [base, v.summary && 'Summary of the conversation so far:\n' + v.summary,
+    g && `A goal is set: ${g}\nKeep working toward it. End your reply with the line GOAL MET only when the goal is fully met.`].filter(Boolean).join('\n\n');
+  return { sys, msgs: v.msgs };
+}
+const SUMQ = 'Write a summary of our conversation so far. It replaces the messages, so keep every fact, name, number, decision, piece of code and open task that later messages may need. Write only the summary.';
+const GOAL = /(^|\n)[^\w\n]*GOAL MET[^\w\n]*\s*$/;
+const goalMet = t => GOAL.test(t || ''), goalCut = t => t.replace(GOAL, '').trimEnd();
+// Takes node `m` out of the tree; its children move up to its parent, which then picks `pick` (default: what `m` picked).
+function unlink(chat, m, pick) {
+  for (const k of kids(chat, m.nid)) k.up = m.up;
+  const up = node(chat, m.up);
+  if (up) up.pick = pick ?? m.pick;
+  chat.nodes.splice(chat.nodes.indexOf(m), 1);
+  if (chat.leaf === m.nid) chat.leaf = m.up;
+}
+let dim = new Set();   // nids drawn dimmed (they went into a summary)
+// The divider card of a summary: how much went in, and the summary itself, folded.
+function compactCard(m, fresh) {
+  const c = el('div', 'msg cpt' + (fresh ? ' enter' : '')), h = el('header'), d = el('details'), s = el('summary'), a = el('div', 'a'), b = el('div', 'body');
+  const live = !m.content && !m.tokens, t = m.tokens;
+  h.append(el('b', '', live ? 'compacting…' : 'compacted'), el('span', '', esc(`${m.n} message${m.n === 1 ? '' : 's'} summed up`)));
+  if (t) h.append(el('span', '', esc(`${num(t[0])} → ${num(t[1])} tokens`)));
+  if (!live) {
+    const u = act('x', 'undo', 'Take the summary out: requests send every message again');
+    u.onclick = () => { if (!busy) { unlink(cur, m); save(); show(); } };
+    h.append(u);
+  }
+  a.dataset.nid = m.nid; s.textContent = 'summary'; d.open = live;
+  if (m.content) body(b, m, false);
+  a.append(b); d.append(s, a); c.append(h, d);
+  return c;
+}
+// Context use of the open chat, from its last reply: {used, ctx, pct}; null when not known.
+function ctxUse(chat = cur, ctx = lastStats?.ctx) {
+  const used = path(chat).findLast(n => n.used)?.used;
+  return used && ctx ? { used, ctx, pct: 100 * used / ctx } : null;
+}
+const acPct = () => +$('acpct').value || 80;
+const autoDue = (u, on, pct) => !!(on && u && u.pct >= pct);
+function ctxShow() {
+  const u = ctxUse(), b = $('ctxm'), at = acPct();
+  b.hidden = !u;
+  if (!u) return;
+  b.className = u.pct >= at ? 'over' : u.pct >= at - 10 ? 'hot' : '';
+  $('ctxv').textContent = `ctx ${Math.min(100, u.pct).toFixed(0)}%`;
+  b.querySelector('.cbar i').style.width = Math.min(100, u.pct) + '%';
+}
+$('ctxm').onclick = () => cmd('context');
+// Sums up the chat on the active path (`extra`: more instructions). Returns whether a summary was made.
+async function compact(extra = '') {
+  const p = path(cur), keep = Math.max(0, Math.floor(+$('ackeep').value || 0));
+  if (busy) return false;
+  if (!$('model').value) { status('Load a model first.', true); return false; }
+  if (view(p).msgs.length <= keep) { status('Nothing to compact yet.'); return false; }
+  status('Summing up the chat…');
+  await reply(false, 0, { ...runSet(), think: $('think').options[0]?.value || 'off' }, { extra: [$('acextra').value.trim(), extra].filter(Boolean).join('\n'), keep, before: ctxUse()?.used });
+  return !!path(cur).at(-1)?.compact;
+}
+// Before a message goes: a summary first when auto compact is on and the chat is full enough.
+async function autoCompact() {
+  if (!autoDue(ctxUse(), $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
+  return compact();
+}
+// Goal and loop bars above the composer.
+let loop = null;   // the running /loop {prompt, count, every, round, max, at, timer, wake}; a reload ends it
+function bars() {
+  const g = cur?.goal, strip = (tag, text, cls, info, stop) => {
+    const d = el('div', 'strip ' + cls), t = el('span'); t.textContent = text; t.title = text;
+    const x = act('x', stop[0], stop[0] + ' the ' + tag); x.onclick = stop[1];
+    d.append(el('b', '', tag), t, ...info.filter(Boolean).map(i => el('small', '', esc(i))), x);
+    return d;
+  };
+  const L = loop, left = L?.at ? Math.max(0, Math.ceil((L.at - Date.now()) / 1000)) : 0;
+  $('bars').replaceChildren(...[
+    g && strip('goal', g.text, g.done ? 'done' : flow ? 'run' : '', [g.done ? 'met' : `reply ${g.round}/${g.max}`], ['clear', () => goalCmd('clear')]),
+    L && strip('loop', L.prompt, 'run', [`round ${L.round}${L.max < Infinity ? '/' + L.max : ''}`, L.every && (left ? `next in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'running')],
+      ['stop', () => { loopStop(); status('Loop stopped'); }]),
+  ].filter(Boolean));
+  $('bars').hidden = !$('bars').children.length;
+}
+setInterval(() => { if (loop?.at) bars(); }, 1000);
+function goalCmd(a) {
+  if (!a) return status(cur?.goal ? `Goal: ${cur.goal.text}${cur.goal.done ? ' (met)' : ''}` : 'No goal. /goal and a text sets one.');
+  if (a === 'clear') { if (cur?.goal) { delete cur.goal; save(); } bars(); return status('Goal cleared'); }
+  if (!cur) fresh(a.slice(0, 60));
+  cur.goal = { text: a, round: 0, max: Math.max(1, +$('goalmax').value || 10), done: false };
+  save(); show(); status('Goal set. Send a message to start on it.');
+}
+// `/loop` arguments: {count} or {every} (ms) and the prompt; {stop} for "stop".
+function loopArg(a) {
+  if (a === 'stop') return { stop: true };
+  const m = a.match(/^(\d+)([smh]?)\s+(\S[\s\S]*)$/);
+  if (!m || !+m[1]) return { prompt: a };
+  return m[2] ? { every: m[1] * { s: 1e3, m: 6e4, h: 36e5 }[m[2]], prompt: m[3] } : { count: +m[1], prompt: m[3] };
+}
+function loopCmd(a) {
+  const L = loopArg(a);
+  if (L.stop) { if (loop) { loopStop(); status('Loop stopped'); } else status('No loop runs.'); return; }
+  if (!L.prompt) return status('Use /loop 5 <prompt>, /loop 10m <prompt>, /loop <prompt> or /loop stop.');
+  if (busy || loop) return status('Wait for the reply or loop to end, or stop it first.');
+  loop = { ...L, round: 0, max: L.count || (L.every ? Infinity : Math.max(1, +$('loopmax').value || 20)), at: 0 };
+  loopGo(loop);
+}
+async function loopGo(L) {
+  while (loop === L && L.round < L.max) {
+    if (L.round && L.every) {
+      L.at = Date.now() + L.every; bars();
+      await new Promise(r => { L.wake = r; L.timer = setTimeout(r, L.every); });
+      L.at = 0;
+    }
+    while (busy && loop === L) await new Promise(r => setTimeout(r, 500));   // a reply you asked for ends first
+    if (loop !== L) break;
+    L.round++; bars();
+    const c = parse(L.prompt);
+    if (await (c.cmd ? c.cmd.run(c.arg) : send(c.text ?? L.prompt, true)) === false) break;   // an error or a stop ends it
+  }
+  if (loop !== L) return;
+  loop = null; bars();
+  if (L.round >= L.max) status(`Loop done: ${L.round} round${L.round === 1 ? '' : 's'}`);
+}
+function loopStop() { if (!loop) return; clearTimeout(loop.timer); const w = loop.wake; loop = null; w?.(); bars(); }
+// A note from a command in the chat: not saved, gone at the next redraw.
+function say(title, rows) {
+  const c = el('div', 'msg say enter', `<div class="mhead"><b>${esc(title)}</b></div>`);
+  c.append(el('dl', '', rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')));
+  $('msgs').append(c); c.scrollIntoView({ block: 'end' });
+}
+const onoff = (a, now, what, set) => a === 'on' || a === 'off' ? set(a === 'on') : status(`${what} is ${now ? 'on' : 'off'}. Add on or off.`);
+const acState = () => `Auto compact is ${$('acon').checked ? 'on' : 'off'}, at ${acPct()}% of the context window, keeps the last ${+$('ackeep').value || 0} messages.`;
+const CMDS = [
+  { name: 'help', about: 'list the commands', run: () => say('commands', allCmds().map(c => ['/' + c.name + (c.args ? ' ' + c.args : ''), c.about])) },
+  { name: 'new', about: 'start a new chat', run: () => $('new').click() },
+  { name: 'clear', about: 'start a new chat', run: () => $('new').click() },
+  { name: 'compact', args: '[what to keep]', about: 'sum up the chat so far; later requests start from the summary', run: a => compact(a) },
+  { name: 'autocompact', args: '[on | off | 80%]', about: 'compact by itself when the chat is this full', run: a => {
+    const p = a.match(/^(\d+)\s*%?$/);
+    if (a === 'on' || a === 'off') { $('acon').checked = a === 'on'; $('acon').onchange(); }
+    else if (p && +p[1] >= 10 && +p[1] <= 99) { $('acpct').value = p[1]; $('acpct').oninput(); }
+    else if (a) return status('Use /autocompact on, off or a percent from 10 to 99.');
+    status(acState());
+  } },
+  { name: 'goal', args: '<text> | clear', about: 'keep going until the model says the goal is met', run: goalCmd },
+  { name: 'loop', args: '<5 | 10m> <prompt> | stop', about: 'send a prompt 5 times, every 10m (s, m, h), or until stopped', run: loopCmd },
+  { name: 'stop', about: 'stop the reply and the loop', run: () => { const was = busy || loop; halt(); status(was ? 'Stopped' : 'Nothing runs.'); } },
+  { name: 'system', args: '<text>', about: 'instructions for this chat only (empty: clear them)', run: a => {
+    if (cur) { cur.system = a; save(); } else nextSystem = a;
+    $('csystem').value = a; sysMark(); status(a ? 'Instructions for this chat set' : 'Instructions for this chat cleared');
+  } },
+  { name: 'think', args: '<level>', about: 'how much the model reasons first', run: a => {
+    const v = [...$('think').options].map(o => o.value);
+    if (!v.includes(a)) return status(`Think levels: ${v.join(', ')}.`);
+    $('think').value = a; $('think').sync(); store.set('think', a); status('Think ' + a);
+  } },
+  { name: 'model', args: '<part of a name>', about: 'load a model', run: a => {
+    const m = a && known.find(m => modelName(m.id).toLowerCase().includes(a.toLowerCase()));
+    if (!m) return status(a ? `No model matches "${a}".` : 'Add a part of a model name.');
+    if (busy) return status('Wait for the reply to end.');
+    $('model').value = m.id; $('model').sync(); $('model').onchange();
+  } },
+  { name: 'tools', args: 'on | off', about: 'let the model run commands and tools', run: a => $('toolsl').hidden ? status('No tools are set up yet: see run, Tools.')
+    : onoff(a, $('tools').checked, 'Tools', v => { $('tools').checked = v; $('tools').onchange(); status('Tools ' + a); }) },
+  { name: 'compare', args: 'on | off', about: 'answer twice, side by side', run: a => onoff(a, $('cmpon').checked, 'Compare', v => { $('cmpon').checked = v; $('cmpon').onchange(); status('Compare ' + a); }) },
+  { name: 'regen', about: 'answer the last message again', run: () => { const m = path(cur).findLast(n => !n.compact); m && !busy ? regenerate(m) : status('Nothing to answer again.'); } },
+  { name: 'continue', about: 'go on with a reply that was cut', run: () => {
+    const m = path(cur).at(-1);
+    m?.role === 'assistant' && !m.compact && !m.error && m.content && !busy ? reply(true) : status('There is no reply to continue.');
+  } },
+  { name: 'rename', args: '<title>', about: 'rename this chat', run: a => { if (!cur || !a) return status(cur ? 'Add the new title.' : 'Open a chat first.'); cur.title = a.slice(0, 80); save(); list(); } },
+  { name: 'export', about: 'download this chat as Markdown', run: () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : status('Open a chat first.') },
+  { name: 'context', about: 'how full the context window is', run: () => {
+    const u = ctxUse(), p = path(cur), v = view(p);
+    say('context', [
+      ['used', u ? `${num(u.used)} of ${num(u.ctx)} tokens, ${u.pct.toFixed(0)}%` : 'not known yet: it shows after a reply'],
+      ['compacts at', `${acPct()}%${u ? ` (${num(u.ctx * acPct() / 100)} tokens)` : ''}, auto compact ${$('acon').checked ? 'on' : 'off'}`],
+      ['messages sent', `${v.msgs.length} of ${p.filter(n => !n.compact).length}` + (v.summary ? ', the rest as a summary' : '')],
+    ]);
+  } },
+];
+const cmd = (name, a = '') => CMDS.find(c => c.name === name).run(a);
+// Your own commands: {name, text} in this browser; `$ARGS` is what follows the name.
+let mine = [];
+try { mine = JSON.parse(store.get('cmds', '[]')); } catch {}
+const expand = (text, a) => text.replaceAll('$ARGS', a);
+const allCmds = (list = mine) => [...CMDS, ...list.map(c => ({ name: c.name, mine: true, args: c.text.includes('$ARGS') ? '<text>' : '', about: c.text.replace(/\s+/g, ' ').slice(0, 90), run: a => send(expand(c.text, a)) }))];
+// What the composer text asks for: {cmd, arg} for a command, {text} to send, {bad} for an unknown name.
+function parse(t, cmds = allCmds()) {
+  if (t.startsWith('//')) return { text: t.slice(1) };
+  const m = t.match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return { text: t };
+  const c = cmds.find(c => c.name === m[1].toLowerCase());
+  return c ? { cmd: c, arg: (m[2] || '').trim() } : { bad: m[1] };
+}
+// Why a name cannot be one of yours; '' when it can.
+const badName = n => !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(n) ? 'A name is letters, digits, - and _, at most 24.' : CMDS.some(c => c.name === n) ? `/${n} is a built-in command. Choose another name.` : '';
+let cmdHits = [], cmdSel = 0, cmdShut = null;   // the list: commands shown, the one picked, the text it was closed at
+function cmdShow() {
+  const t = $('input').value, m = t !== cmdShut && t.match(/^\/([^\s/]*)$/), l = $('cmdlist');
+  cmdHits = m ? allCmds().filter(c => c.name.startsWith(m[1].toLowerCase())) : [];
+  l.hidden = !cmdHits.length;
+  if (l.hidden) return;
+  cmdSel = Math.min(cmdSel, cmdHits.length - 1);
+  l.replaceChildren(...cmdHits.map((c, i) => {
+    const b = el('button', i === cmdSel ? 'on' : '', `<span class="crow${c.mine ? ' mine' : ''}"><b>/${esc(c.name)}${c.args ? ` <i>${esc(c.args)}</i>` : ''}</b><span>${esc(c.about)}</span></span>`);
+    b.type = 'button'; b.tabIndex = -1; b.setAttribute('role', 'option'); b.setAttribute('aria-selected', i === cmdSel);
+    b.onmousedown = e => e.preventDefault(); b.onclick = () => cmdPick(c);
+    return b;
+  }));
+  l.children[cmdSel].scrollIntoView({ block: 'nearest' });
+}
+const cmdPick = c => { $('input').value = '/' + c.name + (c.args ? ' ' : ''); $('input').focus(); cmdSel = 0; cmdShow(); };
+// Settings, chat tab.
+for (const id of ['acpct', 'ackeep', 'acextra', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
+$('acon').checked = store.get('acon', '') === '1'; $('acon').onchange = () => store.set('acon', $('acon').checked ? '1' : '');
+function cmdRows() {
+  $('cmdrows').replaceChildren(...mine.map(c => {
+    const r = el('div', 't cmd'), t = el('small'), ed = act('edit', '', 'Edit /' + c.name), del = act('trash', '', 'Delete /' + c.name);
+    t.textContent = t.title = c.text; del.classList.add('danger');
+    ed.onclick = () => { $('cname').value = c.name; $('ctext').value = c.text; $('ctext').focus(); };
+    del.onclick = () => { mine = mine.filter(x => x !== c); store.set('cmds', JSON.stringify(mine)); cmdRows(); };
+    r.append(el('b', '', '/' + esc(c.name)), t, ed, del); return r;
+  }));
+  if (!mine.length) $('cmdrows').append(el('p', 'note', 'None yet.'));
+}
+$('csave').onclick = () => {
+  const name = $('cname').value.trim().replace(/^\//, '').toLowerCase(), text = $('ctext').value.trim(), bad = !text ? 'Write the prompt too.' : badName(name);
+  $('cnote').className = 'note' + (bad ? ' bad' : '');
+  $('cnote').textContent = bad || `Saved. Type /${name} in the message box.`;
+  if (bad) return;
+  mine = mine.filter(c => c.name !== name).concat({ name, text });
+  store.set('cmds', JSON.stringify(mine)); cmdRows(); $('cname').value = $('ctext').value = '';
+};
+cmdRows();
 
 // Models: the server's models folder; picking one loads it (the request returns once loaded).
 // A model file's name as the page shows it: without `.gguf` and without a split model's first-shard suffix (issue #210).
@@ -2079,7 +2457,7 @@ async function stats() {
   statsTimer = setTimeout(stats, document.hidden ? 10000 : s?.busy || s?.loading ? 700 : 2500);
   const firstStats = !lastStats;
   if (lastStats?.loading && s && !s.loading) models();   // a load ended that the page stopped waiting for
-  lastStats = s; sbar();
+  lastStats = s; sbar(); ctxShow();
   if (firstStats) { models(); $('files').sync(); }   // the fit notes need this computer's memory
   const st = $('state');
   if (!s) { [st.textContent, st.className] = ['Offline', 'state']; return; }
