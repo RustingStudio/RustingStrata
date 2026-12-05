@@ -190,6 +190,8 @@ Caveats:
   The number above is its best.
 - llama-server without drafts is slower here than `llama-bench` (28.9 vs 43.6).
 
+[Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](qwen4-long-context-results.md).
+
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
 - File: two-shard GGUF. Shard 1 is 39,225,954,592 B (SHA-256
