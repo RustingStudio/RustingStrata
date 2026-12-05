@@ -1235,6 +1235,12 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
         u32 sc1 = __shfl_sync(0xffffffff, b1, 8 * t + 4 + tp);  // B[2tp+8][2t+1], B[2tp+9][2t+1]
         // The four k values 2tp, 2tp+1, 2tp+8, 2tp+9 of A (row g in ar, row g+8 in ar8) and of B (column 2t in
         // bc, column 2t+1 in bc1), low half first.
+#if STRATA_HIP && MMA_AMD == 1 && __has_builtin(__builtin_amdgcn_fdot2)
+        c[0] = strata_hip::fdot2(sa0, sb0, c[0]); c[0] = strata_hip::fdot2(sa2, sb1, c[0]);
+        c[1] = strata_hip::fdot2(sa0, sc0, c[1]); c[1] = strata_hip::fdot2(sa2, sc1, c[1]);
+        c[2] = strata_hip::fdot2(sa1, sb0, c[2]); c[2] = strata_hip::fdot2(sa3, sb1, c[2]);
+        c[3] = strata_hip::fdot2(sa1, sc0, c[3]); c[3] = strata_hip::fdot2(sa3, sc1, c[3]);
+#else
         float ar[4] = {h2f((u16)sa0), h2f((u16)(sa0 >> 16)), h2f((u16)sa2), h2f((u16)(sa2 >> 16))};
         float ar8[4] = {h2f((u16)sa1), h2f((u16)(sa1 >> 16)), h2f((u16)sa3), h2f((u16)(sa3 >> 16))};
         float bc[4] = {h2f((u16)sb0), h2f((u16)(sb0 >> 16)), h2f((u16)sb1), h2f((u16)(sb1 >> 16))};
@@ -1246,6 +1252,7 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
             c[2] = fmaf(ar8[i], bc[i], c[2]);
             c[3] = fmaf(ar8[i], bc1[i], c[3]);
         }
+#endif
     }
 #endif
 #else
@@ -1528,6 +1535,9 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
 
 #ifndef GEMM_BM
 #define GEMM_BM 128
+#endif
+#ifndef MMA_AMD
+#define MMA_AMD 0
 #endif
 #ifndef GEMM_BK
 #define GEMM_BK 64
@@ -6052,6 +6062,187 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
     for (int j = 0; j < k; j++) y += wts[t * k + j] * ye[(size_t)inv[t * k + j] * n + d];
     if (sh) y += (sg ? sigmoid(sg[t]) : 1.0f) * sh[i];
     x[i] += y;
+}
+
+extern "C" __global__ void kv_to_h(const u16* kc, const u16* vc, u16* k16, u16* v16, int rows, int n, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n / 8) return;
+    size_t off = (size_t)(i / (hd / 8)) * hd + (i % (hd / 8)) * 8;
+    unsigned o[4];
+    ldkv<K_MODE, 8>(kc, off, hd, o);
+    *(uint4*)(k16 + off) = *(uint4*)o;
+    ldkv<V_MODE, 8>(vc, off, hd, o);
+    *(uint4*)(v16 + off) = *(uint4*)o;
+}
+
+extern "C" __global__ void q_to_h(const float* q, __half* out, int n, float scale) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float4 v = *(const float4*)(q + i);
+    *(uint2*)(out + i) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
+}
+
+#if STRATA_HIP
+__device__ __forceinline__ float att_exp(float x) {
+    float y = x * 1.442695041f, r;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "0"(y));
+    return r;
+}
+#define ATT_EXP(x) att_exp(x)
+#else
+#define ATT_EXP(x) __expf(x)
+#endif
+
+template <bool MASKED>
+__device__ __forceinline__ void att_softmax_wave(u16* row, float* inv, int n, int L, const unsigned* mr) {
+    const int lane = threadIdx.x & 31, nv = L >> 3;
+    auto bits = [&](int k) { return mr[k >> 7] >> ((k >> 2) & 31); };
+    float m = -3.402823466e38f;
+    for (int v = lane; v < nv; v += 32) {
+        int k = v << 3;
+        unsigned w = 3u;
+        if constexpr (MASKED) {
+            w = bits(k);
+            if (!(w & 3u)) continue;
+        }
+        uint4 x = *(const uint4*)(row + k);
+        float f[8] = {h2f((u16)x.x), h2f((u16)(x.x >> 16)), h2f((u16)x.y), h2f((u16)(x.y >> 16)),
+                      h2f((u16)x.z), h2f((u16)(x.z >> 16)), h2f((u16)x.w), h2f((u16)(x.w >> 16))};
+        if (k + 8 <= n) {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (w >> (j >> 2) & 1u) m = fmaxf(m, f[j]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (k + j < n && (w >> (j >> 2) & 1u)) m = fmaxf(m, f[j]);
+        }
+    }
+    for (int k = (nv << 3) + lane; k < n; k += 32)
+        if (!MASKED || (bits(k) & 1u)) m = fmaxf(m, h2f(row[k]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float sum = 0.f;
+    for (int v = lane; v < nv; v += 32) {
+        int k = v << 3;
+        unsigned w = 3u;
+        if constexpr (MASKED) {
+            w = bits(k);
+            if (!(w & 3u)) { *(uint4*)(row + k) = make_uint4(0u, 0u, 0u, 0u); continue; }
+        }
+        uint4 x = *(const uint4*)(row + k);
+        float f[8] = {h2f((u16)x.x), h2f((u16)(x.x >> 16)), h2f((u16)x.y), h2f((u16)(x.y >> 16)),
+                      h2f((u16)x.z), h2f((u16)(x.z >> 16)), h2f((u16)x.w), h2f((u16)(x.w >> 16))};
+        unsigned p[4] = {};
+        if (k + 8 <= n) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float e = (w >> (j >> 2) & 1u) ? ATT_EXP(f[j] - m) : 0.f;
+                sum += e;
+                p[j >> 1] |= (unsigned)f2h(e) << (16 * (j & 1));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float e = k + j < n && (w >> (j >> 2) & 1u) ? ATT_EXP(f[j] - m) : 0.f;
+                sum += e;
+                p[j >> 1] |= (unsigned)f2h(e) << (16 * (j & 1));
+            }
+        }
+        *(uint4*)(row + k) = make_uint4(p[0], p[1], p[2], p[3]);
+    }
+    for (int k = (nv << 3) + lane; k < n; k += 32) {
+        float e = !MASKED || (bits(k) & 1u) ? ATT_EXP(h2f(row[k]) - m) : 0.f;
+        sum += e;
+        row[k] = f2h(e);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) *inv = sum > 0.f ? 1.f / sum : 0.f;
+}
+
+extern "C" __global__ void att_softmax(u16* s, float* inv, int qb, int L, int pos, int q0, int nh, int rows,
+                                       const unsigned* qm, int mw) {
+    int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    int i = r / nh, n = pos + q0 + i + 1;
+    u16* row = s + (size_t)(r % nh) * qb * L + (size_t)i * L;
+    if (qm) att_softmax_wave<true>(row, inv + r, n, L, qm + (size_t)(q0 + i) * mw);
+    else att_softmax_wave<false>(row, inv + r, n, L, 0);
+}
+
+extern "C" __global__ void att_scale(float* out, const float* inv, const float* qg, int nh, int hd, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float4 v = *(float4*)(out + i);
+    float s = inv[i / hd];
+    if (qg) {
+        const float* g = qg + (size_t)(i / (nh * hd)) * nh * 2 * hd + (size_t)((i / hd) % nh) * 2 * hd + hd + i % hd;
+        v.x *= s * sigmoid(g[0]); v.y *= s * sigmoid(g[1]); v.z *= s * sigmoid(g[2]); v.w *= s * sigmoid(g[3]);
+    } else {
+        v.x *= s; v.y *= s; v.z *= s; v.w *= s;
+    }
+    *(float4*)(out + i) = v;
+}
+
+extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* cnt, int P, int rows, float* y,
+                                        int y_stride, int act, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int d = i % rows, r = (i / rows) % P, e = i / (P * rows);
+    if ((u64)r >= cnt[e]) return;
+    uint2 a = *(const uint2*)(c + i);
+    float4 v = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+    float* yr = y + (size_t)((int)m0[e] + r) * y_stride + d;
+    yr[0] = act == 0 ? v.x : act == 1 ? silu(yr[0]) * v.x : yr[0] + v.x;
+    yr[1] = act == 0 ? v.y : act == 1 ? silu(yr[1]) * v.y : yr[1] + v.y;
+    yr[2] = act == 0 ? v.z : act == 1 ? silu(yr[2]) * v.z : yr[2] + v.z;
+    yr[3] = act == 0 ? v.w : act == 1 ? silu(yr[3]) * v.w : yr[3] + v.w;
+}
+
+#define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void dequant_h_##NAME(const u8* w, __half* out, int cols, float sc) {                   \
+        const u8* r = w + blockIdx.x * ROWB(cols, SBB);                                                           \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
+            __half* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
+            for (int i = 0; i < 8; i++) dst[i] = __float2half(v[i] * sc);                                         \
+        }                                                                                                         \
+    }                                                                                                             \
+                                              \
+    extern "C" __global__ void dequant_hg_##NAME(const u64* ws, __half* out, int rows, int cols, float sc) {      \
+        const u8* r = (const u8*)ws[blockIdx.x / rows] + (size_t)(blockIdx.x % rows) * ROWB(cols, SBB);            \
+        __half* o = out + (size_t)blockIdx.x * cols;                                                               \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                 \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                        \
+            for (int i = 0; i < 8; i++) o[s * 8 + i] = __float2half(v[i] * sc);                                     \
+        }                                                                                                         \
+    }
+QTYPES(DEF_DEQUANT_H)
+
+extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* xrow, int m0, int cnt, int cols,
+                                      __half* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cnt * cols) return;
+    int r = i / cols, c = i % cols;
+    int row = xrow ? xrow[m0 + r] : m0 + r;
+    out[(size_t)r * cols + c] = __float2half(x[(size_t)row * x_stride + c]);
+}
+
+extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* xrow, const u64* m0, const u64* cnt,
+                                       int P, int cols, int n, __half* out) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int c = i % cols, r = (i / cols) % P, e = i / (P * cols);
+    uint2 z = make_uint2(0u, 0u);
+    if ((u64)r < cnt[e]) {
+        int row = xrow ? xrow[(int)m0[e] + r] : (int)m0[e] + r;
+        float4 v = *(const float4*)(x + (size_t)row * x_stride + c);
+        z = make_uint2((u32)f2h(v.x) | ((u32)f2h(v.y) << 16), (u32)f2h(v.z) | ((u32)f2h(v.w) << 16));
+    }
+    *(uint2*)(out + i) = z;
 }
 
 // ---- attention prefill (flash, tensor cores) ----

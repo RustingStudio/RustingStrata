@@ -80,6 +80,16 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// region while the card reads the previous one (expert streaming in prefill).
     staging: Mutex<Staging>,
+    blas: Option<ffi::Blas>,
+    att_kv: std::cell::RefCell<Option<Buf>>,
+    att_q: std::cell::RefCell<Option<Buf>>,
+    att_s: std::cell::RefCell<Option<Buf>>,
+    att_inv: std::cell::RefCell<Option<Buf>>,
+    blas_w: std::cell::RefCell<Option<Buf>>,
+    blas_x: std::cell::RefCell<Option<Buf>>,
+    blas_y: std::cell::RefCell<Option<Buf>>,
+    blas_idx: std::cell::RefCell<Option<(Buf, *mut u64, usize)>>,
+    moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -139,7 +149,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
          #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
-         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n\
+         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n#define MMA_AMD {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         include_str!("compat.h"),
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -161,6 +171,7 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
         GEMM_BM,
         crate::cuda::GEMM_BK,
         tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1),
+        tuned(std::env::var("STRATA_MMA_AMD").ok().as_deref(), 1, |v| v <= 1),
         crate::cuda::FA_BQ,
         crate::cuda::FA_BK,
         include_str!("../cuda/kernels.cu"),
@@ -176,6 +187,213 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
+
+    fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
+        let mut b = cell.borrow_mut();
+        if b.as_ref().map(|buf| buf.len() < bytes).unwrap_or(true) {
+            *b = None;
+            *b = Some(self.alloc(bytes)?);
+        }
+        Ok(b.as_ref().unwrap().addr())
+    }
+
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let full_act = act;
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let _ = (same, n_x);
+        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else {
+            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        };
+        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none()
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 {
+            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        }
+        let blas = self.blas.as_ref().unwrap();
+        let mut ex: Vec<(u64, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i * 2 < tiles_host.len() {
+            let (w, m0) = (tiles_host[2 * i], (tiles_host[2 * i + 1] as u32) as usize);
+            let mut cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+            i += 1;
+            while i * 2 < tiles_host.len() && tiles_host[2 * i] == w && (tiles_host[2 * i + 1] as u32) as usize == m0 + cnt {
+                cnt += (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+                i += 1;
+            }
+            if cnt > 0 { ex.push((w, m0, cnt)); }
+        }
+        let worst = ex.iter().map(|e| (e.2 + 15) / 16).sum::<usize>();
+        if ex.len() >= 2 && worst <= MOE_ITEMS_MAX && *MOE_BATCH_ON && blas.gemm_batched.is_some() {
+            return self.moe_rounds(blas, ty, rows, cols, &ex, x, x_stride, xrow, y, y_stride, act);
+        }
+        let slot = rows * cols;
+        let most = ex.iter().map(|e| e.2).max().unwrap_or(1);
+        let w_buf = self.blas_buf(&self.blas_w, slot * 2)?;
+        let xp = self.blas_buf(&self.blas_x, most * cols * 2)?;
+        let yp = self.blas_buf(&self.blas_y, most * rows * 4)?;
+        for &(w, m0, cnt) in &ex {
+            launch!(self, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
+            launch!(self, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
+                    x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
+            if act == 0 {
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
+                                     0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
+            } else {
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
+                launch!(self, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
+                        yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+            }
+        }
+        Ok(())
+    }
+    fn moe_idx(&self, items: &[(u64, usize, usize, usize)]) -> anyhow::Result<u64> {
+        const WORDS: usize = 3 * MOE_ITEMS_MAX;
+        const SLOTS: usize = 128;
+        if self.blas_idx.borrow().is_none() {
+            let (buf, host) = self.host_mailbox(WORDS * SLOTS)?;
+            *self.blas_idx.borrow_mut() = Some((buf, host as *mut u64, 0));
+        }
+        let mut b = self.blas_idx.borrow_mut();
+        let (buf, host, next) = b.as_mut().unwrap();
+        if *next == SLOTS { self.sync()?; *next = 0; }
+        let n = items.len();
+        let p = unsafe { host.add(*next * WORDS) };
+        for (i, &(w, m0, cnt, _)) in items.iter().enumerate() {
+            unsafe { *p.add(i) = w; *p.add(n + i) = m0 as u64; *p.add(2 * n + i) = cnt as u64; }
+        }
+        *next += 1;
+        Ok(buf.addr() + ((*next - 1) * WORDS * 8) as u64)
+    }
+
+    fn moe_sizes(rows: usize, cols: usize) -> &'static [(usize, f32)] {
+        if rows < cols {
+            &[(16, 9.8), (32, 15.9), (48, 27.1), (64, 29.1), (96, 40.6), (384, 47.7), (448, 48.0), (512, 47.0), (768, 70.2), (1536, 123.4)]
+        } else {
+            &[(16, 14.3), (32, 16.1), (48, 18.8), (64, 21.8), (192, 20.5), (256, 22.1), (384, 31.5), (640, 47.4), (1024, 71.4)]
+        }
+    }
+
+    fn moe_plan(&self, rows: usize, cols: usize, cnt: usize) -> Vec<u32> {
+        let sizes = Self::moe_sizes(rows, cols);
+        let mut cell = self.moe_plan.borrow_mut();
+        let entry = match cell.as_mut() {
+            Some(e) if e.0 == rows && e.1 == cols => e,
+            _ => { *cell = Some((rows, cols, vec![0], vec![0.0])); cell.as_mut().unwrap() }
+        };
+        let (_, _, plan, cost) = entry;
+        for c in cost.len()..=cnt {
+            let (mut best, mut take) = (f32::INFINITY, sizes[0].0 as u32);
+            for &(s, k) in sizes {
+                let total = k + MOE_ITEM_US + if s < c { cost[c - s] } else { 0.0 };
+                if total < best { (best, take) = (total, s as u32); }
+            }
+            cost.push(best);
+            plan.push(take);
+        }
+        plan.clone()
+    }
+
+    fn moe_rounds(&self, blas: &ffi::Blas, ty: GgmlType, rows: usize, cols: usize, ex: &[(u64, usize, usize)],
+                  x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let plan = self.moe_plan(rows, cols, ex.iter().map(|e| e.2).max().unwrap_or(1));
+        let mut items: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ex.len() * 2);
+        for &(w, m0, cnt) in ex {
+            let (mut m0, mut c) = (m0, cnt);
+            while c > 0 {
+                let s = (plan[c] as usize).min(c);
+                items.push((w, m0, s, plan[c] as usize));
+                m0 += s;
+                c -= s;
+            }
+        }
+        items.sort_by_key(|it| it.3);
+        let n = items.len();
+        anyhow::ensure!(n <= MOE_ITEMS_MAX, "moe_rounds: {n} items");
+        if *MOE_STATS && MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 < 6 {
+            let mut counts: Vec<usize> = ex.iter().map(|e| e.2).collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let slots: usize = ex.iter().map(|e| e.2).sum();
+            let us: f32 = items.iter().map(|it| Self::moe_sizes(rows, cols).iter().find(|s| s.0 == it.3).unwrap().1 + MOE_ITEM_US).sum();
+            crate::say!("moe stats: {rows}x{cols} experts={} slots={} items={} padded={} about {us:.0} us; top {:?}",
+                        ex.len(), slots, n, items.iter().map(|it| it.3).sum::<usize>(), &counts[..counts.len().min(16)]);
+        }
+        let idx = self.moe_idx(&items)?;
+        let (wp, m0p, cntp) = (idx, idx + (8 * n) as u64, idx + (16 * n) as u64);
+        let w_items = (BLAS_W_BYTES / (rows * cols * 2)).max(1);
+        let b_max = MOE_BATCH.min(n).min(w_items);
+        let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
+        let round = |i: usize| {
+            let p = items[i].3;
+            let mut b = 1;
+            while i + b < n && b < b_max && items[i + b].3 == p && b < row_cap / p { b += 1; }
+            (b, p)
+        };
+        let (mut x_cap, mut c_cap) = (0usize, 0usize);
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            x_cap = x_cap.max(b * p * cols * 2);
+            c_cap = c_cap.max(b * p * rows * 2);
+            i += b;
+        }
+        let w_buf = self.blas_buf(&self.blas_w, b_max * rows * cols * 2)?;
+        let xp = self.blas_buf(&self.blas_x, x_cap)?;
+        let c = self.blas_buf(&self.blas_y, c_cap)?;
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
+            launch!(self, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
+                    wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
+            launch!(self, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                    x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+                blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
+                                      xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                launch!(self, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                    c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+            i += b;
+        }
+        Ok(())
+    }
+    fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let kv_bytes = rows * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_h", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0), q, q16, (t * nh * hd) as i32, scale);
+        let qb = (ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, ATT_QB).min(t).max(1);
+        let s = self.blas_buf(&self.att_s, nh * qb * ((pos + t + 7) & !7) * 2)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 4)?;
+        for q0 in (0..t).step_by(qb) {
+            let (b, l) = (qb.min(t - q0), pos + q0 + qb.min(t - q0));
+            let lp = (l + 7) & !7;
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, l, b, hd, 1.0,
+                                     k16 + ((h / (nh / nkv)) * hd * 2) as u64, n, q16 + ((q0 * nh + h) * hd * 2) as u64, nh * hd,
+                                     0.0, sh, lp)?;
+            }
+            launch!(self, "att_softmax", cfg(((b * nh).div_ceil(8) as u32, 1), 256, 0),
+                    s, inv + (q0 * nh * 4) as u64, qb as i32, lp as i32, pos as i32, q0 as i32, nh as i32, (b * nh) as i32,
+                    qm, mw as i32);
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, b, l, 1.0,
+                                     v16 + ((h / (nh / nkv)) * hd * 2) as u64, n, sh, lp, 0.0,
+                                     out + ((q0 * nh + h) * hd * 4) as u64, nh * hd)?;
+            }
+            launch!(self, "att_scale", cfg(((b * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                    out + (q0 * nh * hd * 4) as u64, inv + (q0 * nh * 4) as u64,
+                    if qg == 0 { 0 } else { qg + (q0 * nh * 2 * hd * 4) as u64 },
+                    nh as i32, hd as i32, (b * nh * hd) as i32);
+        }
+        Ok(())
+    }
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
@@ -191,7 +409,8 @@ impl Gpu {
         hip.check(unsafe { (hip.set_device)(device as i32) }, "hipSetDevice")?;
         let arch = hip.arch(device as i32)?;
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
-        anyhow::ensure!(warp == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
+        anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -202,7 +421,7 @@ impl Gpu {
         let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
         let (maj, min) = rtc.version();
         let tag = format!("{maj}.{min}");
-        crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
+        crate::say!("hip: {} ({arch}, wave{wave}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
         // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
@@ -249,8 +468,13 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        let rdna2 = arch.starts_with("gfx103");
+        let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
+            .then(|| ffi::Blas::open().ok()).flatten()
+            .filter(|b| b.set_stream(stream).is_ok());
+        if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -567,6 +791,20 @@ const GRAPHS_MAX: usize = 32;
 const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
+
+const ATT_QB: usize = 1024;
+const ATT_S_BYTES: usize = 768 << 20;
+static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ATT_DENSE_MAX: usize = 32768;
+
+const BLAS_W_BYTES: usize = 384 << 20;
+const MOE_BATCH: usize = 32;
+const MOE_C_BYTES: usize = 64 << 20;
+const MOE_ITEMS_MAX: usize = 2048;
+const MOE_ITEM_US: f32 = 10.0;
+static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
+static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
+static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RING_MIN: usize = 256 << 10;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
@@ -1177,6 +1415,23 @@ impl Backend for Gpu {
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
         Ok(())
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
+        if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
+            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+                Ok(()) => return Ok(()),
+                Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+                    crate::say!("hipblas attention: {e:#}; the flash kernel takes over");
+                }
+                Err(_) => {}
+            }
+        }
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
     }
 
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
