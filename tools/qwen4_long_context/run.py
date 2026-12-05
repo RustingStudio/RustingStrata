@@ -13,10 +13,9 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.request import urlopen
 
 from check_code import check
-from workload import FIXTURES, check_reuse, check_tool, follow_up, make_request, stream
+from workload import FIXTURES, check_reuse, check_tool, follow_up, local_response, make_request, stream
 
 SEED = Path(__file__).with_name("profile-qwen4exp-40x256-912.f32")
 SEED_SHA256 = "dd963dcdb0caa99cc305a782a82b619a267c9fc1bd0e9295d9f40b10b913b57f"
@@ -35,12 +34,13 @@ $r = Get-Process -Id PIDVALUE -ErrorAction Stop
 """
 
 
-def monitor(pid, samples, stop):
+def monitor(pid, samples, stop, pwsh, nvidia_smi):
+    # This script is fixed; the only substitution is the numeric PID from Popen.
     script = COUNTERS.replace("PIDVALUE", str(pid))
     first_sample = None
     while not stop.is_set():
         try:
-            result = subprocess.run(["pwsh", "-NoProfile", "-Command", script],
+            result = subprocess.run([pwsh, "-NoProfile", "-Command", script],
                                     check=True, capture_output=True, text=True, timeout=15)
             sample = json.loads(result.stdout)
             now = time.monotonic()
@@ -48,7 +48,7 @@ def monitor(pid, samples, stop):
                 first_sample = now
             sample["seconds_from_first_sample"] = round(now - first_sample, 3)
             samples.append(sample)
-            gpu = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.free,clocks.current.sm,"
+            gpu = subprocess.run([nvidia_smi, "--query-gpu=memory.used,memory.free,clocks.current.sm,"
                                   "clocks.current.memory,power.draw", "--format=csv,noheader"],
                                  check=True, capture_output=True, text=True, timeout=15)
             sample["nvidia_smi"] = gpu.stdout.strip()
@@ -65,7 +65,7 @@ def fingerprint(path):
     return {"name": path.name, "bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
-def wait_ready(proc, log, url, depth, chunk):
+def wait_ready(proc, log, port, depth, chunk):
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -75,7 +75,7 @@ def wait_ready(proc, log, url, depth, chunk):
             settings = rf"settings: ctx {depth * 1024}, kv q8, chunk {chunk} .*mtp 1 \("
             if "cuda device " not in text or not re.search(settings, text):
                 raise RuntimeError(f"Unexpected backend or effective flags; see {log}")
-            with urlopen(url + "/v1/models", timeout=10) as response:
+            with local_response(port, "/v1/models") as response:
                 model = json.load(response)["data"][0]
             if model["id"] != "qwen4-35b-a3b" or model["meta"]["n_ctx"] != depth * 1024:
                 raise RuntimeError(f"Unexpected model metadata: {model}")
@@ -104,19 +104,19 @@ def trial(args, depth, rep, env, cache_dir):
     with log_path.open("w", encoding="utf8") as log:
         proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         stop = threading.Event()
-        watcher = threading.Thread(target=monitor, args=(proc.pid, receipt["memory_samples"], stop), daemon=True)
+        watcher = threading.Thread(target=monitor, args=(proc.pid, receipt["memory_samples"], stop,
+                                                         args.pwsh, args.nvidia_smi), daemon=True)
         try:
-            url = "http://" + addr
-            receipt["model"] = wait_ready(proc, log_path, url, depth, chunk)
+            receipt["model"] = wait_ready(proc, log_path, args.port, depth, chunk)
             watcher.start()
             body, targets = make_request(depth)
             text = body["messages"][1]["content"]
             receipt["user_text_sha256"] = hashlib.sha256(text.encode()).hexdigest()
-            first = receipt["tool_turn"] = stream(url, body)
+            first = receipt["tool_turn"] = stream(args.port, body)
             receipt["tool_passed"] = False
             check_tool(first, depth, targets)
             receipt["tool_passed"] = True
-            second = receipt["code_turn"] = stream(url, follow_up(body, first["tool_calls"]))
+            second = receipt["code_turn"] = stream(args.port, follow_up(body, first["tool_calls"]))
             check_reuse(first, second)
             check(second)
             receipt["passed"] = True
@@ -158,11 +158,16 @@ def main():
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("The controlled runner uses the Windows release, profile directory and WDDM memory counters")
-    if not shutil.which("pwsh") or not shutil.which("nvidia-smi"):
+    pwsh, nvidia_smi = shutil.which("pwsh.exe"), shutil.which("nvidia-smi.exe")
+    if not pwsh or not nvidia_smi:
         parser.error("Memory sampling requires PowerShell 7 (pwsh) and nvidia-smi on PATH")
+    args.pwsh = str(Path(pwsh).resolve(strict=True))
+    args.nvidia_smi = str(Path(nvidia_smi).resolve(strict=True))
     if args.reps < 1 or len(set(args.sizes)) != len(args.sizes) or (args.chunk is not None and args.chunk < 1):
         parser.error("Use distinct sizes and positive repetition and chunk counts")
     args.exe, args.model = args.exe.resolve(strict=True), args.model.resolve(strict=True)
+    if not args.exe.is_file() or args.exe.suffix.lower() != ".exe":
+        parser.error("Pass the Windows RustingStrata executable")
     if "00001-of-00002" not in args.model.name:
         parser.error("Pass the first of the two published GGUF shards")
     second_shard = args.model.with_name(args.model.name.replace("00001-of-00002", "00002-of-00002")).resolve(strict=True)

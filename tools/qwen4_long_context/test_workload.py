@@ -39,9 +39,9 @@ class WorkloadTests(unittest.TestCase):
             clock[0] = 19
             yield b"data: [DONE]\n"
 
-        with patch("workload.urlopen", return_value=nullcontext(lines())), \
+        with patch("workload.local_response", return_value=nullcontext(lines())), \
              patch("workload.time.monotonic", side_effect=lambda: clock[0]):
-            result = stream("http://127.0.0.1:18989", {})
+            result = stream(18989, {})
         self.assertEqual(result["ttft_seconds"], 4)
         self.assertEqual(result["wall_seconds"], 9)
         self.assertEqual(result["tool_calls"][0]["function"], {"name": "report_checksums", "arguments": "{}"})

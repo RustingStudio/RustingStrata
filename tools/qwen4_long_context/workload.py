@@ -1,9 +1,10 @@
 """Deterministic two-turn Qwen4 workload and streaming latency measurements."""
 
 import hashlib
+from contextlib import contextmanager
+from http.client import HTTPConnection
 import json
 import time
-from urllib.request import Request, urlopen
 
 # K denotes 1024 positions. The record count leaves room for the tool and code turns.
 # (key prefix, checksum salt, number of records, expected rendered input tokens)
@@ -65,14 +66,28 @@ def follow_up(body, calls):
     ]}
 
 
-def stream(url, body):
-    req = Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
-                  headers={"Content-Type": "application/json"})
+@contextmanager
+def local_response(port, path, payload=None):
+    # A controlled run talks directly to its own server. Ignore HTTP proxies and redirects.
+    connection = HTTPConnection("127.0.0.1", port, timeout=3600 if payload is not None else 10)
+    try:
+        connection.request("GET" if payload is None else "POST", path, body=payload,
+                           headers={"Content-Type": "application/json"} if payload is not None else {})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Local server returned HTTP {response.status}: {response.read(512)!r}")
+            yield response
+    finally:
+        connection.close()
+
+
+def stream(port, body):
+    payload = json.dumps(body).encode()
     start = time.monotonic()
     ttft = None
     calls, chunks = {}, []
     finish, timings, usage = None, None, None
-    with urlopen(req, timeout=3600) as response:
+    with local_response(port, "/v1/chat/completions", payload) as response:
         for line in response:
             if not line.startswith(b"data: "):
                 continue
