@@ -4979,6 +4979,21 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_g3(const float* q
 #pragma unroll
                     for (int j = 0; j < 4; j++) *(uint4*)(ks + rr[j] * PQ + pp[j] * 8) = x[j];
                 }
+            } else if (n == 128) {
+                // A full chunk: all 64 rows are live, so only the slots past the 1088 units of the tile guard.
+#pragma unroll
+                for (int b = 0; b < 9; b++) {
+                    uint2 x[4]; int rr[4], pp[4];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        int s2 = lane + 32 * (b * 4 + j), row = s2 / 17, part = s2 - row * 17;
+                        rr[j] = row; pp[j] = part;
+                        x[j] = s2 < 64 * 17 ? *(const uint2*)((const unsigned char*)k + ((size_t)(i0 + ph * 64 + row) * nkv + blockIdx.x) * KB + part * 8)
+                                            : make_uint2(0u, 0u);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; j++) if (rr[j] < 64) *(uint2*)(ks + rr[j] * PK + pp[j] * 4) = x[j];
+                }
             } else {
                 // q8 rows stage as 17 eight-byte units: 16 value units, then one holding the four f16 scales.
 #pragma unroll
@@ -5012,9 +5027,13 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_g3(const float* q
                     }
                 } else {
                     const unsigned char* kr = (const unsigned char*)ks + ((warp & 1) * 32 + lane) * (PK * 2);
-                    for (int m = 0; m < HD / 8; m++) {
-                        uint2 w = *(const uint2*)(kr + 8 * m);
-                        float s = h2f(*(const u16*)(kr + HD + 2 * (m >> 2)));
+                    uint4 sw = *(const uint4*)(kr + HD);  // the four block scales of the row in one load
+                    float2 sc01 = ink_h2f2(sw.x), sc23 = ink_h2f2(sw.y);
+                    float sc[4] = { sc01.x, sc01.y, sc23.x, sc23.y };
+#pragma unroll
+                    for (int m = 0; m < HD / 16; m++) {
+                        uint4 w = *(const uint4*)(kr + 16 * m);  // two eight-value groups
+                        float s = sc[m >> 1];
                         unsigned lo = w.x, hi = w.y;
                         float v0 = rh((signed char)(lo & 0xff) * s), v1 = rh((signed char)(lo >> 8 & 0xff) * s),
                               v2 = rh((signed char)(lo >> 16 & 0xff) * s), v3 = rh((signed char)((lo >> 24) & 0xff) * s),
@@ -5023,8 +5042,19 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_g3(const float* q
 #pragma unroll
                         for (int g = 0; g < G; g++) {
                             const float* qh = qs + g * HD;
-                            d[g] += qh[8 * m + 0] * v0 + qh[8 * m + 1] * v1 + qh[8 * m + 2] * v2 + qh[8 * m + 3] * v3
-                                 + qh[8 * m + 4] * v4 + qh[8 * m + 5] * v5 + qh[8 * m + 6] * v6 + qh[8 * m + 7] * v7;
+                            d[g] += qh[16 * m + 0] * v0 + qh[16 * m + 1] * v1 + qh[16 * m + 2] * v2 + qh[16 * m + 3] * v3
+                                 + qh[16 * m + 4] * v4 + qh[16 * m + 5] * v5 + qh[16 * m + 6] * v6 + qh[16 * m + 7] * v7;
+                        }
+                        lo = w.z, hi = w.w;
+                        v0 = rh((signed char)(lo & 0xff) * s), v1 = rh((signed char)(lo >> 8 & 0xff) * s),
+                        v2 = rh((signed char)(lo >> 16 & 0xff) * s), v3 = rh((signed char)((lo >> 24) & 0xff) * s),
+                        v4 = rh((signed char)(hi & 0xff) * s), v5 = rh((signed char)(hi >> 8 & 0xff) * s),
+                        v6 = rh((signed char)(hi >> 16 & 0xff) * s), v7 = rh((signed char)((hi >> 24) & 0xff) * s);
+#pragma unroll
+                        for (int g = 0; g < G; g++) {
+                            const float* qh = qs + g * HD;
+                            d[g] += qh[16 * m + 8] * v0 + qh[16 * m + 9] * v1 + qh[16 * m + 10] * v2 + qh[16 * m + 11] * v3
+                                 + qh[16 * m + 12] * v4 + qh[16 * m + 13] * v5 + qh[16 * m + 14] * v6 + qh[16 * m + 15] * v7;
                         }
                     }
                 }
