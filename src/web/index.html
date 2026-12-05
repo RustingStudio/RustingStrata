@@ -963,11 +963,11 @@ function show() {
       box.append(w); return;
     }
     if (m.role === 'tool') {
-      const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), p = el('pre');
+      const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), pre = el('pre');
       const call = p.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
       s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
-      p.textContent = (call ? call.args + '\n\n' : '') + m.content;
-      d.append(s, p); box.append(d); return;
+      pre.textContent = (call ? call.args + '\n\n' : '') + m.content;
+      d.append(s, pre); box.append(d); return;
     }
     // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
     if (m.calls?.length && !m.content && !m.think) { const v = vers(m); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
