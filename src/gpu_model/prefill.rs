@@ -618,7 +618,7 @@ impl GpuModel<'_> {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                    g.qsa_select(iqn + (r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (r0 * b.mw) as u64,
                                                  step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
                                 }
                                 (b.mask.addr(), b.mw)
