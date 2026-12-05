@@ -85,6 +85,11 @@ pub struct Gpu {
     att_q: std::cell::RefCell<Option<Buf>>,
     att_s: std::cell::RefCell<Option<Buf>>,
     att_inv: std::cell::RefCell<Option<Buf>>,
+    blas_w: std::cell::RefCell<Option<Buf>>,
+    blas_x: std::cell::RefCell<Option<Buf>>,
+    blas_y: std::cell::RefCell<Option<Buf>>,
+    blas_idx: std::cell::RefCell<Option<(Buf, *mut u64, usize)>>,
+    moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -192,6 +197,164 @@ impl Gpu {
         Ok(b.as_ref().unwrap().addr())
     }
 
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let full_act = act;
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let _ = (same, n_x);
+        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else {
+            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        };
+        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none()
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 {
+            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        }
+        let blas = self.blas.as_ref().unwrap();
+        let mut ex: Vec<(u64, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i * 2 < tiles_host.len() {
+            let (w, m0) = (tiles_host[2 * i], (tiles_host[2 * i + 1] as u32) as usize);
+            let mut cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+            i += 1;
+            while i * 2 < tiles_host.len() && tiles_host[2 * i] == w && (tiles_host[2 * i + 1] as u32) as usize == m0 + cnt {
+                cnt += (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+                i += 1;
+            }
+            if cnt > 0 { ex.push((w, m0, cnt)); }
+        }
+        let worst = ex.iter().map(|e| (e.2 + 15) / 16).sum::<usize>();
+        if ex.len() >= 2 && worst <= MOE_ITEMS_MAX && *MOE_BATCH_ON && blas.gemm_batched.is_some() {
+            return self.moe_rounds(blas, ty, rows, cols, &ex, x, x_stride, xrow, y, y_stride, act);
+        }
+        let slot = rows * cols;
+        let most = ex.iter().map(|e| e.2).max().unwrap_or(1);
+        let w_buf = self.blas_buf(&self.blas_w, slot * 2)?;
+        let xp = self.blas_buf(&self.blas_x, most * cols * 2)?;
+        let yp = self.blas_buf(&self.blas_y, most * rows * 4)?;
+        for &(w, m0, cnt) in &ex {
+            launch!(self, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
+            launch!(self, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
+                    x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
+            if act == 0 {
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
+                                     0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
+            } else {
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
+                launch!(self, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
+                        yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+            }
+        }
+        Ok(())
+    }
+    fn moe_idx(&self, items: &[(u64, usize, usize, usize)]) -> anyhow::Result<u64> {
+        const WORDS: usize = 3 * MOE_ITEMS_MAX;
+        const SLOTS: usize = 128;
+        if self.blas_idx.borrow().is_none() {
+            let (buf, host) = self.host_mailbox(WORDS * SLOTS)?;
+            *self.blas_idx.borrow_mut() = Some((buf, host as *mut u64, 0));
+        }
+        let mut b = self.blas_idx.borrow_mut();
+        let (buf, host, next) = b.as_mut().unwrap();
+        if *next == SLOTS { self.sync()?; *next = 0; }
+        let n = items.len();
+        let p = unsafe { host.add(*next * WORDS) };
+        for (i, &(w, m0, cnt, _)) in items.iter().enumerate() {
+            unsafe { *p.add(i) = w; *p.add(n + i) = m0 as u64; *p.add(2 * n + i) = cnt as u64; }
+        }
+        *next += 1;
+        Ok(buf.addr() + ((*next - 1) * WORDS * 8) as u64)
+    }
+
+    fn moe_sizes(rows: usize, cols: usize) -> &'static [(usize, f32)] {
+        if rows < cols {
+            &[(16, 9.8), (32, 15.9), (48, 27.1), (64, 29.1), (96, 40.6), (384, 47.7), (448, 48.0), (512, 47.0), (768, 70.2), (1536, 123.4)]
+        } else {
+            &[(16, 14.3), (32, 16.1), (48, 18.8), (64, 21.8), (192, 20.5), (256, 22.1), (384, 31.5), (640, 47.4), (1024, 71.4)]
+        }
+    }
+
+    fn moe_plan(&self, rows: usize, cols: usize, cnt: usize) -> Vec<u32> {
+        let sizes = Self::moe_sizes(rows, cols);
+        let mut cell = self.moe_plan.borrow_mut();
+        let entry = match cell.as_mut() {
+            Some(e) if e.0 == rows && e.1 == cols => e,
+            _ => { *cell = Some((rows, cols, vec![0], vec![0.0])); cell.as_mut().unwrap() }
+        };
+        let (_, _, plan, cost) = entry;
+        for c in cost.len()..=cnt {
+            let (mut best, mut take) = (f32::INFINITY, sizes[0].0 as u32);
+            for &(s, k) in sizes {
+                let total = k + MOE_ITEM_US + if s < c { cost[c - s] } else { 0.0 };
+                if total < best { (best, take) = (total, s as u32); }
+            }
+            cost.push(best);
+            plan.push(take);
+        }
+        plan.clone()
+    }
+
+    fn moe_rounds(&self, blas: &ffi::Blas, ty: GgmlType, rows: usize, cols: usize, ex: &[(u64, usize, usize)],
+                  x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let plan = self.moe_plan(rows, cols, ex.iter().map(|e| e.2).max().unwrap_or(1));
+        let mut items: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ex.len() * 2);
+        for &(w, m0, cnt) in ex {
+            let (mut m0, mut c) = (m0, cnt);
+            while c > 0 {
+                let s = (plan[c] as usize).min(c);
+                items.push((w, m0, s, plan[c] as usize));
+                m0 += s;
+                c -= s;
+            }
+        }
+        items.sort_by_key(|it| it.3);
+        let n = items.len();
+        anyhow::ensure!(n <= MOE_ITEMS_MAX, "moe_rounds: {n} items");
+        if *MOE_STATS && MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 < 6 {
+            let mut counts: Vec<usize> = ex.iter().map(|e| e.2).collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let slots: usize = ex.iter().map(|e| e.2).sum();
+            let us: f32 = items.iter().map(|it| Self::moe_sizes(rows, cols).iter().find(|s| s.0 == it.3).unwrap().1 + MOE_ITEM_US).sum();
+            crate::say!("moe stats: {rows}x{cols} experts={} slots={} items={} padded={} about {us:.0} us; top {:?}",
+                        ex.len(), slots, n, items.iter().map(|it| it.3).sum::<usize>(), &counts[..counts.len().min(16)]);
+        }
+        let idx = self.moe_idx(&items)?;
+        let (wp, m0p, cntp) = (idx, idx + (8 * n) as u64, idx + (16 * n) as u64);
+        let w_items = (BLAS_W_BYTES / (rows * cols * 2)).max(1);
+        let b_max = MOE_BATCH.min(n).min(w_items);
+        let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
+        let round = |i: usize| {
+            let p = items[i].3;
+            let mut b = 1;
+            while i + b < n && b < b_max && items[i + b].3 == p && b < row_cap / p { b += 1; }
+            (b, p)
+        };
+        let (mut x_cap, mut c_cap) = (0usize, 0usize);
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            x_cap = x_cap.max(b * p * cols * 2);
+            c_cap = c_cap.max(b * p * rows * 2);
+            i += b;
+        }
+        let w_buf = self.blas_buf(&self.blas_w, b_max * rows * cols * 2)?;
+        let xp = self.blas_buf(&self.blas_x, x_cap)?;
+        let c = self.blas_buf(&self.blas_y, c_cap)?;
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
+            launch!(self, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
+                    wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
+            launch!(self, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                    x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+                blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
+                                      xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                launch!(self, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                    c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+            i += b;
+        }
+        Ok(())
+    }
     fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
         let blas = self.blas.as_ref().unwrap();
@@ -311,7 +474,7 @@ impl Gpu {
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default() })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -633,6 +796,14 @@ const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ATT_DENSE_MAX: usize = 1 << 40;
+const BLAS_W_BYTES: usize = 384 << 20;
+const MOE_BATCH: usize = 32;
+const MOE_C_BYTES: usize = 64 << 20;
+const MOE_ITEMS_MAX: usize = 2048;
+const MOE_ITEM_US: f32 = 10.0;
+static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
+static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
+static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RING_MIN: usize = 256 << 10;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {

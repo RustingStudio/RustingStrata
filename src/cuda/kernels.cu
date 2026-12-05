@@ -6185,6 +6185,66 @@ extern "C" __global__ void att_scale(float* out, const float* inv, const float* 
     *(float4*)(out + i) = v;
 }
 
+extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* cnt, int P, int rows, float* y,
+                                        int y_stride, int act, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int d = i % rows, r = (i / rows) % P, e = i / (P * rows);
+    if ((u64)r >= cnt[e]) return;
+    uint2 a = *(const uint2*)(c + i);
+    float4 v = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+    float* yr = y + (size_t)((int)m0[e] + r) * y_stride + d;
+    yr[0] = act == 0 ? v.x : act == 1 ? silu(yr[0]) * v.x : yr[0] + v.x;
+    yr[1] = act == 0 ? v.y : act == 1 ? silu(yr[1]) * v.y : yr[1] + v.y;
+    yr[2] = act == 0 ? v.z : act == 1 ? silu(yr[2]) * v.z : yr[2] + v.z;
+    yr[3] = act == 0 ? v.w : act == 1 ? silu(yr[3]) * v.w : yr[3] + v.w;
+}
+
+#define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void dequant_h_##NAME(const u8* w, __half* out, int cols, float sc) {                   \
+        const u8* r = w + blockIdx.x * ROWB(cols, SBB);                                                           \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
+            __half* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
+            for (int i = 0; i < 8; i++) dst[i] = __float2half(v[i] * sc);                                         \
+        }                                                                                                         \
+    }                                                                                                             \
+                                              \
+    extern "C" __global__ void dequant_hg_##NAME(const u64* ws, __half* out, int rows, int cols, float sc) {      \
+        const u8* r = (const u8*)ws[blockIdx.x / rows] + (size_t)(blockIdx.x % rows) * ROWB(cols, SBB);            \
+        __half* o = out + (size_t)blockIdx.x * cols;                                                               \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                 \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                        \
+            for (int i = 0; i < 8; i++) o[s * 8 + i] = __float2half(v[i] * sc);                                     \
+        }                                                                                                         \
+    }
+QTYPES(DEF_DEQUANT_H)
+
+extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* xrow, int m0, int cnt, int cols,
+                                      __half* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cnt * cols) return;
+    int r = i / cols, c = i % cols;
+    int row = xrow ? xrow[m0 + r] : m0 + r;
+    out[(size_t)r * cols + c] = __float2half(x[(size_t)row * x_stride + c]);
+}
+
+extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* xrow, const u64* m0, const u64* cnt,
+                                       int P, int cols, int n, __half* out) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int c = i % cols, r = (i / cols) % P, e = i / (P * cols);
+    uint2 z = make_uint2(0u, 0u);
+    if ((u64)r < cnt[e]) {
+        int row = xrow ? xrow[(int)m0[e] + r] : (int)m0[e] + r;
+        float4 v = *(const float4*)(x + (size_t)row * x_stride + c);
+        z = make_uint2((u32)f2h(v.x) | ((u32)f2h(v.y) << 16), (u32)f2h(v.z) | ((u32)f2h(v.w) << 16));
+    }
+    *(uint2*)(out + i) = z;
+}
+
 // ---- attention prefill (flash, tensor cores) ----
 
 // grid = (ceil(T / 64), heads), block = 128: warp w owns queries 16w .. 16w + 15 of the tile. Query t (position
