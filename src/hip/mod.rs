@@ -833,6 +833,11 @@ impl Backend for Gpu {
 
     fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
 
+    /// No int8 GEMM here (see `int8_gemm`), so the prefill GEMM is f16 and its inputs are f16. The trait default is
+    /// CUDA's type policy alone, which would tell the tests to build their reference from int8 `x` (Q2_0 at 640
+    /// columns read 0.0043 off that way), and callers that want the type policy use `cuda::Gpu::mmq`.
+    fn mmq(&self, _ty: GgmlType) -> bool { false }
+
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);

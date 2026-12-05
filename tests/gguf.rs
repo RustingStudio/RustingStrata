@@ -303,6 +303,114 @@ fn ple_from_another_split_set_gives_only_its_table() {
     assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
 }
 
+/// When a split model's PLE-only sibling shard still exists next to shard 1 (e.g. copied to SSD while the original
+/// stays on HDD), `--ple` replaces it directly without loading the sibling copy (#220).
+#[test]
+fn ple_replaces_existing_ple_only_sibling_shard() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple-sibling", std::process::id()));
+    std::fs::create_dir_all(d.join("ssd")).unwrap();
+    let p1 = d.join("m-00001-of-00002.gguf");
+    let hdd_p2 = d.join("m-00002-of-00002.gguf");
+    let ssd_p2 = d.join("ssd/m-00002-of-00002.gguf");
+    let ssd_standalone = d.join("ssd/standalone-engram.gguf");
+    let bad_ple = d.join("ssd/not-engram.gguf");
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    std::fs::write(&hdd_p2, shard_no("per_layer_token_embd.weight", 2.5, 1)).unwrap();
+    std::fs::write(&ssd_p2, shard_no("per_layer_token_embd.weight", 9.5, 1)).unwrap();
+    std::fs::write(&ssd_standalone, shard_meta("per_layer_token_embd.weight", 7.5, None, Some(0))).unwrap();
+    std::fs::write(&bad_ple, shard_no("b", 4.5, 1)).unwrap();
+
+    // Matching split.no copy on SSD replaces sibling copy on HDD.
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ssd_p2.clone())).unwrap();
+    assert_eq!(g.tensors.len(), 2);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ssd_p2.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 9.5);
+    drop(g);
+
+    // Standalone n-gram file on SSD also replaces the sibling PLE-only shard.
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ssd_standalone.clone())).unwrap();
+    assert_eq!(g.tensors.len(), 2);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ssd_standalone.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 7.5);
+    drop(g);
+
+    // A `--ple` file without the n-gram tensor errors instead of silently falling back to the sibling shard.
+    let e = Gguf::open_with_ple(&p1, Default::default(), Some(bad_ple)).err().unwrap();
+    assert!(format!("{e:#}").contains("no tensor per_layer_token_embd.weight"), "{e:#}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// When a sibling shard contains non-PLE layer weights alongside the n-gram table, `--ple` keeps the sibling's
+/// layer weights and overrides only `per_layer_token_embd.weight` via `add_ple`.
+#[test]
+fn ple_keeps_non_ple_sibling_shard_and_overrides_only_table() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple-mixed", std::process::id()));
+    std::fs::create_dir_all(d.join("ssd")).unwrap();
+    let p1 = d.join("m-00001-of-00002.gguf");
+    let p2 = d.join("m-00002-of-00002.gguf");
+    let ssd_ple = d.join("ssd/q8-ple.gguf");
+
+    // Shard 1 carries qwen4 PLE metadata so `add_ple` overrides the table from `--ple`.
+    let mut b1 = Vec::new();
+    b1.extend(b"GGUF");
+    b1.extend(3u32.to_le_bytes());
+    b1.extend(1u64.to_le_bytes());
+    b1.extend(4u64.to_le_bytes());
+    w_str(&mut b1, "general.architecture"); b1.extend(8u32.to_le_bytes()); w_str(&mut b1, "qwen4");
+    w_str(&mut b1, "qwen4.ple.heads_per_ngram"); b1.extend(4u32.to_le_bytes()); b1.extend(2u32.to_le_bytes());
+    w_str(&mut b1, "split.count"); b1.extend(2u32.to_le_bytes()); b1.extend(2u16.to_le_bytes());
+    w_str(&mut b1, "split.no"); b1.extend(2u32.to_le_bytes()); b1.extend(0u16.to_le_bytes());
+    w_str(&mut b1, "a"); b1.extend(1u32.to_le_bytes()); b1.extend(4u64.to_le_bytes()); b1.extend(0u32.to_le_bytes()); b1.extend(0u64.to_le_bytes());
+    while b1.len() % 32 != 0 { b1.push(0); }
+    for _ in 0..4 { b1.extend(1.5f32.to_le_bytes()); }
+    std::fs::write(&p1, &b1).unwrap();
+
+    // Shard 2 carries both a regular tensor "b" and an older copy of the n-gram table.
+    let mut b2 = Vec::new();
+    b2.extend(b"GGUF");
+    b2.extend(3u32.to_le_bytes());
+    b2.extend(2u64.to_le_bytes());
+    b2.extend(2u64.to_le_bytes());
+    w_str(&mut b2, "split.count"); b2.extend(2u32.to_le_bytes()); b2.extend(2u16.to_le_bytes());
+    w_str(&mut b2, "split.no"); b2.extend(2u32.to_le_bytes()); b2.extend(1u16.to_le_bytes());
+    w_str(&mut b2, "b"); b2.extend(1u32.to_le_bytes()); b2.extend(4u64.to_le_bytes()); b2.extend(0u32.to_le_bytes()); b2.extend(0u64.to_le_bytes());
+    w_str(&mut b2, "per_layer_token_embd.weight"); b2.extend(1u32.to_le_bytes()); b2.extend(4u64.to_le_bytes()); b2.extend(0u32.to_le_bytes()); b2.extend(32u64.to_le_bytes());
+    while b2.len() % 32 != 0 { b2.push(0); }
+    for _ in 0..4 { b2.extend(3.5f32.to_le_bytes()); }
+    while b2.len() % 32 != 0 { b2.push(0); }
+    for _ in 0..4 { b2.extend(2.5f32.to_le_bytes()); }
+    std::fs::write(&p2, &b2).unwrap();
+
+    std::fs::write(&ssd_ple, shard_meta("per_layer_token_embd.weight", 9.5, None, Some(0))).unwrap();
+
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(ssd_ple.clone())).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.len(), 3);
+    assert_eq!(g.file_of(&g.tensors["b"]).0, p2.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["b"])[12..16].try_into().unwrap()), 3.5);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ssd_ple.as_path());
+    assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 9.5);
+}
+
+/// If a later shard is missing, `--ple` is reserved for that missing shard instead of replacing an earlier sibling.
+#[test]
+fn ple_is_reserved_for_later_missing_shard() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple-later-missing", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let p1 = d.join("m-00001-of-00003.gguf");
+    let p2 = d.join("m-00002-of-00003.gguf");
+    let p3 = d.join("x/m-00003-of-00003.gguf");
+    std::fs::write(&p1, shard_meta("a", 1.5, Some(3), Some(0))).unwrap();
+    std::fs::write(&p2, shard_meta("per_layer_token_embd.weight", 2.5, Some(3), Some(1))).unwrap();
+    std::fs::write(&p3, shard_meta("c", 3.5, Some(3), Some(2))).unwrap();
+
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(p3.clone())).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert_eq!(g.tensors.len(), 3);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, p2.as_path());
+    assert_eq!(g.file_of(&g.tensors["c"]).0, p3.as_path());
+}
+
 /// One `--ple` file is consumed once: a second missing shard fails with an actionable message.
 #[test]
 fn rejects_second_shard_sharing_one_ple() {

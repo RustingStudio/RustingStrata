@@ -704,9 +704,10 @@ pub trait Backend: Send {
     /// Whether this range is already registered for direct host-to-device DMA.
     fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
 
-    /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA).
+    /// Pins `len` bytes at host address `p` and maps them for kernels; returns the device address of `p` (on Windows it
+    /// can differ from `p`), or None when either step fails.
     /// The backend releases the registration on drop.
-    fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<Option<u64>> { Ok(None) }
     /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
     /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
     fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
