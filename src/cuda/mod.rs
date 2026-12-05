@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+mod host_share;
 mod nvrtc;
 
 pub(crate) const QTYPES: [GgmlType; 30] = {
@@ -2171,23 +2172,8 @@ impl Backend for Gpu {
         self.pinned.lock().unwrap().iter().any(|&(p, n)| start >= p && start + data.len() <= p + n)
     }
 
-    fn host_register(&self, p: usize, len: usize) -> anyhow::Result<bool> {
-        self.ctx.bind_to_thread()?;
-        let flags = sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE;
-        let r = unsafe { sys::cuMemHostRegister_v2(p as *mut _, len, flags) };
-        if r != sys::CUresult::CUDA_SUCCESS {
-            crate::say!("host share: pinning {} MB failed ({r:?}); every missed expert stays on the CPU", len >> 20);
-            return Ok(false);
-        }
-        let mut dev = 0;
-        let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, p as *mut _, 0) };
-        // The kernels take the host address as it is: the device must see the pages at the same address (UVA).
-        if r != sys::CUresult::CUDA_SUCCESS || dev as usize != p {
-            unsafe { sys::cuMemHostUnregister(p as *mut _) };
-            return Ok(false);
-        }
-        self.pinned.lock().unwrap().push((p, len));
-        Ok(true)
+    fn host_register(&self, p: usize, len: usize) -> anyhow::Result<Option<u64>> {
+        host_share::register_host_memory(self, p, len)
     }
 
     fn moe_prefetch_supported(&self) -> bool { true }
