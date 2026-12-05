@@ -1273,19 +1273,19 @@ drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? 
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
 const EO = {
-  ectx: ['ctx', 'num'], emtp: ['mtp', 'optnum'], ekv: ['kv', 'str'], ecache: ['cache_ram', 'num'],
+  ectx: ['ctx', 'num'], emtp: ['mtp', 'optnum'], ekv: ['kv', 'str'], ecache: ['cache_ram', 'optnum'],
   emargin: ['vram_margin', 'str'], echunk: ['chunk', 'optnum'],
   eparallel: ['parallel', 'num'], edevice: ['device', 'str'], eunload: ['auto_unload', 'num'],
   mmproj: ['mmproj', 'str'], ple: ['ple', 'str'],
   eshort: ['short', 'optnum'], ethreads: ['threads', 'optnum'],
   ebackend: ['backend', 'str'], esplit: ['split', 'str'],
   ek: ['k', 'str'], ev: ['v', 'str'],
-  erammargin: ['ram_margin', 'num'], emaxram: ['max_ram', 'num'],
-  ecpufrac: ['cpu_frac', 'optfloat'], ehostshare: ['host_share', 'num'], etailskip: ['tail_skip', 'num'],
-  espec: ['spec_type', 'str'], especmax: ['spec_draft_n_max', 'num'],
-  especn: ['spec_ngram_size_n', 'num'], especm: ['spec_ngram_size_m', 'num'], espechits: ['spec_ngram_min_hits', 'num'],
+  erammargin: ['ram_margin', 'optnum'], emaxram: ['max_ram', 'optnum'],
+  ecpufrac: ['cpu_frac', 'optfloat'], ehostshare: ['host_share', 'optnum'], etailskip: ['tail_skip', 'optnum'],
+  espec: ['spec_type', 'str'], especmax: ['spec_draft_n_max', 'optnum'],
+  especn: ['spec_ngram_size_n', 'optnum'], especm: ['spec_ngram_size_m', 'optnum'], espechits: ['spec_ngram_min_hits', 'optnum'],
   emtpmodel: ['mtp_model', 'str'], edraftmodel: ['draft_model', 'str'],
-  ethinkbudget: ['thinking_budget', 'num'],
+  ethinkbudget: ['thinking_budget', 'optnum'],
   eprefillcpu: ['prefill_cpu', 'bool'], earena: ['arena', 'bool'], epin: ['pin', 'bool'],
   enofused: ['no_fused', 'bool'], efastcpu: ['fast_cpu', 'bool'], efixed: ['fixed_experts', 'bool'],
   ellama: ['llama_numerics', 'bool'], epreservethink: ['preserve_thinking', 'bool'], ethinkdef: ['think_default', 'bool'],
@@ -1408,7 +1408,10 @@ function engineOpts() {
     const el = $(id), [k, ty] = EO[id];
     if (!el.dataset.dirty) continue;
     if (ty === 'bool') o[k] = el.checked;
-    else if (ty === 'str') o[k] = el.value.trim().replace(/^"(.*)"$/, '$1');
+    else if (ty === 'str') {
+      const s = el.value.trim().replace(/^"(.*)"$/, '$1');
+      o[k] = id === 'edevice' && s === '' ? '0' : s;
+    }
     else if (ty === 'optnum') o[k] = el.value === '' ? '' : Number(el.value);
     else if (ty === 'optfloat') o[k] = el.value === '' ? '' : Number(el.value);
     else if (el.value !== '') o[k] = Number(el.value);
@@ -1441,8 +1444,10 @@ const applyAndReload = noteId => {
 $('eapply').onclick = () => applyAndReload('enote');
 $('advapply').onclick = () => applyAndReload('advnote');
 $('advreset').onclick = () => {
-  for (const id of ['eshort', 'ethreads', 'ebackend', 'esplit', 'ek', 'ev', 'ecpufrac', 'echunk']) {
-    $(id).value = ''; $(id).dataset.dirty = 1;
+  for (const id of ['eshort', 'ethreads', 'ebackend', 'esplit', 'ek', 'ev', 'ecpufrac', 'echunk', 'emtp',
+    'erammargin', 'emaxram', 'ehostshare', 'etailskip', 'espec', 'especmax', 'especn', 'especm', 'espechits',
+    'emtpmodel', 'edraftmodel', 'ethinkbudget']) {
+    setv(id, ''); $(id).dataset.dirty = 1;
   }
   for (const id of ['ebackend', 'ek', 'ev']) $(id).sync();
   $('advnote').textContent = 'Auto fields cleared. Click "apply and reload" to apply.';
@@ -1643,6 +1648,9 @@ function fbConfirm(andLoad) {
   if (!fbSelected) return;
   const p = fbSelected;
   $(fbTarget).value = p;
+  if (fbTarget in EO) $(fbTarget).dataset.dirty = 1;
+  if (fbTarget === 'mmproj') savePathHist('mmprojs', 'mmprojs', p);
+  else if (fbTarget === 'ple') savePathHist('ples', 'ples', p);
   $('fbdlg').close();
   if (andLoad) {
     if (fbTarget === 'path') $('open').click();
@@ -1861,6 +1869,19 @@ function selftest() {
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
     ['import drops remote images', () => swap([], () => { merge(pack([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].msgs[0].images.length === 1; })],
+    ['fbConfirm marks mmproj dirty', () => {
+      const prev = $('mmproj').value, was = $('mmproj').dataset.dirty;
+      fbTarget = 'mmproj'; fbSelected = '/tmp/test-mmproj.gguf'; fbConfirm(false);
+      const o = engineOpts();
+      $('mmproj').value = prev; if (was) $('mmproj').dataset.dirty = was; else delete $('mmproj').dataset.dirty;
+      return o.mmproj === '/tmp/test-mmproj.gguf';
+    }],
+    ['advreset clears numeric and device defaults', () => {
+      $('advreset').click(); $('edevice').value = ''; $('edevice').dataset.dirty = 1;
+      const o = engineOpts();
+      for (const id in EO) delete $(id).dataset.dirty;
+      return o.ram_margin === '' && o.max_ram === '' && o.thinking_budget === '' && o.spec_draft_n_max === '' && o.device === '0';
+    }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';

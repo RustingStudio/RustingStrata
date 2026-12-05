@@ -345,15 +345,6 @@ impl CalibSetup {
     }
 }
 
-fn set_ple_env(ple: Option<&Path>) {
-    unsafe {
-        match ple {
-            Some(p) => std::env::set_var("STRATA_PLE", p),
-            None => std::env::remove_var("STRATA_PLE"),
-        }
-    }
-}
-
 const BLOCKED_ENV_VARS: &[&str] = &["STRATA_API_KEY", "STRATA_ALLOWED_HOSTS", "STRATA_MCP"];
 
 fn valid_env_name(k: &str) -> bool {
@@ -407,6 +398,21 @@ fn restore_env_updates(saved: Vec<(String, Option<std::ffi::OsString>)>) {
 
 fn current_strata_env() -> BTreeMap<String, String> {
     std::env::vars().filter(|(k, _)| valid_env_name(k)).collect()
+}
+
+/// Applies `STRATA_PLE` (for a real `--ple` path, never the `"none"` sentinel) and any user `env` updates from `o`
+/// in one ordered transaction. Explicit `o["env"]["STRATA_PLE"]` wins over `ple`, and `restore_env_updates` unwinds
+/// everything in exact reverse order on load failure.
+fn apply_serve_env(o: &serde_json::Value, ple: Option<&Path>) -> anyhow::Result<Vec<(String, Option<std::ffi::OsString>)>> {
+    let user = parse_env_updates(o)?;
+    let user_sets_ple = user.iter().any(|(k, _)| k == "STRATA_PLE");
+    let mut updates = Vec::with_capacity(user.len() + 1);
+    if !user_sets_ple {
+        let val = ple.filter(|p| p.as_os_str() != "none").map(|p| p.to_string_lossy().into_owned());
+        updates.push(("STRATA_PLE".to_string(), val));
+    }
+    updates.extend(user);
+    Ok(apply_env_updates(&updates))
 }
 /// `serve` options for a server that other people use (docs/HOSTING.md).
 #[derive(clap::Args, Clone, Debug)]
@@ -636,10 +642,11 @@ impl Engine {
     }
 
     fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
-        let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+        let ple = self.ple.clone().or_else(|| std::env::var_os("STRATA_PLE").map(PathBuf::from));
+        let g = Gguf::open_with_ple(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-        })?;
+        }, ple)?;
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
@@ -748,6 +755,12 @@ impl Engine {
             let n = v[k].as_u64().filter(|n| (lo..=hi).contains(n)).with_context(|| format!("{k} must be a whole number from {lo} to {hi}"))?;
             Ok(Some(n as usize))
         };
+        let num_or_default = |k: &str, lo: u64, hi: u64, def: usize| -> anyhow::Result<Option<usize>> {
+            if v[k].is_null() { return Ok(None); }
+            if v[k].as_str() == Some("") { return Ok(Some(def)); }
+            let n = v[k].as_u64().filter(|n| (lo..=hi).contains(n)).with_context(|| format!("{k} must be a whole number from {lo} to {hi} (or empty for default)"))?;
+            Ok(Some(n as usize))
+        };
         let opt_num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<Option<usize>>> {
             if v[k].is_null() { return Ok(None); }
             if v[k].as_str() == Some("") { return Ok(Some(None)); }
@@ -769,15 +782,14 @@ impl Engine {
         };
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
-        if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
+        if let Some(n) = num_or_default("cache_ram", 0, 1 << 20, 4096)? { e.cache_ram = n; }
         if !v["vram_margin"].is_null() {
             if let Some(n) = v["vram_margin"].as_u64() {
                 anyhow::ensure!(n <= (1 << 20), "vram_margin must be a whole number from 0 to {}", 1u64 << 20);
                 e.vram_margin = vec![n.to_string()];
             } else if let Some(s) = v["vram_margin"].as_str() {
                 let parts: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                anyhow::ensure!(!parts.is_empty(), "vram_margin must not be empty");
-                e.vram_margin = parts;
+                e.vram_margin = if parts.is_empty() { vec!["512".into()] } else { parts };
             } else {
                 anyhow::bail!("vram_margin must be a number or comma-separated string");
             }
@@ -833,8 +845,8 @@ impl Engine {
         if let Some(p) = opt_path("ple", true)? { e.ple = p; }
         if let Some(p) = opt_path("mtp_model", false)? { e.mtp_model = p; }
         if let Some(p) = opt_path("draft_model", false)? { e.draft_model = p; }
-        if let Some(n) = num("ram_margin", 0, 1 << 20)? { e.ram_margin = n; }
-        if let Some(n) = num("max_ram", 0, 1 << 20)? { e.max_ram = n; }
+        if let Some(n) = num_or_default("ram_margin", 0, 1 << 20, 512)? { e.ram_margin = n; }
+        if let Some(n) = num_or_default("max_ram", 0, 1 << 20, 0)? { e.max_ram = n; }
         if !v["cpu_frac"].is_null() {
             if v["cpu_frac"].as_str() == Some("") { e.cpu_frac = None; }
             else {
@@ -842,8 +854,8 @@ impl Engine {
                 e.cpu_frac = Some(f);
             }
         }
-        if let Some(n) = num("host_share", 0, 256)? { e.host_share = n as i32; }
-        if let Some(n) = num("tail_skip", 0, 64)? { e.tail_skip = n; }
+        if let Some(n) = num_or_default("host_share", 0, 256, 0)? { e.host_share = n as i32; }
+        if let Some(n) = num_or_default("tail_skip", 0, 64, 0)? { e.tail_skip = n; }
         if let Some(b) = opt_bool("prefill_cpu")? { e.prefill_cpu = b; }
         if let Some(b) = opt_bool("arena")? { e.arena = b; }
         if let Some(b) = opt_bool("pin")? { e.pin = b; }
@@ -853,16 +865,17 @@ impl Engine {
         if let Some(b) = opt_bool("llama_numerics")? { e.llama_numerics = b; }
         if let Some(b) = opt_bool("preserve_thinking")? { e.preserve_thinking = b; }
         if let Some(b) = opt_bool("think_default")? { e.think_default = b; }
-        if let Some(n) = num("thinking_budget", 0, 1 << 20)? { e.thinking_budget = n; }
+        if let Some(n) = num_or_default("thinking_budget", 0, 1 << 20, 0)? { e.thinking_budget = n; }
         if !v["spec_type"].is_null() {
             let s = v["spec_type"].as_str().context("spec_type must be a string")?.trim();
+            let s = if s.is_empty() { "none" } else { s };
             let _ = rusting_strata::ngram::SpecType::parse_list(s)?;
             e.spec_type = s.into();
         }
-        if let Some(n) = num("spec_draft_n_max", 1, 16)? { e.spec_draft_n_max = n; }
-        if let Some(n) = num("spec_ngram_size_n", 1, 1024)? { e.spec_ngram_size_n = n; }
-        if let Some(n) = num("spec_ngram_size_m", 1, 1024)? { e.spec_ngram_size_m = n; }
-        if let Some(n) = num("spec_ngram_min_hits", 1, 65535)? { e.spec_ngram_min_hits = n as u16; }
+        if let Some(n) = num_or_default("spec_draft_n_max", 1, 16, 16)? { e.spec_draft_n_max = n; }
+        if let Some(n) = num_or_default("spec_ngram_size_n", 1, 1024, 12)? { e.spec_ngram_size_n = n; }
+        if let Some(n) = num_or_default("spec_ngram_size_m", 1, 1024, 48)? { e.spec_ngram_size_m = n; }
+        if let Some(n) = num_or_default("spec_ngram_min_hits", 1, 65535, 1)? { e.spec_ngram_min_hits = n as u16; }
         if !v["status_interval"].is_null() {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
         }
@@ -2891,7 +2904,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let (saved_mmproj, saved_ple) = aux_map.get(&p).cloned().unwrap_or((None, None));
                 engine.mmproj = saved_mmproj;
                 engine.ple = saved_ple;
-                let mut saved_env = Vec::new();
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
                     engine = engine.with(&o)?;
@@ -2899,9 +2911,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                    saved_env = apply_env_updates(&parse_env_updates(&o)?);
                 }
-                set_ple_env(engine.ple.as_deref());
+                let saved_env = apply_serve_env(&o, engine.ple.as_deref())?;
                 if engine.mmproj.is_some() || engine.ple.is_some() {
                     aux_map.insert(p.clone(), (engine.mmproj.clone(), engine.ple.clone()));
                 } else {
@@ -2946,7 +2957,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         aux_map = old_aux;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                        set_ple_env(engine.ple.as_deref());
                         restore_env_updates(saved_env);
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
@@ -5020,7 +5030,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let st_backend = s.stats.lock().unwrap().backend.clone();
             let st_ctx_train = s.stats.lock().unwrap().ctx_train;
             let mmproj_eff = l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string());
-            let ple_eff = l.as_ref().and_then(|l| l.ple_file.as_ref()).map(|p| p.display().to_string());
+            let ple_eff = l.as_ref().and_then(|l| {
+                if e.ple.as_ref().is_some_and(|p| p.as_os_str() == "none") { None }
+                else { e.ple.as_ref().or(l.ple_file.as_ref()).map(|p| p.display().to_string()) }
+            });
             let short_eff = l.as_ref().and_then(|l| match &l.r { Runner::Gpu(g) => Some(g.short), _ => None }).or(e.short).unwrap_or(32);
             let threads_eff = e.threads.or_else(physical_cores);
             let kv_eff = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).ok();
@@ -5036,9 +5049,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "backend": e.backend.as_deref().unwrap_or(""), "backend_effective": st_backend,
                 "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "split": e.split.as_deref().unwrap_or(""),
-                "mmproj": l.as_ref().and_then(|_| e.mmproj.as_ref()).map(|p| p.display().to_string()).unwrap_or_default(),
+                "mmproj": e.mmproj.as_ref().filter(|p| p.as_os_str() != "none").map(|p| p.display().to_string()).unwrap_or_default(),
                 "mmproj_effective": mmproj_eff,
-                "ple": l.as_ref().and_then(|_| e.ple.as_ref()).map(|p| p.display().to_string()).unwrap_or_default(),
+                "ple": e.ple.as_ref().filter(|p| p.as_os_str() != "none").map(|p| p.display().to_string()).unwrap_or_default(),
                 "ple_effective": ple_eff,
             }));
             add(json!({
@@ -5802,6 +5815,35 @@ mod flag_tests {
         assert_eq!(std::env::var(key).as_deref(), Ok("42"));
         super::restore_env_updates(saved);
         assert!(std::env::var_os(key).is_none());
+
+        // `apply_serve_env`: explicit user STRATA_PLE is not clobbered, `"none"` is never written to STRATA_PLE,
+        // and rollback restores the exact prior STRATA_PLE state.
+        let prev_ple = std::env::var_os("STRATA_PLE");
+        unsafe { std::env::remove_var("STRATA_PLE"); }
+        let saved = super::apply_serve_env(&serde_json::json!({"env": {"STRATA_PLE": "/custom/ple.gguf"}}), Some(std::path::Path::new("none"))).unwrap();
+        assert_eq!(std::env::var("STRATA_PLE").as_deref(), Ok("/custom/ple.gguf"));
+        super::restore_env_updates(saved);
+        assert!(std::env::var_os("STRATA_PLE").is_none());
+
+        let saved = super::apply_serve_env(&serde_json::Value::Null, Some(std::path::Path::new("none"))).unwrap();
+        assert!(std::env::var_os("STRATA_PLE").is_none());
+        super::restore_env_updates(saved);
+        if let Some(v) = prev_ple { unsafe { std::env::set_var("STRATA_PLE", v); } }
+
+        // Empty-to-reset for vram_margin, spec_type, and resettable numeric fields.
+        let mod_e = e.with(&serde_json::json!({
+            "vram_margin": "256", "spec_type": "ngram-simple", "ram_margin": 1024, "max_ram": 8192,
+            "host_share": 4, "tail_skip": 2, "thinking_budget": 512, "spec_draft_n_max": 8,
+            "spec_ngram_size_n": 6, "spec_ngram_size_m": 24, "spec_ngram_min_hits": 3
+        })).unwrap();
+        let rst = mod_e.with(&serde_json::json!({
+            "vram_margin": "", "spec_type": "", "ram_margin": "", "max_ram": "",
+            "host_share": "", "tail_skip": "", "thinking_budget": "", "spec_draft_n_max": "",
+            "spec_ngram_size_n": "", "spec_ngram_size_m": "", "spec_ngram_min_hits": ""
+        })).unwrap();
+        assert_eq!((rst.vram_margin, rst.spec_type.as_str(), rst.ram_margin, rst.max_ram, rst.host_share, rst.tail_skip, rst.thinking_budget),
+            (vec!["512".to_string()], "none", 512, 0, 0, 0, 0));
+        assert_eq!((rst.spec_draft_n_max, rst.spec_ngram_size_n, rst.spec_ngram_size_m, rst.spec_ngram_min_hits), (16, 12, 48, 1));
     }
 
     #[test]

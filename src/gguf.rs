@@ -52,6 +52,8 @@ pub struct Gguf {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
     files: Vec<(Map, usize)>,
+    /// External PLE file attached via `take_ple`, if any.
+    ple_file: Option<PathBuf>,
 }
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
@@ -137,7 +139,7 @@ impl Gguf {
                 // A missing shard and `--ple`: the file is that shard kept in another folder (unsloth's Qwen4 has the
                 // n-gram table alone in the last one), or another file with the table, and then the shard is skipped.
                 // One `--ple` file stands in for one shard; a second missing shard fails in `open_one` below.
-                let from_ple = !p.exists() && ple.is_some();
+                let from_ple = !p.exists() && ple.as_ref().is_some_and(|q| q.as_os_str() != "none");
                 if from_ple { p = ple.take().unwrap(); }
                 let mut s = Self::open_one(&p, g.files.len(), true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
                 let no = s.meta.get("split.no").and_then(Value::as_u64);
@@ -211,6 +213,7 @@ impl Gguf {
         crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
         self.files.append(&mut s.files);
         self.tensors.insert(PLE_TENSOR.into(), t);
+        self.ple_file = Some(file.to_path_buf());
         Ok(())
     }
 
@@ -222,8 +225,7 @@ impl Gguf {
 
     /// The external file `per_layer_token_embd.weight` was loaded from, if any.
     pub fn ple_file(&self) -> Option<&Path> {
-        let t = self.tensors.get(PLE_TENSOR)?;
-        (t.file > 0).then(|| self.file_of(t).0)
+        self.ple_file.as_deref()
     }
 
     /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
@@ -336,7 +338,7 @@ impl Gguf {
         if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)] })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_file: None })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
