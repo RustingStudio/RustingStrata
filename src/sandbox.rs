@@ -150,8 +150,8 @@ fn lock_key(ws: &Path) -> String {
 /// part may be a link: `read` refuses it, `write` replaces it, `delete` removes the link itself.
 pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
     if !path_ok(rel) { return bad("file path must be relative, without .. or a drive"); }
-    // git runs hooks and config from .git on this computer: the file routes never touch one.
-    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git") || c.to_ascii_uppercase().starts_with("GIT~"))   // GIT~1: its Windows short name { return bad("files in .git cannot be read or changed from here"); }
+    // git runs hooks and config from .git on this computer: the file routes never touch one (GIT~1: its Windows short name).
+    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git") || c.to_ascii_uppercase().starts_with("GIT~")) { return bad("files in .git cannot be read or changed from here"); }
     let mut p = ws.to_path_buf();
     for c in rel.split('/') {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) { return bad("file path goes through a link"); }
