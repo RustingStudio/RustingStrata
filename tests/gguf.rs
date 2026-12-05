@@ -239,6 +239,18 @@ fn split_shard_from_ple() {
     assert_eq!(g.tensors.len(), 3);
 }
 
+#[test]
+fn ple_file_reports_shard_ple_without_external_attach() {
+    let d = std::env::temp_dir().join(format!("strata-{}-shard-ple-file", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard_no("a", 1.5, 0)).unwrap();
+    std::fs::write(&p2, shard_no("per_layer_token_embd.weight", 2.5, 1)).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), None).unwrap();
+    assert_eq!(g.ple_file(), Some(p2.as_path()));
+    std::fs::remove_dir_all(&d).ok();
+}
+
 /// A missing shard is skipped when `--ple` names a file with the n-gram table that is not that shard.
 #[test]
 fn split_shard_from_ple_standalone_ngram() {

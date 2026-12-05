@@ -248,6 +248,29 @@ dialog header .ghost { margin-left: auto; padding: 4px; }
 progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10px; }
 #local { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
 #local > div { display: flex; align-items: center; gap: 12px; padding: 5px 8px; background: var(--bg); border: 1px solid var(--line); }
+#local > div.loaded-wrap { flex-direction: column; align-items: stretch; gap: 6px; }
+#local .loaded-main { display: flex; align-items: center; gap: 12px; }
+#local .aux-row { display: flex; align-items: center; gap: 8px; padding-top: 4px; border-top: 1px dashed var(--line); font-size: 12px; }
+#local .aux-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+#fbdlg { width: min(680px, 94vw); max-height: 82vh; padding: 0; border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+#fbdlg[open] { display: flex; flex-direction: column; }
+#fbdlg::backdrop { background: rgba(0, 0, 0, .5); backdrop-filter: blur(2px); }
+#fbdlg header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+#fbdlg header strong { flex: 1; font-size: 14px; }
+.fb-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--bg); align-items: center; }
+.fb-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 12px; flex: 1; min-width: 0; }
+.fb-crumbs button { padding: 2px 6px; font-size: 12px; border: 0; background: transparent; color: var(--ink); cursor: pointer; }
+.fb-crumbs button:hover { background: var(--accent-soft); color: var(--accent); }
+.fb-crumbs span { opacity: .45; user-select: none; }
+#fblist { flex: 1; overflow: auto; padding: 8px 14px; display: flex; flex-direction: column; gap: 3px; min-height: 240px; max-height: 46vh; }
+.fb-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid transparent; background: var(--bg); cursor: pointer; user-select: none; text-align: left; width: 100%; color: var(--ink); font: inherit; }
+.fb-item:hover { border-color: var(--line); }
+.fb-item.sel { border-color: var(--accent); background: var(--accent-soft); }
+.fb-item .fb-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.fb-item .fb-sz { font-size: 12px; opacity: .65; font-variant-numeric: tabular-nums; flex: none; }
+.fb-item .fb-tag { font-size: 11px; padding: 1px 6px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent); flex: none; }
+.fb-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.fb-foot code { flex: 1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .8; }
 #selftest { position: fixed; left: 0; bottom: 0; margin: 0; padding: 6px 10px; background: var(--surface); border: 1px solid var(--line); z-index: 9; }
 
 @media (max-width: 760px) {
@@ -341,6 +364,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
 <dialog id="dlg" aria-label="Settings">
   <header role="tablist">
     <button role="tab" data-tab="models" aria-selected="true" type="button">models</button>
+    <button role="tab" data-tab="adv" aria-selected="false" type="button">advanced</button>
     <button role="tab" data-tab="chat" aria-selected="false" type="button">replies</button>
     <button role="tab" data-tab="tools" aria-selected="false" type="button">tools</button>
     <button role="tab" data-tab="conn" aria-selected="false" type="button">connection and data</button>
@@ -365,7 +389,22 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div class="row">
       <input id="path" list="paths" placeholder="/path/to/model.gguf" autocomplete="off" spellcheck="false">
       <datalist id="paths"></datalist>
+      <button id="path-browse" type="button" data-ic="search">browse</button>
       <button id="open" type="button">load</button>
+    </div>
+    <label for="mmproj">Attach multimodal projector (mmproj) .gguf to the loaded model</label>
+    <div class="row">
+      <input id="mmproj" list="mmprojs" placeholder="/path/to/mmproj.gguf" autocomplete="off" spellcheck="false">
+      <datalist id="mmprojs"></datalist>
+      <button id="mmproj-browse" type="button" data-ic="search">browse</button>
+      <button id="mmproj-load" type="button">load</button>
+    </div>
+    <label for="ple">Attach PLE n-gram table .gguf to the loaded model</label>
+    <div class="row">
+      <input id="ple" list="ples" placeholder="/path/to/ple.gguf" autocomplete="off" spellcheck="false">
+      <datalist id="ples"></datalist>
+      <button id="ple-browse" type="button" data-ic="search">browse</button>
+      <button id="ple-load" type="button">load</button>
     </div>
     <label>Load options</label>
     <div class="row" style="gap:20px">
@@ -373,7 +412,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="emtp">MTP drafts <output id="emtp-o"></output></label><input id="emtp" type="range" min="0" max="8" step="1" value="0"></div>
     </div>
     <div class="row">
-      <div><label for="ekv">KV cache format</label><select id="ekv"><option value="f16">f16 (default)</option><option value="q8">q8 (half the memory)</option><option value="q4">q4 (quarter the memory)</option><option value="q2">q2 (5.3x smaller, 512k-1M ctx)</option></select></div>
+      <div><label for="ekv">KV cache format</label><select id="ekv"><option value="f16">f16 (default)</option><option value="q8">q8 (half the memory)</option><option value="q4">q4 (quarter the memory)</option><option value="q2">q2 (5.3x smaller, 512k-1M ctx)</option><option value="turbo4">turbo4</option><option value="turbo4-3">turbo4-3</option><option value="turbo4-2">turbo4-2</option><option value="turbo3">turbo3</option><option value="turbo3-2">turbo3-2</option><option value="turbo2">turbo2</option></select></div>
       <div><label for="ecache">chat cache in RAM, MB</label><input id="ecache" type="number" min="0" step="256"></div>
     </div>
     <div class="row">
@@ -387,6 +426,75 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
+  </div>
+  <div class="tab" id="tab-adv" hidden>
+    <p class="note">Auto-computed and advanced engine parameters. Leave auto fields empty to use the server's auto-computed or calibrated value.</p>
+    <label>Auto-computed &amp; device</label>
+    <div class="row">
+      <div><label for="eshort">short-prompt threshold, tokens</label><input id="eshort" type="number" min="0" step="8" placeholder="auto"></div>
+      <div><label for="ethreads">CPU expert threads</label><input id="ethreads" type="number" min="1" max="1024" step="1" placeholder="auto"></div>
+    </div>
+    <div class="row">
+      <div><label for="ebackend">GPU backend</label><select id="ebackend"><option value="">auto</option><option value="cuda">cuda</option><option value="vulkan">vulkan</option><option value="hip">hip</option></select></div>
+      <div><label for="esplit">layer split</label><input id="esplit" type="text" placeholder="auto (by free VRAM)" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="row">
+      <div><label for="ek">K cache override</label><select id="ek"><option value="">auto (from KV)</option><option value="f16">f16</option><option value="q8">q8</option><option value="q4">q4</option><option value="q2">q2</option><option value="turbo4">turbo4</option><option value="turbo3">turbo3</option><option value="turbo2">turbo2</option></select></div>
+      <div><label for="ev">V cache override</label><select id="ev"><option value="">auto (from KV)</option><option value="f16">f16</option><option value="q8">q8</option><option value="q4">q4</option><option value="q2">q2</option><option value="turbo4">turbo4</option><option value="turbo3">turbo3</option><option value="turbo2">turbo2</option></select></div>
+    </div>
+    <label>Memory &amp; CPU/GPU split</label>
+    <div class="row">
+      <div><label for="erammargin">host RAM margin, MB</label><input id="erammargin" type="number" min="0" step="256"></div>
+      <div><label for="emaxram">max host RAM, MB (0 = auto)</label><input id="emaxram" type="number" min="0" step="512"></div>
+    </div>
+    <div class="row">
+      <div><label for="ecpufrac">prefill CPU fraction (0..1)</label><input id="ecpufrac" type="number" min="0" max="1" step="0.05" placeholder="auto (adaptive)"></div>
+      <div><label for="ehostshare">host share threshold (0 = off)</label><input id="ehostshare" type="number" min="0" max="256" step="1"></div>
+      <div><label for="etailskip">route tail skip (0 = off)</label><input id="etailskip" type="number" min="0" max="64" step="1"></div>
+    </div>
+    <label>Speculative decoding</label>
+    <div class="row">
+      <div><label for="espec">spec type</label><input id="espec" type="text" placeholder="none" autocomplete="off" spellcheck="false"></div>
+      <div><label for="especmax">max draft tokens</label><input id="especmax" type="number" min="1" max="16" step="1"></div>
+    </div>
+    <div class="row">
+      <div><label for="especn">n-gram key (n)</label><input id="especn" type="number" min="1" max="1024" step="1"></div>
+      <div><label for="especm">n-gram window (m)</label><input id="especm" type="number" min="1" max="1024" step="1"></div>
+      <div><label for="espechits">min hits</label><input id="espechits" type="number" min="1" max="65535" step="1"></div>
+    </div>
+    <div class="row">
+      <div><label for="emtpmodel">standalone MTP model path</label><input id="emtpmodel" type="text" placeholder="none" autocomplete="off" spellcheck="false"></div>
+      <div><label for="edraftmodel">external draft model path</label><input id="edraftmodel" type="text" placeholder="none" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <label>Thinking &amp; flags</label>
+    <div class="row">
+      <div><label for="ethinkbudget">thinking budget, tokens (0 = unlimited)</label><input id="ethinkbudget" type="number" min="0" step="256"></div>
+    </div>
+    <div class="row" style="flex-wrap:wrap;gap:12px 20px;margin-top:6px">
+      <label style="display:flex;align-items:center;gap:6px"><input id="eprefillcpu" type="checkbox" style="width:auto;flex:none">prefill CPU</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="earena" type="checkbox" style="width:auto;flex:none">arena RAM</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="epin" type="checkbox" style="width:auto;flex:none">pin cores</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="enofused" type="checkbox" style="width:auto;flex:none">no fused</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="efastcpu" type="checkbox" style="width:auto;flex:none">fast CPU</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="efixed" type="checkbox" style="width:auto;flex:none">fixed experts</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="ellama" type="checkbox" style="width:auto;flex:none">llama numerics</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="epreservethink" type="checkbox" style="width:auto;flex:none">preserve thinking</label>
+      <label style="display:flex;align-items:center;gap:6px"><input id="ethinkdef" type="checkbox" style="width:auto;flex:none">think by default</label>
+    </div>
+    <label>Environment variables (STRATA_*)</label>
+    <div id="envlist"></div>
+    <div class="row" style="margin-top:6px">
+      <input id="envk" list="envkeys" placeholder="STRATA_..." autocomplete="off" spellcheck="false" style="flex:2">
+      <datalist id="envkeys"></datalist>
+      <input id="envv" placeholder="value (e.g. 1)" autocomplete="off" spellcheck="false" style="flex:1">
+      <button id="envadd" type="button" data-ic="plus">add</button>
+    </div>
+    <p class="note">Active STRATA_* variables on the server appear above. Empty value or &times; unsets a variable on reload.</p>
+    <div class="row" style="margin-top:10px;align-items:center">
+      <p class="note" id="advnote" style="flex:1"></p>
+      <button id="advreset" type="button">reset auto</button>
+      <button id="advapply" class="primary" type="button" data-ic="check">apply and reload</button>
+    </div>
   </div>
   <div class="tab" id="tab-chat" hidden>
     <label for="preset">preset</label>
@@ -444,6 +552,31 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <input id="impfile" type="file" accept="application/json,.json" hidden>
     </div>
     <p class="note" id="datanote"></p>
+  </div>
+</dialog>
+
+<dialog id="fbdlg" aria-label="Browse files">
+  <header>
+    <strong id="fbtitle">Select a .gguf file</strong>
+    <button class="ghost" id="fbclose" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </header>
+  <div class="fb-bar">
+    <div id="fbroots" class="row" style="gap:4px"></div>
+    <button id="fbup" type="button" title="Parent folder">&uarr; up</button>
+    <div id="fbcrumbs" class="fb-crumbs"></div>
+  </div>
+  <div class="fb-bar">
+    <input id="fbpath" placeholder="/path/to/folder" autocomplete="off" spellcheck="false" style="flex:2">
+    <button id="fbgo" type="button">go</button>
+    <input id="fbfilter" type="search" placeholder="filter…" autocomplete="off" spellcheck="false" style="flex:1">
+    <label style="display:flex;align-items:center;gap:4px;font-size:12px;margin:0"><input id="fbhidden" type="checkbox" style="width:auto;flex:none">hidden</label>
+  </div>
+  <div id="fblist"></div>
+  <div class="fb-foot">
+    <code id="fbsel">No file selected</code>
+    <button id="fbcancel" type="button">cancel</button>
+    <button id="fbpick" type="button" disabled>select</button>
+    <button id="fbpickload" class="primary" type="button" disabled>select &amp; load</button>
   </div>
 </dialog>
 
@@ -1139,25 +1272,182 @@ let known = [], hfFiles = [];   // models on this computer; files of the Hugging
 drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known), modelLabel(m.id, known.map(x => x.id))) : esc(o.textContent); });
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
-drop($('ekv'));
-for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
+const EO = {
+  ectx: ['ctx', 'num'], emtp: ['mtp', 'optnum'], ekv: ['kv', 'str'], ecache: ['cache_ram', 'optnum'],
+  emargin: ['vram_margin', 'str'], echunk: ['chunk', 'optnum'],
+  eparallel: ['parallel', 'num'], edevice: ['device', 'str'], eunload: ['auto_unload', 'num'],
+  mmproj: ['mmproj', 'str'], ple: ['ple', 'str'],
+  eshort: ['short', 'optnum'], ethreads: ['threads', 'optnum'],
+  ebackend: ['backend', 'str'], esplit: ['split', 'str'],
+  ek: ['k', 'str'], ev: ['v', 'str'],
+  erammargin: ['ram_margin', 'optnum'], emaxram: ['max_ram', 'optnum'],
+  ecpufrac: ['cpu_frac', 'optfloat'], ehostshare: ['host_share', 'optnum'], etailskip: ['tail_skip', 'optnum'],
+  espec: ['spec_type', 'str'], especmax: ['spec_draft_n_max', 'optnum'],
+  especn: ['spec_ngram_size_n', 'optnum'], especm: ['spec_ngram_size_m', 'optnum'], espechits: ['spec_ngram_min_hits', 'optnum'],
+  emtpmodel: ['mtp_model', 'str'], edraftmodel: ['draft_model', 'str'],
+  ethinkbudget: ['thinking_budget', 'optnum'],
+  eprefillcpu: ['prefill_cpu', 'bool'], earena: ['arena', 'bool'], epin: ['pin', 'bool'],
+  enofused: ['no_fused', 'bool'], efastcpu: ['fast_cpu', 'bool'], efixed: ['fixed_experts', 'bool'],
+  ellama: ['llama_numerics', 'bool'], epreservethink: ['preserve_thinking', 'bool'], ethinkdef: ['think_default', 'bool'],
+};
+for (const id of ['ekv', 'ebackend', 'ek', 'ev']) drop($(id));
+for (const id in EO) {
+  const [, ty] = EO[id];
+  for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => {
+    $(id).dataset.dirty = 1;
+    if (ty !== 'bool') setv(id, $(id).value);
+  });
+}
+const KNOWN_ENV = [
+  ['STRATA_PRELOAD', '1 = preload model into page cache, 0 = off'],
+  ['STRATA_HUGEPAGE', '1 = request huge pages on model mmap'],
+  ['STRATA_DIRECT_ROWS', '1 = O_DIRECT row reads (ZFS), 0 = never'],
+  ['STRATA_COLD_KEEP', '1 = mark missed experts reclaimable instead of dropping'],
+  ['STRATA_NO_PAGEOUT', '1 = do not page out cold experts'],
+  ['STRATA_ADAPT_EVERY', 'tokens between adaptive expert swaps (default 16)'],
+  ['STRATA_ADAPT_SWAPS', 'expert swaps per adapt step (default 16)'],
+  ['STRATA_PREFILL_PROTECT', '0 = let prefill place experts freely'],
+  ['STRATA_RESET_COUNTS', '1 = reset expert routing counts per run'],
+  ['STRATA_BATCH_MIN', 'minimum batch size for batched decode'],
+  ['STRATA_AVX512', '1 = enable AVX-512 CPU expert kernels'],
+  ['STRATA_TQ_F32', '1 = f32 CPU kernel for trellis quants'],
+  ['STRATA_CPU_PREFILL_CHUNK', 'CPU prefill chunk size in tokens'],
+  ['STRATA_CPU_SHARED_INT', '1 = shared integer CPU path'],
+  ['STRATA_PTQ1_REPACK', '0 = disable PTQ1_0 weight repacking'],
+  ['STRATA_VISION_CPU', '1 = keep vision projector on CPU'],
+  ['STRATA_WARMUP', '0 = skip warm-up pass on load'],
+  ['STRATA_NO_GRAPH', '1 = disable CUDA/HIP/Vulkan decode graphs'],
+  ['STRATA_GEMM_FMA', '1 = force FMA GEMM instead of tensor cores'],
+  ['STRATA_GEMM_TC', '1 = force tensor-core GEMM'],
+  ['STRATA_MMQ', '1 = use MMQ quantized GEMM'],
+  ['STRATA_NO_DP4A', '1 = disable dp4a integer dot products'],
+  ['STRATA_VK_NO_COOP', '1 = disable Vulkan cooperative matrix'],
+  ['STRATA_VK_NO_COOP_I8', '1 = disable Vulkan int8 cooperative matrix'],
+  ['STRATA_VK_NO_TQ', '1 = disable Vulkan trellis-quant kernels'],
+  ['STRATA_VK_NO_COND', '1 = disable Vulkan conditional rendering'],
+  ['STRATA_VK_DP4', '1 = Vulkan dp4a path'],
+  ['STRATA_VK_ATTN_BUDGET', 'Vulkan attention scratch budget'],
+  ['STRATA_VK_SMEM_LIMIT', 'Vulkan shared memory limit in bytes'],
+  ['STRATA_VK_TURBO', '1 = Vulkan turbo KV path'],
+  ['STRATA_HIP_GRAPH', '1 = enable HIP decode graphs'],
+  ['STRATA_HIP_WMMA', '1 = enable HIP WMMA kernels'],
+  ['STRATA_DFLASH_BLOCK', 'fixed DFlash draft block size'],
+  ['STRATA_DFLASH_Q8', '1 = use Q8_0 DFlash draft file'],
+  ['STRATA_DFLASH_RECONVERT', '1 = reconvert DFlash draft file'],
+  ['STRATA_DS_CHUNK', 'prefill chunk for DeepSeek/Hy4/Kolibri/Inkling2'],
+  ['STRATA_DS_CTX', 'context limit for DeepSeek'],
+  ['STRATA_DS_GPU', '1 = enable GPU for DeepSeek/Kolibri'],
+  ['STRATA_DS_GPU_EXPERTS', 'number of GPU experts for DeepSeek'],
+  ['STRATA_DS_GPU_FRACTION', 'VRAM fraction for DeepSeek/Inkling2'],
+  ['STRATA_DS_CPU_SHARE', 'CPU expert share for DeepSeek/Inkling2/Hy4'],
+  ['STRATA_DS_NOEVICT', '1 = do not evict GPU experts'],
+  ['STRATA_DS_NOPREFETCH', '1 = disable expert prefetch'],
+  ['STRATA_DS_FAST_KERNELS', 'auto/1/0 fast kernels for Inkling2'],
+  ['STRATA_DS_PLAIN_FIRST', '1 = keep plain weights on GPU 0'],
+  ['STRATA_DS_PF_TOKENS', 'prompt chunk tokens for Inkling2 (<=2048)'],
+  ['STRATA_DS_KV_TOKENS', 'reserved KV rows on GPU 0 for Inkling2'],
+  ['STRATA_DS_NO_AFFINITY', '1 = pick GPU per expert instead of tensor'],
+  ['STRATA_DS_NO_SEG_GRAPH', '1 = disable segmented decode graph'],
+  ['STRATA_DS_ATTN_OLD', '1 = scalar decode / 1-query prefill attention'],
+  ['STRATA_DS_ATTN_KP4', '1 = 4-query 128-key prefill attention'],
+  ['STRATA_DS_ATTN_Q8_SHARED', '0 = disable shared Q8 K/V prefill tiles'],
+  ['STRATA_DS_ATTN_Q8_HD128', '0 = disable specialized Q8 hd=128 decode'],
+  ['STRATA_DS_PROF', '1 = print per-chunk profile'],
+  ['STRATA_CTRL_TILE', '0 = force per-token controllers'],
+  ['STRATA_G4_CHUNK', 'prefill chunk for Gemma 4'],
+  ['STRATA_GLM_CHUNK', 'prefill chunk for GLM'],
+  ['STRATA_GLM_CTX', 'context limit for GLM'],
+  ['STRATA_GLM_PREFETCH', '1/0 = GLM expert prefetch'],
+  ['STRATA_KV_HOST', '1 = host-side KV cache attention'],
+  ['STRATA_HA_THREADS', 'threads for host attention'],
+  ['STRATA_MCP_TIMEOUT', 'MCP tool call timeout in seconds (default 120)'],
+  ['STRATA_STATUS_INTERVAL', 'status refresh interval (e.g. 500ms, 2s)'],
+];
+$('envkeys').replaceChildren(...KNOWN_ENV.map(([k, h]) => opt(k, `${k} — ${h}`)));
+let envState = {}, envDirty = {}, advResetPending = false;
+function renderEnv() {
+  const merged = { ...envState };
+  for (const [k, v] of Object.entries(envDirty)) {
+    if (v === null) delete merged[k]; else merged[k] = v;
+  }
+  const keys = Object.keys(merged).sort();
+  $('envlist').replaceChildren(...keys.map(k => {
+    const row = el('div', 'row');
+    row.style.marginTop = '4px';
+    const name = el('code', '', esc(k));
+    name.style.flex = '2'; name.style.alignSelf = 'center'; name.style.fontSize = '12px';
+    const hint = KNOWN_ENV.find(([x]) => x === k)?.[1];
+    if (hint) name.title = hint;
+    const inp = el('input');
+    inp.value = merged[k]; inp.style.flex = '1'; inp.spellcheck = false; inp.autocomplete = 'off';
+    inp.oninput = () => { envDirty[k] = inp.value; };
+    const del = el('button', 'danger', '&times;');
+    del.type = 'button'; del.title = 'Unset ' + k;
+    del.onclick = () => {
+      if (k in envState) envDirty[k] = null; else delete envDirty[k];
+      renderEnv();
+    };
+    row.append(name, inp, del);
+    return row;
+  }));
+  if (!keys.length) $('envlist').append(el('p', 'note', 'No STRATA_* environment variables currently set.'));
+}
+const addEnvVar = () => {
+  const k = $('envk').value.trim().toUpperCase(), v = $('envv').value.trim();
+  if (!/^STRATA_[A-Z0-9_]+$/.test(k)) { $('advnote').textContent = 'Variable name must look like STRATA_FOO_BAR.'; return; }
+  envDirty[k] = v === '' ? null : v;
+  $('envk').value = ''; $('envv').value = '';
+  renderEnv();
+  $('advnote').textContent = `${k} queued. Click "apply and reload" to apply.`;
+};
+$('envadd').onclick = addEnvVar;
+$('envk').onkeydown = $('envv').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); addEnvVar(); } };
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' || id === 'edevice' ? $(id).value : Number($(id).value);
+  for (const id in EO) {
+    const el = $(id), [k, ty] = EO[id];
+    if (!el.dataset.dirty) continue;
+    if (ty === 'bool') o[k] = el.checked;
+    else if (ty === 'str') {
+      const s = el.value.trim().replace(/^"(.*)"$/, '$1');
+      o[k] = id === 'edevice' && s === '' ? '0' : s;
+    }
+    else if (ty === 'optnum') o[k] = el.value === '' ? '' : Number(el.value);
+    else if (ty === 'optfloat') o[k] = el.value === '' ? '' : Number(el.value);
+    else if (el.value !== '') o[k] = Number(el.value);
+  }
+  if (advResetPending) o.reset_auto = true;
+  if (Object.keys(envDirty).length) o.env = { ...envDirty };
   return o;
 }
 function showOpts(o) {
   if (!o) return;
   if (o.ctx_train) $('ectx').max = Math.max(o.ctx_train, o.ctx);
-  for (const id in EO) if (!$(id).dataset.dirty) setv(id, o[EO[id]] ?? '');
-  $('ekv').sync();
+  for (const id in EO) {
+    const el = $(id), [k, ty] = EO[id];
+    if (el.dataset.dirty) continue;
+    if (ty === 'bool') el.checked = !!o[k];
+    else setv(id, o[k] ?? '');
+  }
+  for (const id of ['ekv', 'ebackend', 'ek', 'ev']) $(id).sync();
+  envState = o.env || {};
+  renderEnv();
+  $('eshort').placeholder = o.short_effective != null ? `auto (${o.short_effective})` : 'auto';
+  $('ethreads').placeholder = o.threads_effective != null ? `auto (${o.threads_effective})` : 'auto';
+  $('advnote').textContent = `Effective: backend ${o.backend_effective || 'auto'}, kv ${o.kv_effective || o.kv}, short ${o.short_effective ?? 32}, threads ${o.threads_effective ?? 'all'}` + (o.ram_cap_mb ? `, RAM cap ${o.ram_cap_mb} MB` : '') + '.';
   $('ecal').hidden = o.calibrated !== false;
   $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context applies. ') + 'Changes apply when a model loads and stay until the server restarts.';
 }
-$('eapply').onclick = () => {
+const applyAndReload = noteId => {
   const m = known.find(m => m.loaded);
-  if (m) { $('dlg').close(); load(m.id); } else $('enote').textContent = 'No model is loaded: load one above and it takes these options.';
+  if (m) { $('dlg').close(); load(m.id); } else $(noteId).textContent = 'No model is loaded: load one in models and it takes these options.';
+};
+$('eapply').onclick = () => applyAndReload('enote');
+$('advapply').onclick = () => applyAndReload('advnote');
+$('advreset').onclick = () => {
+  advResetPending = true;
+  for (const id in EO) if (id !== 'mmproj' && id !== 'ple') delete $(id).dataset.dirty;
+  $('advnote').textContent = 'Reset to startup CLI/auto defaults queued. Click "apply and reload" to apply.';
 };
 $('ecalb').onclick = () => { const m = known.find(m => m.loaded); if (m) { $('dlg').close(); load(m.id, true); } };
 // The accent colour: by hand, or from the loaded model's family (green when it is not a known one).
@@ -1168,24 +1458,45 @@ function tint() {
   store.set('tintnow', t);
   if (t === 'green') delete document.documentElement.dataset.tint; else document.documentElement.dataset.tint = t;
 }
-let listed = false;
+let listed = false, lastOpts = null;
 drop($('tint'));
 $('tint').value = store.get('tint', 'auto'); $('tint').sync(); tint();
 $('tint').onchange = () => { store.set('tint', $('tint').value); tint(); };
 async function models() {
   let j;
   try { j = await api('/api/models'); } catch (e) { status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true); return; }
-  known = j.models;
+  known = j.models; lastOpts = j.options;
   listed = true; showOpts(j.options); tint();
   thinkOpts(j.reasoning_effort);
   const loaded = j.models.find(m => m.loaded), top = best(known), ids = j.models.map(m => m.id);
   $('model').replaceChildren(...(loaded ? [] : [opt('', j.models.length ? 'choose a model' : 'no models yet')]),
     ...j.models.map(m => opt(m.id, `${modelLabel(m.id, ids)}  ${gb(m.bytes)}`)));
   $('model').value = loaded ? loaded.id : '';
+  const auxRow = (kind, label, fullPath) => {
+    const r = el('div', 'aux-row');
+    const name = fullPath.split(/[\\/]/).pop() || fullPath;
+    const sp = el('span', '', `${ic('check')}${esc(label)}: <code>${esc(name)}</code>`);
+    sp.title = fullPath;
+    const ub = el('button', 'danger', 'unload'); ub.type = 'button';
+    ub.onclick = () => setAuxPath(kind, kind === 'mmproj' ? 'mmprojs' : 'ples', kind === 'mmproj' ? 'mmprojs' : 'ples', 'none');
+    r.append(sp, ub);
+    return r;
+  };
   $('local').replaceChildren(...j.models.map(m => {
-    const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
+    const aux = m.loaded ? [
+      j.options.mmproj_effective && auxRow('mmproj', 'mmproj loaded', j.options.mmproj_effective),
+      j.options.ple_effective && auxRow('ple', 'ple loaded', j.options.ple_effective),
+    ].filter(Boolean) : [];
     const b = el('button', m.loaded ? '' : 'primary', m.loaded ? ic('check') + 'loaded' : 'load'); b.type = 'button'; b.disabled = m.loaded;
     b.onclick = () => { $('dlg').close(); load(m.id); };
+    if (aux.length) {
+      const wrap = el('div', 'loaded-wrap');
+      const main = el('div', 'loaded-main', modelRow(m, m === top, modelLabel(m.id, ids)));
+      main.append(b);
+      wrap.append(main, ...aux);
+      return wrap;
+    }
+    const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     d.append(b);
     return d;
   }));
@@ -1206,18 +1517,156 @@ async function load(id, calibrate, path) {
     await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }); status('');
     if (path) { store.set('paths', JSON.stringify([path, ...paths().filter(p => p !== path)].slice(0, 8))); $('path').value = ''; showPaths(); }
     for (const i in EO) if (!calibrate || i === 'emtp' || i === 'echunk') delete $(i).dataset.dirty;
+    if (!calibrate) { envDirty = {}; advResetPending = false; }
   } catch (e) { status(e.message, true); }
   $('model').disabled = $('send').disabled = false; $('model').sync();
   models(); stats();
 }
 $('model').onchange = () => $('model').value && load($('model').value);
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.
-const paths = () => { try { return JSON.parse(store.get('paths', '[]')); } catch { return []; } };
-const showPaths = () => $('paths').replaceChildren(...paths().map(p => opt(p, p)));
+const pathHist = key => { try { return JSON.parse(store.get(key, '[]')); } catch { return []; } };
+const savePathHist = (key, listId, p) => {
+  if (!p || p === 'none') return;
+  store.set(key, JSON.stringify([p, ...pathHist(key).filter(x => x !== p)].slice(0, 8)));
+  $(listId).replaceChildren(...pathHist(key).map(x => opt(x, x)));
+};
+const paths = () => pathHist('paths');
+const showPaths = () => {
+  $('paths').replaceChildren(...pathHist('paths').map(p => opt(p, p)));
+  $('mmprojs').replaceChildren(...pathHist('mmprojs').map(p => opt(p, p)));
+  $('ples').replaceChildren(...pathHist('ples').map(p => opt(p, p)));
+};
 showPaths();
 // Windows "Copy as path" puts quotes around the path.
-$('open').onclick = () => { const p = $('path').value.trim().replace(/^"(.*)"$/, '$1'); if (p) { $('dlg').close(); load(p, false, p); } };
+const cleanPath = v => v.trim().replace(/^"(.*)"$/, '$1');
+$('open').onclick = () => { const p = cleanPath($('path').value); if (p) { $('dlg').close(); load(p, false, p); } };
 $('path').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('open').click(); } };
+const setAuxPath = (id, histKey, listId, val) => {
+  const p = cleanPath(val);
+  $(id).value = p === 'none' ? '' : p;
+  $(id).dataset.dirty = 1;
+  savePathHist(histKey, listId, p);
+  const m = known.find(m => m.loaded);
+  if (m) {
+    if (p === 'none') $(id).value = 'none';
+    $('dlg').close();
+    load(m.id);
+  } else {
+    $('enote').textContent = `No model is loaded: load a .gguf first to attach ${id}.`;
+  }
+};
+$('mmproj-load').onclick = () => { const v = cleanPath($('mmproj').value); if (v) setAuxPath('mmproj', 'mmprojs', 'mmprojs', v); };
+$('mmproj').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('mmproj-load').click(); } };
+$('ple-load').onclick = () => { const v = cleanPath($('ple').value); if (v) setAuxPath('ple', 'ples', 'ples', v); };
+$('ple').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('ple-load').click(); } };
+
+// Server-side file browser modal for model .gguf, mmproj, and PLE files.
+const fbIcons = {
+  dir: '<svg class="icon" viewBox="0 0 24 24" style="flex:none"><path d="M3 6h6l2 2h10v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  file: '<svg class="icon" viewBox="0 0 24 24" style="flex:none"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+};
+let fbTarget = 'path', fbDir = '', fbParent = null, fbEntries = [], fbSelected = null;
+function fbSetSel(p) {
+  fbSelected = p;
+  $('fbsel').textContent = p || 'No file selected';
+  $('fbsel').title = p || '';
+  $('fbpick').disabled = $('fbpickload').disabled = !p;
+  for (const row of $('fblist').children) row.classList.toggle('sel', !!p && row.dataset.path === p);
+}
+function fbRenderCrumbs(dir) {
+  const sep = dir.includes('\\') ? '\\' : '/';
+  const parts = dir.split(/[\\/]+/).filter(Boolean);
+  const crumbs = [];
+  let acc = sep === '/' ? '/' : '';
+  if (sep === '/') {
+    const b = el('button', '', '/'); b.type = 'button'; b.onclick = () => fbLoad('/');
+    crumbs.push(b);
+  }
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0 || sep === '/') crumbs.push(el('span', '', sep));
+    acc = sep === '/' ? (acc === '/' ? '/' + parts[i] : acc + '/' + parts[i]) : (i === 0 ? parts[i] + '\\' : acc + parts[i] + '\\');
+    const target = acc;
+    const b = el('button', '', esc(parts[i])); b.type = 'button'; b.onclick = () => fbLoad(target);
+    crumbs.push(b);
+  }
+  $('fbcrumbs').replaceChildren(...crumbs);
+}
+function fbRenderList() {
+  const q = $('fbfilter').value.trim().toLowerCase();
+  const shown = fbEntries.filter(e => !q || e.name.toLowerCase().includes(q));
+  const nodes = shown.map(e => {
+    const btn = el('button', 'fb-item' + (fbSelected === e.path ? ' sel' : ''));
+    btn.type = 'button'; btn.dataset.path = e.path;
+    const lo = e.name.toLowerCase();
+    const tag = !e.dir && ((fbTarget === 'mmproj' && lo.includes('mmproj')) ? 'mmproj' : (fbTarget === 'ple' && lo.includes('ple')) ? 'ple' : '');
+    btn.innerHTML = `${e.dir ? fbIcons.dir : fbIcons.file}<span class="fb-name">${esc(e.name)}</span>`
+      + (tag ? `<span class="fb-tag">${tag}</span>` : '')
+      + (!e.dir ? `<span class="fb-sz">${esc(gb(e.bytes))}</span>` : '');
+    if (e.dir) {
+      btn.onclick = () => fbLoad(e.path);
+    } else {
+      btn.onclick = () => fbSetSel(e.path);
+      btn.ondblclick = () => { fbSetSel(e.path); fbConfirm(true); };
+    }
+    return btn;
+  });
+  if (!nodes.length) nodes.push(el('p', 'note', q ? 'No matching folders or .gguf files.' : 'No folders or .gguf files here.'));
+  $('fblist').replaceChildren(...nodes);
+}
+async function fbLoad(dir) {
+  $('fblist').replaceChildren(el('p', 'note', 'Loading…'));
+  fbSetSel(null);
+  try {
+    const j = await api('/api/fs', { path: dir || '', hidden: $('fbhidden').checked });
+    fbDir = j.path; fbParent = j.parent || null; fbEntries = j.entries || [];
+    $('fbpath').value = fbDir;
+    $('fbup').disabled = !fbParent;
+    $('fbroots').replaceChildren(...(j.roots || []).map(r => {
+      const b = el('button', '', esc(r.label)); b.type = 'button'; b.title = r.path;
+      b.onclick = () => fbLoad(r.path);
+      return b;
+    }));
+    fbRenderCrumbs(fbDir);
+    fbRenderList();
+  } catch (e) {
+    $('fblist').replaceChildren(el('p', 'note bad', esc(e.message)));
+  }
+}
+function fbOpen(target, title) {
+  fbTarget = target;
+  $('fbtitle').textContent = title;
+  $('fbfilter').value = '';
+  fbSetSel(null);
+  if (!$('fbdlg').open) $('fbdlg').showModal();
+  const curVal = cleanPath($(target).value);
+  fbLoad(curVal && curVal !== 'none' ? curVal : '');
+}
+function fbConfirm(andLoad) {
+  if (!fbSelected) return;
+  const p = fbSelected;
+  $(fbTarget).value = p;
+  if (fbTarget in EO) $(fbTarget).dataset.dirty = 1;
+  if (fbTarget === 'mmproj') savePathHist('mmprojs', 'mmprojs', p);
+  else if (fbTarget === 'ple') savePathHist('ples', 'ples', p);
+  $('fbdlg').close();
+  if (andLoad) {
+    if (fbTarget === 'path') $('open').click();
+    else if (fbTarget === 'mmproj') $('mmproj-load').click();
+    else if (fbTarget === 'ple') $('ple-load').click();
+  }
+}
+$('path-browse').onclick = () => fbOpen('path', 'Choose model .gguf');
+$('mmproj-browse').onclick = () => fbOpen('mmproj', 'Choose mmproj .gguf');
+$('ple-browse').onclick = () => fbOpen('ple', 'Choose PLE .gguf');
+$('fbclose').onclick = $('fbcancel').onclick = () => $('fbdlg').close();
+$('fbup').onclick = () => fbParent && fbLoad(fbParent);
+$('fbgo').onclick = () => fbLoad(cleanPath($('fbpath').value));
+$('fbpath').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('fbgo').click(); } };
+$('fbfilter').oninput = fbRenderList;
+$('fbhidden').onchange = () => fbLoad(fbDir);
+$('fbpick').onclick = () => fbConfirm(false);
+$('fbpickload').onclick = () => fbConfirm(true);
+$('fbdlg').addEventListener('click', e => { if (e.target === $('fbdlg')) $('fbdlg').close(); });
 $('key').addEventListener('change', () => { models(); stats(); mcpLoad(); });
 
 // Hugging Face downloads.
@@ -1297,6 +1746,8 @@ async function stats() {
     ['Runs on', { cpu: 'Processor', cuda: 'CUDA', vulkan: 'Vulkan' }[s.backend]],
     ['Device', s.device || s.system.cpu],
     ['Context', num(s.ctx) + ' tokens'],
+    lastOpts?.mmproj_effective && ['Projector', lastOpts.mmproj_effective.split(/[\\/]/).pop()],
+    lastOpts?.ple_effective && ['PLE table', lastOpts.ple_effective.split(/[\\/]/).pop()],
     s.experts && ['Expert cache hits', (100 * s.experts[0] / Math.max(1, s.experts[0] + s.experts[1])).toFixed(1) + '%'],
     s.drafts && ['Draft tokens accepted', (100 * s.drafts[1] / Math.max(1, s.drafts[0])).toFixed(1) + '%'],
   ]) : '';
@@ -1415,6 +1866,19 @@ function selftest() {
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
     ['import drops remote images', () => swap([], () => { merge(pack([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].msgs[0].images.length === 1; })],
+    ['fbConfirm marks mmproj dirty', () => {
+      const prev = $('mmproj').value, was = $('mmproj').dataset.dirty;
+      fbTarget = 'mmproj'; fbSelected = '/tmp/test-mmproj.gguf'; fbConfirm(false);
+      const o = engineOpts();
+      $('mmproj').value = prev; if (was) $('mmproj').dataset.dirty = was; else delete $('mmproj').dataset.dirty;
+      return o.mmproj === '/tmp/test-mmproj.gguf';
+    }],
+    ['advreset queues reset_auto without clobbering CLI defaults', () => {
+      $('advreset').click();
+      const o = engineOpts();
+      advResetPending = false;
+      return o.reset_auto === true && o.ctx === undefined && o.kv === undefined && o.device === undefined;
+    }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';
