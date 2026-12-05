@@ -2250,7 +2250,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            if let Some(v) = chunk_values { settings.chunk_values = v; }
+            settings.chunk_values = chunk_values;
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3237,6 +3237,9 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
+/// Prefill chunks searched when `--chunk-values` is absent.
+const DEFAULT_CHUNK_VALUES: [usize; 3] = [1024, 2048, 4096];
+
 /// Settings shared by the v2 calibration workflow and its `spec` subcommand.
 #[derive(Clone, Debug)]
 struct CalibSettings {
@@ -3255,7 +3258,8 @@ struct CalibSettings {
     warmup: usize,
     pp: Vec<usize>,
     tg: usize,
-    chunk_values: Vec<usize>,
+    /// `--chunk-values`; `None` searches `DEFAULT_CHUNK_VALUES` plus the engine's own chunk.
+    chunk_values: Option<Vec<usize>>,
     tasks: Vec<String>,
     seed: u64,
     dry_run: bool,
@@ -3274,7 +3278,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: None, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
         }
@@ -3568,11 +3572,13 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let mut space = Vec::new();
     if let Some(default_chunk) = arch_default_chunk(arch) {
         // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
-        let mut chunks: Vec<f64> = s.chunk_values.iter().map(|n| *n as f64).filter(|&c| c <= s.ctx as f64).collect();
+        let given = s.chunk_values.as_deref().unwrap_or(&DEFAULT_CHUNK_VALUES);
+        let mut chunks: Vec<f64> = given.iter().map(|n| *n as f64).filter(|&c| c <= s.ctx as f64).collect();
         // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
         if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
-        // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
-        if default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
+        // The default list also searches the engine's own chunk, so the baseline is a point that is searched. An
+        // explicit `--chunk-values` is searched exactly as given; the baseline then starts from its first value.
+        if s.chunk_values.is_none() && default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
         if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
         chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         space.push(KnobSpec::new("chunk", chunks, false));
@@ -6397,9 +6403,12 @@ mod calibrate_cli_tests {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
         // Default list with the default workloads (longest pp 2048, below the 4096 default chunk).
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0]);
-        // An explicit list is kept even when every workload is shorter than the default chunk; the default is added.
-        (s.pp, s.chunk_values) = (vec![512], vec![512, 1024]);
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [512.0, 1024.0, 4096.0]);
+        // An explicit list is searched exactly: nothing is appended, not even the engine default chunk.
+        (s.pp, s.chunk_values) = (vec![512], Some(vec![512, 1024]));
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [512.0, 1024.0]);
+        // Without the flag the engine default (gemma4: 256) is added to the default list.
+        s.chunk_values = None;
+        assert_eq!(build_space("gemma4", &s, true)[0].values, [256.0, 1024.0, 2048.0, 4096.0]);
     }
 
     #[test]
