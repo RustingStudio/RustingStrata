@@ -518,7 +518,7 @@ impl Engine {
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
-            let cal = read_calibration(path, &path_cal);
+            let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
             if let Some(n) = self.worker_threads(&cal, true) {
                 let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
             }
@@ -661,7 +661,7 @@ impl Engine {
             r => r?,
         };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
-        let mut v = read_calibration(model, &path);
+        let mut v = read_calibration(model, &path, true);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
             v = serde_json::Value::Null;
@@ -1065,10 +1065,11 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
 }
 
-fn read_calibration(model: &Path, path: &Path) -> serde_json::Value {
+/// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
+fn read_calibration(model: &Path, path: &Path, warn: bool) -> serde_json::Value {
     let v: serde_json::Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(n) = v["bytes"].as_u64().filter(|&n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) {
-        say!("warning: {} was measured on another file with this name ({n} bytes): ignored", path.display());
+        if warn { say!("warning: {} was measured on another file with this name ({n} bytes): ignored", path.display()); }
         return serde_json::Value::Null;
     }
     v
