@@ -49,7 +49,7 @@ is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
 
 ## Chat page
 
-`rustingstrata` with no arguments opens the chat page. Chats are kept in the browser. The page offers these models:
+`rustingstrata` with no arguments opens the chat page. The page offers these models:
 
 - The models folder: `%LOCALAPPDATA%\rusting_strata\models` on Windows, `~/.local/share/rusting_strata/models`
   elsewhere, or `serve --models-dir`.
@@ -57,6 +57,10 @@ is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
   cache (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
 - Downloads from Hugging Face. Set `HF_TOKEN` for gated repos.
 - A `.gguf` file by the full path the server sees. In a container that is a path inside the container.
+
+Chats are kept on disk, one file per chat in `chats/` in the folder that holds `mcp.json` (see below). That works
+when the page is opened on the same computer, or with the admin key. Otherwise the page keeps them in the browser.
+The routes are `GET /api/chats` (`?q=` searches), `GET /api/chat?id=`, `POST /api/chat` and `POST /api/chat/delete`.
 
 Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
 checks.
@@ -98,6 +102,23 @@ The routes are `GET /api/mcp`, `POST /api/mcp/reload` and `POST /api/mcp/call`. 
 key. Without keys they answer only requests from the same computer that name it `localhost`, `127.0.0.1` or `[::1]`
 and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
 `--api-key`: a proxy that adds no such header looks like a local browser.
+
+### Run commands
+
+The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker
+must be installed and running. The settings show a "set up" button that builds the image (a few hundred MB, once).
+
+- The container has no network, a read-only system, no extra rights, and limits on CPU (1), memory (512 MB),
+  processes and time (20 s by default, at most 60 s). Output past 64 KB is cut.
+- It runs as your user. Its only writable folder is `/workspace`, which is `workspaces/<chat id>` in the folder that
+  holds `mcp.json`. Files there stay until the chat is deleted. One file may be up to 32 MB.
+- `STRATA_SANDBOX_NET=1` turns the network on. `STRATA_SANDBOX_IMAGE` names another image; "set up" then pulls it.
+- Do not give a command anything secret: the model sees its output.
+
+The routes are `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
+`GET /api/sandbox/file`, `POST /api/sandbox/file` and `POST /api/sandbox/delete`. They are guarded like the MCP routes:
+with keys set they need the admin key, without keys they answer only this computer. Behind a reverse proxy or a tunnel
+always set `--api-key`: a proxy that adds no such header looks like a local browser.
 
 ## Flags
 
