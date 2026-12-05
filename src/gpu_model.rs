@@ -1431,10 +1431,17 @@ impl<'a> GpuModel<'a> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
+        let head = t.mtp.is_some() || t.dflash.is_some();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
+        if head {
+            self.parked.clear();
+            let mut p = Some(&mut *self);
+            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         let keys = p.cache_keys(hashes);
