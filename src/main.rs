@@ -155,7 +155,7 @@ struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores on the GPU, else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores on Linux with --gpu or --fast-cpu, else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -510,10 +510,25 @@ impl Engine {
     }
 
     fn open_model(&self, path: &Path) -> anyhow::Result<Gguf> {
-        Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+        let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-        })
+        })?;
+        // PTQ1 repacking and tokenization can start Rayon before runner gets control.
+        if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
+            .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
+            let path_cal = calibration_path(path, "cuda", &self.device);
+            let cal = read_calibration(path, &path_cal);
+            if let Some(n) = self.worker_threads(&cal, true) {
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+            }
+        }
+        Ok(g)
+    }
+
+    fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
+        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize))
+            .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
     /// The projector for `model`: `--mmproj`, else an `mmproj*.gguf` next to it, else the model itself when it
@@ -646,13 +661,9 @@ impl Engine {
             r => r?,
         };
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
-        let mut v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut v = read_calibration(model, &path);
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
-            v = serde_json::Value::Null;
-        }
-        if let Some(n) = v["bytes"].as_u64().filter(|&n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) {
-            say!("warning: {} was measured on another file with this name ({n} bytes): ignored", path.display());
             v = serde_json::Value::Null;
         }
         if !v.is_null() { say!("calibration: {}", path.display()); }
@@ -689,9 +700,10 @@ impl Engine {
         let short = self.short.unwrap_or_else(|| get("short").unwrap_or(32));
         // The global pool can be built once; a model loaded later by `serve` keeps the first one's threads.
         // GPU expert work is memory-bound, so SMT siblings only add contention (6 threads beat 12 on the reference
-        // 6-core/12-thread Ryzen). CPU-only inference keeps every logical core.
-        let gpu_threads = bk.is_some().then(physical_cores).flatten();
-        let threads = self.threads.or(get("threads")).or(gpu_threads);
+        // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
+        // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
+        let fast_cpu = self.fast_cpu && !self.gpu;
+        let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
             // The `--kv` flag alone lies when `--k`/`--v` override a half: say the resolved combination.
@@ -705,7 +717,7 @@ impl Engine {
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
-        if let Some(n) = threads {
+        if !fast_cpu && let Some(n) = threads {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
         }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
@@ -1051,6 +1063,15 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+}
+
+fn read_calibration(model: &Path, path: &Path) -> serde_json::Value {
+    let v: serde_json::Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(n) = v["bytes"].as_u64().filter(|&n| std::fs::metadata(model).is_ok_and(|m| m.len() != n)) {
+        say!("warning: {} was measured on another file with this name ({n} bytes): ignored", path.display());
+        return serde_json::Value::Null;
+    }
+    v
 }
 
 /// The layer shares of `--split` or, without the flag, of `STRATA_SPLIT`, for `n` devices (`None`: not given, or one

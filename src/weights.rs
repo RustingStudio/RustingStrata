@@ -35,6 +35,15 @@ impl<'a> Tensor<'a> {
         }
     }
 
+    /// Borrow the native F32 values when the mapped tensor needs no conversion.
+    pub(crate) fn as_f32(&self) -> Option<&'a [f32]> {
+        if self.ty != GgmlType::F32 || self.scale != 1.0 || !cfg!(target_endian = "little") { return None; }
+        // Safety: every bit pattern is a valid f32 and align_to checks the alignment of the middle slice.
+        let (prefix, values, _) = unsafe { self.data.align_to::<f32>() };
+        if !prefix.is_empty() { return None; }
+        values.get(..self.rows.checked_mul(self.cols)?)
+    }
+
     /// y[r] = row_r · x for all rows.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
@@ -42,6 +51,14 @@ impl<'a> Tensor<'a> {
 
     fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
+        if let Some(w) = self.as_f32() {
+            return y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
+                for (k, yv) in ys.iter_mut().enumerate() {
+                    let r = ci * 16 + k;
+                    *yv = dot(&w[r * self.cols..(r + 1) * self.cols], x);
+                }
+            });
+        }
         y.par_chunks_mut(16).enumerate().for_each_init(|| vec![0f32; self.cols], |buf, (ci, ys)| {
             for (k, yv) in ys.iter_mut().enumerate() {
                 self.row(ci * 16 + k, buf);

@@ -148,12 +148,10 @@ impl<'a> Model<'a> {
         ys
     }
 
-    /// Whether `prefill` can run its tokens a chunk at a time: the plain residual (no hyper-connections) and no
-    /// QSA layer, whose cells depend on an indexer read per token.
+    /// Multiple PLE layers update one history ring in token order. Keep those models and mHC on the step path.
     fn batched_prefill(&self) -> bool {
-        let c = &self.cfg;
-        c.hc_n == 0 && c.mhc_streams == 0
-            && (c.idx_top_k == 0 || (0..c.n_layer).all(|il| self.w.layer(il, "indexer.k_proj.weight").is_err()))
+        self.cfg.mhc_streams == 0 && (self.ple.is_none() ||
+            (0..self.cfg.n_layer).filter(|&il| self.w.layer(il, "ple_key.weight").is_ok()).nth(1).is_none())
     }
 
     /// Feed `tokens` as `step` would one at a time and return the logits after the last one, with the same bits and
@@ -161,10 +159,11 @@ impl<'a> Model<'a> {
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
     /// `done(n)` after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
-        if !self.batched_prefill() || tokens.len() < 2 {
+        if tokens.len() < 2 || !self.batched_prefill() {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
         let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
+        if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
@@ -185,40 +184,144 @@ impl<'a> Model<'a> {
             let w = self.f(il, w);
             xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
         };
-        let rot = |xs: &[Vec<f32>]| xs.iter().map(|x| self.dense_rot(x).into_owned()).collect::<Vec<_>>();
         let hs = norm("attn_norm.weight", xs);
-        let hr = rot(&hs);
+        let mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
+        let hs = norm("post_attention_norm.weight", xs);
+        let ffn = self.ffn_layer_batch(il, &hs);
+        for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
+    }
+
+    /// `deltanet` or `attention` of the normed inputs `hs` at positions `pos`, `pos + 1`, ...: the matrices once for
+    /// the chunk, the recurrence, the QSA selection and the attention over the cache token by token.
+    fn mixer_batch(&self, il: usize, hs: &[Vec<f32>], ls: &mut LayerState, pos: usize, rope: &[[i32; 4]]) -> Vec<Vec<f32>> {
+        let rot = |xs: &[Vec<f32>]| xs.iter().map(|x| self.dense_rot(x).into_owned()).collect::<Vec<_>>();
+        let hr = rot(hs);
         let (qh, qr) = (OnceCell::new(), OnceCell::new());
-        let mix = match ls {
+        match ls {
             LayerState::Recurrent { conv, s } => {
                 let qkv = self.mm(&self.t(il, "attn_qkv.weight"), &hr, &qr);
                 let z = self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr);
-                let beta = self.mm(&self.t(il, "ssm_beta.weight"), &hs, &qh);
-                let alpha = self.mm(&self.t(il, "ssm_alpha.weight"), &hs, &qh);
-                let out: Vec<_> = (0..xs.len()).map(|t| self.deltanet_mix(il, &qkv[t], &z[t], &beta[t], &alpha[t], conv, s)).collect();
+                let beta = self.mm(&self.t(il, "ssm_beta.weight"), hs, &qh);
+                let alpha = self.mm(&self.t(il, "ssm_alpha.weight"), hs, &qh);
+                let out: Vec<_> = (0..hs.len()).map(|t| self.deltanet_mix(il, &qkv[t], &z[t], &beta[t], &alpha[t], conv, s)).collect();
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
             }
-            LayerState::Attn { k, v, .. } => {
+            LayerState::Attn { k, v, ik } => {
+                let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
-                let out: Vec<_> = (0..xs.len()).map(|t| self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &self.cells(il, pos + t), pos + t, rope[t])).collect();
+                let out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
+                    let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
+                }).collect();
                 self.mm(&self.t(il, "attn_output.weight"), &rot(&out), &OnceCell::new())
             }
+        }
+    }
+
+    /// The FFN half of a layer (`moe` or `dense_ffn`) for each of `hs`.
+    fn ffn_layer_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if self.cfg.is_moe_layer(il) { return self.moe_batch(il, hs); }
+        self.ffn_batch(il, &self.t(il, "ffn_gate.weight"), &self.t(il, "ffn_up.weight"), &self.t(il, "ffn_down.weight"), "ffn_down.weight", None, hs)
+    }
+
+    /// `ffn` of each of `hs`, every matrix read once for all of them.
+    fn ffn_batch(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let rot = self.cfg.hadamard.as_ref().filter(|r| r.dense || down_name == "ffn_down_exps.weight");
+        let hr: Vec<Vec<f32>>;
+        let hin = match rot { Some(r) => { hr = hs.iter().map(|h| r.rotated(h)).collect(); &hr[..] } None => hs };
+        let q = OnceCell::new();
+        let mut a = self.mm(gate, hin, &q);
+        for (at, ut) in a.iter_mut().zip(self.mm(up, hin, &q)) {
+            for (x, u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+        }
+        let mut y = match rot {
+            Some(r) => self.mm(down, &a.iter().map(|x| r.rotated(x)).collect::<Vec<_>>(), &OnceCell::new()),
+            None => self.mm(down, &a, &OnceCell::new()),
         };
-        for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
-        let hs = norm("post_attention_norm.weight", xs);
-        let ffn = if c.is_moe_layer(il) { hs.iter().map(|h| self.moe(il, h)).collect() } else {
-            // `dense_ffn`: gate and up on the (rotated) input, then down on the (rotated) SwiGLU.
-            let hr = rot(&hs);
-            let q = OnceCell::new();
-            let mut a = self.mm(&self.t(il, "ffn_gate.weight"), &hr, &q);
-            for (at, ut) in a.iter_mut().zip(self.mm(&self.t(il, "ffn_up.weight"), &hr, &q)) {
-                for (x, u) in at.iter_mut().zip(ut) { *x = ops::silu(*x) * u; }
+        if !self.loras.is_empty() && down_name == "ffn_down_exps.weight" {
+            let name = format!("blk.{il}.{down_name}");
+            for (at, yt) in a.iter().zip(&mut y) { self.lora_delta(&name, at, yt, expert); }
+        }
+        y
+    }
+
+    /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
+    /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
+    fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        let c = &self.cfg;
+        let q = OnceCell::new();
+        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter().map(|p| self.route_logits(p)).collect();
+        let n = c.n_expert;
+        let mut by_expert = vec![Vec::new(); n];
+        // Record each token's row in its experts' batches, in the order used by the scalar reduction.
+        let routes: Vec<Vec<_>> = routes.into_iter().enumerate().map(|(t, route)| {
+            route.into_iter().map(|(e, weight)| {
+                let row = by_expert[e].len();
+                by_expert[e].push(t);
+                (e, row, weight)
+            }).collect()
+        }).collect();
+        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        let routed = || by_expert.par_iter().enumerate().map(|(e, ts)| {
+            if ts.is_empty() { return Vec::new(); }
+            let xs: Vec<Vec<f32>> = ts.iter().map(|&t| hs[t].clone()).collect();
+            self.ffn_batch(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), &xs)
+        }).collect::<Vec<_>>();
+        let shared = || self.w.layer(il, "ffn_up_shexp.weight").ok().map(|_| {
+            let s: Vec<f32> = match self.w.layer(il, "ffn_gate_inp_shexp.weight") {
+                Ok(sg) => self.mm(&sg, hs, &OnceCell::new()).into_iter().map(|v| ops::sigmoid(v[0])).collect(),
+                Err(_) => vec![1.0; hs.len()],
+            };
+            (s, self.ffn_batch(il, &self.t(il, "ffn_gate_shexp.weight"), &self.t(il, "ffn_up_shexp.weight"), &self.t(il, "ffn_down_shexp.weight"), "ffn_down_shexp.weight", Some(0), hs))
+        });
+        let (outs, sh) = rayon::join(routed, shared);
+        let mut ys: Vec<Vec<f32>> = routes.into_iter().map(|route| {
+            let mut y = vec![0f32; c.n_embd];
+            for (e, row, weight) in route {
+                for (a, b) in y.iter_mut().zip(&outs[e][row]) { *a += weight * b; }
             }
-            self.mm(&self.t(il, "ffn_down.weight"), &rot(&a), &OnceCell::new())
-        };
-        for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
+            y
+        }).collect();
+        if let Some((s, o)) = sh {
+            for ((y, s), o) in ys.iter_mut().zip(s).zip(o) { for (a, b) in y.iter_mut().zip(o) { *a += s * b; } }
+        }
+        ys
+    }
+
+    /// qwen4exp `prefill`: `step_embed_hc` a chunk of tokens at a time. The PLE n-gram rows, the hyper-connection
+    /// reads and writes, the recurrence and the attention go token by token; every matrix reads its rows once a chunk.
+    fn prefill_hc(&self, st: &mut State, tokens: &[u32], chunk: usize, done: &mut dyn FnMut(usize)) -> Vec<f32> {
+        let c = &self.cfg;
+        let mut last = Vec::new();
+        for ts in tokens.chunks(chunk) {
+            let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
+            let mut rs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t).repeat(c.hc_n)).collect();
+            let embs: Vec<Vec<f32>> = ts.iter().map(|&t| self.ple_embed(&mut st.ple_prev, t)).collect();
+            for il in 0..c.n_layer {
+                if self.w.layer(il, "ple_key.weight").is_ok() {
+                    let q = OnceCell::new();
+                    let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
+                    let values = self.mm(&self.t(il, "ple_value.weight"), &embs, &q);
+                    for ((r, k), v) in rs.iter_mut().zip(&keys).zip(&values) { self.ple_mix(il, r, k, v, &mut st.ple_hist); }
+                }
+                let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_attn_"));
+                let mix = self.mixer_batch(il, &h, &mut st.layers[il], st.pos, &rope);
+                for ((r, m), j) in rs.iter_mut().zip(&mix).zip(&inj) { Self::hc_write(r, m, j); }
+                let (h, inj) = self.hc_read_batch(&rs, &format!("blk.{il}.hc_ffn_"));
+                let ffn = self.ffn_layer_batch(il, &h);
+                for ((r, f), j) in rs.iter_mut().zip(&ffn).zip(&inj) { Self::hc_write(r, f, j); }
+            }
+            st.pos += ts.len();
+            st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
+            last = rs.pop().unwrap();
+            done(ts.len());
+        }
+        let (h, _) = self.hc_read(&last, "output_hc_");
+        self.mv(&self.w.get("output.weight").unwrap(), &h)
     }
 
     pub fn load(g: &'a Gguf) -> anyhow::Result<Model<'a>> { Self::load_with_lora(g, &[]) }
@@ -508,11 +611,7 @@ impl<'a> Model<'a> {
     /// per token and layer, so the in-place read matters (a copy of `ssm_conv1d` per token was 10% of a CPU prefill).
     fn f(&self, il: usize, suffix: &str) -> std::borrow::Cow<'a, [f32]> {
         let t = self.t(il, suffix);
-        if t.ty == crate::quant::GgmlType::F32 && t.scale == 1.0 && cfg!(target_endian = "little") {
-            // Safety: every bit pattern is an f32, and `align_to` only hands out the aligned middle.
-            let (pre, mid, _) = unsafe { t.data.align_to::<f32>() };
-            if pre.is_empty() && mid.len() >= t.rows * t.cols { return mid[..t.rows * t.cols].into(); }
-        }
+        if let Some(values) = t.as_f32() { return values.into(); }
         t.to_f32().into()
     }
 
@@ -692,6 +791,24 @@ impl<'a> Model<'a> {
         (mixed, t("inject").map(|w| self.mv(&w, &xn)).unwrap_or_default())
     }
 
+    /// `hc_read` of each stack of `rs`, every matrix read once for all of them.
+    fn hc_read_batch(&self, rs: &[Vec<f32>], p: &str) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let (n, hc) = (self.cfg.n_embd, self.cfg.hc_n as f32);
+        let t = |s: &str| self.w.get(&format!("{p}{s}.weight"));
+        let norm = t("norm").unwrap().to_f32();
+        let xns: Vec<Vec<f32>> = rs.iter().map(|r| { let mut xn = vec![0f32; r.len()]; self.gnorm(r, &norm, &mut xn); xn }).collect();
+        let q = OnceCell::new();
+        let lo: Vec<Vec<f32>> = self.mm(&t("down").unwrap(), &xns, &q).into_iter()
+            .map(|l| l.into_iter().map(|v| ops::silu(v / hc)).collect()).collect();
+        let mixed = self.mm(&t("up").unwrap(), &lo, &OnceCell::new()).into_iter().zip(&xns).map(|(g, xn)| {
+            let mut mixed = vec![0f32; n];
+            for (i, g) in g.into_iter().enumerate() { mixed[i % n] += xn[i] * ops::sigmoid(g) / hc; }
+            mixed
+        }).collect();
+        let inj = match t("inject") { Ok(w) => self.mm(&w, &xns, &q), Err(_) => vec![Vec::new(); rs.len()] };
+        (mixed, inj)
+    }
+
     /// Hyper-connection write (`build_hc_combine`): stream c += out * 2 sigmoid(inject[c] / hc).
     fn hc_write(r: &mut [f32], out: &[f32], inj: &[f32]) {
         let hc = inj.len() as f32;
@@ -754,18 +871,23 @@ impl<'a> Model<'a> {
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the
     /// normalized gated rows feed a causal conv dilated by the n-gram size. r += gated + silu(conv).
     fn ple(&self, il: usize, r: &mut [f32], emb: &[f32], hist: &mut [f32]) {
+        let (key, value) = (self.mv(&self.t(il, "ple_key.weight"), emb), self.mv(&self.t(il, "ple_value.weight"), emb));
+        self.ple_mix(il, r, &key, &value, hist);
+    }
+
+    /// `ple` after its two projections of the embedding: `key_raw` = ple_key · emb, `value` = ple_value · emb.
+    fn ple_mix(&self, il: usize, r: &mut [f32], key_raw: &[f32], value: &[f32], hist: &mut [f32]) {
         let (n, d) = (self.cfg.n_embd, r.len());
         let mut key = vec![0f32; d];
-        self.gnorm(&self.mv(&self.t(il, "ple_key.weight"), emb), &self.f(il, "ple_norm_key.weight"), &mut key);
+        self.gnorm(key_raw, &self.f(il, "ple_norm_key.weight"), &mut key);
         let mut query = vec![0f32; d];
         self.gnorm(r, &self.f(il, "ple_norm_query.weight"), &mut query);
-        let value = self.mv(&self.t(il, "ple_value.weight"), emb);
         let mut gated = vec![0f32; d];
         for (c, gc) in gated.chunks_exact_mut(n).enumerate() {
             let s = key[c * n..(c + 1) * n].iter().zip(&query[c * n..(c + 1) * n]).map(|(a, b)| a * b).sum::<f32>() / (n as f32).sqrt();
             let sign = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
             let gate = ops::sigmoid(sign * s.abs().max(1e-6).sqrt());
-            for (o, v) in gc.iter_mut().zip(&value) { *o = v * gate; }
+            for (o, v) in gc.iter_mut().zip(value) { *o = v * gate; }
         }
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
@@ -953,13 +1075,32 @@ impl<'a> Model<'a> {
     /// there are no more complete blocks than that. Mirrors llama.cpp qwen4exp.cpp `build_qsa_sel`.
     fn qsa(&self, il: usize, h: &[f32], ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4]) -> Option<Vec<usize>> {
         let c = &self.cfg;
-        let (nh, d) = (c.idx_n_head, c.idx_head_dim);
         if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return None; }
         ik.extend_from_slice(&self.mv(&self.t(il, "indexer.k_proj.weight"), h));
+        if (pos + 1) / QSA_POOL <= c.idx_top_k / QSA_POOL { return None; }
+        Some(self.qsa_select(il, &self.mv(&self.t(il, "indexer.q_proj.weight"), h), ik, pos, rope_pos))
+    }
+
+    /// `qsa` of each of `hs` at positions `pos`, `pos + 1`, ...: the indexer projections once for the chunk, each
+    /// token's key appended before its own selection. `q` holds the quantized `hs`.
+    fn qsa_batch(&self, il: usize, hs: &[Vec<f32>], ik: &mut Vec<f32>, pos: usize, rope: &[[i32; 4]], q: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Option<Vec<usize>>> {
+        let c = &self.cfg;
+        if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return vec![None; hs.len()]; }
+        let kp = self.mm(&self.t(il, "indexer.k_proj.weight"), hs, q);
+        let top = c.idx_top_k / QSA_POOL;
+        let qp = if (pos + hs.len()) / QSA_POOL > top { self.mm(&self.t(il, "indexer.q_proj.weight"), hs, q) } else { Vec::new() };
+        kp.iter().enumerate().map(|(t, k)| {
+            ik.extend_from_slice(k);
+            ((pos + t + 1) / QSA_POOL > top).then(|| self.qsa_select(il, &qp[t], ik, pos + t, rope[t]))
+        }).collect()
+    }
+
+    /// The QSA cells of row `pos` from its raw indexer query `qr`, once there are more complete blocks than the top.
+    fn qsa_select(&self, il: usize, qr: &[f32], ik: &[f32], pos: usize, rope_pos: [i32; 4]) -> Vec<usize> {
+        let c = &self.cfg;
+        let (nh, d) = (c.idx_n_head, c.idx_head_dim);
         let (nb, top) = ((pos + 1) / QSA_POOL, c.idx_top_k / QSA_POOL);
-        if nb <= top { return None; }
         let (qn, kn) = (self.f(il, "indexer.q_norm.weight"), self.f(il, "indexer.k_norm.weight"));
-        let qr = self.mv(&self.t(il, "indexer.q_proj.weight"), h);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
@@ -979,7 +1120,7 @@ impl<'a> Model<'a> {
         }
         let mut blocks = ops::top_k(&score, top);
         blocks.sort_unstable();
-        Some(blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect())
+        blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
     fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
@@ -1056,7 +1197,7 @@ impl<'a> Model<'a> {
         let mut a = self.mv_cached(gate, h, &activation);
         for (x, u) in a.iter_mut().zip(self.mv_cached(up, h, &activation)) { *x = ops::silu(*x) * u; }
         let mut y = match rot { Some(r) => self.mv(down, &r.rotated(&a)), None => self.mv(down, &a) };
-        if down_name == "ffn_down_exps.weight" {
+        if !self.loras.is_empty() && down_name == "ffn_down_exps.weight" {
             self.lora_delta(&format!("blk.{il}.{down_name}"), &a, &mut y, expert);
         }
         y
@@ -1067,23 +1208,29 @@ impl<'a> Model<'a> {
     }
 
     fn moe(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        let mut y = self.routed_experts(il, h);
-        if self.w.layer(il, "ffn_up_shexp.weight").is_ok() {
+        if self.w.layer(il, "ffn_up_shexp.weight").is_err() { return self.routed_experts(il, h); }
+        let shared = || {
             // Flint's shared expert is always on; Qwen's has a sigmoid gate.
             let s = match self.w.layer(il, "ffn_gate_inp_shexp.weight") {
                 Ok(sg) => ops::sigmoid(self.mv(&sg, h)[0]),
                 Err(_) => 1.0,
             };
-            let o = self.ffn(il, &self.t(il, "ffn_gate_shexp.weight"), &self.t(il, "ffn_up_shexp.weight"), &self.t(il, "ffn_down_shexp.weight"), "ffn_down_shexp.weight", Some(0), h);
-            for (a, b) in y.iter_mut().zip(o) { *a += s * b; }
-        }
+            (s, self.ffn(il, &self.t(il, "ffn_gate_shexp.weight"), &self.t(il, "ffn_up_shexp.weight"), &self.t(il, "ffn_down_shexp.weight"), "ffn_down_shexp.weight", Some(0), h))
+        };
+        // The shared expert runs beside the routed ones (it is as small as one of them).
+        let (mut y, (s, o)) = rayon::join(|| self.routed_experts(il, h), shared);
+        for (a, b) in y.iter_mut().zip(o) { *a += s * b; }
         y
     }
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
+        self.route_logits(self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+    }
+
+    /// `route` from the router's output `p`.
+    fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
-        let mut p = self.mv(&self.t(il, "ffn_gate_inp.weight"), h);
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
@@ -1101,8 +1248,12 @@ impl<'a> Model<'a> {
         let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
         let n = self.cfg.n_expert;
         let mut y = vec![0f32; self.cfg.n_embd];
-        for (e, w) in self.route(il, h) {
-            let o = self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
+        let route = self.route(il, h);
+        let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
+        // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
+        // side. Each output is the same either way and the sum keeps the route's order: same bits.
+        let outs: Vec<Vec<f32>> = route.par_iter().map(expert).collect();
+        for ((_, w), o) in route.iter().zip(outs) {
             for (a, b) in y.iter_mut().zip(o) { *a += w * b; }
         }
         y
