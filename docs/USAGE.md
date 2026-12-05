@@ -120,7 +120,8 @@ one folder: `workspaces/<project id>`, kept until the project is deleted. A proj
 instead. Commands then change the real files there, so pick a folder you can lose or have a copy of. Every `.git`
 in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
 or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
-anything in it. The folder must exist. It cannot be the
+anything in it. A command can also lay out files that git reads as a bare repository; `git config --global
+safe.bareRepository explicit` makes git ignore those. The folder must exist. It cannot be the
 disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
 as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
 page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
