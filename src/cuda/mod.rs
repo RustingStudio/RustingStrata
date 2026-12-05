@@ -412,11 +412,11 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 }
 
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
-/// chunk's `G * C` scores and weights, and the `G` rescale / max / sum words. The single place that knows the layout;
+/// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
 /// the kernel's `ga_sm` carves the same buffer in the same order.
 pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
     const C: usize = 32;
-    (g * hd + 4 * hd + 2 * g * C + 3 * g) * 4
+    (g * hd + 4 * hd + g * C + 3 * g) * 4
 }
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
