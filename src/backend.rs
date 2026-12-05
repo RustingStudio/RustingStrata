@@ -603,16 +603,30 @@ pub trait Backend: Send {
     /// words a row, rows up to `t` rounded up to 64; see `qsa_select`). `qm` 0: no mask. `sink` (0 = none): per-head
     /// attention-sink logits. `win` (0 = none): sliding-window width.
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()>;
+    /// QSA gather prefill (head_dim 256): query row i attends only its `sel` row — the cell lists of `qsa_select`'s
+    /// `mw` 0 mode, rows of `sst` ints (`[count, cells...]`; count -1: dense, keys 0 ..= step[0] + i). Same `q`, `qg`,
+    /// `out` and scale as `attn_prefill_m`; no sink and no window. fp32 dots in the cell order (the tile path rounds
+    /// q and the softmax weights to f16, so the two agree only to that rounding).
+    fn attn_prefill_gather(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize,
+                           _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
+    }
+    /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth. False keeps the tile sweep at
+    /// every depth: Vulkan has no gather kernel, and CUDA compiles it (`KERNELS`) but has no launch for it yet.
+    fn has_qsa_gather(&self) -> bool { false }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
-    fn qsa_pool(&self, _ik: u64, _ring: u64, _pool: u64, _w: u64, _step: u64, _t: usize, _n_rot: usize, _base: f32, _eps: f32) -> anyhow::Result<()> {
+    /// `off`: positions a sliding K/V window dropped (step[0] is then a cache row, RoPE turns by row + off).
+    fn qsa_pool(&self, _ik: u64, _ring: u64, _pool: u64, _w: u64, _step: u64, _t: usize, _n_rot: usize, _base: f32, _eps: f32, _off: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
     /// QSA block selection for `rows` query rows at positions step[0] + r0 + i (rows of 4 normed, roped heads of 128 in
     /// `q`): scores into `score` (rows of `nbs`), then either cell lists into `sel` (rows of `sst` ints, `mw` 0) for
     /// `attn_decode_q`, or block masks into `mask` (rows of `mw` words) for `attn_prefill_m`. `top`: blocks kept.
-    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize) -> anyhow::Result<()> {
+    /// `win` > 0: a sliding K/V window (`kv_reserve`); only the blocks inside a row's last `win` positions compete. An SWA
+    /// layer's window is not passed: selection ignores it, as before the K/V window existed.
+    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;

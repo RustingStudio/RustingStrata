@@ -1127,14 +1127,28 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps);
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) }
+
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps, off as i32);
         Ok(())
     }
 
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
     }
 
@@ -1628,6 +1642,138 @@ mod tests {
             assert!(worst <= tol * scale, "nt {nt} nk {nk}: max |diff| {worst} of {scale}");
         }
     }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference computed from the same q8 cache words: the
+    /// q8 dequant (`ldkv`'s M == 1: q * d rounded once to f16), fp32 dots over ascending dims and ascending cells, and
+    /// the softmax's rescale. The gather's claim is exactly that order, so the gate is tight (1e-4, f32 noise). The
+    /// masked tile path is run on the same inputs only to print the gap: it rounds q and the softmax weights to f16
+    /// (its own masked and unmasked branches differ by the same amount), so bit-exact parity with it is not a
+    /// property a plain-fp32 gather can have; see the line below.
+    #[test]
+    fn attn_prefill_gather_matches() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        // (heads, KV heads, positions before the chunk, output gate): the first chunk at G 12, the kernel's smallest
+        // and largest query groups, and a later chunk (step 40, so dense rows count step + qi + 1) with the q gate.
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true)] {
+            gather_case(&gpu, nh, nkv, step0, gated);
+        }
+    }
+
+    fn gather_case(gpu: &Gpu, nh: usize, nkv: usize, step0: usize, gated: bool) {
+        let g: &dyn Backend = gpu;
+        // The cache layout is the build's (f16 unless STRATA_KV_Q8 is set): the gather and the reference both read
+        // it back through ldkv's matching branch.
+        let q8 = crate::cuda::kv_q8();
+        let (hd, t) = (256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32 + (nh * 131 + step0) as u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        // The gate rows as prefill lays them out: per head hd query values, then hd gate values.
+        let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
+        let rows = (step0 + t) * nkv;
+        let row_w = if q8 { hd * 17 / 32 } else { hd };
+        let mut kc = vec![0u16; rows * row_w];
+        let mut vc = vec![0u16; rows * row_w];
+        for dst in [&mut kc, &mut vc] {
+            for r in 0..rows {
+                if q8 {
+                    for b in 0..hd / 32 {
+                        dst[r * row_w + hd / 2 + b] = half_q8((rnd().abs() + 0.05) * 0.01);
+                        for i in 0..16 {
+                            // Two signed bytes a word, the even element low: both halves of the layout.
+                            let (lo, hi) = ((rnd() * 25.0) as i8 as u8, (rnd() * 25.0) as i8 as u8);
+                            dst[r * row_w + b * 16 + i] = lo as u16 | (hi as u16) << 8;
+                        }
+                    }
+                } else {
+                    for d in 0..hd { dst[r * row_w + d] = half_q8(rnd() * 0.1); }
+                }
+            }
+        }
+        let h2 = |buf: &[u16], r: usize, kh: usize, d: usize| -> f32 {
+            let row = (r * nkv + kh) * row_w;
+            if q8 {
+                let sc = half::f16::from_bits(buf[row + hd / 2 + d / 32]).to_f32();
+                let w = buf[row + (d / 32) * 16 + ((d % 32) / 2)];
+                let qv = if d & 1 == 0 { (w & 0xff) as i8 } else { (w >> 8) as i8 };
+                half::f16::from_f32(qv as f32 * sc).to_f32()
+            } else { half::f16::from_bits(buf[row + d]).to_f32() }
+        };
+        // Cell lists of row r (position step0 + r): whole 4-cell blocks (the mask's granularity), ascending, up to
+        // sst's 2052 cells; block 0 stays so no row has an empty list (qsa_select never writes one).
+        let sst = 1 + 2052 + 4;
+        let nbs = ((step0 + t) / 4 + 1).div_ceil(32);
+        let mw = (nbs + 1).div_ceil(32);
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            let p = (step0 + r) as i32;
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }  // a dense row (qsa_select's count -1)
+            let cells: Vec<i32> = (0..=p / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        // CPU reference: fp32 dots in the gather's order, then the online softmax's final normalization and the gate.
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { step0 + r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=(step0 + r) as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let mut sc = vec![0f32; n];
+                for (j, &c) in cells.iter().enumerate() {
+                    let mut a = 0f32;
+                    for d in 0..hd { a += qrow[d] * h2(&kc, c as usize, kh, d); }
+                    sc[j] = a * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let mut a = 0f32;
+                    for (j, &c) in cells.iter().enumerate() { a += e[j] * h2(&vc, c as usize, kh, d); }
+                    let gate = if gated { 1.0 / (1.0 + (-qg[r * nh * 2 * hd + h * 2 * hd + hd + d]).exp()) } else { 1.0 };
+                    cpu[r * nh * hd + h * hd + d] = a / den * gate;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap());
+        let gs = g.alloc(4).unwrap();
+        let gg = g.alloc(4 * qg.len().max(1)).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        if gated { g.put(&qg, &gg, 0).unwrap(); }
+        let qga = if gated { gg.addr() } else { 0 };
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let rel = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        // The masked tile path on the same cells (mask bits for their 4-cell blocks), for the printed comparison.
+        let mut mask = vec![0u32; t.next_multiple_of(64) * mw];
+        for r in 0..t {
+            if sel[r * sst] < 0 { for c in 0..=step0 + r { mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); } continue; }
+            for j in 0..sel[r * sst] as usize { let c = sel[r * sst + 1 + j] as usize; mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); }
+        }
+        let (gm, gt) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&mask, &gm, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), qga, gt.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
+        let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
+        eprintln!("G {} step {step0} gate {gated}: gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e}",
+                  nh / nkv, wg, wt, rel(&gather, &tile));
+        assert!(wg < 1e-4, "G {} step {step0} gate {gated}: gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})", nh / nkv);
+    }
+
+    fn half_q8(f: f32) -> u16 { half::f16::from_f32(f).to_bits() }
 
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
