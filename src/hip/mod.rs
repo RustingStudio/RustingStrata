@@ -355,6 +355,25 @@ impl Gpu {
         }
         Ok(())
     }
+    fn gemm_dense_blas(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, cols) = (w.rows, w.cols);
+        let w16 = self.blas_buf(&self.blas_w, rows * cols * 2)?;
+        launch!(self, &kname("dequant_h", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, w16, cols as i32, w.scale);
+        let step = if rows >= 4096 && n > 4096 { 4096 } else { n };
+        let x16 = self.blas_buf(&self.blas_x, step * cols * 2)?;
+        let c16 = self.blas_buf(&self.blas_y, step * rows * 2)?;
+        for n0 in (0..n).step_by(step) {
+            let b = step.min(n - n0);
+            launch!(self, "x_to_h", cfg(((b * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                    x + (4 * n0 * x_stride) as u64, x_stride as i32, cols as i32, (b * cols) as i32, x16);
+            blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, b, cols, 1.0, w16, cols, x16, cols, 0.0, c16, rows)?;
+            launch!(self, "blas_scatter_d", cfg(((b * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                    c16, y + (4 * n0 * y_stride) as u64, y_stride as i32, rows as i32, act, (b * rows) as i32);
+        }
+        Ok(())
+    }
+
     fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
         let blas = self.blas.as_ref().unwrap();
@@ -802,6 +821,10 @@ const MOE_BATCH: usize = 32;
 const MOE_C_BYTES: usize = 64 << 20;
 const MOE_ITEMS_MAX: usize = 2048;
 const MOE_ITEM_US: f32 = 10.0;
+const DENSE_MIN: usize = 512;
+static DENSE_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_HIP_DENSE").map(|v| v != "0").unwrap_or(true));
+static DENSE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
 static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
 static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1066,7 +1089,19 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        let (rows, cols) = (w.rows, w.cols);
+        let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && self.blas.is_some() && n >= DENSE_MIN && (act & 3) <= 2
+            && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0 && x_stride >= cols;
+        if take {
+            match self.gemm_dense_blas(w, n, x, x_stride, y, y_stride, act & 3) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
+                    DENSE_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.gemm_raw(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
     fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
