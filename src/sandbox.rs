@@ -150,6 +150,8 @@ fn lock_key(ws: &Path) -> String {
 /// part may be a link: `read` refuses it, `write` replaces it, `delete` removes the link itself.
 pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
     if !path_ok(rel) { return bad("file path must be relative, without .. or a drive"); }
+    // git runs hooks and config from .git on this computer: the file routes never touch one.
+    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git")) { return bad("files in .git cannot be read or changed from here"); }
     let mut p = ws.to_path_buf();
     for c in rel.split('/') {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) { return bad("file path goes through a link"); }
@@ -351,10 +353,14 @@ pub fn git_mount(ws: &Path) -> R<Vec<(PathBuf, String)>> {
         let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
         if m.file_type().is_symlink() { return bad("this folder's .git is a link, remove it first"); }
         if !m.is_dir() && !m.is_file() { continue; }
-        let (Ok(c), Ok(rel)) = (std::fs::canonicalize(&g), g.strip_prefix(ws)) else { continue };
-        if c != w.join(rel) { continue; }
+        // Fail closed: a .git that cannot be mounted read-only at its own place refuses the command.
+        let odd = || bad("this folder has a .git in a folder whose name cannot be mounted; rename that folder");
+        let (Ok(c), Ok(rel)) = (std::fs::canonicalize(&g), g.strip_prefix(ws)) else { return odd() };
+        if c != w.join(rel) { return odd(); }
+        // Names that are not UTF-8, or (outside Windows) hold a backslash, would mount somewhere else.
+        let Some(r) = rel.to_str().filter(|r| cfg!(windows) || !r.contains('\\')) else { return odd() };
         if out.len() >= MAX_GITS { return bad("this folder has more than 64 .git folders"); }
-        out.push((c, rel.to_string_lossy().replace('\\', "/")));
+        out.push((c, r.replace('\\', "/")));
     }
     Ok(out)
 }
@@ -374,12 +380,29 @@ fn gits(ws: &Path, limit: Option<Duration>) -> R<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Removes each `.git` under `ws` that was not in `before`: in a folder on this computer git would later run its
-/// hooks and config. Links are removed, never followed. True when something was removed.
-fn drop_new_git(ws: &Path, before: &[PathBuf]) -> bool {
+/// What tells one `.git` from another after a command: on Unix the device and inode, so a .git moved to a new path is
+/// still known and one put at an old path in place of the real one is not. Elsewhere the path.
+#[derive(PartialEq)]
+enum GitId { Ino(u64, u64), Path(PathBuf) }
+
+fn git_id(g: &Path) -> Option<GitId> {
+    let m = std::fs::symlink_metadata(g).ok()?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; if !m.file_type().is_symlink() { return Some(GitId::Ino(m.dev(), m.ino())); } }
+    let _ = m;
+    Some(GitId::Path(g.to_path_buf()))
+}
+
+fn git_ids(ws: &Path) -> R<Vec<GitId>> { Ok(gits(ws, None)?.iter().filter_map(|g| git_id(g)).collect()) }
+
+/// Removes each `.git` under `ws` that is not one of `before`: in a folder on this computer git would later run its
+/// hooks and config. A .git that was there before (read-only to the command) is kept even when moved. Links are
+/// removed, never followed. True when something was removed.
+fn drop_new_git(ws: &Path, before: &[GitId]) -> bool {
     let mut gone = false;
     // No time limit here: after a command every new .git must go.
-    for g in gits(ws, None).unwrap_or_default().into_iter().filter(|g| !before.contains(g)) {
+    for g in gits(ws, None).unwrap_or_default() {
+        if git_id(&g).is_some_and(|i| before.contains(&i)) { continue; }
         let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
         let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
         gone = true;
@@ -408,7 +431,7 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
     let git = git_mount(&ws)?;
-    let had = if real { gits(&ws, None)? } else { Vec::new() };
+    let had = if real { git_ids(&ws)? } else { Vec::new() };
     let args = docker_args(&name, &image(), &ws, user, net, &git, secs, command);
     crate::detail!("sandbox: docker {}", args.join(" "));
     let started = Instant::now();
@@ -520,6 +543,8 @@ mod tests {
         for p in ["a.txt", "src/main.py", "a/b/c.d", ".hidden", "cone.txt/com10"] { assert!(path_ok(p), "{p}"); }
         for p in ["", "/etc/passwd", "../x", "a/../x", "a//b", "a/./b", "a/", "x\0y", "a\\b", "C:/x", "C:x", "\\\\srv\\s", "a:stream",
             "NUL", "con.txt", "a/COM1", "lpt9.log", "a\nb", &"a".repeat(513)] { assert!(!path_ok(p), "{p:?}"); }
+        for p in [".git/hooks/pre-commit", "a/.GIT/config", ".git"] { assert!(inside(Path::new("/w"), p).is_err(), "{p}"); }
+        assert!(inside(Path::new("/w"), ".gitignore").is_ok());
         assert_eq!(query("/f?chat=abc123&path=a%2Fb+c.txt", "path").as_deref(), Some("a/b c.txt"));
         assert_eq!(query("/f?chat=abc123", "path"), None);
         assert_eq!(query("/f?path=%zz", "path"), None);
@@ -588,14 +613,14 @@ mod tests {
         assert_eq!(git_mount(&file).unwrap(), [(file.join(".git"), ".git".into())]);
         assert_eq!(git_mount(&link).unwrap_err().1, "this folder's .git is a link, remove it first");
         // A .git a command made is removed (a link without following it); one that was there stays.
-        let had = gits(&dir, None).unwrap();
+        let had = git_ids(&dir).unwrap();
         assert!(!drop_new_git(&dir, &had) && dir.join(".git").exists());
         assert!(drop_new_git(&dir, &[]) && !dir.join(".git").exists());
         assert!(drop_new_git(&link, &[]) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
         assert!(!drop_new_git(&none, &[]));
         // At any depth: a/b/.git made by a command is removed, a .git that was there stays.
         std::fs::create_dir_all(none.join("old/.git")).unwrap();
-        let had = gits(&none, None).unwrap();
+        let had = git_ids(&none).unwrap();
         std::fs::create_dir_all(none.join("a/b/.git/hooks")).unwrap();
         std::os::unix::fs::symlink("/etc", none.join("a/.git")).unwrap();
         assert!(drop_new_git(&none, &had));
@@ -606,7 +631,23 @@ mod tests {
         let mut m = git_mount(&none).unwrap();
         m.sort();
         assert_eq!(m, [(none.join("a/b/.GIT"), "a/b/.GIT".into()), (none.join("old/.git"), "old/.git".into())]);
-        assert!(drop_new_git(&none, &[none.join("old/.git")]) && !none.join("a/b/.GIT").exists());
+        let old = [git_id(&none.join("old/.git")).unwrap()];
+        assert!(drop_new_git(&none, &old) && !none.join("a/b/.GIT").exists());
+        // A .git moved away is kept; a new one put at its old path is removed.
+        std::fs::create_dir_all(none.join("swap/.git")).unwrap();
+        let had = git_ids(&none).unwrap();
+        std::fs::rename(none.join("swap"), none.join("moved")).unwrap();
+        std::fs::create_dir_all(none.join("swap/.git/hooks")).unwrap();
+        assert!(drop_new_git(&none, &had) && !none.join("swap/.git").exists() && none.join("moved/.git").is_dir());
+        std::fs::remove_dir_all(none.join("moved")).unwrap();
+        std::fs::remove_dir_all(none.join("swap")).unwrap();
+        // A .git under a name that would mount elsewhere is refused.
+        std::fs::create_dir_all(none.join("x\\y/.git")).unwrap();
+        assert!(git_mount(&none).unwrap_err().1.contains("cannot be mounted"));
+        std::fs::remove_dir_all(none.join("x\\y")).unwrap();
+        { use std::os::unix::ffi::OsStrExt; std::fs::create_dir_all(none.join(std::ffi::OsStr::from_bytes(b"\xff")).join(".git")).unwrap(); }
+        assert!(git_mount(&none).unwrap_err().1.contains("cannot be mounted"));
+        { use std::os::unix::ffi::OsStrExt; std::fs::remove_dir_all(none.join(std::ffi::OsStr::from_bytes(b"\xff"))).unwrap(); }
         std::os::unix::fs::symlink("/etc", none.join("old/sub")).unwrap();
         std::fs::create_dir_all(none.join("deep")).unwrap();
         std::os::unix::fs::symlink("/etc", none.join("deep/.git")).unwrap();

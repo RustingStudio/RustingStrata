@@ -1180,6 +1180,20 @@ $('pnew').onclick = async () => {
   projects.unshift(p); projPick(p.id);
   const n = document.querySelector('.pview .pname'); n?.focus(); n?.select();
 };
+// `/project`: no argument lists them, `all` shows every chat, `new <name>` makes one, else opens the first whose name has it.
+async function projCmd(a) {
+  if (!disk) return status('Projects need chats kept on this computer.', true);
+  const [w, ...r] = a.split(/\s+/), low = a.toLowerCase();
+  if (!a) return say('projects', projects.length ? projects.map(p => [p.name, `${chats.filter(c => c.project === p.id).length} chats` + (p.folder ? ', ' + p.folder : '')]) : [['none yet', '/project new <name>']]);
+  if (low === 'all') return projPick('');
+  if (w.toLowerCase() === 'new') {
+    const p = { id: chatId(), name: r.join(' ').slice(0, 80) || 'New project', at: Date.now(), system: '' }, e = await projSave(p);
+    if (e) return status('Could not make the project: ' + e, true);
+    projects.unshift(p); return projPick(p.id);
+  }
+  const p = projects.find(p => p.name.toLowerCase() === low) || projects.find(p => p.name.toLowerCase().includes(low));
+  p ? projPick(p.id) : status(`No project named "${a}". /project lists them.`, true);
+}
 // The project of the open chat, in the top bar: the chat moves in or out of a project here.
 drop($('cproj'));
 function projTag() {
@@ -2332,7 +2346,8 @@ const CMDS = [
     m?.role === 'assistant' && !m.compact && !m.error && m.content && !busy ? reply(true) : status('There is no reply to continue.');
   } },
   { name: 'rename', args: '<title>', about: 'rename this chat', run: a => { if (!cur || !a) return status(cur ? 'Add the new title.' : 'Open a chat first.'); cur.title = a.slice(0, 80); save(); list(); } },
-  { name: 'export', about: 'download this chat as Markdown', run: () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : status('Open a chat first.') },
+  { name: 'project', args: '[name | new <name> | all]', about: 'open a project, make one, or show all chats', run: projCmd },
+  { name: 'export', about:'download this chat as Markdown', run: () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : status('Open a chat first.') },
   { name: 'context', about: 'how full the context window is', run: () => {
     const u = ctxUse(), p = path(cur), v = view(p);
     say('context', [
