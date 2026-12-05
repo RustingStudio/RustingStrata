@@ -1,6 +1,6 @@
 //! Commands a model runs for the chat page, each in a new locked-down container (the `docker` CLI), and the files of
-//! each chat. A chat's files are a host folder, `workspaces/<chat id>`, mounted at `/workspace`; the file routes
-//! read it with `std::fs` and never follow a link a command made.
+//! each chat. A chat's files are a host folder, `workspaces/<chat id>` (or its project's, see `workspace`), mounted at
+//! `/workspace`; the file routes read it with `std::fs` and never follow a link a command made.
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ pub type Fail = (&'static str, String);
 type R<T> = Result<T, Fail>;
 fn bad<T>(m: &str) -> R<T> { Err(("400 Bad Request", m.into())) }
 
-/// Per chat: -1 while a command runs, else the number of file requests in progress. While a command runs nothing
+/// Per folder (`lock_key`): -1 while a command runs, else the number of file requests in progress. While a command runs nothing
 /// else touches the workspace, so a link the command makes cannot swap a folder under a file request.
 static BUSY: std::sync::Mutex<std::collections::BTreeMap<String, i64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 const RUNNING: &str = "a command is running in this chat, try again when it ends";
@@ -82,10 +82,68 @@ pub fn path_ok(p: &str) -> bool {
         && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !device(c))
 }
 
-/// The folder of a chat under `root` (it may not exist yet).
+/// The folder of a chat or project under `root` (it may not exist yet): `workspaces/<key>`, or the folder on this
+/// computer that project `key` names (`projects/<key>.json`), checked again each time.
 pub fn workspace(root: &Path, chat: &str) -> R<PathBuf> {
     if !chat_ok(chat) { return bad("chat id must be 6 to 40 letters a-z and digits"); }
-    Ok(root.join("workspaces").join(chat))
+    let p: Value = std::fs::read(root.join("projects").join(format!("{chat}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    match p["folder"].as_str() {
+        Some(f) if !f.is_empty() => project_folder(root, chat, f),
+        _ => Ok(root.join("workspaces").join(chat)),
+    }
+}
+
+/// `real_folder`, and not the same as, inside or around the folder of another project than `id`: two projects never
+/// share files, so the lock of one folder ([`Busy`]) covers every request that reaches it.
+pub fn project_folder(root: &Path, id: &str, f: &str) -> R<PathBuf> {
+    let c = real_folder(root, f)?;
+    for e in std::fs::read_dir(root.join("projects")).into_iter().flatten().flatten() {
+        if e.file_name().to_str() == Some(&format!("{id}.json")) { continue; }
+        let v: Value = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let Some(o) = v["folder"].as_str().filter(|o| !o.is_empty()).and_then(|o| real_folder(root, o).ok()) else { continue };
+        if c.starts_with(&o) || o.starts_with(&c) { return bad("another project already uses this folder"); }
+    }
+    Ok(c)
+}
+
+/// `f` as a folder on this computer a project may work in: a full path to a folder that exists. Refused: the disk
+/// root, the home folder and the folders around it, hidden folders of home (`.ssh`, `.config` and so on) and what is
+/// inside them, system folders, and the store `root` or anything inside it or around it. Paths are compared with
+/// links resolved.
+pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
+    if !Path::new(f).is_absolute() { return bad("folder must be a full path"); }
+    let c = std::fs::canonicalize(f).or_else(|_| bad("no such folder"))?;
+    if !c.is_dir() { return bad("not a folder"); }
+    if c.parent().is_none() { return bad("the disk root cannot be a project folder"); }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|h| std::fs::canonicalize(h).ok());
+    if let Some(h) = &home {
+        if h.starts_with(&c) { return bad("the home folder, or a folder that holds it, cannot be a project folder"); }
+        if c.strip_prefix(h).ok().and_then(|r| r.components().next()).is_some_and(|p| p.as_os_str().to_string_lossy().starts_with('.')) {
+            return bad("a hidden folder of home (settings, keys) cannot be a project folder");
+        }
+    }
+    // A home under /var (some systems) is checked above; the rest of the system folders are not for projects.
+    if cfg!(unix) && !home.as_ref().is_some_and(|h| c.starts_with(h)) {
+        for s in ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/root", "/opt", "/run", "/nix"] {
+            let s = Path::new(s);
+            if c.starts_with(s) || std::fs::canonicalize(s).is_ok_and(|s| c.starts_with(s)) { return bad("a system folder cannot be a project folder"); }
+        }
+    }
+    let store = std::fs::canonicalize(root).or_else(|_| std::path::absolute(root)).unwrap_or_else(|_| root.to_path_buf());
+    if c.starts_with(&store) || store.starts_with(&c) { return bad("the server's own folder cannot be a project folder"); }
+    Ok(c)
+}
+
+/// The key of folder `ws` in [`BUSY`]: its full path with links resolved, so two names of one folder share one lock.
+/// A folder not made yet: the nearest folder above it that exists, resolved, and the rest as it is.
+fn lock_key(ws: &Path) -> String {
+    let ws = std::path::absolute(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let mut rest = Vec::new();
+    for a in ws.ancestors() {
+        if let Ok(c) = std::fs::canonicalize(a) { return rest.iter().rev().fold(c, |p: PathBuf, r| p.join(r)).to_string_lossy().into_owned(); }
+        if let Some(n) = a.file_name() { rest.push(n.to_os_string()); }
+    }
+    ws.to_string_lossy().into_owned()
 }
 
 /// `rel` under `ws`, refused when it is not a plain relative path or when a folder on the way is a link. The last
@@ -103,13 +161,15 @@ pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub path: String, pub bytes: u64, pub modified: u64 }
 
-/// The files under `ws` (links are skipped, not followed), sorted, at most `MAX_FILES`.
+/// The files under `ws` (links are skipped, not followed; so are `.git`, `node_modules` and `target`), sorted, at
+/// most `MAX_FILES`.
 pub fn list(ws: &Path) -> Vec<Entry> {
     fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Entry>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             if out.len() >= MAX_FILES { return; }
             let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(String::from)) else { continue };
+            if t.is_dir() && matches!(name.as_str(), ".git" | "node_modules" | "target") { continue; }
             let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             if t.is_dir() && depth < 32 { walk(&e.path(), &path, depth + 1, out); }
             else if t.is_file() && let Ok(m) = e.metadata() {
@@ -257,8 +317,10 @@ pub fn setup() -> R<()> {
 
 /// The `docker run` arguments for one command: no network (unless `net`), read-only root, no capabilities, no new
 /// privileges, a non-root user, CPU, memory, process and /tmp limits, files up to 32 MB, and a kill inside the
-/// container `timeout` + 2 seconds in, in case this process is gone by then.
-pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, timeout: u64, command: &str) -> Vec<String> {
+/// container `timeout` + 2 seconds in, in case this process is gone by then. `git` (from [`git_mount`]) are the
+/// folder's `.git` entries (real path, path in the folder), mounted read-only: a command cannot add a hook or a config
+/// that git on this computer would run later.
+pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, git: &[(PathBuf, String)], timeout: u64, command: &str) -> Vec<String> {
     let mut a: Vec<String> = ["run", "--rm", "--init", "--pull", "never", "--name", name].map(String::from).into();
     if !net { a.extend(["--network", "none"].map(String::from)); }
     let (u, g) = user.unwrap_or((65534, 65534));
@@ -268,9 +330,61 @@ pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>,
         "--memory-swap", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--workdir", "/workspace",
         "--env", "HOME=/tmp", "--stop-timeout", "1",
     ].map(String::from));
-    a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace"), image.into(), "/bin/sh".into(), "-c".into(),
+    a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace")]);
+    let q = |s: &str| s.replace('"', "\"\"");
+    for (g, rel) in git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",\"dst=/workspace/{}\",readonly", q(&g.to_string_lossy()), q(rel))]); }
+    a.extend([image.into(), "/bin/sh".into(), "-c".into(),
         format!("ulimit -f 65536; (sleep {}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"", timeout + 2), "sh".into(), command.into()]);
     a
+}
+
+/// Most `.git` entries one folder may hold (each is one read-only mount).
+const MAX_GITS: usize = 64;
+
+/// Every `.git` in folder `ws`, at any depth, to mount read-only: (real path, path in the folder). Only real folders
+/// and files whose real path is that same place in `ws`. Refused when one is a link (docker would mount what it points
+/// to, anywhere on this computer), or when there are more than `MAX_GITS`.
+pub fn git_mount(ws: &Path) -> R<Vec<(PathBuf, String)>> {
+    let Ok(w) = std::fs::canonicalize(ws) else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for g in gits(ws, Some(Duration::from_secs(2)))? {
+        let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
+        if m.file_type().is_symlink() { return bad("this folder's .git is a link, remove it first"); }
+        if !m.is_dir() && !m.is_file() { continue; }
+        let (Ok(c), Ok(rel)) = (std::fs::canonicalize(&g), g.strip_prefix(ws)) else { continue };
+        if c != w.join(rel) { continue; }
+        if out.len() >= MAX_GITS { return bad("this folder has more than 64 .git folders"); }
+        out.push((c, rel.to_string_lossy().replace('\\', "/")));
+    }
+    Ok(out)
+}
+
+/// Every entry named `.git` (any case: a Windows folder sees `.GIT` as the same) under `ws`, at any depth. Links are
+/// not followed, a `.git` is not walked into. With a `limit`, a walk that takes longer is refused, not cut short.
+fn gits(ws: &Path, limit: Option<Duration>) -> R<Vec<PathBuf>> {
+    let (mut out, mut todo, t) = (Vec::new(), vec![ws.to_path_buf()], Instant::now());
+    while let Some(d) = todo.pop() {
+        if limit.is_some_and(|l| t.elapsed() > l) { return bad("this folder is too big to check for .git folders; use a smaller folder"); }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")) { out.push(e.path()); }
+            else if e.file_type().is_ok_and(|t| t.is_dir()) { todo.push(e.path()); }
+        }
+    }
+    Ok(out)
+}
+
+/// Removes each `.git` under `ws` that was not in `before`: in a folder on this computer git would later run its
+/// hooks and config. Links are removed, never followed. True when something was removed.
+fn drop_new_git(ws: &Path, before: &[PathBuf]) -> bool {
+    let mut gone = false;
+    // No time limit here: after a command every new .git must go.
+    for g in gits(ws, None).unwrap_or_default().into_iter().filter(|g| !before.contains(g)) {
+        let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
+        let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
+        gone = true;
+    }
+    gone
 }
 
 /// Runs `command` for `chat` in a new container: `{exit_code, stdout, stderr, timed_out, truncated, files}`, where
@@ -279,8 +393,9 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     if command.trim().is_empty() || command.len() > MAX_COMMAND { return bad("command must be 1 to 16384 bytes"); }
     if command.contains('\0') { return bad("command has a NUL byte"); }
     let ws = workspace(root, chat)?;
+    let real = !ws.starts_with(root.join("workspaces"));   // a folder on this computer
     // Held until the container is gone: `exec` returns only after that.
-    let _busy = Busy::run(chat)?;
+    let _busy = Busy::run(&lock_key(&ws))?;
     std::fs::create_dir_all(&ws).map_err(|e| ("500 Internal Server Error", format!("{}: {e}", ws.display())))?;
     let ws = std::path::absolute(&ws).unwrap_or(ws);
     // Files belong to the user who runs the server: the owner of the folder just made.
@@ -292,15 +407,22 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     let net = std::env::var("STRATA_SANDBOX_NET").as_deref() == Ok("1");
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
-    let args = docker_args(&name, &image(), &ws, user, net, secs, command);
+    let git = git_mount(&ws)?;
+    let had = if real { gits(&ws, None)? } else { Vec::new() };
+    let args = docker_args(&name, &image(), &ws, user, net, &git, secs, command);
     crate::detail!("sandbox: docker {}", args.join(" "));
     let started = Instant::now();
     // A few seconds more than the command's own time: a new container takes a moment to start.
     let o = exec(&args, None, Duration::from_secs(secs + 5), MAX_OUTPUT, Some(&name), stop).map_err(|e| ("502 Bad Gateway", e))?;
     // 137: killed by the timer inside the container.
     let timed_out = o.late || (o.code == Some(137) && started.elapsed() >= Duration::from_secs(secs));
+    let mut err = String::from_utf8_lossy(&o.err).into_owned();
+    if real && drop_new_git(&ws, &had) {
+        if !err.is_empty() && !err.ends_with('\n') { err.push('\n'); }
+        err.push_str(".git cannot be made in a folder on this computer: it was removed\n");
+    }
     let files: Vec<_> = changed(&before, &list(&ws)).into_iter().map(|e| json!({"path": e.path, "bytes": e.bytes})).collect();
-    Ok(json!({"exit_code": if o.late { None } else { o.code }, "stdout": String::from_utf8_lossy(&o.out), "stderr": String::from_utf8_lossy(&o.err),
+    Ok(json!({"exit_code": if o.late { None } else { o.code }, "stdout": String::from_utf8_lossy(&o.out), "stderr": err,
         "timed_out": timed_out, "truncated": o.cut, "files": files}))
 }
 
@@ -345,8 +467,8 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn(
     let r: R<(&'static str, String, Vec<u8>)> = (|| {
     // File routes wait their turn behind a running command of the same chat (409).
     let _busy = match (method, route) {
-        ("GET", "/api/sandbox/files" | "/api/sandbox/file") => Some(Busy::file(&query(path, "chat").unwrap_or_default())?),
-        ("POST", "/api/sandbox/file" | "/api/sandbox/delete") => Some(Busy::file(&s("chat"))?),
+        ("GET", "/api/sandbox/files" | "/api/sandbox/file") => Some(Busy::file(&lock_key(&workspace(root, &query(path, "chat").unwrap_or_default())?))?),
+        ("POST", "/api/sandbox/file" | "/api/sandbox/delete") => Some(Busy::file(&lock_key(&workspace(root, &s("chat"))?))?),
         _ => None,
     };
     Ok(match (method, route) {
@@ -374,6 +496,8 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn(
         }
         ("POST", "/api/sandbox/delete") => {
             let ws = workspace(root, &s("chat"))?;
+            // A folder on this computer is never emptied whole; its files one at a time are fine.
+            if v["path"].is_null() && !ws.starts_with(root.join("workspaces")) { return bad("a folder on this computer is never deleted whole"); }
             delete(&ws, v["path"].as_str())?;
             js("200 OK", json!({"deleted": true}))
         }
@@ -400,6 +524,126 @@ mod tests {
         assert_eq!(query("/f?chat=abc123", "path"), None);
         assert_eq!(query("/f?path=%zz", "path"), None);
         for p in ["a.html", "b.SVG", "c.htm", "d.xhtml", "e", "f.pdf"] { assert!(!content_type(p).contains("html") && !content_type(p).contains("svg"), "{p}"); }
+    }
+
+    #[test]
+    fn project_folders() {
+        let t = std::env::temp_dir().join(format!("strata-sbx-proj-{}", std::process::id()));
+        let (root, real) = (t.join("store"), t.join("real"));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(real.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("projects")).unwrap();
+        std::fs::write(real.join("a.txt"), "a").unwrap();
+        std::fs::write(real.join("node_modules/x/b.js"), "b").unwrap();
+        std::fs::write(real.join(".git/HEAD"), "h").unwrap();
+        // A plain key and a project without a folder: the managed folder.
+        assert_eq!(workspace(&root, "proj0001").unwrap(), root.join("workspaces/proj0001"));
+        std::fs::write(root.join("projects/proj0001.json"), json!({"folder": ""}).to_string()).unwrap();
+        assert_eq!(workspace(&root, "proj0001").unwrap(), root.join("workspaces/proj0001"));
+        // A project with a folder on this computer: that folder, with the heavy folders left out of the list.
+        let rc = std::fs::canonicalize(&real).unwrap();
+        std::fs::write(root.join("projects/proj0002.json"), json!({"folder": rc}).to_string()).unwrap();
+        assert_eq!(workspace(&root, "proj0002").unwrap(), rc);
+        assert_eq!(list(&rc).iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        // Refused: the disk root, home, the store, inside it, around it, a file, a relative path; checked again on use.
+        let home = std::env::var("HOME").unwrap();
+        for f in ["/".to_string(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
+            real.join("a.txt").display().to_string(), "real".into()] { assert!(real_folder(&root, &f).is_err(), "{f}"); }
+        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": "/"}).to_string()).unwrap();
+        assert!(workspace(&root, "proj0003").is_err());
+        // The whole folder is never deleted through the route; one file is.
+        let no = || false;
+        let del = |b: Value| answer(&root, "POST", "/api/sandbox/delete", b.to_string().as_bytes(), &no).0;
+        assert_eq!(del(json!({"chat": "proj0002"})), "400 Bad Request");
+        assert_eq!(del(json!({"chat": "proj0002", "path": "a.txt"})), "200 OK");
+        assert!(rc.exists() && !rc.join("a.txt").exists() && rc.join(".git/HEAD").exists());
+        std::fs::create_dir_all(root.join("workspaces/proj0001")).unwrap();
+        assert_eq!(del(json!({"chat": "proj0001"})), "200 OK");
+        assert!(!root.join("workspaces/proj0001").exists());
+        // The lock key is the folder's real path: two names of one folder (a link) share one lock.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&rc, t.join("link")).unwrap();
+            assert_eq!(lock_key(&t.join("link")), lock_key(&rc));
+            assert_eq!(lock_key(&t.join("link/new/x")), rc.join("new/x").to_string_lossy());
+            let _b = Busy::run(&lock_key(&rc)).unwrap();
+            assert_eq!(Busy::file(&lock_key(&t.join("link"))).err().unwrap().0, "409 Conflict");
+        }
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_mounts_only_a_real_git() {
+        let t = std::env::temp_dir().join(format!("strata-sbx-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let ws = |n: &str| { let w = t.join(n); std::fs::create_dir_all(&w).unwrap(); std::fs::canonicalize(w).unwrap() };
+        let (none, dir, file, link) = (ws("none"), ws("dir"), ws("file"), ws("link"));
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        std::fs::write(file.join(".git"), "gitdir: /elsewhere").unwrap();
+        std::os::unix::fs::symlink("/etc", link.join(".git")).unwrap();
+        assert_eq!(git_mount(&none).unwrap(), []);
+        assert_eq!(git_mount(&dir).unwrap(), [(dir.join(".git"), ".git".into())]);
+        assert_eq!(git_mount(&file).unwrap(), [(file.join(".git"), ".git".into())]);
+        assert_eq!(git_mount(&link).unwrap_err().1, "this folder's .git is a link, remove it first");
+        // A .git a command made is removed (a link without following it); one that was there stays.
+        let had = gits(&dir, None).unwrap();
+        assert!(!drop_new_git(&dir, &had) && dir.join(".git").exists());
+        assert!(drop_new_git(&dir, &[]) && !dir.join(".git").exists());
+        assert!(drop_new_git(&link, &[]) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
+        assert!(!drop_new_git(&none, &[]));
+        // At any depth: a/b/.git made by a command is removed, a .git that was there stays.
+        std::fs::create_dir_all(none.join("old/.git")).unwrap();
+        let had = gits(&none, None).unwrap();
+        std::fs::create_dir_all(none.join("a/b/.git/hooks")).unwrap();
+        std::os::unix::fs::symlink("/etc", none.join("a/.git")).unwrap();
+        assert!(drop_new_git(&none, &had));
+        assert!(!none.join("a/b/.git").exists() && std::fs::symlink_metadata(none.join("a/.git")).is_err());
+        assert!(none.join("old/.git").is_dir() && none.join("a/b").is_dir());
+        // A .GIT is a .git; nested ones (submodules) are mounted too, each read-only; a nested link is refused.
+        std::fs::create_dir_all(none.join("a/b/.GIT")).unwrap();
+        let mut m = git_mount(&none).unwrap();
+        m.sort();
+        assert_eq!(m, [(none.join("a/b/.GIT"), "a/b/.GIT".into()), (none.join("old/.git"), "old/.git".into())]);
+        assert!(drop_new_git(&none, &[none.join("old/.git")]) && !none.join("a/b/.GIT").exists());
+        std::os::unix::fs::symlink("/etc", none.join("old/sub")).unwrap();
+        std::fs::create_dir_all(none.join("deep")).unwrap();
+        std::os::unix::fs::symlink("/etc", none.join("deep/.git")).unwrap();
+        assert_eq!(git_mount(&none).unwrap_err().1, "this folder's .git is a link, remove it first");
+        std::fs::remove_file(none.join("deep/.git")).unwrap();
+        // More than 64: refused.
+        for i in 0..65 { std::fs::create_dir_all(none.join(format!("many/{i}/.git"))).unwrap(); }
+        assert_eq!(git_mount(&none).unwrap_err().1, "this folder has more than 64 .git folders");
+        // Walked in full, never cut short: a .git past many folders is still found; a walk over its time is refused.
+        for i in 0..1500 { std::fs::create_dir_all(none.join(format!("wide/{i}"))).unwrap(); }
+        std::fs::create_dir_all(none.join("wide/1499/.git")).unwrap();
+        assert!(gits(&none, None).unwrap().contains(&none.join("wide/1499/.git")));
+        assert_eq!(gits(&none, Some(Duration::ZERO)).unwrap_err().1, "this folder is too big to check for .git folders; use a smaller folder");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_folder_refusals() {
+        // The store outside /tmp: a folder around the store is refused for that reason alone.
+        let root = std::env::current_dir().unwrap().join(format!("target/strata-sbx-refuse-{}", std::process::id()));
+        let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
+        let code = if home.join("Code").is_dir() { home.join("Code") } else { home.clone() };
+        let (ok, hidden) = (code.join(format!("strata-refuse-test-{}", std::process::id())), home.join(format!(".strata-refuse-test-{}", std::process::id())));
+        let scratch = std::env::temp_dir().join(format!("strata-refuse-tmp-{}", std::process::id()));
+        for d in [&root, &ok, &hidden.join("sub"), &scratch] { std::fs::create_dir_all(d).unwrap(); }
+        let why = |f: &Path| real_folder(&root, &f.to_string_lossy()).err().map(|e| e.1).unwrap_or_default();
+        // Home, every folder around it, hidden folders of home and what is inside them.
+        for a in home.ancestors() { assert!(!why(a).is_empty(), "{}", a.display()); }
+        for f in [hidden.clone(), hidden.join("sub")] { assert!(why(&f).contains("hidden"), "{}", f.display()); }
+        // System folders and folders inside them.
+        for f in ["/etc", "/usr", "/usr/lib", "/bin", "/var", "/var/tmp", "/proc/self", "/sys", "/dev", "/boot", "/run", "/opt"] {
+            if Path::new(f).is_dir() { assert!(!why(Path::new(f)).is_empty(), "{f}"); }
+        }
+        // A normal folder under home, a scratch folder and /tmp itself are fine.
+        for f in [&ok, &scratch, &std::env::temp_dir()] { assert_eq!(real_folder(&root, &f.to_string_lossy()).ok(), std::fs::canonicalize(f).ok(), "{}", f.display()); }
+        for d in [&root, &ok, &hidden, &scratch] { let _ = std::fs::remove_dir_all(d); }
     }
 
     #[test]
@@ -451,7 +695,7 @@ mod tests {
 
     #[test]
     fn docker_args_lock_the_container_down() {
-        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, 20, "echo hi");
+        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, &[], 20, "echo hi");
         let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         for (k, v) in [("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges:true"), ("--user", "1000:1000"), ("--pull", "never"),
             ("--pids-limit", "128"), ("--memory", "512m"), ("--memory-swap", "512m"), ("--cpus", "1"), ("--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"),
@@ -462,8 +706,14 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--privileged" || x.contains("docker.sock")));
         assert_eq!(a.last().unwrap(), "echo hi");
         assert!(a[a.len() - 3].contains("sleep 22"));
-        let open = docker_args("n", "img", Path::new("/w"), None, true, 20, "x");
+        let open = docker_args("n", "img", Path::new("/w"), None, true, &[], 20, "x");
         assert!(!open.iter().any(|x| x == "--network") && open.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
+        // A folder with .git: it is mounted again, read-only, after the folder itself; without one, only the folder.
+        assert_eq!(a.iter().filter(|x| *x == "--mount").count(), 1);
+        let g = docker_args("n", "img", Path::new("/w,s"), None, false, &[("/w,s/.git".into(), ".git".into()), ("/w,s/a/.git".into(), "a/.git".into())], 20, "x");
+        let m: Vec<_> = g.windows(2).filter(|w| w[0] == "--mount").map(|w| w[1].as_str()).collect();
+        assert_eq!(m, ["type=bind,\"src=/w,s\",dst=/workspace", "type=bind,\"src=/w,s/.git\",\"dst=/workspace/.git\",readonly",
+            "type=bind,\"src=/w,s/a/.git\",\"dst=/workspace/a/.git\",readonly"]);
     }
 
     #[test]
