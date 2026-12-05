@@ -1078,8 +1078,33 @@ $('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isCompo
 $('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; };
 
 // Models: the server's models folder; picking one loads it (the request returns once loaded).
-// A model file's name as the page shows it: without folder, `.gguf`, and a split model's `-00001-of-0000N` (issue #210).
-const modelName = id => id.split(/[\\/]/).pop().replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, '');
+// A model file's name as the page shows it: without `.gguf` and without a split model's first-shard suffix (issue #210).
+// Non-first shards (e.g. loaded manually by path) keep their suffix so they never collide with shard 1.
+const stripShard = id => id.replace(/(?:-00001-of-\d{5})?\.gguf$/i, '');
+const modelName = id => stripShard(id.split(/[\\/]/).pop());
+const tail = (s, k) => s.split(/[\\/]/).slice(-k).join('/');
+// Shortest trailing path suffix that distinguishes `id` from every other entry in `list` (whether or not `id` is in `list`).
+const modelLabel = (id, list) => {
+  const s = stripShard(id), parts = s.split(/[\\/]/);
+  if (!list) return parts.at(-1);
+  const others = list.filter(x => x !== id);
+  for (let k = 1; k <= parts.length; k++) {
+    const l = parts.slice(-k).join('/');
+    if (!others.some(x => tail(stripShard(x), k) === l)) return l;
+  }
+  if (!others.some(x => stripShard(x) === s)) return s;
+  const raw = id.split(/[\\/]/);
+  for (let k = 1; k <= raw.length; k++) {
+    const l = raw.slice(-k).join('/');
+    if (!others.some(x => tail(x, k) === l)) return l;
+  }
+  return id;
+};
+// Hugging Face picker keeps folder paths (e.g. `Q6_K/model`) while stripping the first-shard suffix.
+const hfLabel = (file, list) => {
+  const p = stripShard(file);
+  return !list || !list.some(x => x !== file && stripShard(x) === p) ? p : file;
+};
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
   const n = modelName(m.id), t = [];
@@ -1100,9 +1125,9 @@ function fit(bytes) {
   if (bytes <= v + r * .8) return ['mid', v ? 'gpu + ram' : 'fits ram'];
   return ['no', 'larger than memory: slow'];
 }
-function modelRow(m, rec) {
+function modelRow(m, rec, label = modelName(m.id)) {
   const [cls, text] = fit(m.bytes);
-  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(modelName(m.id))}</b><span class="sz">${gb(m.bytes)}</span>`
+  return `<span class="mrow" title="${esc(m.id)}"><b>${esc(label)}</b><span class="sz">${gb(m.bytes)}</span>`
     + `<span class="tags">${tags(m, rec)}</span><span class="fit ${cls}" title="Estimate from the file size">${text}</span></span>`;
 }
 // The largest model that fits the graphics card, else the smallest that fits in memory (least spill to RAM).
@@ -1111,8 +1136,8 @@ function best(list) {
   return of('ok', -1) || of('mid', 1);
 }
 let known = [], hfFiles = [];   // models on this computer; files of the Hugging Face repo that was looked up
-drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known)) : esc(o.textContent); });
-drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles)) : esc(o.textContent); });
+drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known), modelLabel(m.id, known.map(x => x.id))) : esc(o.textContent); });
+drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
 const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
 drop($('ekv'));
@@ -1153,12 +1178,12 @@ async function models() {
   known = j.models;
   listed = true; showOpts(j.options); tint();
   thinkOpts(j.reasoning_effort);
-  const loaded = j.models.find(m => m.loaded), top = best(known);
+  const loaded = j.models.find(m => m.loaded), top = best(known), ids = j.models.map(m => m.id);
   $('model').replaceChildren(...(loaded ? [] : [opt('', j.models.length ? 'choose a model' : 'no models yet')]),
-    ...j.models.map(m => opt(m.id, `${modelName(m.id)}  ${gb(m.bytes)}`)));
+    ...j.models.map(m => opt(m.id, `${modelLabel(m.id, ids)}  ${gb(m.bytes)}`)));
   $('model').value = loaded ? loaded.id : '';
   $('local').replaceChildren(...j.models.map(m => {
-    const d = el('div', '', modelRow(m, m === top));
+    const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     const b = el('button', m.loaded ? '' : 'primary', m.loaded ? ic('check') + 'loaded' : 'load'); b.type = 'button'; b.disabled = m.loaded;
     b.onclick = () => { $('dlg').close(); load(m.id); };
     d.append(b);
@@ -1173,7 +1198,7 @@ async function models() {
 async function load(id, calibrate, path) {
   $('model').value = id;
   $('model').disabled = $('send').disabled = true; $('model').sync();
-  const label = modelName(id);
+  const label = modelLabel(id, known.map(x => x.id));
   status(calibrate ? 'Calibrating ' + label + '… a few minutes' : 'Loading ' + label + '… large models take a minute');
   stats();
   try {
@@ -1204,7 +1229,8 @@ $('lookup').onclick = async () => {
   try {
     const j = await api('/api/hf/files', { repo: repo() });
     hfFiles = j.files;
-    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${f.file.replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i, '')}  ${gb(f.bytes)}`)));
+    const files = j.files.map(f => f.file);
+    $('files').replaceChildren(...j.files.map(f => opt(f.file, `${hfLabel(f.file, files)}  ${gb(f.bytes)}`)));
     $('pick').hidden = !j.files.length;
     dlnote(j.files.length ? 'Smaller files run faster, larger ones answer better. Q4_K_M is a good start.' : 'No .gguf files in ' + repo(), !j.files.length);
   } catch (e) { dlnote(e.message, true); }
@@ -1369,10 +1395,22 @@ function selftest() {
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
-    ['split model name hides shard suffix', () => modelName('hf/AtomicChat/Qwen4-GGUF/Q6_K/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf') === 'Qwen4-35B-A3B-Uncensored-AD-Q6_K'
-      && modelName('C:\\models\\Big-Q4_K_M-00001-of-00002.gguf') === 'Big-Q4_K_M'
-      && modelName('small.Q4.gguf') === 'small.Q4'
-      && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')],
+    ['split model name hides shard suffix without collisions', () => {
+      const absPair = ['/home/u/models/Q4_K/model-00001-of-00002.gguf', '/home/u/models/Q6_K/model-00001-of-00002.gguf'];
+      const sameDir = ['Q6_K/model-00001-of-00002.gguf', 'Q6_K/model.gguf'];
+      return modelName('hf/AtomicChat/Qwen4-GGUF/Q6_K/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf') === 'Qwen4-35B-A3B-Uncensored-AD-Q6_K'
+        && modelName('C:\\models\\Big-Q4_K_M-00001-of-00002.gguf') === 'Big-Q4_K_M'
+        && modelName('Qwen-00002-of-00002.gguf') === 'Qwen-00002-of-00002'
+        && modelName('small.Q4.gguf') === 'small.Q4'
+        && modelLabel(absPair[0], absPair) === 'Q4_K/model' && modelLabel(absPair[1], absPair) === 'Q6_K/model'
+        && modelLabel('a/model-00001-of-00002.gguf', ['a/model.gguf']) === 'model-00001-of-00002.gguf'
+        && modelLabel('/other/Q6_K/model.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && modelLabel(sameDir[0], sameDir) === 'model-00001-of-00002.gguf' && modelLabel(sameDir[1], sameDir) === 'model.gguf'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q6_K/model.gguf']) === 'Q6_K/model-00001-of-00002.gguf'
+        && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')
+        && modelRow({ id: absPair[1], bytes: 1e9 }, false, modelLabel(absPair[1], absPair)).includes('<b>Q6_K/model</b>');
+    }],
     ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
