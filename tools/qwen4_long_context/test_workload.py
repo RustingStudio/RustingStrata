@@ -11,6 +11,27 @@ from workload import make_request, stream
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_successful_poll_records_one_complete_sample(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        counters = subprocess.CompletedProcess([], 0, stdout='{"working_set_bytes": 123}')
+        gpu = subprocess.CompletedProcess([], 0, stdout="320 MiB, 11680 MiB, 900 MHz, 5000 MHz, 40 W\n")
+        samples = []
+        with patch("run.subprocess.run", side_effect=[counters, gpu]):
+            monitor(123, samples, stop, "pwsh", "nvidia-smi")
+        self.assertEqual(samples, [{"working_set_bytes": 123, "seconds_from_first_sample": 0.0,
+                                    "nvidia_smi": gpu.stdout.strip()}])
+
+    def test_counter_failure_records_one_error_and_skips_gpu_query(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        samples = []
+        with patch("run.subprocess.run", side_effect=OSError("counters unavailable")) as launch:
+            monitor(123, samples, stop, "pwsh", "nvidia-smi")
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0][0], "pwsh")
+        self.assertEqual(samples, [{"error": "counters unavailable"}])
+
     def test_gpu_timeout_keeps_memory_and_error_in_one_sample(self):
         stop = Mock()
         stop.is_set.side_effect = [False, True]
