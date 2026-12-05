@@ -22,6 +22,49 @@ pub type Fail = (&'static str, String);
 type R<T> = Result<T, Fail>;
 fn bad<T>(m: &str) -> R<T> { Err(("400 Bad Request", m.into())) }
 
+/// Per chat: -1 while a command runs, else the number of file requests in progress. While a command runs nothing
+/// else touches the workspace, so a link the command makes cannot swap a folder under a file request.
+static BUSY: std::sync::Mutex<std::collections::BTreeMap<String, i64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const RUNNING: &str = "a command is running in this chat, try again when it ends";
+
+/// Holds a chat's place in [`BUSY`]; dropping it (on any return or panic) lets the next one in.
+pub struct Busy(String);
+
+impl Busy {
+    /// For a command: refused while another command runs; waits up to 5 s for file requests to end.
+    pub fn run(chat: &str) -> R<Busy> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let mut m = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+                match m.get(chat).copied().unwrap_or(0) {
+                    0 => { m.insert(chat.into(), -1); return Ok(Busy(chat.into())); }
+                    n if n < 0 || Instant::now() >= end => return Err(("409 Conflict", RUNNING.into())),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// For a file request: refused while a command runs.
+    pub fn file(chat: &str) -> R<Busy> {
+        let mut m = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(chat.into()).or_insert(0);
+        if *n < 0 { return Err(("409 Conflict", RUNNING.into())); }
+        *n += 1;
+        Ok(Busy(chat.into()))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut m = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let left = m.get(&self.0).map_or(0, |&n| if n < 0 { 0 } else { n - 1 });
+        if left == 0 { m.remove(&self.0); } else { m.insert(self.0.clone(), left); }
+    }
+}
+
 /// The image commands run in [`DEFAULT_IMAGE`; `STRATA_SANDBOX_IMAGE`].
 pub fn image() -> String { std::env::var("STRATA_SANDBOX_IMAGE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_IMAGE.into()) }
 
@@ -158,9 +201,19 @@ fn exec(args: &[String], input: Option<&[u8]>, limit: Duration, cap: usize, name
         n += 1;
         if Instant::now() >= end || (n % 10 == 0 && stop()) {
             late = Instant::now() >= end;
-            if let Some(name) = name { let _ = Command::new("docker").args(["rm", "-f", name]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(name) = name {
+                // Gone for sure before the workspace is free again: `rm -f` and then up to 10 s until docker no longer
+                // knows the name (the timer inside the container kills it anyway).
+                let quiet = |a: &[&str]| Command::new("docker").args(a).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                let _ = quiet(&["rm", "-f", name]);
+                let t = Instant::now();
+                while quiet(&["container", "inspect", name]) && t.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = quiet(&["rm", "-f", name]);
+                }
+            }
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -226,6 +279,8 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     if command.trim().is_empty() || command.len() > MAX_COMMAND { return bad("command must be 1 to 16384 bytes"); }
     if command.contains('\0') { return bad("command has a NUL byte"); }
     let ws = workspace(root, chat)?;
+    // Held until the container is gone: `exec` returns only after that.
+    let _busy = Busy::run(chat)?;
     std::fs::create_dir_all(&ws).map_err(|e| ("500 Internal Server Error", format!("{}: {e}", ws.display())))?;
     let ws = std::path::absolute(&ws).unwrap_or(ws);
     // Files belong to the user who runs the server: the owner of the folder just made.
@@ -287,7 +342,14 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn(
     let route = path.split('?').next().unwrap_or_default();
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let r: R<(&'static str, String, Vec<u8>)> = (|| Ok(match (method, route) {
+    let r: R<(&'static str, String, Vec<u8>)> = (|| {
+    // File routes wait their turn behind a running command of the same chat (409).
+    let _busy = match (method, route) {
+        ("GET", "/api/sandbox/files" | "/api/sandbox/file") => Some(Busy::file(&query(path, "chat").unwrap_or_default())?),
+        ("POST", "/api/sandbox/file" | "/api/sandbox/delete") => Some(Busy::file(&s("chat"))?),
+        _ => None,
+    };
+    Ok(match (method, route) {
         ("GET", "/api/sandbox") => js("200 OK", status()),
         ("POST", "/api/sandbox/setup") => { setup()?; js("200 OK", json!({"ready": true})) }
         ("POST", "/api/sandbox/run") => js("200 OK", run(root, &s("chat"), &s("command"), v["timeout_seconds"].as_u64(), stop)?),
@@ -316,7 +378,7 @@ pub fn answer(root: &Path, method: &str, path: &str, body: &[u8], stop: &dyn Fn(
             js("200 OK", json!({"deleted": true}))
         }
         _ => js("404 Not Found", json!({"error": {"message": "no such route", "type": "not_found_error"}})),
-    }))();
+    })})();
     r.unwrap_or_else(|(st, m)| {
         let ty = if st.starts_with('4') { "invalid_request_error" } else { "server_error" };
         js(st, json!({"error": {"message": m, "type": ty}}))
@@ -402,5 +464,28 @@ mod tests {
         assert!(a[a.len() - 3].contains("sleep 22"));
         let open = docker_args("n", "img", Path::new("/w"), None, true, 20, "x");
         assert!(!open.iter().any(|x| x == "--network") && open.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
+    }
+
+    #[test]
+    fn a_running_command_locks_its_chat() {
+        let r = Busy::run("busyaa1").unwrap();
+        assert_eq!(Busy::file("busyaa1").err().unwrap().0, "409 Conflict");
+        assert_eq!(Busy::run("busyaa1").err().unwrap().0, "409 Conflict");
+        let other = Busy::file("busyaa2").unwrap();
+        drop(r);
+        // Two file requests at once are fine; a command waits for them.
+        let (f1, f2) = (Busy::file("busyaa1").unwrap(), Busy::file("busyaa1").unwrap());
+        let t = Instant::now();
+        let h = std::thread::spawn(|| Busy::run("busyaa1").map(drop).is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        drop((f1, f2));
+        assert!(h.join().unwrap() && t.elapsed() >= Duration::from_millis(200));
+        drop(other);
+        // Early return and panic both let go.
+        fn early() -> R<()> { let _b = Busy::run("busyaa3")?; bad("stop")? }
+        assert!(early().is_err() && Busy::run("busyaa3").is_ok());
+        assert!(std::panic::catch_unwind(|| { let _b = Busy::run("busyaa4").unwrap(); panic!("boom") }).is_err());
+        assert!(Busy::file("busyaa4").is_ok());
+        assert!(BUSY.lock().unwrap().is_empty());
     }
 }
