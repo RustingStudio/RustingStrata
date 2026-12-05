@@ -347,14 +347,32 @@ pub fn git_mount(ws: &Path) -> R<Option<PathBuf>> {
     Ok(c.filter(|c| w.is_some_and(|w| c.parent() == Some(w.as_path()))))
 }
 
-/// Removes `.git` from `ws` when it was not there before a command (`had`): in a folder on this computer git would
-/// later run its hooks and config. Links are removed, never followed. True when something was removed.
-fn drop_new_git(ws: &Path, had: bool) -> bool {
-    let g = ws.join(".git");
-    let Ok(m) = std::fs::symlink_metadata(&g) else { return false };
-    if had { return false; }
-    let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
-    true
+/// Every entry named `.git` under `ws`, at any depth (links are not followed, a `.git` is not walked into). At most
+/// `MAX_FILES` folders are read.
+fn gits(ws: &Path) -> Vec<PathBuf> {
+    let (mut out, mut todo, mut n) = (Vec::new(), vec![ws.to_path_buf()], 0);
+    while let Some(d) = todo.pop() {
+        n += 1;
+        if n > MAX_FILES { break; }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if e.file_name() == ".git" { out.push(e.path()); }
+            else if e.file_type().is_ok_and(|t| t.is_dir()) { todo.push(e.path()); }
+        }
+    }
+    out
+}
+
+/// Removes each `.git` under `ws` that was not in `before`: in a folder on this computer git would later run its
+/// hooks and config. Links are removed, never followed. True when something was removed.
+fn drop_new_git(ws: &Path, before: &[PathBuf]) -> bool {
+    let mut gone = false;
+    for g in gits(ws).into_iter().filter(|g| !before.contains(g)) {
+        let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
+        let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
+        gone = true;
+    }
+    gone
 }
 
 /// Runs `command` for `chat` in a new container: `{exit_code, stdout, stderr, timed_out, truncated, files}`, where
@@ -378,7 +396,7 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
     let git = git_mount(&ws)?;
-    let had = std::fs::symlink_metadata(ws.join(".git")).is_ok();
+    let had = if real { gits(&ws) } else { Vec::new() };
     let args = docker_args(&name, &image(), &ws, user, net, git.as_deref(), secs, command);
     crate::detail!("sandbox: docker {}", args.join(" "));
     let started = Instant::now();
@@ -387,7 +405,7 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     // 137: killed by the timer inside the container.
     let timed_out = o.late || (o.code == Some(137) && started.elapsed() >= Duration::from_secs(secs));
     let mut err = String::from_utf8_lossy(&o.err).into_owned();
-    if real && drop_new_git(&ws, had) {
+    if real && drop_new_git(&ws, &had) {
         if !err.is_empty() && !err.ends_with('\n') { err.push('\n'); }
         err.push_str(".git cannot be made in a folder on this computer: it was removed\n");
     }
@@ -558,10 +576,19 @@ mod tests {
         assert_eq!(git_mount(&file).unwrap(), Some(file.join(".git")));
         assert_eq!(git_mount(&link).unwrap_err().1, "this folder's .git is a link, remove it first");
         // A .git a command made is removed (a link without following it); one that was there stays.
-        assert!(!drop_new_git(&dir, true) && dir.join(".git").exists());
-        assert!(drop_new_git(&dir, false) && !dir.join(".git").exists());
-        assert!(drop_new_git(&link, false) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
-        assert!(!drop_new_git(&none, false));
+        let had = gits(&dir);
+        assert!(!drop_new_git(&dir, &had) && dir.join(".git").exists());
+        assert!(drop_new_git(&dir, &[]) && !dir.join(".git").exists());
+        assert!(drop_new_git(&link, &[]) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
+        assert!(!drop_new_git(&none, &[]));
+        // At any depth: a/b/.git made by a command is removed, a .git that was there stays.
+        std::fs::create_dir_all(none.join("old/.git")).unwrap();
+        let had = gits(&none);
+        std::fs::create_dir_all(none.join("a/b/.git/hooks")).unwrap();
+        std::os::unix::fs::symlink("/etc", none.join("a/.git")).unwrap();
+        assert!(drop_new_git(&none, &had));
+        assert!(!none.join("a/b/.git").exists() && std::fs::symlink_metadata(none.join("a/.git")).is_err());
+        assert!(none.join("old/.git").is_dir() && none.join("a/b").is_dir());
         let _ = std::fs::remove_dir_all(&t);
     }
 

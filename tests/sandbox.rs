@@ -75,6 +75,8 @@ fn runs_a_real_container() {
     let m = run(&root, "proj0real", "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit", None, &|| false).unwrap();
     eprintln!("new .git: {m}");
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err() && m["stderr"].as_str().unwrap().contains(".git cannot be made"), "{m}");
+    let d = run(&root, "proj0real", "mkdir -p a/b/.git && touch a/b/keep", None, &|| false).unwrap();
+    assert!(!real.join("a/b/.git").exists() && real.join("a/b/keep").exists(), "{d}");
     let l = run(&root, "proj0real", "ln -s /etc .git", None, &|| false).unwrap();
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err(), "{l}");
     // A .git link that is there anyway (made on this computer): no command runs.
