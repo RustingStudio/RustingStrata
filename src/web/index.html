@@ -900,7 +900,8 @@ const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' 
 function merge(text, reid = disk) {
   const j = JSON.parse(text), inc = Array.isArray(j) ? j : j?.chats;
   const okCall = c => c && typeof c.id === 'string' && typeof c.name === 'string' && typeof c.args === 'string';
-  const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall));
+  const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall))
+    && (m.files == null || Array.isArray(m.files) && m.files.every(f => typeof f === 'string'));
   const okTree = c => { const seen = new Set(); return Array.isArray(c.nodes) && (c.leaf === null || typeof c.leaf === 'string')
     && c.nodes.every(n => okMsg(n) && typeof n.nid === 'string' && !seen.has(n.nid) && (n.up === null || seen.has(n.up)) && seen.add(n.nid)); };
   if (!Array.isArray(inc) || !inc.every(c => c && typeof c.id === 'string' && typeof c.title === 'string' && typeof c.at === 'number' && (okTree(c) || !c.nodes && Array.isArray(c.msgs) && c.msgs.every(okMsg))))
@@ -2040,6 +2041,8 @@ function selftest() {
         && d.temperature === Number($('temp').value) && d.chat_template_kwargs.enable_thinking && $('temp').value === keep[0] && store.get('temp', '') === keep[1]
         && setDiff(s, { ...s, temperature: 0.7, think: 'high' }).join() === 'temperature 0.2,think off' && setDiff({ a: 1 }, {}).join() === 'a 1';
     }],
+    ['import rejects files that are not names', () => { try { merge(v1([{ id: 'z', title: 't', at: 1, msgs: [{ role: 'tool', content: '', files: [{}] }] }])); return false; } catch { return true; } }],
+    ['a file chip shows its name as text', () => chips(['<img src=x onerror=1>.txt']).querySelector('img') === null],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
     ['toolset has the sandbox when it is ready and on', () => {
       const on = toolset([], new Set(), { ready: true }), names = on.defs.map(d => d.function.name).join();
