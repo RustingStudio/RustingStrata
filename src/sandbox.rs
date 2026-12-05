@@ -79,7 +79,7 @@ pub fn path_ok(p: &str) -> bool {
         matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.as_bytes()[3].is_ascii_digit())
     };
     !p.is_empty() && p.len() <= 512 && !p.contains(['\0', '\\', ':', '\n', '\r'])
-        && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !device(c))
+        && p.split('/').all(|c| !c.is_empty() && !c.ends_with(['.', ' ']) && !device(c))   // Windows drops a trailing dot or space
 }
 
 /// The folder of a chat or project under `root` (it may not exist yet): `workspaces/<key>`, or the folder on this
@@ -151,7 +151,7 @@ fn lock_key(ws: &Path) -> String {
 pub fn inside(ws: &Path, rel: &str) -> R<PathBuf> {
     if !path_ok(rel) { return bad("file path must be relative, without .. or a drive"); }
     // git runs hooks and config from .git on this computer: the file routes never touch one.
-    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git")) { return bad("files in .git cannot be read or changed from here"); }
+    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git") || c.to_ascii_uppercase().starts_with("GIT~"))   // GIT~1: its Windows short name { return bad("files in .git cannot be read or changed from here"); }
     let mut p = ws.to_path_buf();
     for c in rel.split('/') {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) { return bad("file path goes through a link"); }
@@ -383,6 +383,7 @@ fn gits(ws: &Path, limit: Option<Duration>) -> R<Vec<PathBuf>> {
 /// What tells one `.git` from another after a command: on Unix the device and inode, so a .git moved to a new path is
 /// still known and one put at an old path in place of the real one is not. Elsewhere the path.
 #[derive(PartialEq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 enum GitId { Ino(u64, u64), Path(PathBuf) }
 
 fn git_id(g: &Path) -> Option<GitId> {
@@ -542,8 +543,8 @@ mod tests {
         for id in ["", "abc12", "ABC123", "abc-123", "../etc", "abc 123", &"a".repeat(41)] { assert!(!chat_ok(id), "{id}"); }
         for p in ["a.txt", "src/main.py", "a/b/c.d", ".hidden", "cone.txt/com10"] { assert!(path_ok(p), "{p}"); }
         for p in ["", "/etc/passwd", "../x", "a/../x", "a//b", "a/./b", "a/", "x\0y", "a\\b", "C:/x", "C:x", "\\\\srv\\s", "a:stream",
-            "NUL", "con.txt", "a/COM1", "lpt9.log", "a\nb", &"a".repeat(513)] { assert!(!path_ok(p), "{p:?}"); }
-        for p in [".git/hooks/pre-commit", "a/.GIT/config", ".git"] { assert!(inside(Path::new("/w"), p).is_err(), "{p}"); }
+            "NUL", "con.txt", "a/COM1", "a./b", "a ", "x.txt.", "lpt9.log", "a\nb", &"a".repeat(513)] { assert!(!path_ok(p), "{p:?}"); }
+        for p in [".git/hooks/pre-commit", "a/.GIT/config", ".git", ".git./config", ".git /x", "GIT~1/config"] { assert!(inside(Path::new("/w"), p).is_err(), "{p}"); }
         assert!(inside(Path::new("/w"), ".gitignore").is_ok());
         assert_eq!(query("/f?chat=abc123&path=a%2Fb+c.txt", "path").as_deref(), Some("a/b c.txt"));
         assert_eq!(query("/f?chat=abc123", "path"), None);
