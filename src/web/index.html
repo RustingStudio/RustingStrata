@@ -2652,6 +2652,38 @@ function selftest() {
       return re && keep && good;
     }],
     ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
+    ['command parsing', () => {
+      const cs = allCmds([{ name: 'rv', text: 'Review: $ARGS' }]), p = t => parse(t, cs);
+      return p('//help me').text === '/help me' && p('/compact keep names').cmd.name === 'compact' && p('/compact keep names').arg === 'keep names'
+        && p('/HELP').cmd.name === 'help' && p('/nope x').bad === 'nope' && p('hi /help').text === 'hi /help' && p('/usr/bin is a path').text === '/usr/bin is a path'
+        && p('/rv a b').cmd.mine && expand(cs.find(c => c.name === 'rv') && 'Review: $ARGS ($ARGS)', 'x') === 'Review: x (x)'
+        && badName('help') !== '' && badName('Bad Name') !== '' && badName('rv') === '';
+    }],
+    ['request from a summary', () => {
+      // q1 a1 q2 a2 [summary keep 2] q3: the summary in the system message, then q2 a2 q3.
+      const c = { id: 'cp', title: 't', at: 1, nodes: [], leaf: null };
+      for (const [role, content] of [['user', 'q1'], ['assistant', 'a1'], ['user', 'q2'], ['assistant', 'a2']]) add(c, { role, content });
+      add(c, { role: 'assistant', compact: true, keep: 2, content: 'S' }); add(c, { role: 'user', content: 'q3' });
+      const r = prompt(c, 'base'), r1 = prompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
+      const none = prompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
+      return r.sys === 'base\n\nSummary of the conversation so far:\nS' && r.msgs.map(n => n.content).join() === 'q2,a2,q3'
+        && r1.sys === 'Summary of the conversation so far:\nS' && r1.msgs.map(n => n.content).join() === 'q3'
+        && none.sys === 'base' && none.msgs.length === 4 && view(path(c)).start === 2;
+    }],
+    ['goal in the request', () => {
+      const c = { nodes: [], leaf: null, goal: { text: 'ship it', round: 0, max: 3, done: false } };
+      const on = prompt(c, 'b').sys; c.goal.done = true;
+      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && prompt(c, 'b').sys === 'b';
+    }],
+    ['goal marker', () => goalMet('Done.\n\nGOAL MET') && goalMet('Done.\n**GOAL MET**\n') && goalMet('GOAL MET.') && !goalMet('Is the GOAL MET yet? No.') && !goalMet('GOAL MET\nmore')
+      && goalCut('Done.\n\n**GOAL MET**') === 'Done.' && goalCut('ok') === 'ok'],
+    ['loop arguments', () => {
+      const a = loopArg('5 say hi'), b = loopArg('10m check\nit'), c = loopArg('2h x'), d = loopArg('say 5 things'), e = loopArg('0 x');
+      return a.count === 5 && a.prompt === 'say hi' && b.every === 6e5 && b.prompt === 'check\nit' && c.every === 72e5 && d.prompt === 'say 5 things' && !d.count
+        && e.prompt === '0 x' && loopArg('stop').stop && loopArg('30s').prompt === '30s';
+    }],
+    ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
+      && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';
