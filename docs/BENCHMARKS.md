@@ -143,6 +143,20 @@ holds 0.5 GB of anonymous memory, llama.cpp 24.6-25.1 GB and 0.9 GB. VRAM 11.5 v
 Caveats: one session, two runs a row. llama.cpp's pp512 moves a lot with `-ub`, `-b` and the page cache (an earlier
 sweep gave 224 ±34, `-ub 512` 148.7); the number above is its best. The engines ran in turn, not interleaved.
 
+## Qwen4-35B-A3B UD-Q4_K_M at 128K and 256K
+
+RTX 4070 Ti 12 GB, Core i5-14600KF, 64 GiB RAM, Windows CUDA, RustingStrata v1.5.1.
+One client read a registry, called a checksum tool, then wrote a Python function. Q8 KV, MTP 1, chunk 4096.
+
+| Actual cold input | Prefill (tok/s) | Cold TTFT (s) | Code decode after tool result (tok/s) |
+|---:|---:|---:|---:|
+| 130,305 tokens (one run) | 1472 | 88.83 | 70.9 |
+| 260,679 tokens (two runs) | 1095–1142 | 228.75–238.58 | 56.1–59.1 |
+
+At 256K the second turn reused 260,674 tokens and started streaming code in 1.64–1.72 s.
+All three runs returned the requested checksums and passed the function checks.
+llama.cpp was not benchmarked in this experiment. [Per-run timings, memory and reproduction](qwen4-long-context-results.md).
+
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
 Two-shard GGUF: shard 1 is 39,225,954,592 B (SHA-256 `92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7`), shard 2 is 28,800,138,432 B (SHA-256 `316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113`). Measured 2026-11-10 on the reference machine, but with 30 GiB of RAM (below the model's comfort point), so experts stream from the NVMe.

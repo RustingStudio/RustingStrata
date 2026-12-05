@@ -21,3 +21,4 @@ Raw results and methods, newest work last. The headline numbers are in the [READ
 - [m6-results.md](m6-results.md): v1.0 gate run against llama.cpp.
 - [V100-results.md](V100-results.md): V100 bring-up, parity and benchmarks (long; written by `tools/bench_v100.sh`).
 - [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
+- [Qwen4 long-context results](qwen4-long-context-results.md): cold tool calls and warm code generation at 128K and 256K on a 12 GB RTX 4070 Ti.
