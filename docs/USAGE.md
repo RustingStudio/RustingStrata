@@ -257,8 +257,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   4-bit Lloyd-Max centroids, and stored in about 28% of the f16 cache size. Q is rotated by the same transform
   when the K cache is TurboQuant, and the attention output is de-rotated when the V cache is TurboQuant.
   `--kv turbo3` uses 3-bit packing: a 2-bit code plane plus a sign plane and one corrected norm per 128 values,
-  or 50 B per 128 values instead of the 4-bit modes' 66 B. `--kv turbo4-3`, `turbo4-2`, `turbo2` and `turbo3-2`
-  select narrower centroids with the 4-bit nibble packing.
+  or 50 B per 128 values instead of the 4-bit modes' 72 B (36 words). `--kv turbo4-3`, `turbo4-2` and `turbo3-2`
+  pair a turbo K half with a lighter V half, so a turbo3 half here is 3-bit packed like `--kv turbo3` rather than
+  4-bit nibble; `--kv turbo2` narrows the centroids to 2 bits.
 - `--k TYPE` and `--v TYPE` set the two cache formats independently (CUDA). Either half may be `f16`, `q8`,
   `q4`, `q2`, `turbo4`, `turbo3` or `turbo2`; for example `--k f16 --v q4` or `--k turbo4 --v turbo3`.
   A mixed layout allocates each half with its own word width. The Vulkan backend only supports symmetric

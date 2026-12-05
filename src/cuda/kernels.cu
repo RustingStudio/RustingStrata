@@ -4306,11 +4306,15 @@ __device__ __forceinline__ float tq_group_sum(float cs, int g) {
     return warp_sum(t);
 }
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active) {
-    // Centroids are calibrated for N(0, 1/128), the coordinates of a unit-L2 128-value WHT group. A 64-value
-    // group has twice that variance, so scale the norm by sqrt(128 / group) before quantizing and store the
-    // corrected norm in the same scaled units. Dequant then needs no width-dependent correction.
-    int gw = hd >= 128 ? 128 : hd;
-    float qnorm = norm * sqrtf(128.0f / (float)gw);
+    float qnorm = norm;
+    if constexpr (BITS == 3) {
+        // The 3-bit centroids are calibrated for N(0, 1/128), the coordinates of a unit-L2 128-value WHT group. A
+        // 64-value group has twice that variance, so scale the norm by sqrt(128 / group) before quantizing and store
+        // the corrected norm in the same scaled units. Dequant then needs no width-dependent correction. Other bit
+        // widths keep the unscaled norm, so turbo4/turbo2 store exactly the values they did before this scaling.
+        int gw = hd >= 128 ? 128 : hd;
+        qnorm = norm * sqrtf(128.0f / (float)gw);
+    }
     int q = tq_nearest<BITS>(x / qnorm);
     int we = e % hd;
     int w = we & 127;   // value within this 128-wide WHT group
@@ -4322,7 +4326,7 @@ template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, i
         // True 3-bit layout: a 2-bit code plane (4 values per byte) and a 1-bit sign plane (8 per byte),
         // followed by one fp16 corrected norm per 128 values. 50 B per group instead of 66.
         unsigned mag = (unsigned)(q & 3), sign = (unsigned)(q >> 2);
-        unsigned char* r = (unsigned char*)c + e / hd * (3 * hd / 8 + hd / 64);
+        unsigned char* r = (unsigned char*)c + e / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
         unsigned m4 = mag | (__shfl_xor_sync(0xffffffffu, mag, 1) << 2)
                           | (__shfl_xor_sync(0xffffffffu, mag, 2) << 4)
                           | (__shfl_xor_sync(0xffffffffu, mag, 3) << 6);
@@ -4572,7 +4576,7 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
         if constexpr (BITS == 3) {
-            const unsigned char* r = (const unsigned char*)c + off / hd * (3 * hd / 8 + hd / 64);
+            const unsigned char* r = (const unsigned char*)c + off / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
             float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (we >> 7)));
             for (int i = 0; i < PER / 2; i++) {
                 int a = we + 2 * i, b = a + 1;
@@ -4683,7 +4687,7 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
     if constexpr (M >= 4) {
         if constexpr (BITS == 3) {
-            const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + hd / 64);
+            const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + 2 * ((hd + 127) / 128));
             float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
             int q = ((r[w / 4] >> (2 * (w & 3))) & 3) | (((r[hd / 4 + w / 8] >> (w & 7)) & 1) << 2);
             return rh(tq_centroid<BITS>(q) * norm);
