@@ -105,6 +105,7 @@ fn tc_matches_kp16_with_rings() {
     // Each closure call builds its own backend, which reads the flags then; the two kernels round differently, so a run that
     // took the same path twice would give identical bits.
     let (want, got) = (run(false), run(true));
+    if want.is_empty() { return; }  // no GPU backend opened
     assert!(want.iter().zip(&got).any(|((_, w), (_, g))| w != g), "both runs gave identical output: the tensor-core kernel was not used");
     for ((name, w), (_, g)) in want.iter().zip(&got) {
         assert!(g.iter().all(|x| x.is_finite()), "{name}: non-finite output");
