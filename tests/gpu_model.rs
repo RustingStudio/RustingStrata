@@ -541,6 +541,53 @@ fn prefill_cached_reuses_history() {
     }
 }
 
+/// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
+/// file, the parked one and the last one, with the logits of a run without the file.
+#[test]
+fn prompt_cache_file_survives_a_reload() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let a = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+    let a2 = enc("<|im_start|>assistant\nRivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
+    let b = enc("<|im_start|>user\nGive this chat a title of four words.<|im_end|>\n");
+    let tail = enc("<|im_start|>assistant\n");
+    let (qa, qb, qa2) = ([&a[..], &tail].concat(), [&b[..], &tail].concat(), [&a[..], &a2, &tail].concat());
+    let file = |bk: &str| std::env::temp_dir().join(format!("strata-prompt-cache-{}-{bk}.bin", std::process::id()));
+    let load = |gpu, bk: &str| {
+        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, 0).unwrap();
+        (gm.adapt_every, gm.cache_ram) = (0, 1 << 30);
+        gm.load_prompt_cache(&file(bk)).unwrap();
+        gm
+    };
+    // The first model: conversation A, then a side request B that parks A. Both are in the file then.
+    for (bk, gpu) in common::backends() {
+        let _ = std::fs::remove_file(file(bk));
+        let mut gm = load(gpu, bk);
+        gm.prefill_cached(&qa, 0, a.len()).unwrap();
+        gm.prefill_cached(&qb, 0, b.len()).unwrap();
+        assert!(file(bk).exists(), "{bk}: no prompt cache file");
+    }
+    // A new model takes both back from the file.
+    for (bk, gpu) in common::backends() {
+        let mut gm = load(gpu, bk);
+        let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
+        let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
+        let _ = std::fs::remove_file(file(bk));
+        assert_eq!((ra, rb), (a.len(), b.len()), "{bk}: tokens reused from the file");
+        (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
+        let mut fresh = |parts: &[&[u32]]| {
+            gm.reset().unwrap();
+            parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
+        };
+        assert_eq!(got_a, fresh(&[&a, &a2, &tail]), "{bk}: conversation A from the file");
+        assert_eq!(got_b, fresh(&[&b, &tail]), "{bk}: conversation B from the file");
+    }
+}
+
 /// qwen4exp (hyper-connections, PLE) on the GPU against the CPU reference: token by token, then the same prompt as one
 /// batched forward after `reset`, then as a chunked prefill (last logits only).
 #[test]

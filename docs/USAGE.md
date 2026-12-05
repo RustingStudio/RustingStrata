@@ -442,6 +442,11 @@ OpenCode and other agents use the OpenAI address.
   `--preserve-thinking false` (or `chat_template_kwargs.preserve_thinking` in a request) follows the template.
 - A request with another history (an agent's side request for a title or a summary) parks the conversation's state in
   host memory (`--cache-ram`, 4096 MB by default), and the next request that continues it takes it back.
+- `--prompt-cache FILE` keeps the cached conversations over a restart: the last one and the parked ones (the newest
+  4) are written to `FILE` after each request that prefills new history, and a server that starts with the same
+  `FILE` continues them without a full prefill. The file holds the KV cache in the server's `--kv` type and is only
+  read by the same model, `--kv` and device split, so give each model its own file. With `--cache-ram 0` it parks up
+  to 2048 MB.
 - With customer keys, each key reuses only its own cached conversations; see [HOSTING.md](HOSTING.md).
 - `serve --slot-save-path DIR` turns on llama-server's slot endpoints (admin key only, main engine on the GPU):
   `POST /slots/0?action=save` with `{"filename": "a.bin"}` writes slot 0's cached prompt to `DIR/a.bin`
