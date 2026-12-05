@@ -9,7 +9,8 @@ import platform
 import re
 import shutil
 import socket
-import subprocess
+# Start the release executable and read Windows telemetry using argument lists.
+import subprocess  # nosec B404
 import sys
 import threading
 import time
@@ -40,7 +41,8 @@ def monitor(pid, samples, stop, pwsh, nvidia_smi):
     first_sample = None
     while not stop.is_set():
         try:
-            result = subprocess.run([pwsh, "-NoProfile", "-Command", script],
+            # Absolute pwsh.exe; the script contains only the static counters and an OS-issued PID.
+            result = subprocess.run([pwsh, "-NoProfile", "-Command", script],  # nosec B603
                                     check=True, capture_output=True, text=True, timeout=15)
             sample = json.loads(result.stdout)
             now = time.monotonic()
@@ -48,7 +50,8 @@ def monitor(pid, samples, stop, pwsh, nvidia_smi):
                 first_sample = now
             sample["seconds_from_first_sample"] = round(now - first_sample, 3)
             samples.append(sample)
-            gpu = subprocess.run([nvidia_smi, "--query-gpu=memory.used,memory.free,clocks.current.sm,"
+            # Absolute nvidia-smi.exe and fixed telemetry fields.
+            gpu = subprocess.run([nvidia_smi, "--query-gpu=memory.used,memory.free,clocks.current.sm,"  # nosec B603
                                   "clocks.current.memory,power.draw", "--format=csv,noheader"],
                                  check=True, capture_output=True, text=True, timeout=15)
             sample["nvidia_smi"] = gpu.stdout.strip()
@@ -102,7 +105,8 @@ def trial(args, depth, rep, env, cache_dir):
     ]
     receipt["command"] = command
     with log_path.open("w", encoding="utf8") as log:
-        proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        # The operator selects the local .exe. Model and settings are arguments; generated text never enters argv.
+        proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)  # nosec B603
         stop = threading.Event()
         watcher = threading.Thread(target=monitor, args=(proc.pid, receipt["memory_samples"], stop,
                                                          args.pwsh, args.nvidia_smi), daemon=True)

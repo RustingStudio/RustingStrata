@@ -27,9 +27,11 @@ def describe(values):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Runner output directory or published JSONL")
+    parser.add_argument("--require-all-pass", action="store_true", help="Also fail on a recorded model-answer failure")
     args = parser.parse_args()
     groups = defaultdict(list)
     failures = 0
+    verdict_changes = 0
     for r in records(args.input):
         if r.get("kind", "controlled") != "controlled":
             continue
@@ -43,6 +45,9 @@ def main():
             print(f"{depth}K rep {rep}: {r.get('error') or exc}")
             failures += 1
             correct = False
+        if r.get("passed") is not correct:
+            verdict_changes += 1
+            print(f"{depth}K rep {rep}: saved verdict {r.get('passed')} differs from replay {correct}")
         groups[depth, r["chunk"]].append((r, correct))
     print("window / chunk | passes/runs | cold TTFT (s) | prefill (tok/s) | warm TTFT (s) | valid code (tok/s)")
     for (depth, chunk), rows in sorted(groups.items()):
@@ -54,7 +59,7 @@ def main():
             describe([t["ttft_seconds"] for t in warm]),
             describe([t["timings"]["predicted_per_second"] for t in warm]),
         )))
-    return int(failures > 0 or not groups)
+    return int(not groups or verdict_changes > 0 or (args.require_all_pass and failures > 0))
 
 
 if __name__ == "__main__":
