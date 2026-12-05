@@ -2250,8 +2250,9 @@ mod tests {
                     for b in 0..hd / 32 {
                         dst[r * row_w + hd / 2 + b] = half_q8((rnd().abs() + 0.05) * 0.01);
                         for i in 0..16 {
-                            let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
-                            dst[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                            // Two signed bytes a word, the even element low: both halves of the layout.
+                            let (lo, hi) = ((rnd() * 25.0) as i8 as u8, (rnd() * 25.0) as i8 as u8);
+                            dst[r * row_w + b * 16 + i] = lo as u16 | (hi as u16) << 8;
                         }
                     }
                 } else {
