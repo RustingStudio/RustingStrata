@@ -4682,17 +4682,16 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
     if constexpr (M >= 4) {
-        int we = w;
         if constexpr (BITS == 3) {
             const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + hd / 64);
-            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (we >> 7)));
-            int q = ((r[we / 4] >> (2 * (we & 3))) & 3) | (((r[hd / 4 + we / 8] >> (we & 7)) & 1) << 2);
+            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
+            int q = ((r[w / 4] >> (2 * (w & 3))) & 3) | (((r[hd / 4 + w / 8] >> (w & 7)) & 1) << 2);
             return rh(tq_centroid<BITS>(q) * norm);
         } else {
             const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
-            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
-            unsigned b = r[we / 2];
-            int q = (we & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
+            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
+            unsigned b = r[w / 2];
+            int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
             return rh(tq_centroid<BITS>(q) * norm);
         }
     } else if constexpr (M == 3) {
