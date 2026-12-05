@@ -33,6 +33,7 @@ pub mod vision;
 pub mod hf;
 pub mod update;
 pub mod mcp;
+pub mod sandbox;
 pub mod deepseek;
 pub mod gemma4;
 pub mod glm;
