@@ -1077,17 +1077,28 @@ $('input').oninput = () => { $('input').style.height = ''; $('input').style.heig
 // Non-first shards (e.g. loaded manually by path) keep their suffix so they never collide with shard 1.
 const stripShard = id => id.replace(/(?:-00001-of-\d{5})?\.gguf$/i, '');
 const modelName = id => stripShard(id.split(/[\\/]/).pop());
-// Keep folder context (or raw id) when another entry in `list` would otherwise share the same label.
+const tail = (s, k) => s.split(/[\\/]/).slice(-k).join('/');
+// Shortest trailing path suffix that distinguishes `id` from every other entry in `list` (whether or not `id` is in `list`).
 const modelLabel = (id, list) => {
-  const n = modelName(id);
-  if (!list || list.filter(x => modelName(x) === n).length < 2) return n;
-  const p = stripShard(id);
-  return list.filter(x => stripShard(x) === p).length < 2 ? p : id;
+  const s = stripShard(id), parts = s.split(/[\\/]/);
+  if (!list) return parts.at(-1);
+  const others = list.filter(x => x !== id);
+  for (let k = 1; k <= parts.length; k++) {
+    const l = parts.slice(-k).join('/');
+    if (!others.some(x => tail(stripShard(x), k) === l)) return l;
+  }
+  if (!others.some(x => stripShard(x) === s)) return s;
+  const raw = id.split(/[\\/]/);
+  for (let k = 1; k <= raw.length; k++) {
+    const l = raw.slice(-k).join('/');
+    if (!others.some(x => tail(x, k) === l)) return l;
+  }
+  return id;
 };
 // Hugging Face picker keeps folder paths (e.g. `Q6_K/model`) while stripping the first-shard suffix.
 const hfLabel = (file, list) => {
   const p = stripShard(file);
-  return !list || list.filter(x => stripShard(x) === p).length < 2 ? p : file;
+  return !list || !list.some(x => x !== file && stripShard(x) === p) ? p : file;
 };
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
@@ -1380,19 +1391,20 @@ function selftest() {
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
     ['split model name hides shard suffix without collisions', () => {
-      const pair = ['Q4_K/model-00001-of-00002.gguf', 'Q6_K/model-00001-of-00002.gguf'];
+      const absPair = ['/home/u/models/Q4_K/model-00001-of-00002.gguf', '/home/u/models/Q6_K/model-00001-of-00002.gguf'];
       const sameDir = ['Q6_K/model-00001-of-00002.gguf', 'Q6_K/model.gguf'];
       return modelName('hf/AtomicChat/Qwen4-GGUF/Q6_K/Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf') === 'Qwen4-35B-A3B-Uncensored-AD-Q6_K'
         && modelName('C:\\models\\Big-Q4_K_M-00001-of-00002.gguf') === 'Big-Q4_K_M'
         && modelName('Qwen-00002-of-00002.gguf') === 'Qwen-00002-of-00002'
         && modelName('small.Q4.gguf') === 'small.Q4'
-        && modelLabel(pair[0], pair) === 'Q4_K/model' && modelLabel(pair[1], pair) === 'Q6_K/model'
-        && modelLabel(sameDir[0], sameDir) === sameDir[0] && modelLabel(sameDir[1], sameDir) === sameDir[1]
-        && hfLabel('Q6_K/model-00001-of-00002.gguf', pair) === 'Q6_K/model'
-        && hfLabel('Q4_K/model.gguf', ['Q4_K/model.gguf', 'Q6_K/model.gguf']) === 'Q4_K/model'
-        && hfLabel(sameDir[0], sameDir) === sameDir[0]
+        && modelLabel(absPair[0], absPair) === 'Q4_K/model' && modelLabel(absPair[1], absPair) === 'Q6_K/model'
+        && modelLabel('a/model-00001-of-00002.gguf', ['a/model.gguf']) === 'model-00001-of-00002.gguf'
+        && modelLabel('/other/Q6_K/model.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && modelLabel(sameDir[0], sameDir) === 'model-00001-of-00002.gguf' && modelLabel(sameDir[1], sameDir) === 'model.gguf'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q4_K/model.gguf']) === 'Q6_K/model'
+        && hfLabel('Q6_K/model-00001-of-00002.gguf', ['Q6_K/model.gguf']) === 'Q6_K/model-00001-of-00002.gguf'
         && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')
-        && modelRow({ id: pair[1], bytes: 1e9 }, false, hfLabel(pair[1], pair)).includes('<b>Q6_K/model</b>');
+        && modelRow({ id: absPair[1], bytes: 1e9 }, false, modelLabel(absPair[1], absPair)).includes('<b>Q6_K/model</b>');
     }],
     ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
     ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
