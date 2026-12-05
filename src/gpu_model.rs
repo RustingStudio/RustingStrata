@@ -1632,6 +1632,8 @@ impl<'a> GpuModel<'a> {
         if !e.is::<KvNoRoom>() || self.next.is_some() { return Err(e) }
         // Vulkan's QSA kernels have no window offset: a sparse-attention model there keeps the out-of-VRAM error.
         if self.qsa.is_some() && self.gpu.name() == "vulkan" { return Err(e) }
+        // The MTP head's layer has a cache of the same rows that `kv_shift` does not move: it keeps the error too.
+        if self.mtp.is_some() { return Err(e) }
         let mut size = (upto - self.kv_drop[s]).max(2 * self.kv_cap[s]).next_multiple_of(self.kv0).min(self.ctx);
         for _ in 0..KV_LADDER {
             let cap = self.kv_cap[s];
@@ -3724,7 +3726,7 @@ impl<'a> GpuModel<'a> {
         let kv = nkv * hd;
         let sink_addr = match &l.mixer { Mixer::Attn { sink: Some(s), .. } => s.ptr, _ => 0 };
         // A slot with a sliding K/V window (`kv_reserve`) attends its last `kw` positions, rows past its drop `kd`.
-        // The draft head's layer (`il` = n_layer) keeps its own cache of `ctx` and positions as rows.
+        // The draft head's layer (`il` = n_layer) never runs under a window: `kv_reserve` opens none with an MTP head.
         let (kw, kd) = if il < c.n_layer && self.rows.is_empty() { self.kv_window() } else { (0, 0) };
         let win = win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);

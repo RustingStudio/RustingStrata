@@ -215,7 +215,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   instead of 35.8/33.7/42.3 tok/s at 8K/32K/64K, with 144 to 1300 more experts resident.
 - A cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions (rounded up to 128) as a
   sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's KV cache". A line says
-  where the window starts. Greedy output equals a full cache attending through the same window.
+  where the window starts. Greedy output equals a full cache attending through the same window. With `--mtp`, and
+  for a QSA model on Vulkan, the error stays.
 
 ### Sampling
 
