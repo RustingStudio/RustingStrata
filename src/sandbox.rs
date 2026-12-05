@@ -317,9 +317,10 @@ pub fn setup() -> R<()> {
 
 /// The `docker run` arguments for one command: no network (unless `net`), read-only root, no capabilities, no new
 /// privileges, a non-root user, CPU, memory, process and /tmp limits, files up to 32 MB, and a kill inside the
-/// container `timeout` + 2 seconds in, in case this process is gone by then. `git` (from [`git_mount`]) is the folder's
-/// `.git`, mounted read-only: a command cannot add a hook or a config that git on this computer would run later.
-pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, git: Option<&Path>, timeout: u64, command: &str) -> Vec<String> {
+/// container `timeout` + 2 seconds in, in case this process is gone by then. `git` (from [`git_mount`]) are the
+/// folder's `.git` entries (real path, path in the folder), mounted read-only: a command cannot add a hook or a config
+/// that git on this computer would run later.
+pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>, net: bool, git: &[(PathBuf, String)], timeout: u64, command: &str) -> Vec<String> {
     let mut a: Vec<String> = ["run", "--rm", "--init", "--pull", "never", "--name", name].map(String::from).into();
     if !net { a.extend(["--network", "none"].map(String::from)); }
     let (u, g) = user.unwrap_or((65534, 65534));
@@ -330,44 +331,55 @@ pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>,
         "--env", "HOME=/tmp", "--stop-timeout", "1",
     ].map(String::from));
     a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace")]);
-    if let Some(g) = git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",dst=/workspace/.git,readonly", g.to_string_lossy().replace('"', "\"\""))]); }
+    let q = |s: &str| s.replace('"', "\"\"");
+    for (g, rel) in git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",\"dst=/workspace/{}\",readonly", q(&g.to_string_lossy()), q(rel))]); }
     a.extend([image.into(), "/bin/sh".into(), "-c".into(),
         format!("ulimit -f 65536; (sleep {}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"", timeout + 2), "sh".into(), command.into()]);
     a
 }
 
-/// The `.git` of folder `ws` to mount read-only: a real folder or file directly in `ws`, by its real path. None when
-/// there is none. Refused when it is a link: docker would mount what the link points to, anywhere on this computer.
-pub fn git_mount(ws: &Path) -> R<Option<PathBuf>> {
-    let g = ws.join(".git");
-    let Ok(m) = std::fs::symlink_metadata(&g) else { return Ok(None) };
-    if m.file_type().is_symlink() { return bad("this folder's .git is a link, remove it first"); }
-    if !m.is_dir() && !m.is_file() { return Ok(None); }
-    let (c, w) = (std::fs::canonicalize(&g).ok(), std::fs::canonicalize(ws).ok());
-    Ok(c.filter(|c| w.is_some_and(|w| c.parent() == Some(w.as_path()))))
+/// Most `.git` entries one folder may hold (each is one read-only mount).
+const MAX_GITS: usize = 64;
+
+/// Every `.git` in folder `ws`, at any depth, to mount read-only: (real path, path in the folder). Only real folders
+/// and files whose real path is that same place in `ws`. Refused when one is a link (docker would mount what it points
+/// to, anywhere on this computer), or when there are more than `MAX_GITS`.
+pub fn git_mount(ws: &Path) -> R<Vec<(PathBuf, String)>> {
+    let Ok(w) = std::fs::canonicalize(ws) else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for g in gits(ws, Some(Duration::from_secs(2)))? {
+        let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
+        if m.file_type().is_symlink() { return bad("this folder's .git is a link, remove it first"); }
+        if !m.is_dir() && !m.is_file() { continue; }
+        let (Ok(c), Ok(rel)) = (std::fs::canonicalize(&g), g.strip_prefix(ws)) else { continue };
+        if c != w.join(rel) { continue; }
+        if out.len() >= MAX_GITS { return bad("this folder has more than 64 .git folders"); }
+        out.push((c, rel.to_string_lossy().replace('\\', "/")));
+    }
+    Ok(out)
 }
 
-/// Every entry named `.git` under `ws`, at any depth (links are not followed, a `.git` is not walked into). At most
-/// `MAX_FILES` folders are read.
-fn gits(ws: &Path) -> Vec<PathBuf> {
-    let (mut out, mut todo, mut n) = (Vec::new(), vec![ws.to_path_buf()], 0);
+/// Every entry named `.git` (any case: a Windows folder sees `.GIT` as the same) under `ws`, at any depth. Links are
+/// not followed, a `.git` is not walked into. With a `limit`, a walk that takes longer is refused, not cut short.
+fn gits(ws: &Path, limit: Option<Duration>) -> R<Vec<PathBuf>> {
+    let (mut out, mut todo, t) = (Vec::new(), vec![ws.to_path_buf()], Instant::now());
     while let Some(d) = todo.pop() {
-        n += 1;
-        if n > MAX_FILES { break; }
+        if limit.is_some_and(|l| t.elapsed() > l) { return bad("this folder is too big to check for .git folders; use a smaller folder"); }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            if e.file_name() == ".git" { out.push(e.path()); }
+            if e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")) { out.push(e.path()); }
             else if e.file_type().is_ok_and(|t| t.is_dir()) { todo.push(e.path()); }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Removes each `.git` under `ws` that was not in `before`: in a folder on this computer git would later run its
 /// hooks and config. Links are removed, never followed. True when something was removed.
 fn drop_new_git(ws: &Path, before: &[PathBuf]) -> bool {
     let mut gone = false;
-    for g in gits(ws).into_iter().filter(|g| !before.contains(g)) {
+    // No time limit here: after a command every new .git must go.
+    for g in gits(ws, None).unwrap_or_default().into_iter().filter(|g| !before.contains(g)) {
         let Ok(m) = std::fs::symlink_metadata(&g) else { continue };
         let _ = if m.is_dir() { std::fs::remove_dir_all(&g) } else { std::fs::remove_file(&g) };
         gone = true;
@@ -396,8 +408,8 @@ pub fn run(root: &Path, chat: &str, command: &str, timeout: Option<u64>, stop: &
     let name = format!("strata-sandbox-{chat}-{}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let before = list(&ws);
     let git = git_mount(&ws)?;
-    let had = if real { gits(&ws) } else { Vec::new() };
-    let args = docker_args(&name, &image(), &ws, user, net, git.as_deref(), secs, command);
+    let had = if real { gits(&ws, None)? } else { Vec::new() };
+    let args = docker_args(&name, &image(), &ws, user, net, &git, secs, command);
     crate::detail!("sandbox: docker {}", args.join(" "));
     let started = Instant::now();
     // A few seconds more than the command's own time: a new container takes a moment to start.
@@ -571,24 +583,43 @@ mod tests {
         std::fs::create_dir(dir.join(".git")).unwrap();
         std::fs::write(file.join(".git"), "gitdir: /elsewhere").unwrap();
         std::os::unix::fs::symlink("/etc", link.join(".git")).unwrap();
-        assert_eq!(git_mount(&none).unwrap(), None);
-        assert_eq!(git_mount(&dir).unwrap(), Some(dir.join(".git")));
-        assert_eq!(git_mount(&file).unwrap(), Some(file.join(".git")));
+        assert_eq!(git_mount(&none).unwrap(), []);
+        assert_eq!(git_mount(&dir).unwrap(), [(dir.join(".git"), ".git".into())]);
+        assert_eq!(git_mount(&file).unwrap(), [(file.join(".git"), ".git".into())]);
         assert_eq!(git_mount(&link).unwrap_err().1, "this folder's .git is a link, remove it first");
         // A .git a command made is removed (a link without following it); one that was there stays.
-        let had = gits(&dir);
+        let had = gits(&dir, None).unwrap();
         assert!(!drop_new_git(&dir, &had) && dir.join(".git").exists());
         assert!(drop_new_git(&dir, &[]) && !dir.join(".git").exists());
         assert!(drop_new_git(&link, &[]) && std::fs::symlink_metadata(link.join(".git")).is_err() && Path::new("/etc").is_dir());
         assert!(!drop_new_git(&none, &[]));
         // At any depth: a/b/.git made by a command is removed, a .git that was there stays.
         std::fs::create_dir_all(none.join("old/.git")).unwrap();
-        let had = gits(&none);
+        let had = gits(&none, None).unwrap();
         std::fs::create_dir_all(none.join("a/b/.git/hooks")).unwrap();
         std::os::unix::fs::symlink("/etc", none.join("a/.git")).unwrap();
         assert!(drop_new_git(&none, &had));
         assert!(!none.join("a/b/.git").exists() && std::fs::symlink_metadata(none.join("a/.git")).is_err());
         assert!(none.join("old/.git").is_dir() && none.join("a/b").is_dir());
+        // A .GIT is a .git; nested ones (submodules) are mounted too, each read-only; a nested link is refused.
+        std::fs::create_dir_all(none.join("a/b/.GIT")).unwrap();
+        let mut m = git_mount(&none).unwrap();
+        m.sort();
+        assert_eq!(m, [(none.join("a/b/.GIT"), "a/b/.GIT".into()), (none.join("old/.git"), "old/.git".into())]);
+        assert!(drop_new_git(&none, &[none.join("old/.git")]) && !none.join("a/b/.GIT").exists());
+        std::os::unix::fs::symlink("/etc", none.join("old/sub")).unwrap();
+        std::fs::create_dir_all(none.join("deep")).unwrap();
+        std::os::unix::fs::symlink("/etc", none.join("deep/.git")).unwrap();
+        assert_eq!(git_mount(&none).unwrap_err().1, "this folder's .git is a link, remove it first");
+        std::fs::remove_file(none.join("deep/.git")).unwrap();
+        // More than 64: refused.
+        for i in 0..65 { std::fs::create_dir_all(none.join(format!("many/{i}/.git"))).unwrap(); }
+        assert_eq!(git_mount(&none).unwrap_err().1, "this folder has more than 64 .git folders");
+        // Walked in full, never cut short: a .git past many folders is still found; a walk over its time is refused.
+        for i in 0..1500 { std::fs::create_dir_all(none.join(format!("wide/{i}"))).unwrap(); }
+        std::fs::create_dir_all(none.join("wide/1499/.git")).unwrap();
+        assert!(gits(&none, None).unwrap().contains(&none.join("wide/1499/.git")));
+        assert_eq!(gits(&none, Some(Duration::ZERO)).unwrap_err().1, "this folder is too big to check for .git folders; use a smaller folder");
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -664,7 +695,7 @@ mod tests {
 
     #[test]
     fn docker_args_lock_the_container_down() {
-        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, None, 20, "echo hi");
+        let a = docker_args("n", "img", Path::new("/w,s"), Some((1000, 1000)), false, &[], 20, "echo hi");
         let has = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         for (k, v) in [("--network", "none"), ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges:true"), ("--user", "1000:1000"), ("--pull", "never"),
             ("--pids-limit", "128"), ("--memory", "512m"), ("--memory-swap", "512m"), ("--cpus", "1"), ("--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"),
@@ -675,13 +706,14 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--privileged" || x.contains("docker.sock")));
         assert_eq!(a.last().unwrap(), "echo hi");
         assert!(a[a.len() - 3].contains("sleep 22"));
-        let open = docker_args("n", "img", Path::new("/w"), None, true, None, 20, "x");
+        let open = docker_args("n", "img", Path::new("/w"), None, true, &[], 20, "x");
         assert!(!open.iter().any(|x| x == "--network") && open.windows(2).any(|w| w[0] == "--user" && w[1] == "65534:65534"));
         // A folder with .git: it is mounted again, read-only, after the folder itself; without one, only the folder.
         assert_eq!(a.iter().filter(|x| *x == "--mount").count(), 1);
-        let g = docker_args("n", "img", Path::new("/w,s"), None, false, Some(Path::new("/w,s/.git")), 20, "x");
+        let g = docker_args("n", "img", Path::new("/w,s"), None, false, &[("/w,s/.git".into(), ".git".into()), ("/w,s/a/.git".into(), "a/.git".into())], 20, "x");
         let m: Vec<_> = g.windows(2).filter(|w| w[0] == "--mount").map(|w| w[1].as_str()).collect();
-        assert_eq!(m, ["type=bind,\"src=/w,s\",dst=/workspace", "type=bind,\"src=/w,s/.git\",dst=/workspace/.git,readonly"]);
+        assert_eq!(m, ["type=bind,\"src=/w,s\",dst=/workspace", "type=bind,\"src=/w,s/.git\",\"dst=/workspace/.git\",readonly",
+            "type=bind,\"src=/w,s/a/.git\",\"dst=/workspace/a/.git\",readonly"]);
     }
 
     #[test]

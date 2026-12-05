@@ -75,7 +75,13 @@ fn runs_a_real_container() {
     let m = run(&root, "proj0real", "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit", None, &|| false).unwrap();
     eprintln!("new .git: {m}");
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err() && m["stderr"].as_str().unwrap().contains(".git cannot be made"), "{m}");
-    let d = run(&root, "proj0real", "mkdir -p a/b/.git && touch a/b/keep", None, &|| false).unwrap();
+    // A .git deeper in (a submodule) that was there is read-only too.
+    std::fs::create_dir_all(real.join("sub/.git/hooks")).unwrap();
+    let n = run(&root, "proj0real", "echo x > sub/.git/hooks/pre-commit; echo $?", None, &|| false).unwrap();
+    assert!(n["stdout"] != "0\n" && !real.join("sub/.git/hooks/pre-commit").exists(), "{n}");
+    std::fs::remove_dir_all(real.join("sub")).unwrap();
+    let d = run(&root, "proj0real", "mkdir -p a/b/.git a/.GIT && touch a/b/keep", None, &|| false).unwrap();
+    assert!(!real.join("a/.GIT").exists(), "{d}");
     assert!(!real.join("a/b/.git").exists() && real.join("a/b/keep").exists(), "{d}");
     let l = run(&root, "proj0real", "ln -s /etc .git", None, &|| false).unwrap();
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err(), "{l}");
