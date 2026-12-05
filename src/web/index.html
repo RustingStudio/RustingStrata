@@ -145,6 +145,16 @@ details.think { margin: 0 0 10px; color: var(--muted); border-left: 2px solid va
 details.think summary { cursor: pointer; }
 details.think div { white-space: pre-wrap; }
 .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* Compare: two versions of a turn side by side, wider than the reading column. */
+.cmp { align-self: center; width: min(1180px, calc(100vw - 280px)); display: flex; flex-direction: column; gap: 8px; }
+.cmp > .meta label { display: flex; align-items: center; gap: 6px; cursor: pointer; } .cmp > .meta input { width: auto; margin: 0; accent-color: var(--accent); }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+.col { min-width: 0; display: flex; flex-direction: column; gap: 14px; border-top: 2px solid var(--line); }
+.col > .meta b { color: var(--accent); }
+.body.plain { white-space: pre-wrap; }
+mark { background: var(--accent-soft); color: var(--accent); }
+.choose { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
+.choose select { width: auto; max-width: 16em; padding: 1px 4px; }
 .caret::after { content: ""; display: inline-block; width: 1ch; height: 1.1em; margin-left: 2px; vertical-align: text-bottom; background: var(--accent); animation: blink 1s steps(2) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 .hello { margin: 12vh auto 0; max-width: 560px; }
@@ -260,6 +270,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   #form { padding: 8px 12px 10px; }
   .wide, .tools .hint { display: none; }
   .umsg .meta { opacity: 1; }
+  .cmp { width: 100%; } .cols { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
@@ -295,9 +306,11 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
         <input id="file" type="file" accept="image/*" hidden>
         <label title="How much the model reasons before it answers. Higher is slower, often better on hard questions; off turns thinking off.">think<select id="think"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
         <label id="toolsl" hidden title="The model may call the tools of your MCP servers. Choose them in settings."><input id="tools" type="checkbox"><span id="toolsn">tools</span></label>
+        <label title="Answer the next message twice and show both side by side: A with the model and settings in use, B with the ones you choose"><input id="cmpon" type="checkbox">compare</label>
         <span class="hint">Enter sends, Shift+Enter adds a line</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
       </div>
+      <div id="cmprow" class="choose" hidden></div>
     </div>
   </form>
   <button id="sbar" type="button" aria-label="Server details" title="Server details"></button>
@@ -472,6 +485,7 @@ const IC = {
   sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>', prompt: '<path d="M5 8l4 4-4 4M12 16h7"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
   prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
+  cmp: '<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/>',
   down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
 };
 const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
@@ -631,6 +645,42 @@ function branch(chat, nid) {
   const p = path(chat), nodes = structuredClone(p.slice(0, p.findIndex(n => n.nid === nid) + 1));
   return { id: chatId(), title: chat.title + ' (branch)', at: Date.now(), system: chat.system, nodes, leaf: nodes.at(-1)?.nid ?? null };
 }
+// One version of a turn: reply `v` and what follows it (by `pick`) up to the next user message, such as a reply that
+// called tools, the results and the answer after them.
+function turn(chat, v) {
+  const out = [];
+  for (let n = v, k; n && n.role !== 'user'; n = k.find(x => x.nid === n.pick) || k.at(-1)) { out.push(n); k = kids(chat, n.nid); }
+  return out;
+}
+// The two versions of the turn under user message `u` that compare shows: the one on the active path `p`, and `u.cmp`
+// (else the newest other one). Null when the turn has a single version. `u.cmp` is set while the turn is open in compare.
+function pair(chat, u, p = path(chat)) {
+  const s = kids(chat, u.nid), a = p.find(n => n.up === u.nid), b = s.find(n => n.nid === u.cmp && n !== a) || s.findLast(n => n !== a);
+  return a && b ? [a, b] : null;
+}
+// Two texts as escaped HTML, with <mark> around the words that are not in their longest common sequence of words.
+function wdiff(a, b) {
+  const A = a.split(/(\s+)/), B = b.split(/(\s+)/), x = A.filter((_, i) => !(i % 2)), y = B.filter((_, i) => !(i % 2));
+  let s = 0, ex = x.length, ey = y.length;
+  while (s < ex && s < ey && x[s] === y[s]) s++;
+  while (ex > s && ey > s && x[ex - 1] === y[ey - 1]) { ex--; ey--; }
+  const kx = x.map((_, i) => i < s || i >= ex), ky = y.map((_, i) => i < s || i >= ey), n = ex - s, m = ey - s, W = m + 1;
+  // ponytail: plain LCS table, so the differing middle is capped at 16M cells (about 4000 x 4000 words, 32 MB); past
+  // that the whole middle is marked. Myers' O(ND) diff if longer answers need a real diff.
+  if (n * m <= 16e6) {
+    const L = new Uint16Array((n + 1) * W);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i * W + j] = x[s + i] === y[s + j] ? L[(i + 1) * W + j + 1] + 1 : Math.max(L[(i + 1) * W + j], L[i * W + j + 1]);
+    for (let i = 0, j = 0; i < n && j < m;)
+      if (x[s + i] === y[s + j]) kx[s + i++] = ky[s + j++] = true;
+      else if (L[(i + 1) * W + j] >= L[i * W + j + 1]) i++; else j++;
+  }
+  const html = (T, keep) => T.map((t, i) => i % 2 || keep[i / 2] || !t ? esc(t) : `<mark>${esc(t)}</mark>`).join('');
+  return [html(A, kx), html(B, ky)];
+}
+// The settings of `s` that differ from `o`, as short text.
+const setDiff = (s = {}, o = {}) => [...new Set([...Object.keys(s), ...Object.keys(o)])].filter(k => JSON.stringify(s[k]) !== JSON.stringify(o[k]))
+  .map(k => k + ' ' + (s[k] === undefined ? '–' : (typeof s[k] === 'string' ? s[k] || '(none)' : JSON.stringify(s[k])).slice(0, 24)));
 // A chat of the old flat format ({msgs}) becomes a line of nodes.
 function migrate(c) {
   if (Array.isArray(c.nodes)) return c;
@@ -646,15 +696,23 @@ let cur = chats.find(c => c.id === store.get('cur', '')) || null;
 let busy = null;   // AbortController of the running reply
 const save = () => { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); store.set('cur', cur?.id || ''); };
 
-// Request fields from the settings; empty ones are left to the server's flags.
-function sampler() {
-  const o = { temperature: Number($('temp').value) || 0, max_tokens: Number($('maxtok').value) || 4096 }, v = id => $(id).value.trim();
+// Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
+function sampler(get = id => $(id).value) {
+  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0, max_tokens: Number(v('maxtok')) || 4096 };
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
-  const stop = $('stop').value.split('\n').filter(Boolean).slice(0, 16);
+  const stop = String(get('stop') ?? '').split('\n').filter(Boolean).slice(0, 16);
   if (stop.length) o.stop = stop;
   return o;
+}
+// The settings of one reply (`set` on its node): the current ones, or preset `p`'s (with its system prompt), and a think
+// level. Nothing is saved: the settings in the dialog stay as they are.
+const runSet = (p, think = $('think').value) => ({ ...(p ? { ...sampler(id => p[id]), system: p.system || '' } : sampler()), think });
+// A reply's settings as request fields.
+function fields({ think, system, ...o }) {
+  // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
+  return { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
 }
 // Presets: named sets of the system prompt and sampler values.
 const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop'];
@@ -767,11 +825,11 @@ function list() {
     const it = el('div', 'item' + (c === cur ? ' on' : ''));
     const a = el('a'); a.href = '#'; a.textContent = c.title;
     // A match on another branch: that branch opens.
-    a.onclick = e => { e.preventDefault(); if (busy) busy.abort(); cur = c; if (hit && !path(c).some(has)) goto(c, hit.nid); save(); show(); document.body.classList.remove('showside'); };
+    a.onclick = e => { e.preventDefault(); halt(); cur = c; if (hit && !path(c).some(has)) goto(c, hit.nid); save(); show(); document.body.classList.remove('showside'); };
     const ren = act('edit', '', 'Rename chat ' + c.title);
     ren.onclick = () => rename(c, a);
     const del = act('trash', '', 'Delete chat ' + c.title); del.classList.add('danger');
-    del.onclick = () => { if (c === cur) { if (busy) busy.abort(); cur = null; } chats = chats.filter(x => x !== c); save(); show(); };
+    del.onclick = () => { if (c === cur) { halt(); cur = null; } chats = chats.filter(x => x !== c); save(); show(); };
     it.append(a, ren, del);
     box.append(it);
   }
@@ -895,18 +953,25 @@ function body(node, m, live) {
   const lastEl = node.lastElementChild;
   (lastEl && !lastEl.matches('details') ? (lastEl.matches('ul, ol') ? lastEl.lastElementChild : lastEl.matches('.code') ? lastEl.querySelector('code') : lastEl) : node).classList.add('caret');
 }
-// `‹ 2/3 ›` over the siblings of a node; null when it has none.
-function vers(m) {
+// `‹ 2/3 ›` over the siblings of a node; null when it has none. `pick(node)` switches (default: the active path, and a
+// reply's versions get "compare"); `false` draws nothing.
+function vers(m, pick) {
   const s = kids(cur, m.up), i = s.indexOf(m);
-  if (s.length < 2) return null;
-  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { goto(cur, s[k].nid); save(); show(); } };
+  if (s.length < 2 || pick === false) return null;
+  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { pick ? pick(s[k]) : goto(cur, s[k].nid); save(); show(); } };
   const a = act('prev', '', 'Previous version'), b = act('next', '', 'Next version');
   a.disabled = !i; b.disabled = i === s.length - 1; a.onclick = () => go(i - 1); b.onclick = () => go(i + 1);
   d.append(a, el('span', '', `${i + 1}/${s.length}`), b);
+  const u = node(cur, m.up);
+  if (!pick && m.role === 'assistant' && u?.role === 'user') {
+    const c = act('cmp', 'compare', 'Show two versions side by side');
+    c.onclick = () => { if (!busy) { u.cmp = pair(cur, u)[1].nid; save(); show(); } };
+    d.append(c);
+  }
   return d;
 }
-function metaLine(m, isLast) {
-  const d = el('div', 'meta'), v = vers(m);
+function metaLine(m, isLast, pick) {
+  const d = el('div', 'meta'), v = vers(m, pick);
   if (v) d.append(v);
   for (const t of m.meta || []) d.append(el('span', '', esc(t)));
   const btn = (icon, label, fn) => { const b = act(icon, label); if (fn) b.onclick = fn; d.append(b); return b; };
@@ -914,6 +979,13 @@ function metaLine(m, isLast) {
   else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
   // A user message at the end (after a branch or a delete) can be answered.
   if (m.role === 'assistant' || isLast) btn('regen', m.role === 'user' ? 'reply' : 'regenerate', () => regenerate(m));
+  if (m.role === 'assistant') btn('sliders', 'regenerate with…', () => {
+    if (busy || d.nextElementSibling?.matches('.choose')) return;
+    const c = chooser(), go = act('regen', 'regenerate'), no = act('x', 'cancel');
+    go.onclick = () => { if (!busy) { c.box.remove(); regenerate(m, c.get()); } };
+    no.onclick = () => c.box.remove();
+    c.box.append(go, no); d.after(c.box); c.box.querySelector('select')?.focus();
+  });
   // A reply cut inside its thinking has no answer text to continue.
   if (isLast && m.role === 'assistant' && !m.error && m.content && (m.finish === 'length' || m.finish === 'abort')) btn('cont', 'continue', () => { if (!busy) reply(true); });
   btn('branch', 'branch', () => { if (busy) return; cur = branch(cur, m.nid); chats.push(cur); save(); show(); });
@@ -955,30 +1027,74 @@ function show() {
     box.append(h);
     return;
   }
-  p.forEach((m, i) => {
+  // A turn open in compare shows its two versions instead of the one on the path; the turns after it follow below.
+  const end = p.at(-1);
+  let from = 0;
+  p.forEach((u, i) => {
+    const two = u.cmp && pair(cur, u, p);
+    if (!two) return;
+    draw(box, p.slice(from, i + 1), end);
+    box.append(compare(u, two, end));
+    for (from = i + 1; p[from] && p[from].role !== 'user'; from++);
+  });
+  draw(box, p.slice(from), end);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+// Draws messages into `box`. `end` is the last message of the active path; `pick` goes to `vers`.
+function draw(box, list, end, pick) {
+  list.forEach((m, i) => {
     if (m.role === 'user') {
       const w = el('div', 'umsg'), d = el('div', 'u'); d.textContent = m.content;
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
-      w.append(d, metaLine(m, i === p.length - 1));
+      w.append(d, metaLine(m, m === end, pick));
       box.append(w); return;
     }
     if (m.role === 'tool') {
       const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), pre = el('pre');
-      const call = p.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
+      const call = list.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
       s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
       pre.textContent = (call ? call.args + '\n\n' : '') + m.content;
       d.append(s, pre); box.append(d); return;
     }
     // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
-    if (m.calls?.length && !m.content && !m.think) { const v = vers(m); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
+    if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
     const a = el('div', 'a' + (m.error ? ' error' : '')), b = el('div', 'body');
+    a.dataset.nid = m.nid;
     if (m.error) b.textContent = m.content; else body(b, m, false);
-    a.append(b, metaLine(m, i === p.length - 1));
+    a.append(b, metaLine(m, m === end, pick));
     box.append(a);
   });
-  $('chat').scrollTop = $('chat').scrollHeight;
 }
-$('new').onclick = () => { if (busy) busy.abort(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
+let diffs = false;   // compare marks the words that differ
+// Versions `a` (on the active path) and `b` of the turn under user message `u`, side by side. Each column has its own
+// switcher and a header: model, the settings that differ from the other column, speed. Column B's choice is `u.cmp`.
+function compare(u, [a, b], end) {
+  const w = el('div', 'cmp'), bar = el('div', 'meta'), cols = el('div', 'cols'), ids = known.map(x => x.id);
+  const tg = el('label'), cb = el('input'), x = act('x', 'close', 'Close compare');
+  cb.type = 'checkbox'; cb.checked = diffs; cb.onchange = () => { diffs = cb.checked; show(); };
+  tg.append(cb, 'show differences');
+  x.onclick = () => { delete u.cmp; save(); show(); };
+  bar.append(el('span', '', 'compare'), tg, x);
+  const answer = v => turn(cur, v).findLast(n => n.role === 'assistant' && !n.error && n.content);
+  const marked = diffs && wdiff(answer(a)?.content || '', answer(b)?.content || '');
+  [a, b].forEach((v, k) => {
+    const c = el('div', 'col'), h = el('div', 'meta'), nodes = turn(cur, v), other = k ? a : b;
+    const sw = vers(v, k ? n => { u.cmp = n.nid; } : n => goto(cur, n.nid)), use = act('check', 'use this one');
+    use.onclick = () => { if (!busy) { goto(cur, v.nid); delete u.cmp; save(); show(); } };
+    const diff = setDiff(v.set, other.set), speed = nodes.findLast(n => n.meta)?.meta.join(' · ');
+    h.append(el('b', '', 'AB'[k]), sw || '', el('span', '', esc(v.model ? modelLabel(v.model, ids) : 'model not recorded')),
+      ...(diff.length ? diff : [v.model === other.model ? 'same settings' : '']).filter(Boolean).map(t => el('span', '', esc(t))),
+      ...(speed ? [el('span', '', esc(speed))] : []), use);
+    c.append(h);
+    draw(c, nodes, end, false);
+    const t = marked && [...c.querySelectorAll('.a')].find(e => e.dataset.nid === answer(v)?.nid);
+    if (t) { const bd = t.querySelector('.body'); bd.classList.add('plain'); bd.innerHTML = marked[k]; }
+    cols.append(c);
+  });
+  w.append(bar, cols);
+  return w;
+}
+$('new').onclick = () => { halt(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
 
 // Asks for a reply to the chat. `cont` continues the last reply instead: the server takes an assistant message at the
 // end of the request as the start of its answer and returns only the new text.
@@ -997,9 +1113,10 @@ function wire(msgs, open) {
   });
 }
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
-async function reply(cont, round = 0) {
-  const chat = cur, sys = chat.system?.trim() || $('system').value.trim();
-  const set = { ...sampler(), think: $('think').value };
+// `set` (from `runSet`) gives the settings of this reply only; by default the current ones.
+async function reply(cont, round = 0, set = runSet()) {
+  const chat = cur, sys = chat.system?.trim() || (set.system ?? $('system').value).trim();
+  delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set };
   if (cont) m.content = m.content.trimEnd();
   const history = wire(path(chat), m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
@@ -1015,9 +1132,7 @@ async function reply(cont, round = 0) {
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
       messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
-      stream: true, stream_options: { include_usage: true }, ...sampler(),
-      // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
-      reasoning_effort: $('think').value, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes($('think').value) }, ...(ts.defs.length ? { tools: ts.defs } : {}),
+      stream: true, stream_options: { include_usage: true }, ...fields(set), ...(ts.defs.length ? { tools: ts.defs } : {}),
     }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -1113,7 +1228,33 @@ async function reply(cont, round = 0) {
   save();
   if (chat === cur) show(); else list();
   stats();
-  if (again) return reply(false, round + 1);
+  if (again) return reply(false, round + 1, set);
+}
+let flow = null;   // AbortController of a run of replies (`runs`); "stop" ends the whole run
+const halt = () => { busy?.abort(); flow?.abort(); };
+// Answers user message `u` once per job {model, set}, one after the other. A job with another model loads it first (one
+// model fits in memory at a time); the model loaded last stays loaded. With two versions made, the turn opens in compare.
+async function runs(u, jobs) {
+  const chat = cur, f = flow = new AbortController(), made = [];
+  for (const j of jobs) {
+    if (j.model && j.model !== $('model').value) {
+      busy = f; $('send').innerHTML = ic('stop') + 'stop';   // "stop" also works while the model loads
+      const ok = await load(j.model);
+      busy = null; $('send').innerHTML = ic('send') + 'send';
+      if (!ok) break;
+    }
+    if (f.signal.aborted) break;
+    const n = kids(chat, u.nid).length;
+    chat.leaf = u.nid;
+    await reply(false, 0, j.set);
+    if (kids(chat, u.nid).length > n) made.push(kids(chat, u.nid).at(-1));
+    if (f.signal.aborted) break;
+  }
+  if (flow === f) flow = null;
+  if (made.length < 2) return;
+  goto(chat, made[0].nid); u.cmp = made[1].nid;
+  save();
+  if (chat === cur) show();
 }
 function send(text) {
   if (busy) return;
@@ -1121,20 +1262,48 @@ function send(text) {
   renderPreview();
   if (!text && !images.length) return;
   if (!cur) { cur = { id: chatId(), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, nodes: [], leaf: null }; nextSystem = ''; chats.push(cur); }
-  add(cur, { role: 'user', content: text, images });
+  const u = add(cur, { role: 'user', content: text, images });
   cur.at = Date.now();
   save();
-  reply();
+  runs(u, $('cmpon').checked && cmpC ? [{ model: cmpA }, cmpC.get()] : [{}]);
 }
-// A new reply to the user message of `m`'s turn, beside the replies it has (versions of that turn).
-function regenerate(m) {
+// A new reply to the user message of `m`'s turn, beside the replies it has (versions of that turn). `job` {model, set}
+// makes it with another model or settings (`chooser().get()`).
+function regenerate(m, job = {}) {
   if (busy || !cur) return;
   while (m && m.role !== 'user') m = node(cur, m.up);
-  if (m) { cur.leaf = m.nid; reply(); }
+  if (m) runs(m, [job]);
 }
+// Selects for another run: model, preset (or the current settings) and think level. `v` {model, preset, think} sets
+// them, `onchange(v)` hears changes; `get()` gives the job for `runs`.
+function chooser(v = {}, onchange) {
+  const box = el('div', 'choose'), ids = known.map(m => m.id), pick = () => ({ model: ms.value, preset: ps.value, think: ts.value });
+  const sel = (label, opts, val) => {
+    const s = el('select'); s.setAttribute('aria-label', label); s.append(...opts);
+    if (val != null) s.value = val;
+    if (s.selectedIndex < 0) s.selectedIndex = 0;
+    s.onchange = () => onchange?.(pick()); box.append(s); return s;
+  };
+  const ms = sel('Model', known.map(m => opt(m.id, modelLabel(m.id, ids))), v.model || $('model').value);
+  const ps = sel('Preset', [opt('', 'current settings'), ...presets.map(p => opt(p.name, p.name))], v.preset);
+  const ts = sel('Think', [...$('think').options].map(o => opt(o.value, 'think ' + o.value)), v.think || $('think').value);
+  return { box, get: () => ({ model: ms.value, set: runSet(presets.find(p => p.name === ps.value), ts.value) }) };
+}
+// Compare at the composer: A is the model picked at the top (`cmpA`, kept while B's model is loaded for a run) with the
+// current settings; B is chosen here and kept in this browser.
+let cmpA = '', cmpC = null;
+function cmpShow() {
+  const on = $('cmpon').checked;
+  $('cmprow').hidden = !on; cmpC = null;
+  if (!on) return;
+  let keep = {}; try { keep = JSON.parse(store.get('cmpb', '{}')); } catch {}
+  cmpC = chooser(keep, v => store.set('cmpb', JSON.stringify(v)));
+  $('cmprow').replaceChildren(el('span', '', esc(`A: ${cmpA ? modelLabel(cmpA, known.map(x => x.id)) : 'no model'}, current settings. B:`)), ...cmpC.box.children);
+}
+$('cmpon').onchange = () => { cmpA = $('model').value; cmpShow(); };
 $('form').onsubmit = e => {
   e.preventDefault();
-  if (busy) { busy.abort(); return; }
+  if (busy) { halt(); return; }
   const t = $('input').value.trim();
   if (!t && !pendingImages.length) return;
   $('input').value = ''; $('input').style.height = '';
@@ -1260,23 +1429,28 @@ async function models() {
   if (!$('status').classList.contains('bad') && !busy) status(loaded ? (j.options.calibrated === false ? 'Not calibrated on this computer: settings, models, "calibrate" makes this model faster' : '') : j.models.length ? 'Pick a model to start' : '');
   if (!j.models.length && !$('dlg').open) openSettings('models');
   if (!path(cur).length) show();
+  if ($('cmpon').checked) cmpShow();
 }
+// Returns whether the model loaded. Inside a run (`busy` set) "send" stays a working "stop" that ends the wait.
 async function load(id, calibrate, path) {
   $('model').value = id;
-  $('model').disabled = $('send').disabled = true; $('model').sync();
+  $('model').disabled = true; $('send').disabled = !busy; $('model').sync();
   const label = modelLabel(id, known.map(x => x.id));
   status(calibrate ? 'Calibrating ' + label + '… a few minutes' : 'Loading ' + label + '… large models take a minute');
   stats();
+  let ok = false;
   try {
     // Calibration replaces chunk and MTP, so the page's values for them are not sent with it.
-    await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }); status('');
+    await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }, busy?.signal); status('');
     if (path) { store.set('paths', JSON.stringify([path, ...paths().filter(p => p !== path)].slice(0, 8))); $('path').value = ''; showPaths(); }
     for (const i in EO) if (!calibrate || i === 'emtp' || i === 'echunk') delete $(i).dataset.dirty;
-  } catch (e) { status(e.message, true); }
+    ok = true;
+  } catch (e) { e.name === 'AbortError' ? status('Stopped. The server still finishes loading ' + label + '.') : status(e.message, true); }
   $('model').disabled = $('send').disabled = false; $('model').sync();
   models(); stats();
+  return ok;
 }
-$('model').onchange = () => $('model').value && load($('model').value);
+$('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.
 const paths = () => { try { return JSON.parse(store.get('paths', '[]')); } catch { return []; } };
 const showPaths = () => $('paths').replaceChildren(...paths().map(p => opt(p, p)));
@@ -1353,6 +1527,7 @@ async function stats() {
   clearTimeout(statsTimer);   // another call may have set one while this one waited
   statsTimer = setTimeout(stats, document.hidden ? 10000 : s?.busy || s?.loading ? 700 : 2500);
   const firstStats = !lastStats;
+  if (lastStats?.loading && s && !s.loading) models();   // a load ended that the page stopped waiting for
   lastStats = s; sbar();
   if (firstStats) { models(); $('files').sync(); }   // the fit notes need this computer's memory
   const st = $('state');
@@ -1497,6 +1672,35 @@ function selftest() {
     ['goto comes back to the last tip', () => { const { c, a1, a2, b } = tree(); goto(c, a1.nid); const l1 = c.leaf; goto(c, b.nid); const l2 = c.leaf; goto(c, a1.nid); return l1 === a2.nid && l2 === b.nid && c.leaf === a2.nid; }],
     ['delete takes the subtree', () => { const { c, u, a1, b } = tree(); goto(c, a1.nid); cut(c, a1.nid); const ok = c.nodes.length === 2 && c.leaf === b.nid; cut(c, b.nid); return ok && c.leaf === u.nid && c.nodes.length === 1; }],
     ['branch copies the path', () => { const { c, a1, u2 } = tree(); goto(c, a1.nid); const n = branch(c, u2.nid); return n.id !== c.id && text(n) === 'q,a1,q2' && n.nodes.length === 3 && n.nodes[0] !== c.nodes[0] && n.leaf === u2.nid; }],
+    ['word diff', () => {
+      const [a, b] = wdiff('the cat  sat\non <b>', 'the dog sat\non <i>');
+      return a === 'the <mark>cat</mark>  sat\non <mark>&lt;b&gt;</mark>' && b === 'the <mark>dog</mark> sat\non <mark>&lt;i&gt;</mark>' && wdiff('same text', 'same text')[0] === 'same text'
+        && wdiff('', 'new')[1] === '<mark>new</mark>' && wdiff('a b c d', 'a c d e').join('|') === 'a <mark>b</mark> c d|a c d <mark>e</mark>';
+    }],
+    ['word diff of long answers is fast and capped', () => {
+      const words = (n, k) => Array.from({ length: n }, (_, i) => 'w' + (i * k % 997)).join(' '), t = performance.now();
+      const [a] = wdiff(words(3000, 7), words(3000, 11)), fast = performance.now() - t < 2000;
+      const [c] = wdiff('x ' + words(5000, 7), 'y ' + words(5000, 11));   // past the cap: the whole middle is marked
+      return fast && a.includes('<mark>') && a.startsWith('w0 ') && c.split('<mark>').length === 5002;
+    }],
+    ['the two versions of a turn', () => {
+      const { c, u, a1, b, u2 } = tree();
+      const one = pair(c, u).map(n => n.content).join(); u.cmp = b.nid; const same = pair(c, u).map(n => n.content).join();
+      goto(c, a1.nid); const two = pair(c, u).map(n => n.content).join();
+      // A tool round is one version: the call, its result and the answer after it.
+      c.leaf = u.nid; const k = add(c, { role: 'assistant', content: '', calls: [{ id: 'k', name: 'x', args: '{}' }] });
+      add(c, { role: 'tool', id: 'k', name: 'x', content: 'r' }); add(c, { role: 'assistant', content: 'f' });
+      return one === 'b,a1' && same === 'b,a1' && two === 'a1,b' && pair(c, u2) === null && turn(c, k).map(n => n.content).join() === ',r,f'
+        && turn(c, a1).length === 1 && pair(c, u).map(n => n.nid).join() === k.nid + ',' + b.nid;
+    }],
+    ['settings of one reply', () => {
+      const keep = [$('temp').value, store.get('temp', '')], p = { name: 'p', system: 'S', temp: '0.2', maxtok: '100', topp: '0', topk: '5', seed: '', stop: 'x\ny' };
+      const s = runSet(p, 'off'), f = fields(s), d = fields(runSet(undefined, 'high'));
+      return s.temperature === 0.2 && s.max_tokens === 100 && s.top_k === 5 && !('top_p' in s) && !('seed' in s) && s.stop.join() === 'x,y' && s.system === 'S' && s.think === 'off'
+        && !('think' in f) && !('system' in f) && f.reasoning_effort === 'off' && !f.chat_template_kwargs.enable_thinking && f.temperature === 0.2
+        && d.temperature === Number($('temp').value) && d.chat_template_kwargs.enable_thinking && $('temp').value === keep[0] && store.get('temp', '') === keep[1]
+        && setDiff(s, { ...s, temperature: 0.7, think: 'high' }).join() === 'temperature 0.2,think off' && setDiff({ a: 1 }, {}).join() === 'a 1';
+    }],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
     ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
   ];
