@@ -887,6 +887,22 @@ fn reads_a_chunked_body() {
     assert!(bad("2\r\nabXX\r\n0\r\n\r\n"));
 }
 
+/// A saved chat or a sandbox file may be larger than 8 MiB only when the guard passes its head; for anyone else (and
+/// for every other route) the claimed size alone ends the request.
+#[test]
+fn large_bodies_only_past_the_guard() {
+    let head = |path: &str, host: &str| format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", 9 << 20);
+    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost" && r.body.is_empty();
+    let err = |raw: String| rusting_strata::serve::read_request_with(&mut raw.as_bytes(), &guard).err().map(|e| e.to_string());
+    for p in ["/api/chat", "/api/sandbox/file"] {
+        assert_eq!(err(head(p, "evil.example.com")).as_deref(), Some("body too large"), "{p}");
+        // Past the guard the size is allowed; this body is just short.
+        assert_ne!(err(head(p, "localhost")).as_deref(), Some("body too large"), "{p}");
+    }
+    assert_eq!(err(head("/v1/chat/completions", "localhost")).as_deref(), Some("body too large"));
+    assert_eq!(read_request(&mut head("/api/chat", "localhost").as_bytes()).err().map(|e| e.to_string()).as_deref(), Some("body too large"));
+}
+
 /// Headers that claim an 8 MB body (Content-Length, or a first chunk of 0x7a1200 bytes) and then nothing: the body
 /// is read as it arrives, so no read asks the socket for the claimed size (a `read_exact` into a buffer of that size,
 /// allocated and zeroed first, did) and the request fails.

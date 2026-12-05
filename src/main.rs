@@ -2556,8 +2556,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
                 std::thread::spawn(move || {
+                    // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
+                    // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
+                    // POST. It also decides who may send the larger bodies of a saved chat or a sandbox file.
+                    let local = |r: &serve::Request| k.read().unwrap().any()
+                        || (c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[]));
+                    let tools_ok = |r: &serve::Request| local(r) && (r.method == "GET" || r.json) && {
+                        let k = k.read().unwrap();
+                        (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
+                    };
                     let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME))));
+                        .and_then(|_| serve::read_request_with(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), &tools_ok));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -2608,11 +2617,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
                             || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
-                        if !k.read().unwrap().any() && !(c.peer_addr().is_ok_and(|p| p.ip().to_canonical().is_loopback()) && !r.proxied && serve::host_ok(&r.host, "", &[])) {
+                        if !local(r) {
                             return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
                         }
-                        if let k = k.read().unwrap().clone() && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
-                            && (r.method == "GET" || r.json) {
+                        if tools_ok(r) {
                             if rusting_strata::chats::route(&r.method, route) {
                                 let (status, v) = rusting_strata::chats::answer(&store, &r.method, &r.path, &r.body);
                                 return reply(v, status);
