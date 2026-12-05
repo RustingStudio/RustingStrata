@@ -42,6 +42,10 @@ pub struct Gpu {
     next_mark: std::sync::atomic::AtomicUsize,
     /// Host ranges `pin_host` registered (start, end, the address registered): `htod` copies from them directly.
     pinned: std::sync::RwLock<Vec<(usize, usize, usize)>>,
+    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
+    beside: std::sync::atomic::AtomicBool,
+    /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
+    beside_lag: Mutex<Option<usize>>,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -244,7 +248,7 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -642,8 +646,11 @@ impl Backend for Gpu {
         Ok(b)
     }
 
-    /// `htod_on` the kernels' stream.
-    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.stream, src, dst, off) }
+    /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
+    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        self.htod_on(st, src, dst, off)
+    }
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
@@ -697,6 +704,31 @@ impl Backend for Gpu {
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+
+    fn beside_overlaps(&self) -> bool { true }
+
+    /// CUDA's shape on the copy queue `htod_side` already has: the side queue waits for the main one as it stands
+    /// now, `f`'s copies queue there beside its launches, and the main queue waits on the PREVIOUS `beside`'s mark
+    /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
+    /// waited on at the next `beside`, one mark later, and a wait on a wrapped slot over-synchronises, which is safe.
+    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let start = self.mark(self.stream)?;
+        self.wait_mark(self.side, start)?;
+        self.beside.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = f();
+        self.beside.store(false, std::sync::atomic::Ordering::Relaxed);
+        let m = self.mark(self.side)?;
+        // Only the previous beside's copies: waiting on this one would put the kernels behind them.
+        if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
+        r
+    }
+
+    /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
+    fn beside_join(&self) -> anyhow::Result<()> {
+        self.beside_lag.lock().unwrap().take();
+        let m = self.mark(self.side)?;
+        self.wait_mark(self.stream, m)
+    }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
