@@ -2056,9 +2056,15 @@ impl<'a> GpuModel<'a> {
         v
     }
 
-    /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt).
+    /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
+    /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
+        if self.windowed(self.cur) {
+            let mut p = Some(&mut *self);
+            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+            return Ok(());
+        }
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
