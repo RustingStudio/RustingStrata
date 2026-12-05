@@ -211,8 +211,12 @@ impl Gguf {
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {
-        Self::open_one(path, 0, false, MoeOptions::default()).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
+        Self::head(path).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
     }
+
+    /// The first shard of a model, opened for its metadata and tensor list only: the file is not read into the page
+    /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
+    pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
     fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;

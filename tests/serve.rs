@@ -276,6 +276,29 @@ fn lists_models_once_per_split() {
     assert_eq!(l, [("a.gguf".into(), "a.gguf".into(), 3), ("org/repo/big-00001-of-00002.gguf".into(), "org/repo/big-00001-of-00002.gguf".into(), 12)]);
 }
 
+/// Issue #211: a LoRA adapter and a DFlash drafter are not models to load, so the list leaves them out.
+#[test]
+fn list_leaves_out_adapters_and_drafters() {
+    let d = std::env::temp_dir().join(format!("strata-list-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, k, v) in [("model.gguf", "general.architecture", "qwen35"), ("lora.gguf", "general.type", "adapter"), ("draft.gguf", "general.architecture", "dflash")] {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend(1u64.to_le_bytes()); // kv
+        for (s, ty) in [(k, Some(8u32)), (v, None)] {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+            if let Some(ty) = ty { b.extend(ty.to_le_bytes()); }
+        }
+        std::fs::write(d.join(f), b).unwrap();
+    }
+    let l: Vec<_> = list_models(&d).into_iter().map(|m| m.0).collect();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(l, ["model.gguf"]);
+}
+
 #[test]
 fn lists_hub_cache_models_from_main_snapshot() {
     let d = std::env::temp_dir().join(format!("strata-hub-{}", std::process::id()));

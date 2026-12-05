@@ -174,8 +174,10 @@ pub struct ClipModel {
 }
 
 impl ClipModel {
-    pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
-        let g = Gguf::open(path)?;
+    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open(path)?, path) }
+
+    /// `open` of an opened file; `find_sibling` gives it `Gguf::head`, which asks what the file is without reading it.
+    fn of(g: Gguf, path: &Path) -> anyhow::Result<ClipModel> {
         // A model GGUF with the vision tower embedded (clip.vision.* keys and v.* tensors next to the text
         // model's) opens as its own projector; a separate file must say it is one.
         if !has_embedded_vision(&g) {
@@ -231,7 +233,7 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
         .collect();
     found.sort();
-    found.into_iter().find(|p| match ClipModel::open(p) {
+    found.into_iter().find(|p| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
         Ok(_) => true,
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
     })
@@ -245,7 +247,7 @@ fn has_embedded_vision(g: &Gguf) -> bool {
 
 /// `model` itself when it embeds a vision tower (see `has_embedded_vision`), so no `--mmproj` is needed.
 pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
-    let g = Gguf::open(model).ok()?;
+    let g = Gguf::head(model).ok()?;
     has_embedded_vision(&g).then(|| model.to_path_buf())
 }
 
