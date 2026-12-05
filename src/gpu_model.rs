@@ -1630,6 +1630,8 @@ impl<'a> GpuModel<'a> {
         if self.windowed(s) { return Ok(()) }
         let e = match self.kv_need(s, upto) { Ok(()) => return Ok(()), Err(e) => e };
         if !e.is::<KvNoRoom>() || self.next.is_some() { return Err(e) }
+        // Vulkan's QSA kernels have no window offset: a sparse-attention model there keeps the out-of-VRAM error.
+        if self.qsa.is_some() && self.gpu.name() == "vulkan" { return Err(e) }
         let mut size = (upto - self.kv_drop[s]).max(2 * self.kv_cap[s]).next_multiple_of(self.kv0).min(self.ctx);
         for _ in 0..KV_LADDER {
             let cap = self.kv_cap[s];
