@@ -1273,6 +1273,25 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
+        // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
+        // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
+        // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
+        if cache.is_some() && std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram() {
+            let t0 = std::time::Instant::now();
+            let mut bytes = 0usize;
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
+                for name in crate::expert_cache::MATS {
+                    let Ok(w) = m.w.layer(il, name) else { continue };
+                    match gpu.pin_host(w.data) {
+                        Ok(true) => bytes += w.data.len(),
+                        Ok(false) => break 'pin,
+                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+                    }
+                }
+            }
+            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+        }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };

@@ -4497,6 +4497,8 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         (p.to_path_buf(), None)
     };
     if p.is_dir() && !gguf.exists() && !p.join("model.safetensors").exists() {
+        // A directory with shards picks the first shard, not `…-00001-of-00004`'s neighbours: `found.sort()` puts
+        // `…-00002-…` first once there are ten or more shards.
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut found: Vec<PathBuf> = rd
                 .flatten()
@@ -4504,8 +4506,10 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
                 .filter(|f| f.extension().and_then(|e| e.to_str()) == Some("gguf"))
                 .collect();
             found.sort();
-            if let Some(first) = found.into_iter().next() {
-                gguf = first;
+            let sharded = |f: &PathBuf| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("-of-"));
+            match found.iter().position(sharded) {
+                Some(i) => gguf = found.swap_remove(i),
+                None => { if let Some(first) = found.into_iter().next() { gguf = first; } }
             }
         }
     }

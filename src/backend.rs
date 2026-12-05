@@ -707,6 +707,9 @@ pub trait Backend: Send {
     /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA).
     /// The backend releases the registration on drop.
     fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
+    /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
+    fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
 
     fn moe_mailbox_optional(&self) -> bool { false }
 

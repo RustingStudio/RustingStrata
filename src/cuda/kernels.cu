@@ -5785,7 +5785,9 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
 #define ATT_TOK int t = blockIdx.x % nt; q += (size_t)t * nh * hd; part += (size_t)t * pz; step += 2 * t; if (sel) sel += (size_t)t * sst; \
                 if (kvt) { kc = (const u16*)kvt[2 * t]; vc = (const u16*)kvt[2 * t + 1]; }
 #define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
-#define ATT_RUN_CP(G) attn_decode_t<PER, G, (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+// The HIP launcher has no cp.async staging and asks for no K/V shared chunks (src/hip/mod.rs), so the HIP build must
+// not instantiate them: a CP kernel would write past the end of that block's shared memory.
+#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
 #define DEF_ATT(HD)                                                                                          \
     extern "C" __global__ void attn_decode_##HD(ATT_ARGS) {                                                  \
         constexpr int PER = HD / 32; ATT_TOK                                                                 \
@@ -6168,8 +6170,11 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         cp_async_wait<1>();  // sm_80+: this K tile, its V tile may still be in flight; sm_70: already copied here
 #endif
         __syncthreads();
-        // QSA: the tile's 8 blocks are bits (k0 >> 2) & 31 .. + 7 of one mask word per row. A warp whose 16 rows see
-        // none of them skips the tile (its keys would add exactly nothing).
+        // QSA: the tile's FA_BKL / 4 blocks are bits (k0 >> 2) & 31 .. + FA_BKL / 4 - 1 of one mask word per row,
+        // shifted down so bit (key - k0) >> 2 is the block of `key`. At 16-key tiles k0 is not a multiple of 32, so
+        // the shifted word must be read tile-relative and cut to the tile's 4 blocks. A warp whose 16 rows see none
+        // of them skips the tile (its keys would add exactly nothing).
+        constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
 #if __CUDA_ARCH__ < 800 && GEMM_TC
         // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
         int qp2[2][2];
@@ -6179,17 +6184,17 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #pragma unroll
             for (int p2 = 0; p2 < 2; p2++) {
                 qp2[j][p2] = pos0 + q0 + warp * 16 + 8 * j + (t4 & 1) + 2 * p2 + 4 * (g >> 2);
-                vis2[j][p2] = 0xff;
+                vis2[j][p2] = VM;
             }
         if (qm)
             for (int j = 0; j < 2; j++)
                 for (int p2 = 0; p2 < 2; p2++)
-                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
+                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VM;
         bool skip = qm && !__any_sync(0xffffffff, (vis2[0][0] | vis2[0][1] | vis2[1][0] | vis2[1][1]) != 0);
 #else
-        unsigned vis[2] = {0xff, 0xff};
+        unsigned vis[2] = {VM, VM};
         if (qm)
-            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
+            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VM;
         bool skip = qm && !__any_sync(0xffffffff, (vis[0] | vis[1]) != 0);
 #endif
         float s[FA_BKL / 8][4] = {};
@@ -6309,7 +6314,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         for (int e = 0; e < 2; e++) {
                             float& v = s2[kg][j][4 * p4 + 2 * p2 + e];
                             int key = k0 + 8 * (4 * kg + c) + (t4 & 2) + 4 * p4 + e;
-                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key >> 2) & 7)) & 1)) v = -INFINITY;
+                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key - k0) >> 2)) & 1)) v = -INFINITY;
                             mx = fmaxf(mx, v);
                         }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
@@ -6353,7 +6358,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         for (int nt = 0; nt < FA_BKL / 8; nt++)
             for (int e = 0; e < 4; e++) {
                 int key = k0 + nt * 8 + 2 * t4 + (e & 1), r = e >> 1;
-                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key >> 2) & 7)) & 1)) s[nt][e] = -INFINITY;
+                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key - k0) >> 2)) & 1)) s[nt][e] = -INFINITY;
                 mx[r] = fmaxf(mx[r], s[nt][e]);
             }
         float c[2], ms[2];

@@ -12,6 +12,16 @@ use crate::weights::Prefetch;
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
+/// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
+/// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
+/// Off by default because it is slower. A direct read moves the same bytes over the link as the copy (an expert's
+/// second 128-slot tile comes from the cache), but kernel reads reach ~11.8 GB/s against the DMA's 14.1, and blocks
+/// waiting on the bus hold the CUs that the resident experts' tiles would use. RX 9070 XT on PCIe 3.0 x16, this step loop
+/// on 10 GB of Qwen3.8-Flash-Next UD-IQ4_XS experts with a 4096-token chunk's slot counts: 2.91 ms a step staged,
+/// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
+/// staged, 894/892 in place. The logits are bit-identical either way.
+static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
 
@@ -918,10 +928,23 @@ impl GpuModel<'_> {
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
                     let ne0 = early_runs.len();
+                    let npin: Option<Vec<u64>> = if *ZERO_COPY {
+                        MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
+                    } else { None };
                     let slot_at = |j: usize, i: usize| lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64);
+                    // A run's expert addresses: its weights in the registered file (STRATA_ZERO_COPY_EXPERTS) or its
+                    // staging slot. Only experts missed at this layer read in place; the early (pre-staged) ones stay
+                    // in their slots.
+                    let run_at = |j: usize, run: &[(usize, usize)]| -> Vec<(usize, [u64; 3])> {
+                        run.iter().map(|&(e, i)| (e, match &npin {
+                            Some(b) if j >= ne0 => [0, 1, 2].map(|mi| b[mi] + (e * lx.mats[mi].bytes) as u64),
+                            _ => slot_at(j, i),
+                        })).collect()
+                    };
                     let staged: Vec<Vec<(usize, [u64; 3])>> = early_runs.iter().enumerate()
-                        .map(|(j, run)| run.iter().map(|&(e, i)| (e, slot_at(j, i))).collect())
-                        .chain(missed.chunks(STAGE).enumerate().map(|(jj, grp)| grp.iter().enumerate().map(|(i, &e)| (e, slot_at(ne0 + jj, i))).collect()))
+                        .map(|(j, run)| run_at(j, run))
+                        .chain(missed.chunks(STAGE).enumerate()
+                            .map(|(jj, grp)| run_at(ne0 + jj, &grp.iter().enumerate().map(|(i, &e)| (e, i)).collect::<Vec<_>>())))
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
@@ -987,6 +1010,7 @@ impl GpuModel<'_> {
                     // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
                     if !early.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
+                        if npin.is_some() { return Ok(()); }
                         let grp = &staged[j];
                         for (name, mat) in MATS.iter().zip(&lx.mats) {
                             let w = self.m.w.layer(il, name)?;
