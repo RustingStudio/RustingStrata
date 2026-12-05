@@ -673,6 +673,8 @@ pub struct GpuModel<'a> {
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
     kv_win: Vec<usize>,
     kv_drop: Vec<usize>,
+    /// Whether a slot that cannot grow may open such a window (`STRATA_KV_WINDOW=1`); off, it keeps the error.
+    kv_window_on: bool,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
     rows: Vec<(usize, usize)>,
     /// Tokens `step_rows` ran, for the placement cadence.
@@ -1352,7 +1354,8 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
-                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
+                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1628,12 +1631,15 @@ impl<'a> GpuModel<'a> {
     /// sliding window when the card has no VRAM for the growth: the slot grows as far as it can (`KV_LADDER` smaller
     /// sizes), keeps its rows, and its attention from then on sees the last `cap - kv_slack()` positions; `kv_room`
     /// drops the rows before that as the sequence passes them. The window stays until `reset`. Only a one-part model
-    /// windows, and only when the failed growth left every layer as it was; any other failure stays an error.
+    /// windows, only with `STRATA_KV_WINDOW=1`, and only when the failed growth left every layer as it was; any other
+    /// failure stays an error.
     fn kv_reserve(&mut self, upto: usize) -> anyhow::Result<()> {
         let s = self.cur;
         if self.windowed(s) { return Ok(()) }
         let e = match self.kv_need(s, upto) { Ok(()) => return Ok(()), Err(e) => e };
         if !e.is::<KvNoRoom>() || self.next.is_some() { return Err(e) }
+        // The window drops the first positions, BOS and the system prompt with them: only when asked for.
+        if !self.kv_window_on { return Err(e) }
         // Vulkan's QSA kernels have no window offset: a sparse-attention model there keeps the out-of-VRAM error.
         if self.qsa.is_some() && self.gpu.name() == "vulkan" { return Err(e) }
         // The MTP head's layer has a cache of the same rows that `kv_shift` does not move: it keeps the error too.
@@ -4616,8 +4622,15 @@ mod tests {
             let (p, n, fail) = (prompt(7020, 3), 40, 5632);
             let deltas = gm.layers.iter().filter(|l| matches!(l.mixer, super::Mixer::Delta { .. })).count();
             super::KV_FAIL_ABOVE.store(fail, Relaxed);
+            // Without STRATA_KV_WINDOW the out-of-VRAM error stays.
+            gm.kv_window_on = false;
+            let off = gm.prefill(&p);
+            gm.reset().unwrap();
+            gm.kv_window_on = true;
             let first = gm.prefill(&p);
             super::KV_FAIL_ABOVE.store(usize::MAX, Relaxed);
+            let off = off.err().expect("the slot opened a window without STRATA_KV_WINDOW");
+            assert!(off.chain().any(|c| c.to_string().contains("no VRAM to grow")), "{off:#}");
             let first = first.unwrap();
             let (cap, w, drop) = (gm.kv_cap[0], gm.kv_win[0], gm.kv_drop[0]);
             eprintln!("windowed: cap {cap}, window {w}, dropped {drop} of {} positions; {deltas} DeltaNet layers", p.len());

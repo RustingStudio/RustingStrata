@@ -173,10 +173,11 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
   slots get the difference. Qwen3.8-Flash-Next (q8, `--vram-margin 3000`, one slot) then decodes 37.7/35.2/44.7
   instead of 35.8/33.7/42.3 tok/s at 8K/32K/64K, with 144 to 1300 more experts resident.
-- A cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions (rounded up to 128) as a
-  sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's KV cache". A line says
-  where the window starts. Greedy output equals a full cache attending through the same window. With `--mtp`, and
-  for a QSA model on Vulkan, the error stays.
+- `STRATA_KV_WINDOW=1`: a cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions
+  (rounded up to 128) as a sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's
+  KV cache". A line says where the window starts. Greedy output equals a full cache attending through the same window.
+  The window drops BOS and the system prompt once it passes them, so it is off by default. With `--mtp`, and for a QSA
+  model on Vulkan, the error stays.
 
 ### Sampling
 
@@ -397,7 +398,8 @@ The server answers one request at a time. `serve --parallel N` (GPU) decodes up 
 
 - MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
 - For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
-  request whose cache cannot grow for lack of VRAM fails alone.
+  request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
+  (see [K/V cache](#kv-cache)).
 - From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
   load can then differ at near-ties from the same request run alone.
 - An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
