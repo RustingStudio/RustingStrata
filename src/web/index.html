@@ -138,6 +138,7 @@ input, select, textarea { background: var(--bg); border: 1px solid var(--line); 
 .code { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; background: var(--surface); }
 .code header { display: flex; justify-content: space-between; align-items: center; padding: 3px 4px 3px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
 .code pre { margin: 0; padding: 10px; overflow-x: auto; }
+.code header span { margin-right: auto; }
 .code pre code { background: none; padding: 0; }
 .code .k { color: var(--accent); } .code .s, .code .n { color: var(--num); } .code .c { color: var(--muted); }
 .katex-display { margin: 6px 0 10px; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
@@ -181,6 +182,31 @@ mark { background: var(--accent-soft); color: var(--accent); }
 .tcall summary { padding: 4px 8px; cursor: pointer; color: var(--muted); }
 .tcall.bad summary { color: var(--bad); }
 .tcall pre { margin: 0; padding: 8px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+/* Files of the chat (the sandbox folder): a second right-hand panel, and the chips of the files a tool call made. */
+#fpanel { position: fixed; right: 0; top: 0; bottom: 0; width: min(440px, 92vw); z-index: 5; border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; gap: 8px; padding: 8px 14px 14px; }
+body:not(.showfiles) #fpanel { display: none; }
+@media (min-width: 1100px) {
+  body.showfiles { grid-template-columns: 220px minmax(0, 1fr) min(480px, 38vw); }
+  body.showfiles #fpanel { position: static; grid-column: 3; grid-row: 1; width: auto; min-height: 0; z-index: auto; }
+}
+#fpanel [hidden] { display: none !important; }
+#fpanel.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
+#fpanel header, #fpanel .fbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#fpanel h3 { margin: 0 auto 0 0; font-size: 11px; font-weight: 400; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+#fpanel .note { margin: 0; }
+#fname { margin-right: auto; overflow-wrap: anywhere; }
+#flist { overflow-y: auto; display: flex; flex-direction: column; }
+.fitem { display: flex; justify-content: space-between; gap: 8px; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 7px 2px; color: inherit; font: inherit; cursor: pointer; }
+.fitem:hover { color: var(--accent); }
+.fitem small { color: var(--muted); white-space: nowrap; }
+#fview { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; }
+#fbody { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+#fbody iframe, #ftext { flex: 1; width: 100%; min-height: 50vh; border: 1px solid var(--line); }
+#fbody iframe { background: #fff; }
+#ftext { background: var(--bg); color: inherit; font: 12px/1.5 var(--mono); resize: none; padding: 8px; }
+#fbody img { max-width: 100%; align-self: flex-start; }
+#fbody pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.fchips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
 #mcplist .srv { margin: 6px 0; }
 #mcplist .srv label { display: flex; gap: 6px; align-items: baseline; }
 #mcplist .srv .t { margin-left: 22px; color: var(--muted); }
@@ -294,6 +320,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <button id="menu" class="ghost" type="button" aria-label="Chats"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     <select id="model" aria-label="Model"></select>
     <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
+    <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="file">files</button>
     <div id="status" role="status">connecting…</div>
   </div>
   <div id="chat"><div id="msgs"></div></div>
@@ -350,6 +377,29 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <h3>This computer <small id="threads"></small></h3>
     <div id="meters"></div>
   </section>
+</aside>
+
+<aside id="fpanel" aria-label="Files">
+  <header>
+    <h3>Files</h3>
+    <button id="fnew" class="act" type="button" data-ic="plus">new</button>
+    <button id="fup" class="act" type="button" data-ic="up">upload</button>
+    <input id="fupfile" type="file" multiple hidden>
+    <button id="fclose" class="act only" type="button" aria-label="Close files" title="Close" data-ic="x"></button>
+  </header>
+  <p class="note" id="fnote"></p>
+  <div id="flist"></div>
+  <div id="fview" hidden>
+    <div class="fbar">
+      <b id="fname"></b>
+      <button id="fedit" class="act" type="button" data-ic="edit">edit</button>
+      <button id="fsave" class="act" type="button" data-ic="check">save</button>
+      <button id="fdown" class="act" type="button" data-ic="down">download</button>
+      <button id="fdel" class="act danger" type="button" data-ic="trash">delete</button>
+      <button id="fback" class="act only" type="button" aria-label="Back to the list" title="Back to the list" data-ic="prev"></button>
+    </div>
+    <div id="fbody"></div>
+  </div>
 </aside>
 
 <dialog id="dlg" aria-label="Settings">
@@ -431,6 +481,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
   </div>
   <div class="tab" id="tab-tools" hidden>
+    <label>Run commands and files</label>
+    <div class="srv"><label style="display:flex;align-items:center;gap:6px"><input id="sbxon" type="checkbox" style="width:auto;flex:none"><span>sandbox (run_command, write_file)</span></label></div>
+    <p class="note" id="sbxnote">looking for Docker…</p>
+    <div class="row"><button id="sbxsetup" class="primary" type="button" hidden data-ic="down">set up</button></div>
     <label>MCP servers</label>
     <div id="mcplist"></div>
     <p class="note" id="mcpnote"></p>
@@ -449,7 +503,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <label for="key">API key, only if the server was started with --api-key</label>
     <input id="key" type="password" autocomplete="off">
     <p class="note">Other apps (Open WebUI, Jan, SillyTavern, code editors) can use this server: give them <code id="base"></code> as an OpenAI-compatible address.</p>
-    <label>Chats (kept only in this browser)</label>
+    <label id="chatsl">Chats (kept only in this browser)</label>
     <div class="row">
       <button id="exmd" type="button" data-ic="down">this chat as .md</button>
       <button id="exone" type="button" data-ic="down">this chat as .json</button>
@@ -486,7 +540,7 @@ const IC = {
   image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
   prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
   cmp: '<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/>',
-  down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
+  file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>', down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
 };
 const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
 for (const b of document.querySelectorAll('[data-ic]')) b.insertAdjacentHTML('afterbegin', ic(b.dataset.ic));
@@ -555,20 +609,21 @@ const status = (t, bad) => { $('status').textContent = t; $('status').className 
 let mcp = { servers: [] };
 const mcpOff = new Set(JSON.parse(store.get('mcp.off', '[]')));          // "server" or "server/tool"
 const toolName = (s, t) => (s + '__' + t).replace(/[^A-Za-z0-9_-]/g, '_');
-// The enabled tools as the chat API takes them, and the way back from a model-facing name to its server.
-function toolset(servers = mcp.servers, off = mcpOff) {
+// The enabled tools as the chat API takes them, and the way back from a model-facing name to its server. `sb` (the
+// sandbox status) adds the built-in `sandbox` server when its image is ready; its entries in `by` have `builtin`.
+function toolset(servers = mcp.servers, off = mcpOff, sb = sbx) {
   const defs = [], by = {};
-  for (const s of servers) for (const t of s.tools || []) {
+  for (const s of [...(sb?.ready ? [SANDBOX] : []), ...servers]) for (const t of s.tools || []) {
     if (off.has(s.name) || off.has(s.name + '/' + t.name)) continue;
     const name = toolName(s.name, t.name);
     if (by[name]) continue;                                            // two names that sanitize alike: the first wins
-    by[name] = { server: s.name, tool: t.name };
+    by[name] = { server: s.name, tool: t.name, ...(s === SANDBOX ? { builtin: true } : {}) };
     defs.push({ type: 'function', function: { name, description: t.description || '', parameters: t.inputSchema || { type: 'object', properties: {} } } });
   }
   return { defs, by };
 }
 function mcpShow() {
-  const n = toolset().defs.length, any = mcp.servers.some(s => (s.tools || []).length);
+  const n = toolset().defs.length, any = sbx.ready || mcp.servers.some(s => (s.tools || []).length);
   $('toolsl').hidden = !any;
   $('toolsn').textContent = n ? `tools ${n}` : 'tools';
   $('mcpnote').textContent = mcp.error ? mcp.error : mcp.servers.length ? `Servers come from ${mcp.path}.`
@@ -590,6 +645,43 @@ async function mcpLoad(reload) {
   mcpShow();
 }
 $('mcpreload').onclick = () => { $('mcpnote').textContent = 'starting servers…'; mcpLoad(true); };
+
+// The built-in sandbox: the model runs commands in a container, in a folder of its own for each chat (GET /api/sandbox,
+// POST /api/sandbox/setup). On and off like an MCP server, under the name "sandbox".
+let sbx = { available: false, ready: false };
+const SANDBOX = { name: 'sandbox', tools: [
+  { name: 'run_command', description: 'Run a shell command (Alpine Linux, /bin/sh) in this chat\'s folder, /workspace. There is no network. Returns the exit code, stdout, stderr and the files the command created or changed.',
+    inputSchema: { type: 'object', properties: { command: { type: 'string', description: 'The command line' }, timeout_seconds: { type: 'integer', description: 'Seconds before it is stopped: default 20, at most 60' } }, required: ['command'] } },
+  { name: 'write_file', description: 'Write a text file in this chat\'s folder, /workspace. Folders are made as needed.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Path inside the folder, such as src/main.py' }, content: { type: 'string' } }, required: ['path', 'content'] } },
+] };
+function sbxShow() {
+  const on = !mcpOff.has('sandbox');
+  $('sbxon').checked = on; $('sbxon').disabled = !sbx.ready;
+  $('sbxsetup').hidden = !sbx.available || sbx.ready;
+  if (!$('sbxsetup').disabled) $('sbxnote').textContent = sbx.forbidden ? sbx.error
+    : !sbx.available ? 'Docker is not installed here, or it does not answer, so the model cannot run commands. Install Docker and open this page again.'
+    : !sbx.ready ? 'The model can run commands in a locked-down container with no network, one folder per chat. Set it up once: it makes a small image, about a minute.'
+    : 'Commands run in a container with no network. Each chat has its own folder: see "files" at the top.';
+  mcpShow();
+}
+async function sbxLoad() {
+  try { sbx = await api('/api/sandbox'); } catch (e) { sbx = { available: false, ready: false, error: e.message, forbidden: true }; }
+  sbxShow();
+}
+$('sbxon').onchange = () => { $('sbxon').checked ? mcpOff.delete('sandbox') : mcpOff.add('sandbox'); store.set('mcp.off', JSON.stringify([...mcpOff])); sbxShow(); };
+$('sbxsetup').onclick = async () => {
+  const b = $('sbxsetup'), t0 = Date.now();
+  b.disabled = true;
+  const tick = () => { $('sbxnote').textContent = `Making the sandbox image… ${Math.round((Date.now() - t0) / 1000)} s (about a minute; you can keep chatting)`; };
+  tick(); const timer = setInterval(tick, 1000);
+  try { await api('/api/sandbox/setup', {}); $('sbxnote').textContent = 'The sandbox is ready.'; }
+  catch (e) { $('sbxnote').textContent = 'Setup failed: ' + e.message; }
+  clearInterval(timer); b.disabled = false;
+  const note = $('sbxnote').textContent;
+  await sbxLoad();
+  if (!sbx.ready) $('sbxnote').textContent = note;
+};
 for (const id of ['mcpauto', 'tools']) { $(id).checked = store.get(id, '') === '1'; $(id).onchange = () => store.set(id, $(id).checked ? '1' : ''); }
 for (const id of ['mcprounds', 'mcpmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => store.set(id, $(id).value); }
 
@@ -694,7 +786,71 @@ let chats = [];
 try { chats = JSON.parse(store.get('chats', '[]')); chats.forEach(migrate); } catch {}
 let cur = chats.find(c => c.id === store.get('cur', '')) || null;
 let busy = null;   // AbortController of the running reply
-const save = () => { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); store.set('cur', cur?.id || ''); };
+// Chats on disk: when the server's chat routes answer (this computer, or the admin key), each chat is a file there
+// (`chats/<id>.json`) and `chats` holds the index {id, title, at}; a chat's `nodes` load when it is opened (`opened`).
+// Otherwise everything stays in this browser's localStorage. `save(c)` writes chat `c` (default: the open one).
+let disk = false;
+const dirty = new Set();   // ids of chats to write to disk
+let flushTimer = 0;
+const diskOk = st => st === 200;   // GET /api/chats answered: the store is on; any refusal keeps the browser
+const chatOk = id => /^[a-z0-9]{6,40}$/.test(id);   // ids the server takes
+function save(c = cur) {
+  store.set('cur', cur?.id || '');
+  if (!disk) { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); return; }
+  if (c) dirty.add(c.id);
+  // While a reply streams, writes wait; `reply` saves again when it ends.
+  clearTimeout(flushTimer); flushTimer = setTimeout(flush, busy ? 2000 : 300);
+}
+async function flush(leaving) {
+  clearTimeout(flushTimer);
+  for (const id of [...dirty]) {
+    const c = chats.find(x => x.id === id);
+    dirty.delete(id);
+    if (!c?.nodes) continue;   // deleted, or never opened
+    const b = JSON.stringify(c);
+    try {
+      const r = await fetch('/api/chat', { method: 'POST', headers: headers(), body: b, keepalive: !!leaving && b.length < 6e4 });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || r.statusText);
+    } catch (e) { dirty.add(id); if (!leaving) status('Could not save the chat: ' + e.message, true); }
+  }
+}
+addEventListener('pagehide', () => { if (dirty.size) flush(true); });
+// Loads the messages of a chat from the index.
+async function opened(c) {
+  if (c && !c.nodes) Object.assign(c, migrate(await api('/api/chat?id=' + encodeURIComponent(c.id))));
+  return c;
+}
+// Switches to the disk store when the server takes it, and moves the chats still in this browser there (removed from
+// the browser only after every one was written).
+async function diskStart() {
+  let r;
+  try { r = await fetch('/api/chats', { headers: headers() }); } catch { return; }
+  if (!diskOk(r.status)) return;
+  const index = (await r.json()).chats;
+  let ok = true;
+  for (const c of chats) {
+    if (!chatOk(c.id)) c.id = chatId();
+    const there = index.find(x => x.id === c.id);
+    if (there && there.at >= c.at) continue;
+    try { await api('/api/chat', c); if (!there) index.push({ id: c.id, title: c.title, at: c.at }); else there.at = c.at; } catch { ok = false; }
+  }
+  if (!ok) { status('Some chats could not be moved to this computer\'s disk; they stay in this browser', true); return; }
+  try { localStorage.removeItem('strata.chats'); } catch {}
+  disk = true;
+  $('chatsl').textContent = 'Chats (kept on the server\'s disk)';
+  const want = cur?.id || store.get('cur', '');
+  chats = index;
+  cur = chats.find(c => c.id === want) || null;
+  try { await opened(cur); } catch { cur = null; }
+  if (!busy) show(); else list();
+}
+// Deletes a chat and its files.
+function forget(c) {
+  chats = chats.filter(x => x !== c);
+  dirty.delete(c.id);
+  if (disk) api('/api/chat/delete', { id: c.id }).catch(e => status('Could not delete the chat: ' + e.message, true));
+  api('/api/sandbox/delete', { chat: c.id }).catch(() => {});
+}
 
 // Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
 function sampler(get = id => $(id).value) {
@@ -739,8 +895,9 @@ const download = (name, text, type) => { const a = el('a'); a.href = URL.createO
 const pack = list => JSON.stringify({ version: 2, chats: list }, null, 1);
 const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
 // Takes chats from an export file (version 1: msgs, version 2: nodes); an existing chat is replaced only by a newer one.
-// Throws on any other file. Every node's parent must come before it, so a file cannot make a loop.
-function merge(text) {
+// Throws on any other file. Every node's parent must come before it, so a file cannot make a loop. With `reid` (the disk
+// store), a chat whose id the server would refuse gets a new one. The chats taken are marked to be saved.
+function merge(text, reid = disk) {
   const j = JSON.parse(text), inc = Array.isArray(j) ? j : j?.chats;
   const okCall = c => c && typeof c.id === 'string' && typeof c.name === 'string' && typeof c.args === 'string';
   const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall));
@@ -752,8 +909,9 @@ function merge(text) {
   for (const c of inc) {
     // Images are shown with <img src>: only inline data is kept, so an imported file cannot make the page fetch a URL.
     for (const m of migrate(c).nodes) if (m.images) m.images = Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('data:image/')) : [];
+    if (reid && !chatOk(c.id)) c.id = chatId();
     const k = chats.findIndex(x => x.id === c.id);
-    if (k < 0) { chats.push(c); n++; } else if (c.at > chats[k].at) { chats[k] = c; n++; }
+    if (k < 0) { chats.push(c); n++; dirty.add(c.id); } else if (c.at > chats[k].at) { chats[k] = c; n++; dirty.add(c.id); }
   }
   return n;
 }
@@ -761,7 +919,10 @@ const datanote = (t, bad) => { $('datanote').textContent = t; $('datanote').clas
 const fname = c => c.title.replace(/[^\w.-]+/g, '_').slice(0, 40) || 'chat';
 $('exmd').onclick = () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : datanote('Open a chat first.', true);
 $('exone').onclick = () => cur ? download(fname(cur) + '.json', pack([cur]), 'application/json') : datanote('Open a chat first.', true);
-$('exall').onclick = () => download('rustingstrata-chats.json', pack(chats), 'application/json');
+$('exall').onclick = async () => {
+  try { for (const c of chats) await opened(c); } catch (e) { return datanote('Export failed: ' + e.message, true); }
+  download('rustingstrata-chats.json', pack(chats), 'application/json');
+};
 $('imp').onclick = () => $('impfile').click();
 $('impfile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = '';
@@ -769,7 +930,8 @@ $('impfile').onchange = async e => {
   try {
     const n = merge(await f.text());
     cur = chats.find(c => c.id === cur?.id) || null;
-    save(); show();
+    await opened(cur);
+    save(null); show();
     datanote(`${n} chat${n === 1 ? '' : 's'} imported.`);
   } catch (err) { datanote('Import failed: ' + err.message, true); }
 };
@@ -818,28 +980,48 @@ function list() {
   box.replaceChildren();
   let last = '';
   for (const c of [...chats].sort((a, b) => b.at - a.at)) {
-    const has = m => m.content.toLowerCase().includes(q), hit = q && c.nodes.find(has);
-    if (q && !c.title.toLowerCase().includes(q) && !hit) continue;
+    // On disk, chats not opened yet are searched by the server (`found`).
+    const has = m => m.content.toLowerCase().includes(q), hit = q && c.nodes?.find(has);
+    if (q && !c.title.toLowerCase().includes(q) && !hit && !(!c.nodes && found?.has(c.id))) continue;
     const d = day(c.at);
     if (d !== last) { box.append(el('div', 'day', d)); last = d; }
     const it = el('div', 'item' + (c === cur ? ' on' : ''));
     const a = el('a'); a.href = '#'; a.textContent = c.title;
     // A match on another branch: that branch opens.
-    a.onclick = e => { e.preventDefault(); halt(); cur = c; if (hit && !path(c).some(has)) goto(c, hit.nid); save(); show(); document.body.classList.remove('showside'); };
+    a.onclick = async e => {
+      e.preventDefault(); halt();
+      try { await opened(c); } catch (err) { return status('Could not open the chat: ' + err.message, true); }
+      cur = c; const h = q && c.nodes.find(has);
+      if (h && !path(c).some(has)) { goto(c, h.nid); save(); } else store.set('cur', c.id);
+      show(); document.body.classList.remove('showside');
+    };
     const ren = act('edit', '', 'Rename chat ' + c.title);
     ren.onclick = () => rename(c, a);
     const del = act('trash', '', 'Delete chat ' + c.title); del.classList.add('danger');
-    del.onclick = () => { if (c === cur) { halt(); cur = null; } chats = chats.filter(x => x !== c); save(); show(); };
+    del.onclick = () => { if (c === cur) { halt(); cur = null; } forget(c); save(null); show(); };
     it.append(a, ren, del);
     box.append(it);
   }
   if (!box.childElementCount) box.append(el('div', 'day', q ? 'No chats match.' : 'Chats you start show up here.'));
 }
-$('find').oninput = list;
+let found = null, findTimer = 0;   // ids of the chats on disk whose file has the search text
+$('find').oninput = () => {
+  list();
+  clearTimeout(findTimer);
+  const q = $('find').value.trim();
+  if (disk && q) findTimer = setTimeout(async () => {
+    try { found = new Set((await api('/api/chats?q=' + encodeURIComponent(q))).chats.map(c => c.id)); } catch { found = null; }
+    if ($('find').value.trim() === q) list();
+  }, 250);
+};
 function rename(c, a) {
   const i = el('input'); i.value = c.title; i.setAttribute('aria-label', 'Chat name');
   let done = false;
-  const end = keep => { if (done) return; done = true; if (keep && i.value.trim()) { c.title = i.value.trim().slice(0, 80); save(); } list(); };
+  const end = async keep => {
+    if (done) return; done = true;
+    if (keep && i.value.trim() && i.value.trim() !== c.title) { try { await opened(c); c.title = i.value.trim().slice(0, 80); save(c); } catch (e) { status(e.message, true); } }
+    list();
+  };
   i.onkeydown = e => { if (e.key === 'Enter') end(true); if (e.key === 'Escape') { e.stopPropagation(); end(false); } };
   i.onblur = () => end(true);
   a.replaceWith(i); i.focus(); i.select();
@@ -933,7 +1115,8 @@ function md(s) {
   return s.split(/^```/m).map((part, i) => {
     if (!(i % 2)) return blocks(part);
     const nl = part.indexOf('\n'), lang = nl < 0 ? '' : part.slice(0, nl).trim().toLowerCase(), code = nl < 0 ? '' : part.slice(nl + 1).replace(/\n$/, '');
-    return `<div class="code"><header><span>${esc(lang || 'code')}</span><button type="button" class="act copy">${ic('copy')}copy</button></header><pre><code>${hl(code, lang)}</code></pre></div>`;
+    const extra = (/^(html?|svg)$/.test(lang) ? `<button type="button" class="act cprev">${ic('file')}preview</button>` : '') + `<button type="button" class="act csave">${ic('down')}save to files</button>`;
+    return `<div class="code"><header><span>${esc(lang || 'code')}</span>${extra}<button type="button" class="act copy">${ic('copy')}copy</button></header><pre><code>${hl(code, lang)}</code></pre></div>`;
   }).join('');
 }
 document.addEventListener('click', e => {
@@ -941,6 +1124,134 @@ document.addEventListener('click', e => {
   if (!b) return;
   const text = b.dataset.text ?? b.closest('.code').querySelector('code').textContent;
   navigator.clipboard?.writeText(text).then(() => { const o = b.innerHTML; b.innerHTML = ic('check') + 'copied'; setTimeout(() => b.innerHTML = o, 1200); });
+});
+
+// The files of the open chat: its sandbox folder (GET /api/sandbox/files, GET and POST /api/sandbox/file, POST
+// /api/sandbox/delete). Bytes come with the API key (`headers`) and are shown from blob URLs or as text; HTML and SVG
+// show in a frame that may run script but has no access to this page. While a command runs in the chat the server
+// answers 409: the panel says so and tries again.
+let fsel = null, furl = '';   // the file open in the panel {chat, path, text, blob, kind, saved}; its blob URL
+const fkind = p => /\.(png|jpe?g|gif|webp)$/i.test(p) ? 'image' : /\.(html?|svg)$/i.test(p) ? 'page' : 'text';
+const kb = n => n < 1024 ? n + ' B' : n < 2 ** 20 ? (n / 1024).toFixed(1) + ' KB' : (n / 2 ** 20).toFixed(1) + ' MB';
+const fnote = (t, bad) => { $('fnote').textContent = t; $('fnote').className = 'note' + (bad ? ' bad' : ''); };
+const fbusy = e => e.busy ? fnote('A command is running in this chat. Try again when it ends.') : fnote(e.message, true);
+const fopenp = () => document.body.classList.contains('showfiles');
+async function sfetch(path, body) {
+  const r = await fetch(path, body ? { method: 'POST', headers: headers(), body: JSON.stringify(body) } : { headers: headers() });
+  if (r.ok) return r;
+  const e = new Error((await r.json().catch(() => ({}))).error?.message || r.statusText);
+  e.busy = r.status === 409; throw e;
+}
+const fq = (c, p) => `/api/sandbox/file?chat=${c}&path=${encodeURIComponent(p)}`;
+let fretry = 0;
+async function files() {
+  if (!fopenp()) return;
+  const c = cur;
+  $('fnew').disabled = $('fup').disabled = !c;
+  if (fsel && fsel.chat !== c?.id) fview(null);
+  if (!c) { $('flist').replaceChildren(); return fnote('Each chat has its own folder of files. Send a first message, then add files here.'); }
+  try {
+    const j = await (await sfetch('/api/sandbox/files?chat=' + c.id)).json();
+    if (c !== cur) return;
+    fnote(j.files.length ? '' : 'No files yet. Upload or make one here, or let the model write them (turn on tools). A branched chat starts with no files.');
+    $('flist').replaceChildren(...j.files.map(f => {
+      const b = el('button', 'fitem', `<span>${esc(f.path)}</span><small>${kb(f.bytes)}</small>`); b.type = 'button';
+      b.onclick = () => fopen(f.path); return b;
+    }));
+  } catch (e) {
+    fbusy(e);
+    if (e.busy) { clearTimeout(fretry); fretry = setTimeout(files, 2000); }
+  }
+}
+async function fopen(path) {
+  const c = cur;
+  let blob;
+  try { blob = await (await sfetch(fq(c.id, path))).blob(); } catch (e) { return fbusy(e); }
+  if (c !== cur) return;
+  let text;
+  if (fkind(path) !== 'image' && blob.size <= 2 << 20) try { text = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer()); } catch {}
+  fsel = { chat: c.id, path, blob, text, kind: fkind(path), saved: true };
+  fnote(''); fview('view');
+}
+// Shows `fsel`: mode 'view' or 'edit', or null for the list.
+function fview(mode) {
+  URL.revokeObjectURL(furl); furl = '';
+  $('fview').hidden = !mode; $('flist').hidden = !!mode;
+  const b = $('fbody'), f = fsel;
+  if (!mode) { fsel = null; b.replaceChildren(); return; }
+  const text = typeof f.text === 'string';
+  $('fname').textContent = f.path;
+  $('fedit').hidden = mode === 'edit' || !text; $('fsave').hidden = mode !== 'edit';
+  $('fdown').hidden = !f.blob; $('fdel').hidden = !f.saved;
+  if (mode === 'edit') { const t = el('textarea'); t.id = 'ftext'; t.spellcheck = false; t.value = f.text; t.setAttribute('aria-label', 'Text of ' + f.path); b.replaceChildren(t); t.focus(); return; }
+  if (f.kind === 'image') { const i = el('img'); i.alt = f.path; i.src = furl = URL.createObjectURL(f.blob); b.replaceChildren(i); return; }
+  if (f.kind === 'page' && text) {
+    // Never allow-same-origin: with it the page's script could reach this page and its API key.
+    const fr = el('iframe'); fr.setAttribute('sandbox', 'allow-scripts'); fr.title = 'Preview of ' + f.path; fr.srcdoc = f.text;
+    b.replaceChildren(fr); return;
+  }
+  if (text) { const pre = el('pre'), code = el('code'); code.innerHTML = hl(f.text, f.path.split('.').pop().toLowerCase()); pre.append(code); b.replaceChildren(pre); return; }
+  b.replaceChildren(el('p', 'note', 'No preview for this file. Download it to open it.'));
+}
+// Opens the panel, and file `path` in it.
+function filesOpen(path) {
+  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel');
+  files();
+  if (path) fopen(path);
+}
+const chips = paths => { const d = el('div', 'fchips'); for (const p of paths) { const b = act('file', p, 'Open ' + p); b.onclick = () => filesOpen(p); d.append(b); } return d; };
+async function fwrite(f, body) {
+  try { await sfetch('/api/sandbox/file', { chat: f.chat, path: f.path, ...body }); return true; } catch (e) { fbusy(e); return false; }
+}
+async function fupload(list) {
+  const c = cur;
+  if (!c) return;
+  for (const f of list) {
+    if (f.size > 32 << 20) { fnote(`${f.name} is over 32 MB.`, true); continue; }
+    const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.slice(fr.result.indexOf(',') + 1)); fr.readAsDataURL(f); });
+    if (!await fwrite({ chat: c.id, path: f.name }, { base64: b64 })) return;
+  }
+  files();
+}
+$('fbtn').onclick = () => fopenp() ? document.body.classList.remove('showfiles') : filesOpen();
+$('fclose').onclick = () => document.body.classList.remove('showfiles');
+$('sbar').addEventListener('click', () => document.body.classList.remove('showfiles'));
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.target.closest?.('#ftext')) document.body.classList.remove('showfiles'); });
+$('fback').onclick = () => { fview(null); files(); };
+$('fedit').onclick = () => fview('edit');
+$('fsave').onclick = async () => {
+  const f = fsel, t = $('ftext').value;
+  if (!await fwrite(f, { content: t })) return;
+  fsel = { ...f, text: t, blob: new Blob([t], { type: 'text/plain' }), saved: true };
+  fnote(''); fview('view');
+};
+$('fdown').onclick = () => download(fsel.path.split('/').pop(), fsel.blob, fsel.blob.type);
+$('fdel').onclick = async () => {
+  const f = fsel;
+  if (!confirm(`Delete ${f.path}?`)) return;
+  try { await sfetch('/api/sandbox/delete', { chat: f.chat, path: f.path }); } catch (e) { return fbusy(e); }
+  fview(null); files();
+};
+$('fnew').onclick = () => {
+  const p = prompt('Name of the new file', 'notes.txt')?.trim();
+  if (!p || !cur) return;
+  fsel = { chat: cur.id, path: p, text: '', kind: fkind(p) }; fview('edit');
+};
+$('fup').onclick = () => $('fupfile').click();
+$('fupfile').onchange = e => { fupload([...e.target.files]); e.target.value = ''; };
+$('fpanel').addEventListener('dragover', e => { if (cur && e.dataTransfer.types.includes('Files')) { e.preventDefault(); $('fpanel').classList.add('dropping'); } });
+$('fpanel').addEventListener('dragleave', e => { if (!$('fpanel').contains(e.relatedTarget)) $('fpanel').classList.remove('dropping'); });
+$('fpanel').addEventListener('drop', e => { e.preventDefault(); $('fpanel').classList.remove('dropping'); fupload([...e.dataTransfer.files]); });
+// Code blocks of a reply: "preview" (HTML, SVG) shows the code in the panel, "save to files" writes it to the folder.
+const EXT = { javascript: 'js', python: 'py', rust: 'rs', bash: 'sh', shell: 'sh', zsh: 'sh', typescript: 'ts', markdown: 'md', yaml: 'yml', text: 'txt', code: 'txt', plain: 'txt' };
+document.addEventListener('click', async e => {
+  const b = e.target.closest('.cprev, .csave');
+  if (!b || !cur) return;
+  const box = b.closest('.code'), text = box.querySelector('code').textContent, lang = box.querySelector('header span').textContent;
+  const ext = EXT[lang] || (/^[a-z0-9]{1,8}$/.test(lang) ? lang : 'txt');
+  if (b.classList.contains('cprev')) { filesOpen(); fsel = { chat: cur.id, path: 'preview.' + ext, text, kind: 'page' }; fview('view'); return; }
+  const p = prompt('Save in this chat\'s files as', 'snippet.' + ext)?.trim();
+  if (p && await fwrite({ chat: cur.id, path: p }, { content: text })) filesOpen(p);
 });
 
 // Thinking is shown folded above the answer.
@@ -1011,7 +1322,7 @@ function delMsg(m) {
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
 function show() {
-  list();
+  list(); files();
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
   const box = $('msgs');
   box.replaceChildren();
@@ -1054,7 +1365,9 @@ function draw(box, list, end, pick) {
       const call = list.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
       s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
       pre.textContent = (call ? call.args + '\n\n' : '') + m.content;
-      d.append(s, pre); box.append(d); return;
+      d.append(s, pre); box.append(d);
+      if (m.files?.length) box.append(chips(m.files));
+      return;
     }
     // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
     if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
@@ -1188,30 +1501,15 @@ async function reply(cont, round = 0, set = runSet()) {
   // the calls are dropped then.
   let again = false;
   if (m.calls?.length) {
-    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value || 16000, results = [];
+    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value, results = [];
     if (err || finish !== 'tool_calls') {}
     else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in settings, tools.`, true);
     else {
       busy = new AbortController();
       $('send').innerHTML = ic('stop') + 'stop';
       for (const c of m.calls) {
-        const at = ts.by[c.name];
-        let content, bad = true;
         if (busy.signal.aborted) break;
-        if (!at) content = `There is no tool ${c.name}.`;
-        // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
-        else if (!$('mcpauto').checked && !confirm(`Run ${at.server} / ${at.tool}?\n\n${c.args}`)) content = 'The user did not allow this tool call.';
-        else {
-          status(`running ${at.server} / ${at.tool}…`);
-          try {
-            let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
-            // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
-            const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, busy.signal);
-            content = r.content.length > cap ? r.content.slice(0, cap) + `\n[cut: ${r.content.length - cap} more characters]` : r.content;
-            bad = r.is_error;
-          } catch (e) { content = 'The tool failed: ' + e.message; }
-        }
-        results.push({ role: 'tool', id: c.id, name: c.name, content, error: bad });
+        results.push(await runTool(chat, c, ts, busy.signal, cap));
       }
       again = results.length === m.calls.length && !busy.signal.aborted;
       busy = null;
@@ -1225,10 +1523,51 @@ async function reply(cont, round = 0, set = runSet()) {
     }
   }
   chat.at = Date.now();
-  save();
+  save(chat);
   if (chat === cur) show(); else list();
   stats();
   if (again) return reply(false, round + 1, set);
+}
+// Runs one tool call `c` {id, name, args} of a reply in `chat`: the tool message for it {role, id, name, content, error},
+// with `files` (paths) when the sandbox made or changed files. `ts` is the `toolset` of the reply; `signal` stops the
+// wait; `cap` cuts long results; `ask` asks first (the browser's confirm box).
+async function runTool(chat, c, ts = toolset(), signal, cap = +$('mcpmax').value, ask = !$('mcpauto').checked) {
+  const at = ts.by[c.name], out = { role: 'tool', id: c.id, name: c.name, content: '', error: true };
+  if (!at) return { ...out, content: `There is no tool ${c.name}.` };
+  let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
+  // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
+  const q = !at.builtin ? `Run ${at.server} / ${at.tool}?\n\n${c.args}` : at.tool === 'run_command' ? `Run this command in the sandbox?\n\n${args.command}`
+    : `Write the file ${args.path} in the sandbox?\n\n${String(args.content ?? '').slice(0, 2000)}`;
+  if (ask && !confirm(q)) return { ...out, content: 'The user did not allow this tool call.' };
+  status(`running ${at.server} / ${at.tool}…`);
+  try {
+    if (!at.builtin) {
+      // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
+      const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, signal);
+      Object.assign(out, { content: r.content, error: r.is_error });
+    } else if (at.tool === 'run_command') {
+      const r = await api('/api/sandbox/run', { chat: chat.id, command: String(args.command ?? ''), ...(args.timeout_seconds ? { timeout_seconds: +args.timeout_seconds } : {}) }, signal);
+      Object.assign(out, { content: sandboxText(r), error: false, files: r.files.map(f => f.path) });
+    } else {
+      const r = await api('/api/sandbox/file', { chat: chat.id, path: String(args.path ?? ''), content: String(args.content ?? '') }, signal);
+      Object.assign(out, { content: `Wrote ${args.path} (${r.bytes} bytes).`, error: false, files: [String(args.path)] });
+    }
+  } catch (e) { out.content = 'The tool failed: ' + e.message; }
+  status('');
+  if (at.builtin && chat === cur) files();
+  const k = cap || 16000;
+  if (out.content.length > k) out.content = out.content.slice(0, k) + `\n[cut: ${out.content.length - k} more characters]`;
+  if (!out.files?.length) delete out.files;
+  return out;
+}
+// The result of a sandbox run as the model reads it: short, the parts that are there.
+function sandboxText(r) {
+  const t = [r.timed_out ? 'timed out: the command was stopped' : `exit code ${r.exit_code}`];
+  if (r.stdout) t.push('stdout:\n' + r.stdout.trimEnd());
+  if (r.stderr) t.push('stderr:\n' + r.stderr.trimEnd());
+  if (r.truncated) t.push('[the output was cut at 64 KB]');
+  if (r.files?.length) t.push('files created or changed: ' + r.files.map(f => `${f.path} (${f.bytes} bytes)`).join(', '));
+  return t.join('\n');
 }
 let flow = null;   // AbortController of a run of replies (`runs`); "stop" ends the whole run
 const halt = () => { busy?.abort(); flow?.abort(); };
@@ -1253,7 +1592,7 @@ async function runs(u, jobs) {
   if (flow === f) flow = null;
   if (made.length < 2) return;
   goto(chat, made[0].nid); u.cmp = made[1].nid;
-  save();
+  save(chat);
   if (chat === cur) show();
 }
 function send(text) {
@@ -1611,7 +1950,7 @@ function selftest() {
     ['tool names', () => toolName('my files', 'read.file') === 'my_files__read_file'],
     ['toolset skips what is off', () => {
       const sv = [{ name: 'a', tools: [{ name: 'x', description: 'd', inputSchema: { type: 'object' } }, { name: 'y' }] }, { name: 'b', tools: [{ name: 'x' }] }];
-      const t = toolset(sv, new Set(['a/y', 'b']));
+      const t = toolset(sv, new Set(['a/y', 'b']), {});
       return t.defs.length === 1 && t.defs[0].function.name === 'a__x' && t.by.a__x.server === 'a' && t.by.a__x.tool === 'x' && t.defs[0].function.parameters.type === 'object';
     }],
     ['history carries calls and results', () => {
@@ -1702,6 +2041,24 @@ function selftest() {
         && setDiff(s, { ...s, temperature: 0.7, think: 'high' }).join() === 'temperature 0.2,think off' && setDiff({ a: 1 }, {}).join() === 'a 1';
     }],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
+    ['toolset has the sandbox when it is ready and on', () => {
+      const on = toolset([], new Set(), { ready: true }), names = on.defs.map(d => d.function.name).join();
+      return names === 'sandbox__run_command,sandbox__write_file' && on.by.sandbox__run_command.builtin && on.defs[0].function.parameters.required[0] === 'command'
+        && !toolset([], new Set(), { ready: false }).defs.length && !toolset([], new Set(['sandbox']), { ready: true }).defs.length
+        && !toolset([{ name: 'a', tools: [{ name: 'x' }] }], new Set(), {}).by.a__x.builtin;
+    }],
+    ['the result of a run, as the model reads it', () => {
+      const a = sandboxText({ exit_code: 0, stdout: 'hi\n', stderr: '', timed_out: false, truncated: false, files: [{ path: 'out/f.txt', bytes: 3 }] });
+      const b = sandboxText({ exit_code: null, stdout: '', stderr: 'e\n', timed_out: true, truncated: true, files: [] });
+      return a === 'exit code 0\nstdout:\nhi\nfiles created or changed: out/f.txt (3 bytes)' && b === 'timed out: the command was stopped\nstderr:\ne\n[the output was cut at 64 KB]';
+    }],
+    ['chats go to disk only when the server takes them', () => diskOk(200) && ![401, 403, 404, 500].some(diskOk) && chatOk('m1abc2xyz') && chatOk(chatId()) && !chatOk('t1') && !chatOk('Ab_cdef') && !chatOk('../abcdef')],
+    ['import gives a new id to a chat the server would refuse', () => {
+      const c = { id: 'Not/ok', title: 't', at: 1, msgs: [{ role: 'user', content: 'q' }] };
+      const re = swap([], () => merge(v1([c]), true) === 1 && chatOk(chats[0].id)), keep = swap([], () => merge(v1([c]), false) === 1 && chats[0].id === 'Not/ok');
+      const good = swap([], () => merge(v1([{ ...c, id: 'abcdef12' }]), true) === 1 && chats[0].id === 'abcdef12');
+      return re && keep && good;
+    }],
     ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
@@ -1715,6 +2072,8 @@ models();
 poll(true);
 stats();
 mcpLoad();
+sbxLoad();
+diskStart();
 </script>
 </body>
 </html>
