@@ -1,6 +1,6 @@
 # HIP micro-benchmarks
 
-Device-side probes behind the decisions in `docs/HIP.md`. Build and run with the ROCm compiler; they need no model and
+Device-side probes for the HIP backend (`docs/HIP.md`). Build and run with the ROCm compiler; they need no model and
 no RustingStrata binary:
 
 ```sh
