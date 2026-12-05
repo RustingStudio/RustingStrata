@@ -831,8 +831,10 @@ impl<'a> GpuModel<'a> {
         // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
-        // `STRATA_KV_GROW_MOE=1` grows a model with experts' one slot too (the expert slots give up what the KV takes).
-        let grow = (ns > 1 && !c.is_moe() || std::env::var_os("STRATA_KV_GROW_MOE").is_some()) && ctx > KV_START
+        // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
+        // takes); with `--parallel` each slot of such a model keeps `ctx`.
+        let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
+        let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
             && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
