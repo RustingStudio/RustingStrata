@@ -1772,8 +1772,9 @@ mod tests {
                         for b in 0..hd / 32 {
                             v[r * row_w + hd / 2 + b] = half::f16::from_f32((rnd().abs() + 0.05) * 0.01).to_bits();
                             for i in 0..16 {
-                                let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
-                                v[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                                // Two signed bytes a word, the even element low: both halves of the layout.
+                                let (lo, hi) = ((rnd() * 25.0) as i8 as u8, (rnd() * 25.0) as i8 as u8);
+                                v[r * row_w + b * 16 + i] = lo as u16 | (hi as u16) << 8;
                             }
                         }
                     } else {
@@ -1786,8 +1787,9 @@ mod tests {
             let vc = mk(&mut rnd);
             let pos = depth - 1;
             let mut outs = Vec::new();
+            // One query for both regimes, so they differ only in the kernel.
+            let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
             for gq_min in [i32::MAX, 0] {
-                let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
                 let gq = g.alloc(4 * q.len()).unwrap();
                 let gk = g.alloc(2 * kc.len()).unwrap();
                 let gv = g.alloc(2 * vc.len()).unwrap();
