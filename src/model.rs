@@ -1866,6 +1866,7 @@ mod tests {
 
     #[test]
     fn sensenova_loop_mhc_cpu_matches_gpu() {
+        if crate::cuda::kv_mode() != 0 { eprintln!("skipping: quantized KV caches change the numerics"); return; }
         let dir = std::env::temp_dir().join(format!("strata_snloop_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

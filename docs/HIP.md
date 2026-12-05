@@ -213,6 +213,11 @@ By default HIP runs Inkling 2 on the faster attention and controller kernels. Th
 text can differ from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels.
 `STRATA_DS_FAST_KERNELS=0` selects the older kernels, and `1` the faster ones under `--fixed-experts` too.
 
+On WMMA cards the prompt attention is `ink_attn_prefill_128_wm` and the decode attention `ink_attn_128_g3`
+(three query heads sharing a KV head in one block). Both run the `q8` cache format on either side, so `--kv` pairs
+like `f16-q8` and `q8` keep the fast kernels: q8 K rows ride through shared memory as packed 8-byte units and are
+expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4.
+
 `bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
 
 | | pp 4096 | decode |
