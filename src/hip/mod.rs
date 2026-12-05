@@ -1571,7 +1571,8 @@ impl Backend for Gpu {
     }
     fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(hd == 256, "attn_prefill_gather: head_dim {hd} unsupported (256 only)");
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
         anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
         launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
