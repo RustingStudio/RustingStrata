@@ -118,7 +118,8 @@ input, select, textarea { background: var(--bg); border: 1px solid var(--line); 
 .umsg > button { margin-right: 6px; }
 .meta span { margin-right: 6px; }
 .umsg .meta { margin-top: 2px; opacity: 0; }
-.umsg:hover .meta, .umsg:focus-within .meta { opacity: 1; }
+.umsg:hover .meta, .umsg:focus-within .meta, .umsg .meta:has(.vers) { opacity: 1; }
+.vers { display: inline-flex; align-items: center; gap: 2px; } .meta .vers span { margin: 0; }
 .a { overflow-wrap: anywhere; }
 .a.error .body { color: var(--bad); }
 .body > :first-child { margin-top: 0; } .body > :last-child { margin-bottom: 0; }
@@ -470,6 +471,7 @@ const IC = {
   regen: '<path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7"/>', cont: '<path d="M5 5l9 7-9 7zM19 5v14"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>', prompt: '<path d="M5 8l4 4-4 4M12 16h7"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
+  prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
   down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
 };
 const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
@@ -592,9 +594,54 @@ $('settings').onclick = () => openSettings('models');
 $('close').onclick = () => $('dlg').close();
 $('dlg').addEventListener('click', e => { if (e.target === $('dlg')) $('dlg').close(); });
 
-// Chats, kept in this browser: {id, title, at, system, msgs: [{role, content, think, thinkS, finish, meta, error, images}]}.
+// Chats, kept in this browser: {id, title, at, system, nodes, leaf}. A chat is a tree: each node is a message
+// {role, content, think, thinkS, finish, meta, error, images, calls} plus `nid`, `up` (parent nid or null), `at`, and on
+// generated replies `model` and `set`. `pick` is the child last used, so a version switch comes back to the same tip.
+// `leaf` ends the active path. Nodes are stored parents first (add, migrate, branch and import keep that).
+const node = (chat, id) => chat.nodes.find(n => n.nid === id);
+const kids = (chat, id) => chat.nodes.filter(n => n.up === id);
+function path(chat) { const out = []; for (let n = chat && node(chat, chat.leaf); n; n = node(chat, n.up)) out.unshift(n); return out; }
+function add(chat, msg) {
+  let nid; do nid = Math.random().toString(36).slice(2, 8); while (node(chat, nid));
+  const up = node(chat, chat.leaf);
+  if (up) up.pick = nid;
+  chat.nodes.push(Object.assign(msg, { nid, up: up ? up.nid : null, at: Date.now() }));
+  chat.leaf = nid;
+  return msg;
+}
+function goto(chat, nid) {
+  let n = node(chat, nid);
+  if (!n) return;
+  for (let k; (k = kids(chat, n.nid)).length;) n = k.find(x => x.nid === n.pick) || k.at(-1);
+  chat.leaf = n.nid;
+  path(chat).forEach((x, i, p) => { if (p[i + 1]) x.pick = p[i + 1].nid; });
+}
+// Removes a node and everything under it; when the leaf was there, shows a sibling or else the parent.
+function cut(chat, nid) {
+  const n = node(chat, nid), gone = new Set([nid]);
+  if (!n) return;
+  for (const x of chat.nodes) if (gone.has(x.up)) gone.add(x.nid);
+  const s = kids(chat, n.up), i = s.indexOf(n), next = s[i - 1] || s[i + 1];
+  chat.nodes = chat.nodes.filter(x => !gone.has(x.nid));
+  if (!gone.has(chat.leaf)) return;
+  if (next) goto(chat, next.nid); else chat.leaf = n.up;
+}
+// A new chat holding a copy of the active path up to `nid`.
+function branch(chat, nid) {
+  const p = path(chat), nodes = structuredClone(p.slice(0, p.findIndex(n => n.nid === nid) + 1));
+  return { id: chatId(), title: chat.title + ' (branch)', at: Date.now(), system: chat.system, nodes, leaf: nodes.at(-1)?.nid ?? null };
+}
+// A chat of the old flat format ({msgs}) becomes a line of nodes.
+function migrate(c) {
+  if (Array.isArray(c.nodes)) return c;
+  c.nodes = []; c.leaf = null;
+  for (const m of c.msgs || []) add(c, m).at = c.at;
+  delete c.msgs;
+  return c;
+}
+const chatId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let chats = [];
-try { chats = JSON.parse(store.get('chats', '[]')); } catch {}
+try { chats = JSON.parse(store.get('chats', '[]')); chats.forEach(migrate); } catch {}
 let cur = chats.find(c => c.id === store.get('cur', '')) || null;
 let busy = null;   // AbortController of the running reply
 const save = () => { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); store.set('cur', cur?.id || ''); };
@@ -631,19 +678,22 @@ $('csys').onclick = () => { openSettings('chat'); $('csystem').focus(); };
 
 // Export and import.
 const download = (name, text, type) => { const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
-const pack = list => JSON.stringify({ version: 1, chats: list }, null, 1);
-const chatMd = c => `# ${c.title}\n\n` + c.msgs.filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
-// Takes chats from an export file; an existing chat is replaced only by a newer one. Throws on any other file.
+const pack = list => JSON.stringify({ version: 2, chats: list }, null, 1);
+const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
+// Takes chats from an export file (version 1: msgs, version 2: nodes); an existing chat is replaced only by a newer one.
+// Throws on any other file. Every node's parent must come before it, so a file cannot make a loop.
 function merge(text) {
   const j = JSON.parse(text), inc = Array.isArray(j) ? j : j?.chats;
   const okCall = c => c && typeof c.id === 'string' && typeof c.name === 'string' && typeof c.args === 'string';
   const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall));
-  if (!Array.isArray(inc) || !inc.every(c => c && typeof c.id === 'string' && typeof c.title === 'string' && typeof c.at === 'number' && Array.isArray(c.msgs) && c.msgs.every(okMsg)))
+  const okTree = c => { const seen = new Set(); return Array.isArray(c.nodes) && (c.leaf === null || typeof c.leaf === 'string')
+    && c.nodes.every(n => okMsg(n) && typeof n.nid === 'string' && !seen.has(n.nid) && (n.up === null || seen.has(n.up)) && seen.add(n.nid)); };
+  if (!Array.isArray(inc) || !inc.every(c => c && typeof c.id === 'string' && typeof c.title === 'string' && typeof c.at === 'number' && (okTree(c) || !c.nodes && Array.isArray(c.msgs) && c.msgs.every(okMsg))))
     throw new Error('not a RustingStrata chat export');
   let n = 0;
   for (const c of inc) {
     // Images are shown with <img src>: only inline data is kept, so an imported file cannot make the page fetch a URL.
-    for (const m of c.msgs) if (m.images) m.images = Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('data:image/')) : [];
+    for (const m of migrate(c).nodes) if (m.images) m.images = Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('data:image/')) : [];
     const k = chats.findIndex(x => x.id === c.id);
     if (k < 0) { chats.push(c); n++; } else if (c.at > chats[k].at) { chats[k] = c; n++; }
   }
@@ -710,12 +760,14 @@ function list() {
   box.replaceChildren();
   let last = '';
   for (const c of [...chats].sort((a, b) => b.at - a.at)) {
-    if (q && !c.title.toLowerCase().includes(q) && !c.msgs.some(m => m.content.toLowerCase().includes(q))) continue;
+    const has = m => m.content.toLowerCase().includes(q), hit = q && c.nodes.find(has);
+    if (q && !c.title.toLowerCase().includes(q) && !hit) continue;
     const d = day(c.at);
     if (d !== last) { box.append(el('div', 'day', d)); last = d; }
     const it = el('div', 'item' + (c === cur ? ' on' : ''));
     const a = el('a'); a.href = '#'; a.textContent = c.title;
-    a.onclick = e => { e.preventDefault(); if (busy) busy.abort(); cur = c; save(); show(); document.body.classList.remove('showside'); };
+    // A match on another branch: that branch opens.
+    a.onclick = e => { e.preventDefault(); if (busy) busy.abort(); cur = c; if (hit && !path(c).some(has)) goto(c, hit.nid); save(); show(); document.body.classList.remove('showside'); };
     const ren = act('edit', '', 'Rename chat ' + c.title);
     ren.onclick = () => rename(c, a);
     const del = act('trash', '', 'Delete chat ' + c.title); del.classList.add('danger');
@@ -843,35 +895,46 @@ function body(node, m, live) {
   const lastEl = node.lastElementChild;
   (lastEl && !lastEl.matches('details') ? (lastEl.matches('ul, ol') ? lastEl.lastElementChild : lastEl.matches('.code') ? lastEl.querySelector('code') : lastEl) : node).classList.add('caret');
 }
-function metaLine(m, i, isLast) {
-  const d = el('div', 'meta');
-  for (const t of m.meta || []) d.append(el('span', '', esc(t)));
-  const btn = (icon, label, fn) => { const b = act(icon, label); if (fn) b.onclick = fn; d.append(b); return b; };
-  if (m.role === 'user') btn('edit', 'edit', () => edit(i, d.parentElement));
-  else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
-  if (isLast && m.role === 'assistant') {
-    btn('regen', 'regenerate', regenerate);
-    // A reply cut inside its thinking has no answer text to continue.
-    if (!m.error && m.content && (m.finish === 'length' || m.finish === 'abort')) btn('cont', 'continue', () => { if (!busy) reply(true); });
-  }
-  btn('trash', 'delete', () => delMsg(i)).classList.add('danger');
+// `‹ 2/3 ›` over the siblings of a node; null when it has none.
+function vers(m) {
+  const s = kids(cur, m.up), i = s.indexOf(m);
+  if (s.length < 2) return null;
+  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { goto(cur, s[k].nid); save(); show(); } };
+  const a = act('prev', '', 'Previous version'), b = act('next', '', 'Next version');
+  a.disabled = !i; b.disabled = i === s.length - 1; a.onclick = () => go(i - 1); b.onclick = () => go(i + 1);
+  d.append(a, el('span', '', `${i + 1}/${s.length}`), b);
   return d;
 }
-function edit(i, node) {
+function metaLine(m, isLast) {
+  const d = el('div', 'meta'), v = vers(m);
+  if (v) d.append(v);
+  for (const t of m.meta || []) d.append(el('span', '', esc(t)));
+  const btn = (icon, label, fn) => { const b = act(icon, label); if (fn) b.onclick = fn; d.append(b); return b; };
+  if (m.role === 'user') btn('edit', 'edit', () => edit(m, d.parentElement));
+  else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
+  // A user message at the end (after a branch or a delete) can be answered.
+  if (m.role === 'assistant' || isLast) btn('regen', m.role === 'user' ? 'reply' : 'regenerate', () => regenerate(m));
+  // A reply cut inside its thinking has no answer text to continue.
+  if (isLast && m.role === 'assistant' && !m.error && m.content && (m.finish === 'length' || m.finish === 'abort')) btn('cont', 'continue', () => { if (!busy) reply(true); });
+  btn('branch', 'branch', () => { if (busy) return; cur = branch(cur, m.nid); chats.push(cur); save(); show(); });
+  btn('trash', 'delete', () => delMsg(m)).classList.add('danger');
+  return d;
+}
+// The edited text becomes a new version of the message; the old one and its replies stay.
+function edit(m, node) {
   if (busy) return;
-  const m = cur.msgs[i], ta = el('textarea'); ta.value = m.content; ta.rows = Math.min(12, m.content.split('\n').length + 1); ta.setAttribute('aria-label', 'Edit message');
+  const ta = el('textarea'); ta.value = m.content; ta.rows = Math.min(12, m.content.split('\n').length + 1); ta.setAttribute('aria-label', 'Edit message');
   const ok = act('send', 'send'), no = act('x', 'cancel');
-  ok.onclick = () => { const t = ta.value.trim(); if (!t || busy) return; m.content = t; cur.msgs.length = i + 1; cur.at = Date.now(); save(); reply(); };
+  ok.onclick = () => { const t = ta.value.trim(); if (!t || busy) return; cur.leaf = m.up; add(cur, { role: 'user', content: t, images: m.images || [] }); cur.at = Date.now(); save(); reply(); };
   no.onclick = show;
   node.replaceChildren(ta, ok, no); ta.focus();
 }
-function delMsg(i) {
+function delMsg(m) {
   if (busy) return;
-  // A user message goes with its reply; a reply goes whole (tool calls and their results cannot stay without each other).
-  let n = 1;
-  if (cur.msgs[i].role !== 'user') while (i > 0 && cur.msgs[i - 1].role !== 'user') { i--; n++; }
-  while (cur.msgs[i + n] && cur.msgs[i + n].role !== 'user') n++;
-  cur.msgs.splice(i, n);
+  // A message goes with everything under it; a reply goes whole, from its turn's start (tool calls and their results
+  // cannot stay without each other).
+  for (let up; m.role !== 'user' && (up = node(cur, m.up)) && up.role !== 'user';) m = up;
+  cut(cur, m.nid);
   save(); show();
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
@@ -880,7 +943,8 @@ function show() {
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
   const box = $('msgs');
   box.replaceChildren();
-  if (!cur || !cur.msgs.length) {
+  const p = path(cur);
+  if (!p.length) {
     const h = el('div', 'hello'), ready = $('model').value;
     h.innerHTML = ready ? '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>'
       : '<h2>no model loaded</h2><p>Pick a model in the list at the top, or download one.</p>';
@@ -891,25 +955,25 @@ function show() {
     box.append(h);
     return;
   }
-  cur.msgs.forEach((m, i) => {
+  p.forEach((m, i) => {
     if (m.role === 'user') {
       const w = el('div', 'umsg'), d = el('div', 'u'); d.textContent = m.content;
       for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
-      w.append(d, metaLine(m, i, false));
+      w.append(d, metaLine(m, i === p.length - 1));
       box.append(w); return;
     }
     if (m.role === 'tool') {
       const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), p = el('pre');
-      const call = cur.msgs.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
+      const call = p.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
       s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
       p.textContent = (call ? call.args + '\n\n' : '') + m.content;
       d.append(s, p); box.append(d); return;
     }
-    // A reply that only called tools has no text of its own: its tool blocks follow.
-    if (m.calls?.length && !m.content && !m.think) return;
+    // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
+    if (m.calls?.length && !m.content && !m.think) { const v = vers(m); if (v) { const d = el('div', 'meta'); d.append(v); box.append(d); } return; }
     const a = el('div', 'a' + (m.error ? ' error' : '')), b = el('div', 'body');
     if (m.error) b.textContent = m.content; else body(b, m, false);
-    a.append(b, metaLine(m, i, i === cur.msgs.length - 1));
+    a.append(b, metaLine(m, i === p.length - 1));
     box.append(a);
   });
   $('chat').scrollTop = $('chat').scrollHeight;
@@ -935,10 +999,11 @@ function wire(msgs, open) {
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
 async function reply(cont, round = 0) {
   const chat = cur, sys = chat.system?.trim() || $('system').value.trim();
-  const m = cont ? chat.msgs.at(-1) : { role: 'assistant', content: '', think: '' };
+  const set = { ...sampler(), think: $('think').value };
+  const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set };
   if (cont) m.content = m.content.trimEnd();
-  const history = wire(chat.msgs, m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
-  if (!cont) chat.msgs.push(m);
+  const history = wire(path(chat), m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
+  if (!cont) add(chat, m);
   show();
   const b = $('msgs').lastElementChild.querySelector('.body');
   $('msgs').lastElementChild.querySelector('.meta')?.remove();
@@ -1037,11 +1102,11 @@ async function reply(cont, round = 0) {
       busy = null;
       $('send').innerHTML = ic('send') + 'send';
       status('');
-      if (again) chat.msgs.push(...results);
+      if (again) { chat.leaf = m.nid; for (const x of results) add(chat, x); }
     }
     if (!again) {
       delete m.calls;
-      if (!m.content && !m.think && !m.error) chat.msgs.splice(chat.msgs.indexOf(m), 1);   // nothing but the dropped calls
+      if (!m.content && !m.think && !m.error) cut(chat, m.nid);   // nothing but the dropped calls
     }
   }
   chat.at = Date.now();
@@ -1055,16 +1120,17 @@ function send(text) {
   const images = pendingImages.splice(0);
   renderPreview();
   if (!text && !images.length) return;
-  if (!cur) { cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, msgs: [] }; nextSystem = ''; chats.push(cur); }
-  cur.msgs.push({ role: 'user', content: text, images });
+  if (!cur) { cur = { id: chatId(), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, nodes: [], leaf: null }; nextSystem = ''; chats.push(cur); }
+  add(cur, { role: 'user', content: text, images });
   cur.at = Date.now();
   save();
   reply();
 }
-function regenerate() {
+// A new reply to the user message of `m`'s turn, beside the replies it has (versions of that turn).
+function regenerate(m) {
   if (busy || !cur) return;
-  while (cur.msgs.length && cur.msgs.at(-1).role !== 'user') cur.msgs.pop();
-  if (cur.msgs.length) reply();
+  while (m && m.role !== 'user') m = node(cur, m.up);
+  if (m) { cur.leaf = m.nid; reply(); }
 }
 $('form').onsubmit = e => {
   e.preventDefault();
@@ -1193,7 +1259,7 @@ async function models() {
   $('dir').textContent = `Kept in ${j.dir}. Other .gguf files you put there show up too.`;
   if (!$('status').classList.contains('bad') && !busy) status(loaded ? (j.options.calibrated === false ? 'Not calibrated on this computer: settings, models, "calibrate" makes this model faster' : '') : j.models.length ? 'Pick a model to start' : '');
   if (!j.models.length && !$('dlg').open) openSettings('models');
-  if (!cur || !cur.msgs.length) show();
+  if (!path(cur).length) show();
 }
 async function load(id, calibrate, path) {
   $('model').value = id;
@@ -1358,6 +1424,14 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) stat
 // Self-check of the renderer and of export/import: open the page with #selftest in the address.
 function selftest() {
   const swap = (list, f) => { const keep = chats; chats = list; try { return f(); } finally { chats = keep; } };
+  const v1 = list => JSON.stringify({ version: 1, chats: list }), text = c => path(c).map(n => n.content).join();
+  // q → a1 → q2 → a2, and b as a second reply to q, made last (so it is the leaf).
+  const tree = () => {
+    const c = { id: 'tr', title: 't', at: 1, nodes: [], leaf: null }, u = add(c, { role: 'user', content: 'q' }), a1 = add(c, { role: 'assistant', content: 'a1' });
+    const u2 = add(c, { role: 'user', content: 'q2' }), a2 = add(c, { role: 'assistant', content: 'a2' });
+    c.leaf = u.nid; const b = add(c, { role: 'assistant', content: 'b' });
+    return { c, u, a1, u2, a2, b };
+  };
   const tests = [
     ['tool names', () => toolName('my files', 'read.file') === 'my_files__read_file'],
     ['toolset skips what is off', () => {
@@ -1379,9 +1453,9 @@ function selftest() {
     }],
     ['tool messages export and import', () => {
       const c = { id: 't1', title: 't', at: 1, msgs: [{ role: 'user', content: 'q' }, { role: 'assistant', content: '', calls: [{ id: 'c1', name: 'a__x', args: '{}' }] }, { role: 'tool', id: 'c1', name: 'a__x', content: 'r' }, { role: 'assistant', content: 'done' }] };
-      const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(c);
-      return swap([], () => merge(pack([c])) === 1 && chats[0].msgs[2].role === 'tool' && chats[0].msgs[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
-        && swap([], () => { try { merge(pack([bad])); return false; } catch { return true; } });
+      const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(migrate(structuredClone(c)));
+      return swap([], () => merge(v1([c])) === 1 && path(chats[0])[2].role === 'tool' && path(chats[0])[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
+        && swap([], () => { try { merge(v1([bad])); return false; } catch { return true; } });
     }],
     ['table', () => { const h = md('| a | b |\n|---|---|\n| 1 | 2 |'); return h.includes('<th>a</th>') && h.includes('<td>2</td>'); }],
     ['quote', () => md('> hi').includes('<blockquote><p>hi</p></blockquote>')],
@@ -1411,10 +1485,20 @@ function selftest() {
         && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')
         && modelRow({ id: absPair[1], bytes: 1e9 }, false, modelLabel(absPair[1], absPair)).includes('<b>Q6_K/model</b>');
     }],
-    ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
-    ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
+    ['version 1 import', () => swap([], () => merge(v1([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && text(chats[0]) === 'q')],
+    ['version 2 round trip', () => { const { c, a1 } = tree(); goto(c, a1.nid); return swap([], () => merge(pack([c])) === 1 && chats[0].nodes.length === 5 && text(chats[0]) === 'q,a1,q2,a2' && JSON.parse(pack([c])).version === 2); }],
+    ['import rejects a loop', () => { try { merge(pack([{ id: 'l', title: 't', at: 1, leaf: 'a', nodes: [{ nid: 'a', up: 'b', role: 'user', content: '' }, { nid: 'b', up: 'a', role: 'user', content: '' }] }])); return false; } catch { return true; } }],
+    ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, nodes: [], leaf: null }], () => merge(v1([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
+    ['migrate twice', () => {
+      const c = migrate(migrate({ id: 'm', title: 't', at: 3, msgs: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a' }] })), p = path(c);
+      return !c.msgs && c.nodes.length === 2 && text(c) === 'q,a' && p[0].up === null && p[1].up === p[0].nid && p[0].at === 3;
+    }],
+    ['path, kids, add', () => { const { c, u, b } = tree(); return text(c) === 'q,b' && kids(c, u.nid).map(n => n.content).join() === 'a1,b' && kids(c, null).length === 1 && b.up === u.nid && c.leaf === b.nid; }],
+    ['goto comes back to the last tip', () => { const { c, a1, a2, b } = tree(); goto(c, a1.nid); const l1 = c.leaf; goto(c, b.nid); const l2 = c.leaf; goto(c, a1.nid); return l1 === a2.nid && l2 === b.nid && c.leaf === a2.nid; }],
+    ['delete takes the subtree', () => { const { c, u, a1, b } = tree(); goto(c, a1.nid); cut(c, a1.nid); const ok = c.nodes.length === 2 && c.leaf === b.nid; cut(c, b.nid); return ok && c.leaf === u.nid && c.nodes.length === 1; }],
+    ['branch copies the path', () => { const { c, a1, u2 } = tree(); goto(c, a1.nid); const n = branch(c, u2.nid); return n.id !== c.id && text(n) === 'q,a1,q2' && n.nodes.length === 3 && n.nodes[0] !== c.nodes[0] && n.leaf === u2.nid; }],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
-    ['import drops remote images', () => swap([], () => { merge(pack([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].msgs[0].images.length === 1; })],
+    ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';
