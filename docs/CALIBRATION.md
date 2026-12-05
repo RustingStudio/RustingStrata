@@ -31,7 +31,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--pp A,B,C` | `128,512,2048` | Prompt depths. |
 | `--tg N` | 64 | Decoded tokens. |
 | `--task LABEL` | `prose` | `prose`, `coding` or `user:PATH` (your own prompt file). Repeatable. |
-| `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
+| `--chunk-values A,B` | `1024,2048,4096` | Prefill chunks to search. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
 | `--out DIR` | none | Also write every sample to `DIR/strata-<model>-calib-report.json`. |
@@ -63,7 +63,8 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 - The baseline uses the default chunk, short-prompt threshold 32, the physical core count and no drafts.
 - That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri. For Inkling 2
   `calibrate` starts from 256.
-- Another chunk is searched only when the longest `--pp` depth reaches the default chunk.
+- `--chunk-values` is searched exactly as given, minus values larger than `--ctx`. Without it, `1024,2048,4096` plus the
+  engine's own chunk are searched. With it, the engine's chunk is not added, so the baseline starts from the first value.
 - A candidate wins when it is more than 2% better than the baseline. If none is, the file holds the baseline's
   settings with score 1.02.
 - If the baseline fails, calibrate warns and writes a file only when a point beats a neutral reference.
