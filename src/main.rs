@@ -1544,7 +1544,7 @@ enum Cmd {
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
         tg: usize,
-        /// Prefill chunk sizes to search, comma-separated. [default: 1024,2048,4096]
+        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
@@ -3274,7 +3274,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
         }

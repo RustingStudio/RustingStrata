@@ -31,7 +31,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--pp A,B,C` | `128,512,2048` | Prompt depths. |
 | `--tg N` | 64 | Decoded tokens. |
 | `--task LABEL` | `prose` | `prose`, `coding` or `user:PATH` (your own prompt file). Repeatable. |
-| `--chunk-values A,B` | `1024,2048,4096` | Prefill chunks to search. |
+| `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
 | `--out DIR` | none | Also write every sample to `DIR/strata-<model>-calib-report.json`. |
