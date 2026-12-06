@@ -924,6 +924,29 @@ impl Engine {
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
+    fn calib_aux(&self) -> Option<(&'static str, PathBuf)> {
+        self.draft_model.clone().map(|p| ("--draft-model", p))
+            .or_else(|| self.mtp_model.clone().map(|p| ("--mtp-model", p)))
+    }
+
+    /// The `CalibSetup` flags matching this `Engine`, so web-triggered calibration measures the same run `serve` loads.
+    fn calib_setup(&self) -> CalibSetup {
+        CalibSetup {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
+            threads: self.threads,
+            cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
+            ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
+            max_ram: (self.max_ram != 0).then_some(self.max_ram),
+            arena: self.arena,
+            pin: self.pin,
+            prefill_cpu: self.prefill_cpu,
+            cpu_frac: self.cpu_frac,
+            host_share: (self.host_share != 0).then_some(self.host_share),
+        }
+    }
+
     /// Says which draft options do nothing for a model outside the main engine (`config::OWN_ARCHS`).
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
@@ -2814,8 +2837,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
                     vram_margins(&engine.vram_margin, &engine.device)
-                        .and_then(|mb| calibrate(&p, engine.aux_model_path(), engine.ctx, &mb.into_iter().map(|mb| mb << 20).collect::<Vec<_>>(), engine.backend.as_deref(), &engine.device,
-                            split_arg(engine.split.as_deref(), engine.device.len())?))
+                        .and_then(|mb| {
+                            let _ = split_arg(engine.split.as_deref(), engine.device.len())?;
+                            calibrate(&p, &engine, &mb)
+                        })
                 } else { Ok(()) };
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
                 let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
@@ -3863,18 +3888,24 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compatibility wrapper used by the chat page's calibrate button and by any code calling the old six-argument
-/// function. It maps the previous defaults onto the v2 workflow.
-fn calibrate(model: &Path, aux: Option<&Path>, ctx: usize, margin: &[usize], kind: Option<&str>, device: &[usize], _split: Option<Vec<f64>>) -> anyhow::Result<()> {
+/// Build the v2 calibration settings for the chat page's calibrate button from `serve`'s current `Engine`.
+fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> CalibSettings {
     let mut s = CalibSettings::new(model.to_path_buf());
-    s.aux = aux.map(|p| ("--draft-model", p.to_path_buf()));
-    s.ctx = ctx;
-    s.backend = kind.map(str::to_string);
-    s.device = device.to_vec();
-    s.vram_margin = margin.iter().map(|m| (m >> 20).to_string()).collect();
+    s.aux = engine.calib_aux();
+    s.ctx = engine.ctx;
+    s.kv = engine.kv.clone();
+    s.extra = engine.calib_setup().args();
+    s.backend = engine.backend.clone();
+    s.device = engine.device.clone();
+    s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
     s.samples = 12;
     s.pp = vec![512];
-    calibrate_v2(&s)
+    s
+}
+
+/// Calibrate triggered by the chat page's calibrate button, forwarding the server's active KV and setup options.
+fn calibrate(model: &Path, engine: &Engine, margins_mb: &[usize]) -> anyhow::Result<()> {
+    calibrate_v2(&serve_calib_settings(model, engine, margins_mb))
 }
 
 
@@ -6059,6 +6090,78 @@ mod calibrate_cli_tests {
         let spec = Cli::try_parse_from(["rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--v", "q4", "--ple", "t.gguf"]).unwrap();
         let Some(Cmd::Calibrate { sub: Some(CalibrateSub::Spec { setup, .. }), .. }) = spec.cmd else { panic!("wrong command") };
         assert_eq!(setup.args(), ["--v", "q4"]);
+    }
+
+    #[test]
+    fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
+        let cli = Cli::try_parse_from([
+            "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
+            "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16",
+            "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
+            "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
+            "--backend", "vulkan", "--device", "1,0", "--vram-margin", "0:512,1:256",
+            "--mtp-model", "head.gguf",
+        ]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("wrong command") };
+        let mb = vram_margins(&engine.vram_margin, &engine.device).unwrap();
+        let s = serve_calib_settings(Path::new("m.gguf"), &engine, &mb);
+        assert_eq!(s.ctx, 32768);
+        assert_eq!(s.kv, "turbo4-3");
+        assert_eq!(s.backend.as_deref(), Some("vulkan"));
+        assert_eq!(s.device, vec![1, 0]);
+        assert_eq!(s.vram_margin, vec!["256", "512"]);
+        assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
+        assert_eq!(s.extra, [
+            "--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0",
+            "--ram-margin", "1024", "--max-ram", "8192", "--cpu-frac", "0.5", "--host-share", "4",
+            "--arena", "--pin", "--prefill-cpu",
+        ]);
+
+        // Every forwarded flag must round-trip cleanly into `bench` as `bench_sample` invokes it.
+        let mut bench_args = vec![
+            "rustingstrata".to_string(), "bench".into(), "--model".into(), s.model.display().to_string(),
+            "--gpu".into(), "--ctx".into(), s.ctx.to_string(), "--kv".into(), s.kv.clone(),
+            "--device".into(), s.device.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+            "--vram-margin".into(), s.vram_margin.join(","),
+        ];
+        if let Some(b) = &s.backend { bench_args.extend(["--backend".into(), b.clone()]); }
+        if let Some((flag, p)) = &s.aux { bench_args.extend([(*flag).into(), p.display().to_string()]); }
+        bench_args.extend(s.extra.clone());
+        let Some(Cmd::Bench { engine: bench, .. }) = Cli::try_parse_from(&bench_args).unwrap().cmd else { panic!("wrong command") };
+        assert_eq!(bench.ctx, 32768);
+        assert_eq!(bench.kv, "turbo4-3");
+        assert_eq!(bench.k.as_deref(), Some("q8"));
+        assert_eq!(bench.v.as_deref(), Some("f16"));
+        assert_eq!(bench.threads, Some(6));
+        assert_eq!(bench.cache_ram, 0);
+        assert_eq!(bench.ram_margin, 1024);
+        assert_eq!(bench.max_ram, 8192);
+        assert_eq!(bench.cpu_frac, Some(0.5));
+        assert_eq!(bench.host_share, 4);
+        assert!(bench.arena && bench.pin && bench.prefill_cpu);
+        assert_eq!(bench.backend.as_deref(), Some("vulkan"));
+        assert_eq!(bench.device, vec![1, 0]);
+        assert_eq!(bench.vram_margin, vec!["256", "512"]);
+        assert_eq!(bench.mtp_model, Some(PathBuf::from("head.gguf")));
+        assert_eq!(bench.draft_model, None);
+
+        // Web load options clear stale --k/--v when `kv` is changed and update `threads`/`cache_ram`.
+        let updated = engine.with(&json!({"kv": "q4", "threads": 8, "cache_ram": 4096})).unwrap();
+        let s2 = serve_calib_settings(Path::new("m.gguf"), &updated, &[256, 512]);
+        assert_eq!(s2.kv, "q4");
+        assert!(!s2.extra.iter().any(|a| a == "--k" || a == "--v" || a == "--cache-ram"));
+        assert!(s2.extra.windows(2).any(|w| w == ["--threads", "8"]));
+
+        // `--draft-model` maps to `--draft-model` (and takes precedence over `--mtp-model`), while defaults emit no extra flags.
+        let cli_draft = Cli::try_parse_from([
+            "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
+            "--mtp-model", "head.gguf", "--draft-model", "draft.gguf",
+        ]).unwrap();
+        let Some(Cmd::Serve { engine: e_draft, .. }) = cli_draft.cmd else { panic!("wrong command") };
+        let s_draft = serve_calib_settings(Path::new("m.gguf"), &e_draft, &[512]);
+        assert_eq!(s_draft.kv, "f16");
+        assert_eq!(s_draft.aux, Some(("--draft-model", PathBuf::from("draft.gguf"))));
+        assert!(s_draft.extra.is_empty());
     }
 
     #[test]
