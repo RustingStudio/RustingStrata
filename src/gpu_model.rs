@@ -39,6 +39,7 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
 
 mod host_share;
 mod prefill;
+pub mod pf_prof;
 
 use host_share::{HOST_BLOCKS, HostShare};
 

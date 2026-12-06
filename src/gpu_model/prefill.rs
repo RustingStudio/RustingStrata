@@ -8,6 +8,7 @@ use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
+use super::pf_prof::{self, Pp};
 
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
@@ -267,13 +268,19 @@ impl GpuModel<'_> {
                 let rx = rxs[i].take().unwrap();
                 let tx = txs.get_mut(i + 1).and_then(Option::take);
                 handles.push(sc.spawn(move || -> anyhow::Result<()> {
-                    for (ci, xs, pe) in rx {
+                    let mut rx = rx.into_iter();
+                    loop {
+                        let tw = std::time::Instant::now();
+                        let Some((ci, xs, pe)) = rx.next() else { break };
+                        pf_prof::add_wait(tw.elapsed().as_secs_f64(), 0.0);
                         let ch = &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())];
                         match &tx {
                             Some(tx) => {
                                 let mut out = (Vec::new(), Vec::new());
                                 part.prefill_chunk_to(ch, Some((&xs, &pe)), None, Some(&mut out))?;
+                                let tw = std::time::Instant::now();
                                 if tx.send((ci, out.0, out.1)).is_err() { break; }
+                                pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
                             }
                             None => {
                                 part.prefill_chunk_to(ch, Some((&xs, &pe)), None, None)?;
@@ -288,7 +295,9 @@ impl GpuModel<'_> {
             for (ci, ch) in tokens.chunks(chunk).enumerate() {
                 let mut out = (Vec::new(), Vec::new());
                 if let Err(e) = self.prefill_chunk_to(ch, None, None, Some(&mut out)) { r = Err(e); break; }
+                let tw = std::time::Instant::now();
                 if head_tx.send((ci, out.0, out.1)).is_err() { break; }
+                pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
             }
             drop(head_tx);
             for h in handles {
@@ -561,6 +570,8 @@ impl GpuModel<'_> {
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
+        let mut pp = Pp::new(&**g)?;
+        let pos0 = self.pos;
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
         g.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
@@ -568,6 +579,7 @@ impl GpuModel<'_> {
         let mut step = self.step_buf.addr();
         let mut rope = self.rope_buf.addr();
         if rows.is_some() { step = self.bt.as_ref().unwrap().step.addr(); }
+        pp.mark(&**g, pf_prof::IN)?;
         let base = pf.slab.addr();
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
@@ -740,6 +752,7 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            pp.mark(&**g, pf_prof::PRE)?;
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
@@ -803,6 +816,7 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
@@ -831,6 +845,7 @@ impl GpuModel<'_> {
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
@@ -843,12 +858,14 @@ impl GpuModel<'_> {
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
+                                pp.mark(&**g, pf_prof::QSA_IDX)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
                                     g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
                                                  step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
                                 }
+                                pp.mark(&**g, pf_prof::QSA_SEL)?;
                                 (b.mask.addr(), b.mw)
-                            } else { (0, 0) }
+                            } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0) }
                         }
                         _ => (0, 0),
                     };
@@ -869,6 +886,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
@@ -896,6 +914,7 @@ impl GpuModel<'_> {
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
+            pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
@@ -1207,6 +1226,7 @@ impl GpuModel<'_> {
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
                 }
             }
+            pp.mark(&**g, pf_prof::MOE)?;
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
@@ -1312,13 +1332,18 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
+        pp.mark(&*self.gpu, pf_prof::TAIL)?;
         if let Some(o) = out {
             *o = (self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?, pe.to_vec());
+            pp.mark(&*self.gpu, pf_prof::OUT)?;
+            pp.report(self.first, pos0, toks.len());
             return Ok(());
         }
-        let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
+        let Some(nx) = self.next.as_deref_mut() else { pp.report(self.first, pos0, toks.len()); return Ok(()) };
         (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
+        pp.mark(&*self.gpu, pf_prof::OUT)?;
+        pp.report(self.first, pos0, toks.len());
         let r = nx.prefill_chunk(toks, Some((&xs, pe)), None);
         nx.pf_mrope = None;
         r
