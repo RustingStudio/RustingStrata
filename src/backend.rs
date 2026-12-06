@@ -211,6 +211,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
+    /// nothing need nothing; a partial overlap with a registration fails silently.
+    fn unpin_host(&self, _data: &[u8]) {}
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
