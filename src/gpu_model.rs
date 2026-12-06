@@ -11,7 +11,7 @@ pub const STEP_ROWS: usize = 4;
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
-use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, Backend, Buf, GpuTensor};
+use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
 use crate::ops::Sampler;
@@ -32,8 +32,8 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
 /// tokens fall on one side of ATT_GQA_MIN, i32::MAX (one head per block) or 0 (GQA) gives the same result and lets the
 /// backend launch only the kernel that works.
 fn gq_min(pos: usize, nt: usize) -> i32 {
-    let m = ATT_GQA_MIN as usize;
-    if pos + nt < m { i32::MAX } else if pos + 1 >= m { 0 } else { ATT_GQA_MIN }
+    let m = att_gqa_min();
+    if pos + nt < m as usize { i32::MAX } else if pos + 1 >= m as usize { 0 } else { m }
 }
 
 
