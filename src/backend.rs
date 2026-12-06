@@ -158,6 +158,12 @@ pub trait PrefillRead {
     fn rows(&self) -> anyhow::Result<&[f32]>;
 }
 
+/// Page-locked host memory that every device may copy from and to directly (the prefill hand-off between the parts
+/// of a `--device` split). Freed on drop.
+pub trait SharedHost: Send {
+    fn f32s(&mut self) -> &mut [f32];
+}
+
 pub trait DeviceTimer {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
@@ -716,6 +722,9 @@ pub trait Backend: Send {
     /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
     /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
     fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
+
+    /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
+    fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
 
