@@ -338,7 +338,8 @@ impl<'a> Model<'a> {
         // ignored without a word for a target GGUF that carries one.
         let is_dflash_gguf = aux.is_some_and(|ag| {
             ag.tensors.contains_key("dflash.fc.weight")
-                || ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+                || (ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+                    && ag.tensors.contains_key("fc.weight"))
         });
         if cfg.n_nextn > 0 && is_dflash_gguf {
             crate::say!("note: DFlash draft model given: the target's own MTP head is not used");
@@ -1881,10 +1882,24 @@ mod tests {
         ])).unwrap();
         let gt_mtp = Gguf::open(&pt_mtp).unwrap();
         let m_mtp = Model::load_with_aux(&gt_mtp, Some(&ga), &[]).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(m_mtp.cfg.n_nextn, 0);
         assert!(m_mtp.cfg.dflash.is_some(), "llamacpp dflash2 must replace target MTP head");
+
+        // An aux GGUF tagged general.architecture="dflash" without fc.weight (e.g. DSpark / incomplete file)
+        // must not disable the target's built-in MTP head.
+        let mut nofc_kvs = Vec::new();
+        add_str(&mut nofc_kvs, "general.architecture", "dflash");
+        let aux_nofc = dir.join("dflash-no-fc.gguf");
+        std::fs::write(&aux_nofc, pack_gguf(nofc_kvs, 1, &[
+            ("dspark_fuse.weight", &[32, 32]),
+        ])).unwrap();
+        let ga_nofc = Gguf::open(&aux_nofc).unwrap();
+        let m_nofc = Model::load_with_aux(&gt_mtp, Some(&ga_nofc), &[]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(m_nofc.cfg.n_nextn, 1, "aux without fc.weight must keep target MTP head");
+        assert!(m_nofc.cfg.dflash.is_none());
     }
 
     #[test]
