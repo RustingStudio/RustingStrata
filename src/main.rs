@@ -386,6 +386,10 @@ struct Hosting {
     /// leaves].
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// Largest HTTP request body in MiB. Saved chats (`/api/chat`, 256 MiB) and sandbox files
+    /// (`/api/sandbox/file`, 48 MiB) keep at least their own limits.
+    #[arg(long, value_name = "MIB", default_value_t = serve::MAX_BODY >> 20)]
+    max_body: usize,
     /// Requests answered at once (GPU): each gets its own slot of `--ctx` tokens of KV cache, and the
     /// slots that decode share each forward, up to 4 at a time. Between the chunks of a prompt's prefill the others
     /// decode for as long as the chunk took (a smaller `--chunk` gives shorter pauses). MTP drafting is off.
@@ -2553,6 +2557,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if !host.cors_origin.is_empty() { let _ = serve::CORS_ORIGINS.set(host.cors_origin.clone()); }
             let max_waiting = host.max_waiting.map_or(usize::MAX, |n| n.max(1));
             anyhow::ensure!(host.max_per_key != Some(0), "--max-per-key must be at least 1");
+            anyhow::ensure!(host.max_body >= 1, "--max-body must be at least 1 MiB");
+            let max_body = host.max_body.checked_mul(1 << 20).context("--max-body is too large")?;
             let url = format!("http://{addr}/");
             let listener = match TcpListener::bind(&addr) {
                 Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse => { open_browser(&url); return Ok(()); }
@@ -2624,7 +2630,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
                     };
                     let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request_with(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), &tools_ok));
+                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &tools_ok));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -2711,7 +2717,23 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     match &q {
                         Err(e) => {
                             say!("request {i}: {e:#}");
-                            return reply(json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}), "400 Bad Request");
+                            let (status, cors, drain_cap) = match e.downcast_ref::<serve::BodyTooLarge>() {
+                                Some(big) => ("413 Content Too Large", serve::cors_lines(&big.origin, ""), big.limit.saturating_mul(2).clamp(serve::DRAIN_BYTES, 512 << 20)),
+                                None => ("400 Bad Request", String::new(), serve::DRAIN_BYTES),
+                            };
+                            let b = json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}",
+                                b.len()
+                            );
+                            if c.write_all(resp.as_bytes()).is_ok() && e.downcast_ref::<std::io::Error>().is_none() {
+                                let _ = c.flush();
+                                serve::drain_before_close(&c, drain_cap, serve::DRAIN_TIME, serve::DRAIN_IDLE);
+                            } else {
+                                let _ = c.shutdown(std::net::Shutdown::Write);
+                            }
+                            oc.fetch_sub(1, Relaxed);
+                            return;
                         }
                         Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
@@ -6549,9 +6571,14 @@ mod pretty_cli_tests {
         assert!(Cli::try_parse_from(["rustingstrata", "serve", "--ugly"]).is_err());
 
         let cli = Cli::try_parse_from(["rustingstrata", "serve", "--pretty", "--graph"]).unwrap();
-        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        let Some(Cmd::Serve { engine, host, .. }) = cli.cmd else { panic!("expected serve") };
         assert!(engine.pretty);
         assert!(engine.graph);
+        assert_eq!(host.max_body, 8);
+
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--max-body", "64"]).unwrap();
+        let Some(Cmd::Serve { host, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(host.max_body, 64);
     }
 
     #[test]

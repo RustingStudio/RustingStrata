@@ -194,7 +194,7 @@ fn rejects_bad_hosts_and_huge_headers() {
     assert_eq!(bad("").as_deref(), Some("empty request"));
     assert_eq!(bad("GET\r\n\r\n").as_deref(), Some("no path"));
     assert_eq!(bad("GET / HTTP/1.1\r\nHost: x\r\n").as_deref(), Some("headers cut off or too long"));
-    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(), Some("body too large"));
+    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(), Some("body too large: 9000000 bytes, limit 8388608"));
     assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n").as_deref(), Some("bad Content-Length"));
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").is_some());
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab").is_none());
@@ -999,13 +999,184 @@ fn large_bodies_only_past_the_guard() {
     let head = |path: &str, host: &str| format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", 9 << 20);
     let guard = |r: &rusting_strata::serve::Request| r.host == "localhost" && r.body.is_empty();
     let err = |raw: String| rusting_strata::serve::read_request_with(&mut raw.as_bytes(), &guard).err().map(|e| e.to_string());
+    let want = format!("body too large: {} bytes, limit {}", 9 << 20, rusting_strata::serve::MAX_BODY);
     for p in ["/api/chat", "/api/sandbox/file"] {
-        assert_eq!(err(head(p, "evil.example.com")).as_deref(), Some("body too large"), "{p}");
+        assert_eq!(err(head(p, "evil.example.com")).as_deref(), Some(want.as_str()), "{p}");
         // Past the guard the size is allowed; this body is just short.
-        assert_ne!(err(head(p, "localhost")).as_deref(), Some("body too large"), "{p}");
+        assert_ne!(err(head(p, "localhost")).as_deref(), Some(want.as_str()), "{p}");
     }
-    assert_eq!(err(head("/v1/chat/completions", "localhost")).as_deref(), Some("body too large"));
-    assert_eq!(read_request(&mut head("/api/chat", "localhost").as_bytes()).err().map(|e| e.to_string()).as_deref(), Some("body too large"));
+    assert_eq!(err(head("/v1/chat/completions", "localhost")).as_deref(), Some(want.as_str()));
+    assert_eq!(read_request(&mut head("/api/chat", "localhost").as_bytes()).err().map(|e| e.to_string()).as_deref(), Some(want.as_str()));
+}
+
+/// `read_request_limited` applies a custom default cap, preserves the higher guarded caps for `/api/chat` and
+/// `/api/sandbox/file`, and reports structured `BodyTooLarge` sizes for both `Content-Length` and chunked bodies.
+#[test]
+fn read_request_limited_and_body_too_large_details() {
+    use rusting_strata::serve::{BodyTooLarge, read_request_limited};
+    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost";
+    let head = |path: &str, len: usize| {
+        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n")
+    };
+    // Raised default cap allows 9 MiB on /v1/chat/completions (fails only because this stub has no body bytes).
+    let err = read_request_limited(&mut head("/v1/chat/completions", 9 << 20).as_bytes(), 16 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "9 MiB should fit under 16 MiB cap: {err}");
+    // Over the raised cap returns typed BodyTooLarge with exact size, limit, and Origin.
+    let err = read_request_limited(&mut head("/v1/chat/completions", 17 << 20).as_bytes(), 16 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked, big.origin.as_str()), (Some(17 << 20), 16 << 20, false, "https://app.example"));
+    assert_eq!(err.to_string(), format!("body too large: {} bytes, limit {}", 17 << 20, 16 << 20));
+    // Lower default cap still preserves guarded 48 MiB / 256 MiB routes; a higher default cap raises them too.
+    let err = read_request_limited(&mut head("/api/sandbox/file", 40 << 20).as_bytes(), 1 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "guarded /api/sandbox/file keeps 48 MiB floor: {err}");
+    let err = read_request_limited(&mut head("/api/chat", 280 << 20).as_bytes(), 300 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "300 MiB cap raises /api/chat above 256 MiB: {err}");
+    // Chunked body over limit reports at-least size, and usize-overflowing chunk header does not panic.
+    let chunked = format!("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n{:x}\r\n", 1 << 20);
+    let err = read_request_limited(&mut chunked.as_bytes(), 1 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("chunked BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked), (Some((1 << 20) + 5), 1 << 20, true));
+    assert_eq!(err.to_string(), format!("body too large: at least {} bytes, limit {}", (1 << 20) + 5, 1 << 20));
+    let overflow = format!("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n", usize::MAX);
+    let err = read_request_limited(&mut overflow.as_bytes(), 1 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("overflow BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked), (None, 1 << 20, true));
+    assert_eq!(err.to_string(), format!("body too large: over limit {} bytes", 1 << 20));
+}
+
+/// `drain_before_close` delivers an early error reply to a synchronous client writing a multi-MiB body without RST,
+/// and stops promptly once `max_bytes` or `idle` is reached.
+#[test]
+fn drain_before_close_delivers_early_reply_and_respects_caps() {
+    use rusting_strata::serve::drain_before_close;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let payload = vec![b'a'; 10 << 20];
+    let want = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut head = [0u8; 64];
+        let _ = s.read(&mut head);
+        s.write_all(want.as_bytes()).unwrap();
+        s.flush().unwrap();
+        drain_before_close(&s, 16 << 20, Duration::from_secs(3), Duration::from_millis(500));
+    });
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    c.write_all(&payload).unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).unwrap();
+    drop(c);
+    srv.join().unwrap();
+    assert_eq!(got, want);
+
+    // A silent peer that holds its socket open stops draining at `idle` rather than hanging.
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let _hold = std::net::TcpStream::connect(addr2).unwrap();
+    let (s2, _) = l2.accept().unwrap();
+    let t0 = Instant::now();
+    drain_before_close(&s2, 1 << 20, Duration::from_secs(2), Duration::from_millis(120));
+    assert!(t0.elapsed() < Duration::from_secs(1), "idle drain took {:?}", t0.elapsed());
+}
+
+/// An oversized POST body (both `Content-Length` and chunked) receives `413 Content Too Large` with size and limit in
+/// both the response JSON and server log instead of an aborted connection, `--cors-origin` is preserved on `413`,
+/// `--max-body` raises the limit, and `--max-body 0` is rejected at startup.
+#[test]
+fn serve_body_too_large_reaches_client_and_respects_max_body() {
+    use std::io::{Read, Write};
+
+    // `--max-body 0` exits non-zero before loading a model.
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", "127.0.0.1:0", "--max-body", "0"])
+        .output().unwrap();
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad.status.success(), "--max-body 0 exited 0: {bad_err}");
+    assert!(bad_err.contains("--max-body"), "--max-body 0 stderr: {bad_err}");
+
+    let dir = std::env::temp_dir().join(format!("strata-serve-max-body-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("stderr.log");
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--cors-origin", "https://app.example", "--models-dir"]).arg(&dir)
+        .stderr(std::fs::File::create(&log_path).unwrap()).spawn().unwrap();
+
+    let wait_up = |a: &str| {
+        for _ in 0..100 {
+            if let Ok(mut c) = std::net::TcpStream::connect(a) {
+                let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n");
+                let mut s = String::new();
+                if c.read_to_string(&mut s).is_ok() && s.starts_with("HTTP/1.1 ") { return; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("server on {a} did not come up");
+    };
+    let send_raw = |a: &str, req: &[u8]| -> (String, String, String) {
+        let mut c = std::net::TcpStream::connect(a).unwrap();
+        c.write_all(req).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), head.to_string(), body.to_string())
+    };
+
+    let big_body = format!(r#"{{"model":"x","messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(9 << 20));
+    let expected_msg = format!("body too large: {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY);
+
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_up(&addr);
+        // Full 9 MiB Content-Length POST written synchronously before reading the reply.
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let (status, head, body) = send_raw(&addr, raw.as_bytes());
+        assert!(status.contains("413 Content Too Large"), "{status}\n{body}");
+        assert!(head.contains("Access-Control-Allow-Origin: https://app.example"), "missing CORS on 413: {head}");
+        assert!(body.contains(&expected_msg), "expected {expected_msg:?} in {body:?}");
+
+        // Chunked 9 MiB POST also delivers 413 cleanly without ECONNRESET/EPIPE.
+        let chunked = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big_body}\r\n0\r\n\r\n",
+            big_body.len()
+        );
+        let (status, _, body) = send_raw(&addr, chunked.as_bytes());
+        assert!(status.contains("413 Content Too Large"), "{status}\n{body}");
+        assert!(body.contains(&format!("body too large: at least {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY)), "{body:?}");
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
+    assert!(stderr.contains(&expected_msg), "server log missing size/limit ({expected_msg:?}):\n{stderr}");
+
+    // With `--max-body 10`, the same 9 MiB body is accepted past read_request (reaches 503 no model loaded).
+    let dir2 = std::env::temp_dir().join(format!("strata-serve-max-body-raised-{}", std::process::id()));
+    std::fs::create_dir_all(&dir2).unwrap();
+    let addr2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p2 = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr2, "--max-body", "10", "--models-dir"]).arg(&dir2)
+        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_up(&addr2);
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let (status, _, body) = send_raw(&addr2, raw.as_bytes());
+        assert!(status.contains("503"), "9 MiB body should pass --max-body 10: {status} {body}");
+        assert!(body.contains("no model loaded"), "{status} {body}");
+    }));
+    let _ = p2.kill();
+    let _ = p2.wait();
+    let _ = std::fs::remove_dir_all(&dir2);
+    r2.unwrap();
 }
 
 /// Headers that claim an 8 MB body (Content-Length, or a first chunk of 0x7a1200 bytes) and then nothing: the body

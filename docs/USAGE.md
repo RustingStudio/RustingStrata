@@ -290,6 +290,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
 | `--parallel N` | 1 | Requests answered at once (GPU). See [Parallel requests](#parallel-requests). |
 | `--max-tokens N` | what the context leaves | Most reply tokens a request may ask for, and the default. |
+| `--max-body MIB` | 8 | Largest HTTP request body in MiB (saved chats and sandbox files keep at least 256 / 48 MiB). |
 | `--auto-unload SECONDS` | never | Frees the model after this time without a chat request. |
 | `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
 | `--no-webui` | off | Serves only the API. `/` answers `404`. |
