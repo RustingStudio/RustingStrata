@@ -86,7 +86,7 @@ port.
 |---|---|---|
 | `--ctx`, prompt plus reply | 4096 tokens | gets `400` when its prompt fills the context |
 | `--max-tokens`, reply length | what the context leaves | has its reply capped |
-| Body size | 8 MiB | is refused |
+| `--max-body`, body size | 8 MiB | gets `413 Content Too Large` |
 | Silence while sending | 30 s | is closed |
 | Whole request, headers and body | 120 s | is refused |
 | `--max-per-key`, open requests of a customer key | no limit | gets `429 Too Many Requests`, `Retry-After: 1`, type `rate_limit_error` |
@@ -184,7 +184,7 @@ server {
     ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
 
-    client_max_body_size 8m;        # RustingStrata refuses bodies over 8 MiB
+    client_max_body_size 8m;        # RustingStrata refuses bodies over --max-body (default 8 MiB)
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
