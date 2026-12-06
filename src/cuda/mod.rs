@@ -768,7 +768,9 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(g)
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1276,7 +1278,7 @@ impl Backend for Gpu {
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = self.ctx.new_event(None)?;
-        Ok(Box::new(Gpu {
+        let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
             copy: self.stream.fork()?,
@@ -1313,7 +1315,9 @@ impl Backend for Gpu {
             cs: Default::default(),
             mla_part: Default::default(),
             pinned: Default::default(),
-        }))
+        };
+        LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(g))
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
     /// tensor cores (Volta), so a test comparing kernels must not expect `gemmi_*` there.
@@ -1343,32 +1347,35 @@ impl Backend for Gpu {
     /// that flag, else plain), portable, so every device's `htod` DMAs from them without the ring. The edge pages
     /// stay unpinned: tensors that share a page with a neighbour another device pinned never overlap a registration
     /// (a copy touching them goes through the ring as before). The ranges are kept in `PINNED_FILE`, which every
-    /// device reads, and unregistered when the `Gpu` that registered them drops (before the mapping goes).
+    /// device reads, and unregistered when the last `Gpu` drops (before the mapping goes).
     fn pin_cold_only(&self) -> bool { true }
     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
         const PAGE: usize = 4096;
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         let (pa, pb) = (a.div_ceil(PAGE) * PAGE, b & !(PAGE - 1));
         if pb <= pa { return Ok(false); }
-        if PINNED_FILE.lock().unwrap().iter().any(|&(s, e, _)| s <= pa && pb <= e) { return Ok(true); }
+        // Held through the registration, so two devices handed the same range cannot both register (or remap) it.
+        let mut reg = PINNED_FILE.lock().unwrap();
+        if reg.iter().any(|&(s, e)| s <= pa && pb <= e) { return Ok(true); }
         self.ctx.bind_to_thread()?;
         let mut last = sys::CUresult::CUDA_SUCCESS;
         for flags in [sys::CU_MEMHOSTREGISTER_READ_ONLY | sys::CU_MEMHOSTREGISTER_PORTABLE, sys::CU_MEMHOSTREGISTER_PORTABLE] {
             last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, flags) };
             if last == sys::CUresult::CUDA_SUCCESS {
-                PINNED_FILE.lock().unwrap().push((pa, pb, self as *const Gpu as usize));
+                reg.push((pa, pb));
                 return Ok(true);
             }
         }
         // The model file is a shared read-only mapping, and cards without CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_
         // SUPPORTED (GeForce) refuse to register it (CUDA_ERROR_INVALID_VALUE): swap these pages in place for private
         // anonymous ones holding the same bytes (same addresses, so every tensor slice stays valid) and pin those.
-        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`).
+        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`). Any other
+        // failure leaves the mapping as it is.
         let len = pb - pa;
-        if remap_anon(pa, len) {
+        if last == sys::CUresult::CUDA_ERROR_INVALID_VALUE && remap_anon(pa, len) {
             last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
             if last == sys::CUresult::CUDA_SUCCESS {
-                PINNED_FILE.lock().unwrap().push((pa, pb, self as *const Gpu as usize));
+                reg.push((pa, pb));
                 return Ok(true);
             }
         }
@@ -2208,7 +2215,7 @@ impl Backend for Gpu {
         let start = data.as_ptr() as usize;
         let inside = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
         self.pinned.lock().unwrap().iter().any(inside)
-            || PINNED_FILE.lock().unwrap().iter().any(|&(s, e, _)| start >= s && start + data.len() <= e)
+            || PINNED_FILE.lock().unwrap().iter().any(|&(s, e)| start >= s && start + data.len() <= e)
     }
 
     fn host_register(&self, p: usize, len: usize) -> anyhow::Result<Option<u64>> {
@@ -2233,6 +2240,29 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
+    /// same addresses with the same bytes, and writable (no device needed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remap_anon_keeps_bytes_and_addresses() {
+        const PAGE: usize = 4096;
+        let path = std::env::temp_dir().join(format!("strata_remap_{}", std::process::id()));
+        let data: Vec<u8> = (0..4 * PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        let base = map.as_ptr() as usize;
+        // The two middle pages, as `pin_host` would take them from a tensor spanning the file.
+        assert!(super::remap_anon(base + PAGE, 2 * PAGE));
+        assert_eq!(map.as_ptr() as usize, base);
+        assert_eq!(&map[..], &data[..]);
+        unsafe { *((base + PAGE) as *mut u8) ^= 0xff };
+        assert_eq!(map[PAGE], data[PAGE] ^ 0xff);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "the file itself is untouched");
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn prune_ptx_drops_only_stale_ptx() {
         let d = std::env::temp_dir().join(format!("strata_prune_{}", std::process::id()));
@@ -2853,12 +2883,13 @@ mod tests {
     }
 }
 
-unsafe extern "C" {
-    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
-}
-
 /// Replaces the pages `[pa, pa+len)` of a read-only file mapping with private anonymous pages holding the same bytes.
+/// Linux only (`STRATA_MLOCK_EXPERTS` locks nothing elsewhere); false on other systems.
+#[cfg(target_os = "linux")]
 fn remap_anon(pa: usize, len: usize) -> bool {
+    unsafe extern "C" {
+        fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+    }
     const PROT_RW: i32 = 0x1 | 0x2;
     const MAP_PRIVATE_ANON_FIXED: i32 = 0x02 | 0x20 | 0x10;
     let mut tmp = Vec::<u8>::with_capacity(len);
@@ -2871,10 +2902,14 @@ fn remap_anon(pa: usize, len: usize) -> bool {
     }
     true
 }
+#[cfg(not(target_os = "linux"))]
+fn remap_anon(_: usize, _: usize) -> bool { false }
 
-/// Pages of the mapped model file `pin_host` registered (start, end, the `Gpu` that registered them): portable, so
-/// every device's `htod` DMAs from them; the registering `Gpu` unregisters them when it drops.
-static PINNED_FILE: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Pages of the mapped model file `pin_host` registered (start, end): portable, so every device's `htod` DMAs from
+/// them, whichever `Gpu` registered them. They stay registered until the last `Gpu` drops.
+static PINNED_FILE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// `Gpu`s alive (`new` and `share`), so `PINNED_FILE` outlives every device that may DMA from it.
+static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Gpu {
     fn drop(&mut self) {
@@ -2882,15 +2917,13 @@ impl Drop for Gpu {
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
         }
-        let me = self as *const Gpu as usize;
-        let mine: Vec<usize> = {
+        // The last `Gpu` unregisters the file pages (portable, so any context can). If its context cannot be bound
+        // the ranges stay listed: they are still registered.
+        if LIVE_GPUS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
             let mut g = PINNED_FILE.lock().unwrap();
-            let v = g.iter().filter(|r| r.2 == me).map(|r| r.0).collect();
-            g.retain(|r| r.2 != me);
-            v
-        };
-        if !mine.is_empty() && self.ctx.bind_to_thread().is_ok() {
-            for p in mine { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+            if !g.is_empty() && self.ctx.bind_to_thread().is_ok() {
+                for (p, _) in g.drain(..) { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+            }
         }
     }
 }
