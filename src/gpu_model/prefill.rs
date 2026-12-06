@@ -210,11 +210,15 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
-        for (i, ch) in tokens.chunks(chunk).enumerate() {
-            if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
-            self.prefill_chunk(ch, None, None)?;
-            crate::term::prefilled(ch.len());
-            if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+        if self.pipe_ok(every, nchunks) {
+            self.prefill_pipelined(tokens, chunk)?;
+        } else {
+            for (i, ch) in tokens.chunks(chunk).enumerate() {
+                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                self.prefill_chunk(ch, None, None)?;
+                crate::term::prefilled(ch.len());
+                if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
+            }
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
@@ -230,6 +234,73 @@ impl GpuModel<'_> {
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
+    }
+
+    /// Whether `prefill_with` may pipeline this prompt over the parts of a `--device` split: one request
+    /// (`--parallel 1`, so `between` has no other slot to decode), a text prompt of two or more chunks, no
+    /// `STRATA_PF_ADAPT`, no DFlash draft. `STRATA_PF_PIPE=0` turns it off.
+    fn pipe_ok(&self, every: usize, nchunks: usize) -> bool {
+        self.next.is_some() && nchunks > 1 && every == 0 && self.slots() == 1 && self.pf_mrope.is_none()
+            && self.parts().all(|p| p.dflash.is_none() && p.pf.is_some())
+            && std::env::var("STRATA_PF_PIPE").map_or(true, |v| v != "0")
+    }
+
+    /// Pipelined prefill over a `--device` split: each part runs on its own thread, and a part starts chunk k + 1
+    /// as soon as it has handed chunk k to the next part, so the devices compute different chunks at the same time
+    /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
+    /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
+    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
+        use std::sync::mpsc::sync_channel;
+        type Hand = (usize, Vec<f32>, Vec<f32>);
+        // Detach the parts after this one, so that each can be lent to its own thread; reattached below.
+        let ro = self.rope_offset;
+        let mut rest: Vec<Box<Self>> = Vec::new();
+        let mut nx = self.next.take();
+        while let Some(mut b) = nx { nx = b.next.take(); b.rope_offset = ro; rest.push(b); }
+        let n = rest.len();
+        let res = std::thread::scope(|sc| -> anyhow::Result<()> {
+            let (mut txs, mut rxs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for _ in 0..n { let (tx, rx) = sync_channel::<Hand>(1); txs.push(Some(tx)); rxs.push(Some(rx)); }
+            let head_tx = txs[0].take().unwrap();
+            let mut handles = Vec::with_capacity(n);
+            for (i, part) in rest.iter_mut().enumerate() {
+                let rx = rxs[i].take().unwrap();
+                let tx = txs.get_mut(i + 1).and_then(Option::take);
+                handles.push(sc.spawn(move || -> anyhow::Result<()> {
+                    for (ci, xs, pe) in rx {
+                        let ch = &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())];
+                        match &tx {
+                            Some(tx) => {
+                                let mut out = (Vec::new(), Vec::new());
+                                part.prefill_chunk_to(ch, Some((&xs, &pe)), None, Some(&mut out))?;
+                                if tx.send((ci, out.0, out.1)).is_err() { break; }
+                            }
+                            None => {
+                                part.prefill_chunk_to(ch, Some((&xs, &pe)), None, None)?;
+                                crate::term::prefilled(ch.len());
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            let mut r = Ok(());
+            for (ci, ch) in tokens.chunks(chunk).enumerate() {
+                let mut out = (Vec::new(), Vec::new());
+                if let Err(e) = self.prefill_chunk_to(ch, None, None, Some(&mut out)) { r = Err(e); break; }
+                if head_tx.send((ci, out.0, out.1)).is_err() { break; }
+            }
+            drop(head_tx);
+            for h in handles {
+                let hr = h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("prefill pipeline: a device thread panicked")));
+                if r.is_ok() { r = hr; }
+            }
+            r
+        });
+        let mut acc = None;
+        for mut b in rest.into_iter().rev() { b.next = acc; acc = Some(b); }
+        self.next = acc;
+        res
     }
 
     /// Image rows of a prompt in one batched forward, up to a chunk. Returns how many rows it ran: 0 when this model
@@ -461,6 +532,13 @@ impl GpuModel<'_> {
     /// slot, and the attention splits. Row r runs at the position in `Batch::step` on its own slot's state, the KV
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
+        self.prefill_chunk_to(toks, input, rows, None)
+    }
+
+    /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
+    /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
+    fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
+                        out: Option<&mut (Vec<f32>, Vec<f32>)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -1234,6 +1312,10 @@ impl GpuModel<'_> {
             df.pend_ctx = 0;
         }
         self.pos += toks.len();
+        if let Some(o) = out {
+            *o = (self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?, pe.to_vec());
+            return Ok(());
+        }
         let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
         (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
         let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
