@@ -211,8 +211,9 @@ struct Engine {
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16).
-    #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
+    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
+    /// cache types independently.
+    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -253,13 +254,19 @@ struct Engine {
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
+fn parse_kv_arg(s: &str) -> Result<String, String> {
+    let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
+    else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+}
+
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
-        "turbo4-3" => ("turbo4", "turbo3"),
-        "turbo4-2" => ("turbo4", "turbo2"),
-        "turbo3-2" => ("turbo3", "turbo2"),
-        other => (other, other),
+        "turbo4v3" => ("turbo4", "turbo3"), "turbo4v2" => ("turbo4", "turbo2"), "turbo3v2" => ("turbo3", "turbo2"),
+        // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
+        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (s, s) },
     };
     let (k, v) = match (k, v) {
         (None, None) => base,
