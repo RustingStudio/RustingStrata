@@ -1994,6 +1994,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// QSA gather prefill: the CUDA launch of the `attn_prefill_gather` kernel (the HIP launch's twin). grid = (T, nkv),
+    /// 128 threads, dynamic shared memory per `attn_prefill_gather_smem`.
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = attn_prefill_gather_smem(nh / nkv, hd) as u32;
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem),
+            q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    /// `STRATA_QSA_GATHER_CUDA=0` keeps the tile sweep on CUDA (the kernel is new on NVIDIA cards).
+    fn has_qsa_gather(&self) -> bool {
+        attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
+            && std::env::var("STRATA_QSA_GATHER_CUDA").map_or(true, |v| v != "0")
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
