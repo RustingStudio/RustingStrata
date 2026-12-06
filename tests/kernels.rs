@@ -1750,9 +1750,9 @@ fn gemv_partial_superblocks_and_q2_0() {
 }
 
 /// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
-/// per-row dot products of `as_seen` x and the dequantized weights. HIP runs it on the RDNA int8 dot (compat.h's
-/// `dp4a`), which sums a different integer order than the CUDA tensor-core mma: the reference is the same value
-/// (`gemmi_q` scales the same per-16 sums), so this holds on both.
+/// per-row dot products of `as_seen` x and the dequantized weights. CUDA sums on the int8 tensor-core mma and RDNA
+/// on the 8-bit WMMA; both scale the same per-16 sums and a scale32 type chains its two 16-column steps exactly, so
+/// the reference is the same value on both.
 #[test]
 fn int8_gemm_dense_matches_reference() {
     for (bk, gpu) in common::backends_except(&[]) {

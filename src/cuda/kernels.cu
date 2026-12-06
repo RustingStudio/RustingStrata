@@ -1736,7 +1736,11 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
-    constexpr int P = 80, XM = SM ? 32 : BM;  // smem pitch in bytes: 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
+    // smem pitch in bytes: 64 int8 + 16 of padding, which keeps rows 16-byte aligned for the vector copies. The
+    // pitch is not bank-conflict free (80 / 4 = 20 words, period 8, so rows r and r + 8 collide); a 72-byte pitch
+    // would separate all sixteen rows, but this body is fold-bound rather than fragment-read-bound, and the CUDA
+    // tensor-core branch shares the layout.
+    constexpr int P = 80, XM = SM ? 32 : BM;
 #if GEMMI_DP4A || GEMMI_WMMA
     constexpr int NB = 1;
 #else
@@ -1899,29 +1903,55 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         const int l16 = lane & 15, w0 = STRATA_WMMA_K0(lane);
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            strata_hip::strata_i8 sum[2][NTW];
             #pragma unroll
             for (int s = 0; s < KS / 16; s++) {
-                const int kk = h * KS + s * 16, gi = kk / 16;
-                strata_hip::strata_i8 sum[2][NTW];
+                const int kk = h * KS + s * 16;
                 #pragma unroll
                 for (int mt = 0; mt < MT; mt++)
                     #pragma unroll
                     for (int nt = 0; nt < NTW; nt++) {
                         strata_hip::strata_ik a = strata_hip::strata_ld_wmma_i8(&xq[0][(wm + mt * 16 + l16) * P + kk + w0]);
                         strata_hip::strata_ik bw = strata_hip::strata_ld_wmma_i8(&wq[(wn + nt * 16 + l16) * P + kk + w0]);
-                        sum[mt][nt] = strata_hip::strata_wmma_i8(a, bw, strata_hip::strata_i8_zero());
+                        // A 32-column weight scale chains its two 16-column steps in int32: exact (32 * 127^2 < 2^22)
+                        // and one fold instead of two. A 16-column scale folds inside the s step instead.
+                        sum[mt][nt] = strata_hip::strata_wmma_i8(a, bw, s == 0 ? strata_hip::strata_i8_zero() : sum[mt][nt]);
                     }
+                if constexpr (KS == 16) {
+                    #pragma unroll
+                    for (int mt = 0; mt < MT; mt++)
+                        #pragma unroll
+                        for (int nt = 0; nt < NTW; nt++) {
+                            const float2 dm = *(const float2*)&wdm[h][wn + nt * 16 + l16];
+                            #pragma unroll
+                            for (int i = 0; i < 8; i++) {
+                                const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                                const float2 xs = *(const float2*)&xd[0][r];
+                                float f = (float)sum[mt][nt][i] * ((kk % 64 >= 32 ? xs.y : xs.x) * dm.x);
+                                if (QI<T>::MIN) f -= ((const float*)&xsum[0][r])[h] * dm.y;
+                                accw[mt * NTW + nt][i] += f;
+                            }
+                        }
+                }
+            }
+            if constexpr (KS == 32) {
+                // The group's scale is one pair (wdm[h] for both halves: QI<T>::get indexes d/m by e / 32) and the
+                // min term needs the two per-16 X sums of the 32 columns, side by side.
                 #pragma unroll
                 for (int mt = 0; mt < MT; mt++)
                     #pragma unroll
                     for (int nt = 0; nt < NTW; nt++) {
-                        const float2 dm = *(const float2*)&wdm[gi][wn + nt * 16 + l16];
+                        // wdm is indexed by 16 columns, the scale is one per 32: entry 2h holds both halves' d and m.
+                        const float2 dm = *(const float2*)&wdm[2 * h][wn + nt * 16 + l16];
                         #pragma unroll
                         for (int i = 0; i < 8; i++) {
                             const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
                             const float2 xs = *(const float2*)&xd[0][r];
-                            float f = (float)sum[mt][nt][i] * ((kk / 32 ? xs.y : xs.x) * dm.x);
-                            if (QI<T>::MIN) f -= ((const float*)&xsum[0][r])[gi] * dm.y;
+                            float f = (float)sum[mt][nt][i] * ((h & 1 ? xs.y : xs.x) * dm.x);
+                            if (QI<T>::MIN) {
+                                const float* xsv = (const float*)&xsum[0][r];
+                                f -= (xsv[2 * h] + xsv[2 * h + 1]) * dm.y;
+                            }
                             accw[mt * NTW + nt][i] += f;
                         }
                     }
