@@ -503,8 +503,7 @@ impl GpuModel<'_> {
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         let fill = self.mtp_synced();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // ponytail: the chunked prefill does not fill a hyper-connection draft head (it starts without the prompt:
-        // lower acceptance at first, same output). Fill it as one more hc layer here if that costs speed.
+        // A hyper-connection draft head is filled after the chunk instead (end of this function).
         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
@@ -1158,11 +1157,22 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
+        } else if fill && c.hc_n > 0 {
+            // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
+            // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
+            // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
+            if self.pos > 0 { self.mtp_run(&toks[..1], self.x.addr(), false)?; }
+            let tm = self.tmax();
+            for (off, ch) in toks[1..].chunks(tm).enumerate() {
+                self.gpu.dtod(&self.pf.as_ref().unwrap().slab, 4 * off * tm * d, &self.x, 0, 4 * ch.len() * d)?;
+                self.mtp_run(ch, self.x.addr(), false)?;
+            }
+            let pf = self.pf.as_ref().unwrap();
+            self.gpu.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
         } else {
             if let Some(mh) = self.mtp.as_mut().filter(|_| fill) { mh.pos += t; }
-            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran: not with
-            // hyper-connections).
-            if !(fill && c.hc_n == 0) { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
+            // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).
+            if !fill { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
         }
         if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat
