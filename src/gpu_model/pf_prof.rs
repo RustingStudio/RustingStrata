@@ -19,6 +19,9 @@ thread_local! {
     static SCORE: Cell<f64> = const { Cell::new(0.0) };
     static WAIT_IN: Cell<f64> = const { Cell::new(0.0) };
     static WAIT_OUT: Cell<f64> = const { Cell::new(0.0) };
+    /// When this thread printed its last chunk line: the time from there to the next chunk's start is that chunk's
+    /// `gap` (work outside the profiled window, such as the head's embedding, plus the pipeline waits).
+    static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// `qsa_score` time inside `qsa_select` (the CUDA backend books it here).
@@ -47,6 +50,7 @@ pub struct Pp {
     on: bool,
     start: Instant,
     last: Instant,
+    gap: f64,
     acc: [f64; N],
 }
 
@@ -63,7 +67,8 @@ impl Pp {
             ACTIVE.with(|c| c.set(true));
         }
         let now = Instant::now();
-        Ok(Pp { on, start: now, last: now, acc: [0.0; N] })
+        let gap = LAST.with(|c| c.get()).map_or(0.0, |l| (now - l).as_secs_f64());
+        Ok(Pp { on, start: now, last: now, gap, acc: [0.0; N] })
     }
 
     pub fn mark(&mut self, g: &dyn crate::backend::Backend, cat: usize) -> anyhow::Result<()> {
@@ -85,7 +90,8 @@ impl Pp {
             s += &format!(" {name} {:.1}", self.acc[i] * 1e3);
             if i == QSA_SEL { s += &format!(" (score {:.1})", score * 1e3); }
         }
-        s += &format!(" | wait_prev {:.1} wait_next {:.1}", wi * 1e3, wo * 1e3);
+        s += &format!(" | wait_prev {:.1} wait_next {:.1} gap {:.1}", wi * 1e3, wo * 1e3, self.gap * 1e3);
         crate::say!("{s}");
+        LAST.with(|c| c.set(Some(Instant::now())));
     }
 }
