@@ -6245,7 +6245,7 @@ extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* 
     *(uint2*)(out + i) = z;
 }
 
-extern "C" __global__ void x_to_h(const float* x, int x_stride, int cols, int n, __half* out) {
+extern "C" __global__ void x_to_h(const float* x, int x_stride, int cols, int n, u16* out) {
     int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
     int c = i % cols, r = i / cols;
