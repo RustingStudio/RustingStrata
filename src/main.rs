@@ -4486,7 +4486,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     let route = path.split('?').next().unwrap_or_default();
     let keys = s.keys.read().unwrap().clone();
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
-    if method == "POST" && !json && !(route == "/api/unload" && (form || body.is_empty())) {
+    if method == "POST" && !json && !((route == "/api/unload" || route == "/v1/models/unload") && keys.any() && (form || body.is_empty())) {
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
@@ -4529,8 +4529,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         // The normal model thread owns the transition. Its caller answers only after the runner is dropped.
-        ("POST", "/api/unload") => {
-            let bad = || json!({"error": {"message": "/api/unload expects an empty JSON object", "type": "invalid_request_error"}});
+        ("POST", "/api/unload" | "/v1/models/unload") => {
+            let bad = || json!({"error": {"message": "model unload expects an empty JSON object", "type": "invalid_request_error"}});
             if !form && !body.is_empty() {
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { return send(&mut w, "400 Bad Request", bad()) };
                 if !v.as_object().is_some_and(serde_json::Map::is_empty) {

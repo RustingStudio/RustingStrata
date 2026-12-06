@@ -226,8 +226,9 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   which the system takes back when it needs the memory), so the load after an unload is faster than the first one.
   The saved conversation (prompt cache) goes with the model: the first request after a load prefills its whole
   prompt.
-- `POST /api/unload` (admin key; empty body or `{}`) frees the current model through the same lifecycle, without stopping
-  the server or changing its options. It returns `{"status":"ok","unloaded":true,"model":"<model name>"}` after
+- `POST /v1/models/unload` (or the `/api/unload` alias; admin key; empty body or `{}`) frees the current model through
+  the same lifecycle, without stopping the server or changing its options. It returns
+  `{"status":"ok","unloaded":true,"model":"<model name>"}` after
   cleanup; if no model has been loaded it returns the same status with `"model":null`. Repeating it while asleep is
   safe. The next valid chat request loads the remembered model again, even when `--auto-unload` is not set. Requests
   already running finish before the unload; health and model-list polling do not wake the model.

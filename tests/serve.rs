@@ -466,7 +466,7 @@ fn serve_without_a_model() {
     let no_auth = get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"));
     assert!(no_auth.0.contains("401"), "form posts follow the existing admin authentication policy: {no_auth:?}");
     let (s, b) = empty_form_unload();
-    assert!(s.contains("200") && b.contains(r#""status":"ok""#) && b.contains(r#""model":null""#), "empty form unload: {s} {b}");
+    assert!(s.contains("200") && b.contains(r#""status":"ok""#) && b.contains(r#""model":null"#), "empty form unload: {s} {b}");
     let (s, b) = empty_unload();
     assert!(s.contains("200") && b.contains(r#""model":null"#), "empty body unload: {s} {b}");
     // An incomplete peer connection must not block an idle unload.
@@ -474,10 +474,10 @@ fn serve_without_a_model() {
     slow.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{}}").as_bytes()).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     let (s, b) = empty_form_unload();
-    assert!(s.contains("200") && b.contains(r#""model":null""#), "{s} {b}");
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "{s} {b}");
     drop(slow);
     let (s, b) = empty_form_unload();
-    assert!(s.contains("200") && b.contains(r#""model":null""#), "{s} {b}");
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "{s} {b}");
     for _ in 0..2 {
         let (s, b) = unload("root-0123456789abcdef");
         assert!(s.contains("200") && b.contains(r#""unloaded":true"#) && b.contains(r#""model":null"#), "{s} {b}");
