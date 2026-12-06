@@ -6207,7 +6207,7 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
             float v[8];                                                                                           \
             deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
             u16* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
-            for (int i = 0; i < 8; i++) dst[i] = __float2half(v[i] * sc);                                         \
+            for (int i = 0; i < 8; i++) dst[i] = f2h(v[i] * sc);                                         \
         }                                                                                                         \
     }                                                                                                             \
                                               \
@@ -6217,7 +6217,7 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
         for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                 \
             float v[8];                                                                                           \
             deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                        \
-            for (int i = 0; i < 8; i++) o[s * 8 + i] = __float2half(v[i] * sc);                                     \
+            for (int i = 0; i < 8; i++) o[s * 8 + i] = f2h(v[i] * sc);                                     \
         }                                                                                                         \
     }
 QTYPES(DEF_DEQUANT_H)
@@ -6228,7 +6228,7 @@ extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* x
     if (i >= cnt * cols) return;
     int r = i / cols, c = i % cols;
     int row = xrow ? xrow[m0 + r] : m0 + r;
-    out[(size_t)r * cols + c] = __float2half(x[(size_t)row * x_stride + c]);
+    out[(size_t)r * cols + c] = f2h(x[(size_t)row * x_stride + c]);
 }
 
 extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* xrow, const u64* m0, const u64* cnt,
