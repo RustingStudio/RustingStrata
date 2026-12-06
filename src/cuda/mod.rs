@@ -2173,7 +2173,15 @@ impl Backend for Gpu {
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let start = data.as_ptr() as usize;
-        self.pinned.lock().unwrap().iter().any(|&(p, n)| start >= p && start + data.len() <= p + n)
+        let inside = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
+        self.pinned.lock().unwrap().iter().any(inside) || SHARED_HOST.lock().unwrap().iter().any(inside)
+    }
+
+    fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
+        let Ok(mut s) = (unsafe { self.ctx.alloc_pinned_with_flags::<f32>(n, sys::CU_MEMHOSTALLOC_PORTABLE) }) else { return Ok(None) };
+        let p = s.as_mut_ptr()? as usize;
+        SHARED_HOST.lock().unwrap().push((p, 4 * n));
+        Ok(Some(Box::new(CudaSharedHost(s, p))))
     }
 
     fn host_register(&self, p: usize, len: usize) -> anyhow::Result<Option<u64>> {
@@ -2816,6 +2824,19 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// Ranges of every live `CudaSharedHost`: portable pinned memory, so every device's `htod` may DMA from it directly.
+static SHARED_HOST: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+struct CudaSharedHost(PinnedHostSlice<f32>, usize);
+
+impl crate::backend::SharedHost for CudaSharedHost {
+    fn f32s(&mut self) -> &mut [f32] { self.0.as_mut_slice().expect("pinned host slice") }
+}
+
+impl Drop for CudaSharedHost {
+    fn drop(&mut self) { SHARED_HOST.lock().unwrap().retain(|&(p, _)| p != self.1); }
 }
 
 impl Drop for Gpu {

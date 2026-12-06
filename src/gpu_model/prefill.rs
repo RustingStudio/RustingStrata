@@ -10,6 +10,16 @@ use crate::model::Model;
 use crate::weights::Prefetch;
 use super::pf_prof::{self, Pp};
 
+/// What one part of a pipelined prefill hands the next: the chunk's `n` hidden-row values in `buf` (pinned, reused)
+/// or else in `xs`, and the PLE input.
+#[derive(Default)]
+pub(super) struct HandOut {
+    buf: Option<Box<dyn crate::backend::SharedHost>>,
+    xs: Vec<f32>,
+    pe: Vec<f32>,
+    n: usize,
+}
+
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
@@ -251,61 +261,101 @@ impl GpuModel<'_> {
     /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
     /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
     fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
-        use std::sync::mpsc::sync_channel;
-        type Hand = (usize, Vec<f32>, Vec<f32>);
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        type Hand = (usize, HandOut);
+        type Pool = Box<dyn crate::backend::SharedHost>;
         // Detach the parts after this one, so that each can be lent to its own thread; reattached below.
         let ro = self.rope_offset;
         let mut rest: Vec<Box<Self>> = Vec::new();
         let mut nx = self.next.take();
         while let Some(mut b) = nx { nx = b.next.take(); b.rope_offset = ro; rest.push(b); }
         let n = rest.len();
+        // Two pinned hand-off buffers per hop, kept on the receiving part and reused (`STRATA_PF_PINNED=0`: Vecs).
+        // A sender takes a free one from the hop's return channel, the receiver gives it back once its upload is done.
+        let cap = self.pf.as_ref().unwrap().chunk * self.m.cfg.hc_n.max(1) * self.m.cfg.n_embd;
+        let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
+        let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
+        for part in rest.iter_mut() {
+            while pinned && part.hand.len() < 2 {
+                let Some(b) = part.gpu.alloc_shared_host(cap)? else { break };
+                part.hand.push(b);
+            }
+            if part.hand.is_empty() { pools.push((None, None)); continue; }
+            let (rtx, rrx) = sync_channel::<Pool>(part.hand.len());
+            for b in part.hand.drain(..) { rtx.send(b).expect("hand-off pool"); }
+            pools.push((Some(rtx), Some(rrx)));
+        }
+        // A sender: run the chunk, waiting first for a free buffer of the hop after it (when it has a pool).
+        fn send_chunk<P: FnOnce(&mut HandOut) -> anyhow::Result<()>>(run: P, ci: usize, free: Option<&Receiver<Pool>>, tx: &SyncSender<Hand>)
+                                                                     -> anyhow::Result<bool> {
+            let tw = std::time::Instant::now();
+            let mut out = HandOut { buf: free.and_then(|r| r.recv().ok()), ..Default::default() };
+            pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
+            run(&mut out)?;
+            let tw = std::time::Instant::now();
+            let ok = tx.send((ci, out)).is_ok();
+            pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
+            Ok(ok)
+        }
+        let mut leftovers: Vec<(usize, Receiver<Pool>)> = Vec::new();
         let res = std::thread::scope(|sc| -> anyhow::Result<()> {
             let (mut txs, mut rxs) = (Vec::with_capacity(n), Vec::with_capacity(n));
             for _ in 0..n { let (tx, rx) = sync_channel::<Hand>(1); txs.push(Some(tx)); rxs.push(Some(rx)); }
             let head_tx = txs[0].take().unwrap();
+            let mut frees: Vec<Option<Receiver<Pool>>> = pools.iter_mut().map(|p| p.1.take()).collect();
+            let head_free = frees[0].take();
             let mut handles = Vec::with_capacity(n);
             for (i, part) in rest.iter_mut().enumerate() {
                 let rx = rxs[i].take().unwrap();
                 let tx = txs.get_mut(i + 1).and_then(Option::take);
-                handles.push(sc.spawn(move || -> anyhow::Result<()> {
+                let back = pools[i].0.take();
+                let free = frees.get_mut(i + 1).and_then(Option::take);
+                handles.push(sc.spawn(move || -> anyhow::Result<Option<(usize, Receiver<Pool>)>> {
                     let mut rx = rx.into_iter();
                     loop {
                         let tw = std::time::Instant::now();
-                        let Some((ci, xs, pe)) = rx.next() else { break };
+                        let Some((ci, mut hin)) = rx.next() else { break };
                         pf_prof::add_wait(tw.elapsed().as_secs_f64(), 0.0);
                         let ch = &tokens[ci * chunk..((ci + 1) * chunk).min(tokens.len())];
-                        match &tx {
-                            Some(tx) => {
-                                let mut out = (Vec::new(), Vec::new());
-                                part.prefill_chunk_to(ch, Some((&xs, &pe)), None, Some(&mut out))?;
-                                let tw = std::time::Instant::now();
-                                if tx.send((ci, out.0, out.1)).is_err() { break; }
-                                pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
-                            }
+                        let pe = std::mem::take(&mut hin.pe);
+                        let nrow = hin.n;
+                        let xs: &[f32] = match hin.buf.as_mut() { Some(b) => &b.f32s()[..nrow], None => &hin.xs };
+                        let go = match &tx {
+                            Some(tx) => send_chunk(|out| part.prefill_chunk_to(ch, Some((xs, &pe)), None, Some(out)), ci, free.as_ref(), tx)?,
                             None => {
-                                part.prefill_chunk_to(ch, Some((&xs, &pe)), None, None)?;
+                                part.prefill_chunk_to(ch, Some((xs, &pe)), None, None)?;
+                                // The upload from the buffer is asynchronous: done before the buffer goes back.
+                                if hin.buf.is_some() { part.gpu.sync()?; }
                                 crate::term::prefilled(ch.len());
+                                true
                             }
-                        }
+                        };
+                        if let (Some(b), Some(back)) = (hin.buf.take(), &back) { let _ = back.send(b); }
+                        if !go { break; }
                     }
-                    Ok(())
+                    Ok(free.map(|f| (i + 1, f)))
                 }));
             }
             let mut r = Ok(());
             for (ci, ch) in tokens.chunks(chunk).enumerate() {
-                let mut out = (Vec::new(), Vec::new());
-                if let Err(e) = self.prefill_chunk_to(ch, None, None, Some(&mut out)) { r = Err(e); break; }
-                let tw = std::time::Instant::now();
-                if head_tx.send((ci, out.0, out.1)).is_err() { break; }
-                pf_prof::add_wait(0.0, tw.elapsed().as_secs_f64());
+                match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
+                    Err(e) => { r = Err(e); break; }
+                    Ok(false) => break,
+                    Ok(true) => {}
+                }
             }
             drop(head_tx);
+            if let Some(f) = head_free { leftovers.push((0, f)); }
             for h in handles {
-                let hr = h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("prefill pipeline: a device thread panicked")));
-                if r.is_ok() { r = hr; }
+                match h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("prefill pipeline: a device thread panicked"))) {
+                    Ok(f) => leftovers.extend(f),
+                    Err(e) => if r.is_ok() { r = Err(e) },
+                }
             }
             r
         });
+        // Every buffer is back in its hop's return channel (or lost with an error, then allocated again next time).
+        for (i, rrx) in leftovers { rest[i].hand.extend(rrx.try_iter()); }
         let mut acc = None;
         for mut b in rest.into_iter().rev() { b.next = acc; acc = Some(b); }
         self.next = acc;
@@ -547,7 +597,7 @@ impl GpuModel<'_> {
     /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
-                        out: Option<&mut (Vec<f32>, Vec<f32>)>) -> anyhow::Result<()> {
+                        out: Option<&mut HandOut>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -1334,7 +1384,16 @@ impl GpuModel<'_> {
         self.pos += toks.len();
         pp.mark(&*self.gpu, pf_prof::TAIL)?;
         if let Some(o) = out {
-            *o = (self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?, pe.to_vec());
+            let nrow = toks.len() * d;
+            let slab = &self.pf.as_ref().unwrap().slab;
+            match o.buf.as_mut() {
+                Some(b) => {
+                    let s = &mut b.f32s()[..nrow];
+                    self.gpu.dtoh(slab, 0, unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), 4 * nrow) })?;
+                }
+                None => o.xs = self.gpu.get::<f32>(slab, 0, nrow)?,
+            }
+            (o.n, o.pe) = (nrow, pe.to_vec());
             pp.mark(&*self.gpu, pf_prof::OUT)?;
             pp.report(self.first, pos0, toks.len());
             return Ok(());
