@@ -598,6 +598,7 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -606,13 +607,23 @@ impl GpuModel<'_> {
         // Missed experts are read from the mapped weights in the order the staging copies take them.
         let pre = (self.cache.is_some() && !(crate::weights::fits_ram() && crate::weights::preloaded())).then(Prefetch::start);
         let anon = pre.as_ref().map(|_| self.m.w.g.anon_spans()).unwrap_or_default();
+        let tl1 = std::time::Instant::now();
         let owned: (Vec<f32>, Vec<f32>);
         let (emb, pe): (&[f32], &[f32]) = match input {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
                 let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
-                owned = (toks.iter().flat_map(|&tk| self.m.embed(tk).repeat(hcn)).collect(), pe);
+                // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
+                // the head part, outside its GPU work, and set the whole pipeline's pace.
+                use rayon::prelude::*;
+                let (m, ne) = (&self.m, self.m.cfg.n_embd);
+                let mut e = vec![0f32; toks.len() * ne * hcn];
+                e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
+                    let x = m.embed(tk);
+                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                });
+                owned = (e, pe);
                 (&owned.0, &owned.1)
             }
         };
@@ -620,7 +631,9 @@ impl GpuModel<'_> {
         let pf = self.pf.as_ref().unwrap();
         let (g, mut t, n, eps, ne) = (&self.gpu, toks.len(), pf.chunk, c.eps, c.n_embd);
         let d = c.hc_n.max(1) * ne;
+        let tl2 = std::time::Instant::now();
         let mut pp = Pp::new(&**g)?;
+        pf_prof::lead((tl1 - tl0).as_secs_f64(), (tl2 - tl1).as_secs_f64());
         let pos0 = self.pos;
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }

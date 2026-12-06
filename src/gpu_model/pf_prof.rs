@@ -22,7 +22,11 @@ thread_local! {
     /// When this thread printed its last chunk line: the time from there to the next chunk's start is that chunk's
     /// `gap` (work outside the profiled window, such as the head's embedding, plus the pipeline waits).
     static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// This chunk's work before its window: setup (dflash commit, prefetch start) and the input embedding.
+    static LEAD: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
 }
+
+pub fn lead(setup: f64, embed: f64) { LEAD.with(|c| c.set((setup, embed))); }
 
 /// `qsa_score` time inside `qsa_select` (the CUDA backend books it here).
 pub fn add_score(s: f64) { SCORE.with(|c| c.set(c.get() + s)); }
@@ -90,7 +94,8 @@ impl Pp {
             s += &format!(" {name} {:.1}", self.acc[i] * 1e3);
             if i == QSA_SEL { s += &format!(" (score {:.1})", score * 1e3); }
         }
-        s += &format!(" | wait_prev {:.1} wait_next {:.1} gap {:.1}", wi * 1e3, wo * 1e3, self.gap * 1e3);
+        s += &format!(" | wait_prev {:.1} wait_next {:.1} gap {:.1} setup {:.1} embed {:.1}", wi * 1e3, wo * 1e3, self.gap * 1e3,
+            LEAD.with(|c| c.get()).0 * 1e3, LEAD.with(|c| c.get()).1 * 1e3);
         crate::say!("{s}");
         LAST.with(|c| c.set(Some(Instant::now())));
     }
