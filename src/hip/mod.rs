@@ -248,7 +248,7 @@ impl Gpu {
         const WORDS: usize = 3 * MOE_ITEMS_MAX;
         const SLOTS: usize = 128;
         if self.blas_idx.borrow().is_none() {
-            let (buf, host) = self.host_mailbox(WORDS * SLOTS)?;
+            let (buf, host) = self.host_mailbox(WORDS * SLOTS * 2)?;
             *self.blas_idx.borrow_mut() = Some((buf, host as *mut u64, 0));
         }
         let mut b = self.blas_idx.borrow_mut();
@@ -895,6 +895,7 @@ impl Backend for Gpu {
             || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
             return dot2(self);
         }
+        MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
         match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
             Ok(()) => Ok(()),
             Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
