@@ -1363,9 +1363,10 @@ impl Backend for Gpu {
         // The model file is a shared read-only mapping, and cards without CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_
         // SUPPORTED (GeForce) refuse to register it (CUDA_ERROR_INVALID_VALUE): swap these pages in place for private
         // anonymous ones holding the same bytes (same addresses, so every tensor slice stays valid) and pin those.
-        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`).
+        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`). Only when
+        // the model fits in RAM: else `weights::cold` would drop the anonymous pages and leave zeros behind.
         let len = pb - pa;
-        if remap_anon(pa, len) {
+        if last == sys::CUresult::CUDA_ERROR_INVALID_VALUE && crate::weights::fits_ram() && remap_anon(pa, len) {
             last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
             if last == sys::CUresult::CUDA_SUCCESS {
                 PINNED_FILE.lock().unwrap().push((pa, pb, self as *const Gpu as usize));
@@ -2853,11 +2854,16 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
 }
 
+#[cfg(not(target_os = "linux"))]
+fn remap_anon(_pa: usize, _len: usize) -> bool { false }
+
 /// Replaces the pages `[pa, pa+len)` of a read-only file mapping with private anonymous pages holding the same bytes.
+#[cfg(target_os = "linux")]
 fn remap_anon(pa: usize, len: usize) -> bool {
     const PROT_RW: i32 = 0x1 | 0x2;
     const MAP_PRIVATE_ANON_FIXED: i32 = 0x02 | 0x20 | 0x10;
