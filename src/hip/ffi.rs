@@ -159,7 +159,7 @@ impl Blas {
     }
 
     unsafe fn sym<T: Copy>(lib: &Library, name: &str) -> Option<T> {
-        let s = unsafe { lib.get::<T>(format!("{name} ").as_bytes()).ok() }?;
+        let s = unsafe { lib.get::<T>(format!("{name}\0").as_bytes()).ok() }?;
         Some(*s)
     }
 }
