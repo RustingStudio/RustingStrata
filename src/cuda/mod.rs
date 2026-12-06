@@ -17,8 +17,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 90] = [
-    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 91] = [
+    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -670,6 +670,11 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
+/// `STRATA_QSA_SCORE=old`: the per-8-rows `qsa_score` instead of the tiled `qsa_score_t` (A/B).
+static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both score
+/// kernels and print the largest abs / rel score difference and how many rows pick a different top-k block set.
+static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -1285,6 +1290,56 @@ impl DeviceTimer for CudaTimer {
 
     fn elapsed(&self) -> anyhow::Result<std::time::Duration> {
         Ok(std::time::Duration::from_secs_f64(f64::from(self.start.elapsed_ms(&self.end)?).max(0.0) / 1000.0))
+    }
+}
+
+impl Gpu {
+    fn raw_get<T: Copy + Default>(&self, addr: u64, n: usize) -> anyhow::Result<Vec<T>> {
+        let mut v = vec![T::default(); n];
+        self.wait()?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * std::mem::size_of::<T>()) };
+        unsafe { result::memcpy_dtoh_async(bytes, addr, self.stream.cu_stream()) }?;
+        self.stream.synchronize()?;
+        Ok(v)
+    }
+
+    /// See `QSA_SCORE_CHECK`. Leaves `score` as the old kernel wrote it (the caller then writes the chosen kernel's).
+    fn qsa_score_check(&self, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
+        let nbm = (p0 + rows) / 4;
+        if nbm <= top { return Ok(()); }
+        let read = |this: &Self| -> anyhow::Result<Vec<f32>> { this.raw_get::<f32>(score, rows * nbs) };
+        launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+        let new = read(self)?;
+        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+        let old = read(self)?;
+        let (mut mabs, mut mrel, mut diff_rows, mut diff_cells, mut checked) = (0f32, 0f32, 0usize, 0usize, 0usize);
+        let topk = |v: &[f32]| -> Vec<usize> {
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            // larger score first, ties to the lower block (as qsa_select)
+            idx.sort_unstable_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+            idx.truncate(top);
+            idx.sort_unstable();
+            idx
+        };
+        for r in 0..rows {
+            let nb = (p0 + r + 1) / 4;
+            if nb <= top { continue; }
+            checked += 1;
+            let (a, b) = (&new[r * nbs..r * nbs + nb], &old[r * nbs..r * nbs + nb]);
+            for (x, y) in a.iter().zip(b) {
+                let d = (x - y).abs();
+                mabs = mabs.max(d);
+                if y.abs() > 1e-3 { mrel = mrel.max(d / y.abs()); }
+            }
+            let (sa, sb) = (topk(a), topk(b));
+            if sa != sb {
+                diff_rows += 1;
+                diff_cells += sa.iter().filter(|x| sb.binary_search(x).is_err()).count();
+            }
+        }
+        crate::say!("qsa_score_check pos {p0} rows {checked} blocks {nbm} top {top}: max abs {mabs:.3e} max rel {mrel:.3e}, rows with a different top-k set {diff_rows}, differing blocks {diff_cells} of {}", checked * top);
+        Ok(())
     }
 }
 
@@ -2095,7 +2150,13 @@ impl Backend for Gpu {
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.wait()?; self.qsa_score_check(q, pool, score, step, rows, nbs, top)?; }
+        // Decode and verify steps (a few rows) keep the per-8-rows kernel: the tiled one computes all 64 rows of its tile.
+        if *QSA_SCORE_OLD || rows < 16 {
+            launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
         Ok(())
     }
