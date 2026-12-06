@@ -4964,7 +4964,7 @@ mod pending_action_tests {
 }
 
 fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
-    let b = json!({"status": "ok", "unloaded": true, "model": model}).to_string();
+    let b = json!({"status": "ok", "success": true, "unloaded": true, "model": model}).to_string();
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
 }
 
@@ -4996,7 +4996,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     // `/api/unload` also takes a form post or an empty body (a chat server's slash command), but only with a key:
     // without one, any web page could send that request from the browser of the person who runs the server.
-    if method == "POST" && !json && !((route == "/api/unload" || route == "/v1/models/unload") && keys.any() && (form || body.is_empty())) {
+    if method == "POST" && !json && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty())) {
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
@@ -5052,11 +5052,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         // The normal model thread owns the transition. Its caller answers only after the runner is dropped.
-        ("POST", "/api/unload" | "/v1/models/unload") => {
-            let bad = || json!({"error": {"message": "model unload expects an empty JSON object", "type": "invalid_request_error"}});
+        // `/models/unload` and `/v1/models/unload` are llama-server's names; its `{"model": id}` body is taken and
+        // the id ignored, since one model is loaded at a time.
+        ("POST", "/api/unload" | "/v1/models/unload" | "/models/unload") => {
+            let bad = || json!({"error": {"message": "model unload expects an empty JSON object or {\"model\": name}", "type": "invalid_request_error"}});
             if !form && !body.is_empty() {
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { return send(&mut w, "400 Bad Request", bad()) };
-                if !v.as_object().is_some_and(serde_json::Map::is_empty) {
+                if !v.as_object().is_some_and(|o| o.iter().all(|(k, v)| k == "model" && v.is_string())) {
                     return send(&mut w, "400 Bad Request", bad());
                 }
             }

@@ -586,6 +586,14 @@ fn serve_without_a_model() {
         let (s, b) = unload("root-0123456789abcdef");
         assert!(s.contains("200") && b.contains(r#""unloaded":true"#) && b.contains(r#""model":null"#), "{s} {b}");
     }
+    // llama-server's route and body: the model id is taken and ignored; other fields are refused.
+    let llama = |route: &str, body: &str| get(&format!("POST {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+    for route in ["/models/unload", "/v1/models/unload", "/api/unload"] {
+        let (s, b) = llama(route, r#"{"model":"whatever"}"#);
+        assert!(s.contains("200") && b.contains(r#""success":true"#) && b.contains(r#""unloaded":true"#), "{route}: {s} {b}");
+    }
+    assert!(llama("/models/unload", r#"{"model":1}"#).0.contains("400"));
+    assert!(llama("/models/unload", r#"{"other":"x"}"#).0.contains("400"));
     assert!(req("GET", "/health", "").1.contains("no model"), "unloading with no model changes no state");
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("strata_up"));
     assert!(get("GARBAGE\r\n\r\n").0.contains("400"));
@@ -1168,9 +1176,9 @@ fn serve_manual_unload_loads_again_on_a_chat() {
             if !u.contains("200 OK") || !u.contains("\"unloaded\":true") || !u.contains("manual-test") {
                 return Err(format!("form unload failed: {u}"));
             }
-            let repeat = form_unload();
+            let repeat = send(format!("POST /models/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{{\"model\":\"other\"}}"));
             if !repeat.contains("200 OK") || !repeat.contains("\"unloaded\":true") || !repeat.contains("manual-test") {
-                return Err(format!("repeat form unload failed: {repeat}"));
+                return Err(format!("repeat unload (llama-server route) failed: {repeat}"));
             }
             if !health().contains("\"unloaded\":true") { return Err("health did not report unloaded".into()) }
             let second = chat();
