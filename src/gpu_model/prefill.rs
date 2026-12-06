@@ -503,8 +503,9 @@ impl GpuModel<'_> {
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         let fill = self.mtp_synced();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // A hyper-connection draft head is filled after the chunk instead (end of this function).
-        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && c.hc_n == 0);
+        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
+        let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
+        let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
@@ -587,7 +588,35 @@ impl GpuModel<'_> {
                     }
                 }
             }
-            if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
+            if let Some(mh) = mtp.filter(|_| il == c.n_layer && c.hc_n > 0) {
+                // Hyper-connections: every stream of the stack before each token is projected on its own from
+                // [enorm(embed), hnorm(stream)] (`mtp_forward`), in place: output row r is token skip + r, whose
+                // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
+                let skip = (self.pos == 0) as usize;
+                let tm = t - skip;
+                let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
+                g.put(&emb, &pf.slab, l.emb)?;
+                g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
+                for s in 0..c.hc_n {
+                    let so = 4 * (s * ne) as u64;
+                    let eo = at(l.a + ne);
+                    if skip == 0 {
+                        g.rms_norm(self.x.addr() + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, 1, eps)?;
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo + 4 * (2 * ne) as u64, 2 * ne, ne, t - 1, eps)?;
+                    } else {
+                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, tm, eps)?;
+                    }
+                    // The last stack goes to row 0 of `x` (the next chunk's first entry, and the logits) before it is
+                    // overwritten.
+                    g.dtod(&pf.slab, 4 * ((t - 1) * d + s * ne), &self.x, 4 * s * ne, 4 * ne)?;
+                    g.gemm_dense(mh.eh_proj.as_ref().unwrap(), tm, at(l.a), 2 * ne, x + so, d, 0)?;
+                }
+                t = tm;
+                g.put(&[mh.pos as i32, 0], &self.step_buf, 2)?;
+                g.put(&[mh.pos as i32 + self.rope_offset, 0], &self.rope_buf, 2)?;
+                step += 8;
+                rope += 8;
+            } else if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
@@ -1157,7 +1186,7 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
-        } else if fill && c.hc_n > 0 {
+        } else if fill && hc_step {
             // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
             // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
             // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
