@@ -1549,7 +1549,7 @@ enum Cmd {
         #[arg(long, default_value_t = 64)]
         tg: usize,
         /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
@@ -2254,7 +2254,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            settings.chunk_values = chunk_values.unwrap_or_else(|| vec![256, 512, 1024, 2048, 4096]);
+            if let Some(v) = chunk_values { settings.chunk_values = v; }
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3582,30 +3582,72 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
     else { Some(4096) }
 }
 
+/// The chunk values to search for `arch`, and one line per value dropped or added with the reason; `None` when the
+/// engine reads no chunk.
+fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
+    let d = arch_default_chunk(arch)?;
+    let p = s.pp.iter().max().copied().unwrap_or(0);
+    let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
+        Some((_, values)) => if !values.contains(&c) { values.push(c) },
+        None => dropped.push((reason, vec![c])),
+    };
+    let mut chunks: Vec<usize> = Vec::new();
+    for &c in &s.chunk_values {
+        if chunks.contains(&c) {
+            // A repeated value would measure the same point twice.
+            continue;
+        }
+        if c > s.ctx {
+            // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
+            drop(c, format!("larger than --ctx {}", s.ctx));
+        } else if rusting_strata::inkling2::is_arch(arch) && c > 256 {
+            // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
+            drop(c, "Inkling 2 clamps its GPU chunk to 256".to_string());
+        } else {
+            chunks.push(c);
+        }
+    }
+    // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
+    if d <= s.ctx && !chunks.contains(&d) {
+        chunks.push(d);
+        added.push(format!("chunk {d} added: the engine default is the baseline"));
+    }
+    if d <= s.ctx {
+        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
+        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
+        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
+        chunks.retain(|&c| {
+            if c == d || p >= d && (c < d || p > d) { return true; }
+            if c < d {
+                drop(c, format!("no --pp is {d} or longer, so each ties the default {d} on every prompt"));
+            } else {
+                drop(c, format!("no --pp is longer than {d}, so each ties the default {d} on every prompt"));
+            }
+            false
+        });
+    }
+    if chunks.is_empty() {
+        let v = s.ctx.min(d);
+        chunks.push(v);
+        added.push(format!("chunk {v} added: no given value is left to search"));
+    }
+    chunks.sort_unstable();
+    let mut notes: Vec<String> = dropped.into_iter()
+        .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+        .collect();
+    notes.extend(added);
+    Some((chunks.into_iter().map(|c| c as f64).collect(), notes))
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
 fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
-    if let Some(default_chunk) = arch_default_chunk(arch) {
-        // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
-        let mut chunks: Vec<f64> = s.chunk_values.iter().map(|n| *n as f64).filter(|&c| c <= s.ctx as f64).collect();
-        // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
-        if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
-        // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
-        if default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
-        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
-        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
-        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
-        if default_chunk <= s.ctx {
-            let (p, d) = (s.pp.iter().max().copied().unwrap_or(0) as f64, default_chunk as f64);
-            chunks.retain(|&c| c == d || p >= d && (c < d || p > d));
-        }
-        if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
-        chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        space.push(KnobSpec::new("chunk", chunks, false));
-    }
+    if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
     if !own {
         let mtp: Vec<f64> = if has_mtp { vec![0.0, 1.0, 2.0, 4.0] } else { vec![0.0] };
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
@@ -3799,6 +3841,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
@@ -6181,6 +6224,7 @@ mod calibrate_cli_tests {
             }
             _other => panic!("wrong command"),
         }
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
     }
 
     #[test]
@@ -6430,6 +6474,28 @@ mod calibrate_cli_tests {
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+    }
+
+    #[test]
+    fn dropped_and_added_chunks_say_why() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        (s.ctx, s.chunk_values) = (8192, vec![1024, 2048, 8192, 16384]);
+        let (chunks, notes) = chunk_candidates("qwen35moe", &s).unwrap();
+        assert_eq!(chunks, [4096.0]);
+        assert_eq!(notes, [
+            "chunk 16384 dropped: larger than --ctx 8192",
+            "chunk 1024,2048 dropped: no --pp is 4096 or longer, so each ties the default 4096 on every prompt",
+            "chunk 8192 dropped: no --pp is longer than 4096, so each ties the default 4096 on every prompt",
+            "chunk 4096 added: the engine default is the baseline",
+        ]);
+        (s.pp, s.chunk_values) = (vec![4096], vec![1024, 1024, 16384, 16384]);
+        let (chunks, notes) = chunk_candidates("qwen35moe", &s).unwrap();
+        assert_eq!(chunks, [1024.0, 4096.0], "a repeated value is searched once");
+        assert_eq!(notes, ["chunk 16384 dropped: larger than --ctx 8192", "chunk 4096 added: the engine default is the baseline"]);
+        s.chunk_values = vec![256, 4096];
+        s.pp = vec![4096];
+        assert!(chunk_candidates("qwen35moe", &s).unwrap().1.is_empty());
+        assert!(chunk_candidates("deepseek41", &s).is_none());
     }
 
     #[test]
