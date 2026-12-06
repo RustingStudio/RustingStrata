@@ -221,11 +221,11 @@ backends ignore the variable and keep the cache in VRAM.
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
-- It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention below about 30%
-  in TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
+- It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
+  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
 - A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
-  whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2` or a
-  turbo type the GPU reads the cache over PCIe instead.
+  whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
+  turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.
 - A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
   to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
   whole cache over PCIe.
