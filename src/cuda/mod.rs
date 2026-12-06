@@ -572,12 +572,9 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
 /// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names).
-pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
-    kernel_names_with(sm80, false)
-}
-
-fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
+/// both lists (394 / 325 names). `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
+/// backends, which run the int8 GEMM on the integer dot rather than tensor cores).
+pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
@@ -2415,9 +2412,9 @@ mod tests {
     /// them out. 469 names today (sm_80), 397 on sm_70.
     #[test]
     fn kernel_names() {
-        let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 539);
-        assert_eq!(sm70.len(), 467);
+        let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
+        assert_eq!(sm80.len(), 540);
+        assert_eq!(sm70.len(), 468);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());

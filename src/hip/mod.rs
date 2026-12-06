@@ -90,6 +90,9 @@ pub struct Gpu {
     blas_y: std::cell::RefCell<Option<Buf>>,
     blas_idx: std::cell::RefCell<Option<(Buf, *mut u64, usize)>>,
     moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
+    /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
+    /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
+    q8: Mutex<(Buf, Option<[u64; 4]>)>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -500,13 +503,15 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        let q8 = alloc_raw(&hip, 1)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default() })
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 q8: Mutex::new((q8, None)) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -630,6 +635,12 @@ impl Gpu {
     }
 
     /// Whether the stream is capturing a graph: no allocation and no synchronous copy may be issued inside one.
+    /// Whether `kernels.cu` compiles its int8 WMMA branch for this build: `GEMMI_WMMA` is `STRATA_HIP && STRATA_WMMA &&
+    /// GEMM_WMMA`, i.e. a gfx11/gfx12 card with `STRATA_HIP_WMMA` (the same switch as the f16 WMMA GEMM).
+    fn wmma_gemm(&self) -> bool {
+        wmma_arch(&self.arch) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
+    }
+
     fn capturing(&self) -> bool {
         let mut status = 0;
         unsafe { (self.hip.stream_is_capturing)(self.stream, &mut status) };
@@ -693,26 +704,61 @@ impl Gpu {
         Ok(())
     }
 
-    /// Prefill GEMM over a tile list (or one dense matrix when `tiles` is 0). Without int8 tensor cores the f16
-    /// `gemm_*`/`gemms_*` kernels run; `gemm_tc` is compiled out of this build (`GEMM_TC 0`).
+    /// Prefill GEMM over a tile list (or one dense matrix when `tiles` is 0). A dense GEMM of an integer type with
+    /// `cols % 128 == 0` on an int8-WMMA target takes the int8 path (`quant_q8` + `gemmi_*`/`gemmis_*`); everything
+    /// else runs the f16 `gemm_*`/`gemms_*` kernels (`gemm_tc` is compiled out of this build, `GEMM_TC 0`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize,
-                x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+                x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()) }
         // Only the activation reaches the kernel: SAME_X and BATCHED (the same kernels here) are flags for the host.
         let (same, act) = (act & SAME_X != 0, act & 3);
-        let _ = same;
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
-        launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
-                tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
-        // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
-        if tiles != 0 {
-            launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+        // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
+        // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
+        let mut q8 = self.q8.lock().unwrap();
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let reuse = same && q8.1 == key;
+        let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
+        let int8 = self.wmma_gemm() && self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        if !int8 {
+            if !same { q8.1 = None; }
+            launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
                     tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
+            if tiles != 0 {
+                launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                        tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            }
+            return Ok(());
+        }
+        // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
+        if !same { q8.1 = None; }
+        let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+        // Tile lists: gemmi_* skips the tiles of at most 32 positions, which gemmis_* takes.
+        if tiles != 0 {
+            launch!(self, &kname("gemmis", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                    tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         }
         Ok(())
+    }
+
+    /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
+    /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
+        let need = n_x * (cols + cols / 8 + cols / 4);
+        if q8.0.len() < need { q8.0 = alloc_raw(&self.hip, need)?; }
+        let xq = self.ptr(&q8.0);
+        launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
+        q8.1 = key;
+        Ok(Some(xq))
     }
 
     /// Decode attention: `attn_decode_gq` plus `attn_merge`, which also writes `out` quantized into xq.
@@ -900,10 +946,11 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
     free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
 }
 
-/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here,
+/// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
+/// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
-    let mut v = crate::cuda::kernel_names(false);
+    let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack"].map(String::from));
     v
 }
@@ -1149,12 +1196,15 @@ impl Backend for Gpu {
         self.gemm_raw(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
-    fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+    /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
+    /// target where `kernels.cu` compiles the int8 WMMA branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on).
+    /// The column gate (cols % 128) is per call, in `gemm_raw`.
+    fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::cuda::Gpu::mmq(ty) }
 
-    /// No int8 GEMM here (see `int8_gemm`), so the prefill GEMM is f16 and its inputs are f16. The trait default is
-    /// CUDA's type policy alone, which would tell the tests to build their reference from int8 `x` (Q2_0 at 640
-    /// columns read 0.0043 off that way), and callers that want the type policy use `cuda::Gpu::mmq`.
-    fn mmq(&self, _ty: GgmlType) -> bool { false }
+    /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
+    /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait
+    /// default is CUDA's type policy alone, with no device in it.
+    fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
