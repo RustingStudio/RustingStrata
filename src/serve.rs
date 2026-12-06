@@ -12,6 +12,8 @@ pub struct Request {
     pub host: String,
     pub auth: String,
     pub json: bool,
+    /// `application/x-www-form-urlencoded`.
+    pub form: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
     pub proxied: bool,
@@ -35,7 +37,7 @@ pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -
     h.read_line(&mut line)?;
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
-    let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
     let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
@@ -51,7 +53,11 @@ pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -
             "authorization" => auth = v.to_string(),
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
-            "content-type" => json = v.starts_with("application/json"),
+            "content-type" => {
+                let ty = v.split(';').next().unwrap_or_default().trim();
+                json = v.starts_with("application/json");
+                form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
+            }
             "forwarded" | "x-real-ip" => proxied = true,
             "origin" => origin = v.to_string(),
             "access-control-request-headers" => cors_headers = v.to_string(),
@@ -61,7 +67,7 @@ pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -
     }
     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
     // but only from someone the guard lets in.
-    let mut q = Request { method, path, host, auth, json, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
         "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
         "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
