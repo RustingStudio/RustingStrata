@@ -1264,7 +1264,21 @@ impl DeviceTimer for CudaTimer {
     fn stop(&mut self) -> anyhow::Result<()> { Ok(self.end.record(&self.stream)?) }
 
     fn elapsed(&self) -> anyhow::Result<std::time::Duration> {
-        Ok(std::time::Duration::from_secs_f64(f64::from(self.start.elapsed_ms(&self.end)?).max(0.0) / 1000.0))
+        // Looked up by hand: cudarc built for CUDA 13 reads it with cuEventElapsedTime_v2, which came with CUDA 12.8
+        // (driver 570), and panics on a driver without it. The original entry point takes the same arguments.
+        type Elapsed = unsafe extern "C" fn(*mut f32, sys::CUevent, sys::CUevent) -> sys::CUresult;
+        static ELAPSED: std::sync::OnceLock<Option<Elapsed>> = std::sync::OnceLock::new();
+        let f = (*ELAPSED.get_or_init(|| unsafe {
+            let lib = sys::culib();
+            lib.get::<Elapsed>(b"cuEventElapsedTime_v2\0").or_else(|_| lib.get::<Elapsed>(b"cuEventElapsedTime\0")).ok().map(|f| *f)
+        }))
+        .context("the CUDA driver has no cuEventElapsedTime")?;
+        // As cudarc's `elapsed_ms`: both events complete (each makes the context current first).
+        self.start.synchronize()?;
+        self.end.synchronize()?;
+        let mut ms = 0f32;
+        unsafe { f(&mut ms, self.start.cu_event(), self.end.cu_event()) }.result()?;
+        Ok(std::time::Duration::from_secs_f64(f64::from(ms).max(0.0) / 1000.0))
     }
 }
 
