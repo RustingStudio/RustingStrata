@@ -2250,7 +2250,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            settings.chunk_values = chunk_values;
+            if let Some(v) = chunk_values { settings.chunk_values = v; }
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3237,9 +3237,6 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
     write_bench_json(json_out, &meta, &results, expert.as_ref())
 }
 
-/// Prefill chunks searched when `--chunk-values` is absent.
-const DEFAULT_CHUNK_VALUES: [usize; 3] = [1024, 2048, 4096];
-
 /// Settings shared by the v2 calibration workflow and its `spec` subcommand.
 #[derive(Clone, Debug)]
 struct CalibSettings {
@@ -3258,8 +3255,7 @@ struct CalibSettings {
     warmup: usize,
     pp: Vec<usize>,
     tg: usize,
-    /// `--chunk-values`; `None` searches `DEFAULT_CHUNK_VALUES` plus the engine's own chunk.
-    chunk_values: Option<Vec<usize>>,
+    chunk_values: Vec<usize>,
     tasks: Vec<String>,
     seed: u64,
     dry_run: bool,
@@ -3278,7 +3274,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: None, tasks: vec!["prose".into()],
+            chunk_values: vec![1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
         }
@@ -3564,25 +3560,68 @@ fn arch_default_chunk(arch: &str) -> Option<usize> {
     else { Some(4096) }
 }
 
+/// The chunk values to search for `arch`, and one line per value dropped or added with the reason; `None` when the
+/// engine reads no chunk.
+fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<String>)> {
+    let d = arch_default_chunk(arch)?;
+    let p = s.pp.iter().max().copied().unwrap_or(0);
+    let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
+        Some((_, values)) => values.push(c),
+        None => dropped.push((reason, vec![c])),
+    };
+    let mut chunks: Vec<usize> = Vec::new();
+    for &c in &s.chunk_values {
+        if c > s.ctx {
+            // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
+            drop(c, format!("larger than --ctx {}", s.ctx));
+        } else if rusting_strata::inkling2::is_arch(arch) && c > 256 {
+            // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
+            drop(c, "Inkling 2 clamps its GPU chunk to 256".to_string());
+        } else {
+            chunks.push(c);
+        }
+    }
+    // The engine's own default must be in the space; otherwise the baseline would be a point nobody searches.
+    if d <= s.ctx && !chunks.contains(&d) {
+        chunks.push(d);
+        added.push(format!("chunk {d} added: the engine default is the baseline"));
+    }
+    if d <= s.ctx {
+        // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
+        // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
+        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
+        chunks.retain(|&c| {
+            if c == d || p >= d && (c < d || p > d) { return true; }
+            if c < d {
+                drop(c, format!("no --pp is {d} or longer, so each ties the default {d} on every prompt"));
+            } else {
+                drop(c, format!("no --pp is longer than {d}, so each ties the default {d} on every prompt"));
+            }
+            false
+        });
+    }
+    if chunks.is_empty() {
+        let v = s.ctx.min(d);
+        chunks.push(v);
+        added.push(format!("chunk {v} added: no given value is left to search"));
+    }
+    chunks.sort_unstable();
+    let mut notes: Vec<String> = dropped.into_iter()
+        .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+        .collect();
+    notes.extend(added);
+    Some((chunks.into_iter().map(|c| c as f64).collect(), notes))
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
 fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
-    if let Some(default_chunk) = arch_default_chunk(arch) {
-        // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
-        let given = s.chunk_values.as_deref().unwrap_or(&DEFAULT_CHUNK_VALUES);
-        let mut chunks: Vec<f64> = given.iter().map(|n| *n as f64).filter(|&c| c <= s.ctx as f64).collect();
-        // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
-        if rusting_strata::inkling2::is_arch(arch) { chunks.retain(|&c| c <= 256.0); }
-        // The default list also searches the engine's own chunk, so the baseline is a point that is searched. An
-        // explicit `--chunk-values` is searched exactly as given; the baseline then starts from its first value.
-        if s.chunk_values.is_none() && default_chunk <= s.ctx && !chunks.contains(&(default_chunk as f64)) { chunks.push(default_chunk as f64); }
-        if chunks.is_empty() { chunks.push(s.ctx.min(default_chunk) as f64); }
-        chunks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        space.push(KnobSpec::new("chunk", chunks, false));
-    }
+    if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
     if !own {
         let mtp: Vec<f64> = if has_mtp { vec![0.0, 1.0, 2.0, 4.0] } else { vec![0.0] };
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
@@ -3776,6 +3815,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
     say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
     say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
@@ -6399,16 +6439,32 @@ mod calibrate_cli_tests {
     }
 
     #[test]
-    fn chunk_values_are_searched_as_given() {
+    fn chunks_that_tie_the_default_on_every_workload_are_not_searched() {
         let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
-        // Default list with the default workloads (longest pp 2048, below the 4096 default chunk).
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0]);
-        // An explicit list is searched exactly: nothing is appended, not even the engine default chunk.
-        (s.pp, s.chunk_values) = (vec![512], Some(vec![512, 1024]));
-        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [512.0, 1024.0]);
-        // Without the flag the engine default (gemma4: 256) is added to the default list.
-        s.chunk_values = None;
-        assert_eq!(build_space("gemma4", &s, true)[0].values, [256.0, 1024.0, 2048.0, 4096.0]);
+        (s.pp, s.ctx) = (vec![512], 8192);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [4096.0], "pp512 cannot tell a chunk from the default 4096");
+        (s.pp, s.chunk_values) = (vec![128, 4096], vec![1024, 2048, 4096, 8192]);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
+        s.pp = vec![6000];
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+    }
+
+    #[test]
+    fn dropped_and_added_chunks_say_why() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        (s.ctx, s.chunk_values) = (8192, vec![1024, 2048, 8192, 16384]);
+        let (chunks, notes) = chunk_candidates("qwen35moe", &s).unwrap();
+        assert_eq!(chunks, [4096.0]);
+        assert_eq!(notes, [
+            "chunk 16384 dropped: larger than --ctx 8192",
+            "chunk 1024,2048 dropped: no --pp is 4096 or longer, so each ties the default 4096 on every prompt",
+            "chunk 8192 dropped: no --pp is longer than 4096, so each ties the default 4096 on every prompt",
+            "chunk 4096 added: the engine default is the baseline",
+        ]);
+        s.chunk_values = vec![256, 4096];
+        s.pp = vec![4096];
+        assert!(chunk_candidates("qwen35moe", &s).unwrap().1.is_empty());
+        assert!(chunk_candidates("deepseek41", &s).is_none());
     }
 
     #[test]
