@@ -632,7 +632,7 @@ const MARKS: usize = 64;
 const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const ATT_DENSE_MAX: usize = 32768;
+const ATT_DENSE_MAX: usize = 1 << 40;
 const RING_MIN: usize = 256 << 10;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
