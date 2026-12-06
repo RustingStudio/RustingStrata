@@ -596,9 +596,7 @@ impl Engine {
             .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
-            if let Some(n) = self.worker_threads(&cal, true) {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-            }
+            if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
         Ok(g)
     }
@@ -638,7 +636,7 @@ impl Engine {
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
-        if let Some(n) = self.threads.or_else(physical_cores) { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+        if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
     }
 
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
@@ -705,6 +703,8 @@ impl Engine {
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        // 0 is the server's own; `serve` puts `--threads` back for it.
+        if let Some(n) = num("threads", 0, 1024)? { e.threads = (n > 0).then_some(n); }
         if let Some(n) = num("parallel", 1, 255)? {
             // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
             if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
@@ -825,9 +825,7 @@ impl Engine {
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
-        if !fast_cpu && let Some(n) = threads {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
-        }
+        if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
         let Some(bk) = bk else {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
@@ -1038,6 +1036,12 @@ struct ImageInput {
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
 /// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology; other platforms keep every logical CPU.
+/// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
+/// `threads`: that size is for that load only.
+fn global_pool(n: usize) {
+    if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+}
+
 fn physical_cores() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -2770,6 +2774,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut next = model.map(|p| (p, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
             let ple0 = std::env::var_os("STRATA_PLE");
+            // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
+            let threads0 = engine.threads;
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
@@ -2788,6 +2794,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
                     engine = engine.with(&o)?;
+                    if o["threads"] == 0 { engine.threads = threads0; }
                     // The models outside the main engine read their limit here (`ctx_limit`).
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                     // `runner` also sets it, and calibrate runs before `runner`.
@@ -2810,7 +2817,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         .and_then(|mb| calibrate(&p, engine.aux_model_path(), engine.ctx, &mb.into_iter().map(|mb| mb << 20).collect::<Vec<_>>(), engine.backend.as_deref(), &engine.device,
                             split_arg(engine.split.as_deref(), engine.device.len())?))
                 } else { Ok(()) };
-                match cal.and_then(|()| serve_model(&p, engine.clone(), &s, &mut w)) {
+                // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
+                let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
+                    Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
+                        .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
+                    None => serve_model(&p, engine.clone(), &s, &mut w),
+                });
+                match run {
                     Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
                     Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None)); }
@@ -4950,7 +4963,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // projector it uses.
                 "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
                 "ple": l.as_ref().and_then(|l| e.aux.get(&l.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
-                "mmproj_used": l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string()),
+                "threads": e.threads.unwrap_or(0),
+                "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
@@ -5617,8 +5631,11 @@ mod flag_tests {
         slots.mtp = Some(0);
         assert_eq!(slots.with(&serde_json::json!({"parallel": 1})).unwrap().mtp, None);
         assert_eq!(slots.with(&serde_json::json!({"parallel": 1, "mtp": 2})).unwrap().mtp, Some(2));
+        assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().threads, Some(4));
+        assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().with(&serde_json::json!({"threads": 0})).unwrap().threads, None);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
-            serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1})] {
+            serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
+            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
     }

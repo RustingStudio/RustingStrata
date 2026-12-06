@@ -1028,16 +1028,18 @@ impl GpuModel<'_> {
                     };
                     // `beside` starts a step's copies after the GEMMs before it. They queue last, so the GEMMs need not
                     // wait for the host to stage them.
-                    // The CPU experts run on their own thread, beside the host side of the staging copies below.
+                    // The CPU experts run as a job of the current rayon pool (a `serve` load with the page's threads
+                    // has its own), beside the host side of the staging copies below.
                     let m = self.m;
                     let balance = cpu.is_some() && fixed_cpu_frac.is_none();
                     let mut timer = if balance { g.device_timer()? } else { None };
                     let start = std::time::Instant::now();
-                    let (cpu_out, gpu_time) = std::thread::scope(|sc| -> anyhow::Result<_> {
-                        let job = cpu.as_ref().map(|(pairs, hs)| sc.spawn(move || {
-                            let o = crate::cpu_moe::expert_rows(m, il, hs, pairs);
-                            (o, start.elapsed())
-                        }));
+                    let mut cpu_out = None;
+                    let gpu_time = rayon::in_place_scope(|sc| -> anyhow::Result<_> {
+                        if let Some((pairs, hs)) = cpu.as_ref() {
+                            let out = &mut cpu_out;
+                            sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
+                        }
                         let mut gate_flags = MOE_GATE_X;
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
                             g.beside(&mut || {
@@ -1063,7 +1065,7 @@ impl GpuModel<'_> {
                             g.sync()?;
                             Some(start.elapsed())
                         } else { None };
-                        Ok((job.map(|j| j.join().expect("CPU expert thread")), gpu_time))
+                        Ok(gpu_time)
                     })?;
                     if let Some((o, cpu_time)) = cpu_out {
                         let dst = l.ye + (t * k * ne - o.len());

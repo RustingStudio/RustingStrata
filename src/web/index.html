@@ -722,6 +722,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div class="row">
       <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="number" min="0" step="64"></div>
       <div><label for="echunk">prefill chunk, tokens</label><input id="echunk" type="number" min="0" step="256"></div>
+      <div><label for="ethreads">CPU threads (0: default)</label><input id="ethreads" type="number" min="0" max="1024" step="1"></div>
     </div>
     <div class="row">
       <div><label for="eparallel">parallel slots</label><input id="eparallel" type="number" min="1" max="255" step="1"></div>
@@ -2479,7 +2480,7 @@ drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? 
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
 // The projector and n-gram table are kept per model: they go with the model that loads next, "" for the default.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', emmproj: 'mmproj', eple: 'ple' };
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple' };
 const EO_TEXT = ['ekv', 'edevice', 'emmproj', 'eple'];
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
@@ -2496,7 +2497,7 @@ function showOpts(o) {
   $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
   $('ekv').sync();
   $('ecal').hidden = o.calibrated !== false;
-  $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context applies. ') + 'Changes apply when a model loads and stay until the server restarts.';
+  $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context and CPU threads apply. ') + 'Changes apply when a model loads and stay until the server restarts.';
 }
 $('eapply').onclick = () => {
   const m = known.find(m => m.loaded);

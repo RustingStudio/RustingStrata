@@ -66,9 +66,9 @@ Empty sampler fields in the settings leave the server's flags in effect. `#selft
 checks.
 
 The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. `--threads`
-is not there: the thread pool is made once, at the first load. For a GPU model with no calibration file the page
-offers "calibrate".
+`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
+(`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
+no calibration file the page offers "calibrate".
 
 The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there too, by full path, and they belong to
 the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
@@ -76,7 +76,8 @@ to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `mmproj`, `ple`, `status_interval`, `pretty` and `graph`.
+`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
+`pretty` and `graph`.
 
 ### Tools (MCP)
 
