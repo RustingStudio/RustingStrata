@@ -158,6 +158,12 @@ pub trait PrefillRead {
     fn rows(&self) -> anyhow::Result<&[f32]>;
 }
 
+/// Page-locked host memory that every device may copy from and to directly (the prefill hand-off between the parts
+/// of a `--device` split). Freed on drop.
+pub trait SharedHost: Send {
+    fn f32s(&mut self) -> &mut [f32];
+}
+
 pub trait DeviceTimer {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
@@ -208,6 +214,9 @@ pub trait Backend: Send {
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
     fn unpin_host(&self, _data: &[u8]) {}
+    /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
+    /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
+    fn pin_cold_only(&self) -> bool { false }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -611,6 +620,15 @@ pub trait Backend: Send {
     /// words a row, rows up to `t` rounded up to 64; see `qsa_select`). `qm` 0: no mask. `sink` (0 = none): per-head
     /// attention-sink logits. `win` (0 = none): sliding-window width.
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()>;
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, act)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, _pos: usize) -> anyhow::Result<()> {
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
@@ -719,6 +737,9 @@ pub trait Backend: Send {
     /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
     /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
     fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
+
+    /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
+    fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
 

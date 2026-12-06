@@ -572,21 +572,19 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
 /// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names).
-pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
-    kernel_names_with(sm80, false)
-}
-
-fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
+/// both lists (394 / 325 names). `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
+/// backends, which run the int8 GEMM on the integer dot rather than tensor cores).
+pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
-        .chain(QTYPES.iter().flat_map(|&t| ["dequant", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
+        .chain(QTYPES.iter().flat_map(|&t| ["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].map(|p| kname(p, t))))
         .chain(QTYPES.iter().flat_map(|&t| ["gemv", "gemvn", "moe_gemv"].map(|p| kname(p, t) + "_p")))
         .chain(QTYPES.iter().filter(int8_i).flat_map(|&t| [kname("gemmi", t), kname("gemmis", t)]))
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
+        .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
         .collect()
 }
 
@@ -768,7 +766,9 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        Ok(Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() })
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(g)
     }
 
     fn f(&self, name: &str) -> &CudaFunction { &self.fns[name] }
@@ -1276,7 +1276,7 @@ impl Backend for Gpu {
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = self.ctx.new_event(None)?;
-        Ok(Box::new(Gpu {
+        let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
             copy: self.stream.fork()?,
@@ -1313,7 +1313,9 @@ impl Backend for Gpu {
             cs: Default::default(),
             mla_part: Default::default(),
             pinned: Default::default(),
-        }))
+        };
+        LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(g))
     }
     /// The type policy gated on this device: `gemm_raw` takes the f16 `gemm_*` path where the arch has no int8
     /// tensor cores (Volta), so a test comparing kernels must not expect `gemmi_*` there.
@@ -1338,6 +1340,49 @@ impl Backend for Gpu {
     // marks are events: `side_mark`/`main_mark` record the point a stream has reached, `main_waits`/`side_waits`
     // hold the other stream there (the callers in `prefill_ffn_pool` order the staging slots with them).
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
+
+    /// `cuMemHostRegister` of the whole pages inside `data` (the mapped model file: read-only where the driver takes
+    /// that flag, else plain), portable, so every device's `htod` DMAs from them without the ring. The edge pages
+    /// stay unpinned: tensors that share a page with a neighbour another device pinned never overlap a registration
+    /// (a copy touching them goes through the ring as before). The ranges are kept in `PINNED_FILE`, which every
+    /// device reads, and unregistered when the last `Gpu` drops (before the mapping goes).
+    fn pin_cold_only(&self) -> bool { true }
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (pa, pb) = (a.div_ceil(PAGE) * PAGE, b & !(PAGE - 1));
+        if pb <= pa { return Ok(false); }
+        // Held through the registration, so two devices handed the same range cannot both register (or remap) it.
+        let mut reg = PINNED_FILE.lock().unwrap();
+        if reg.iter().any(|&(s, e)| s <= pa && pb <= e) { return Ok(true); }
+        // Ranges are the whole pages inside distinct tensors, so they never partly overlap; if one ever did, leave
+        // it to the ring rather than register (or remap) pages another range holds.
+        if reg.iter().any(|&(s, e)| s < pb && pa < e) { return Ok(false); }
+        self.ctx.bind_to_thread()?;
+        let mut last = sys::CUresult::CUDA_SUCCESS;
+        for flags in [sys::CU_MEMHOSTREGISTER_READ_ONLY | sys::CU_MEMHOSTREGISTER_PORTABLE, sys::CU_MEMHOSTREGISTER_PORTABLE] {
+            last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, flags) };
+            if last == sys::CUresult::CUDA_SUCCESS {
+                reg.push((pa, pb));
+                return Ok(true);
+            }
+        }
+        // The model file is a shared read-only mapping, and cards without CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_
+        // SUPPORTED (GeForce) refuse to register it (CUDA_ERROR_INVALID_VALUE): swap these pages in place for private
+        // anonymous ones holding the same bytes (same addresses, so every tensor slice stays valid) and pin those.
+        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`). Only when
+        // the model fits in RAM: else `weights::cold` would drop the anonymous pages and leave zeros behind.
+        let len = pb - pa;
+        if last == sys::CUresult::CUDA_ERROR_INVALID_VALUE && crate::weights::fits_ram() && remap_anon(pa, len) {
+            last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
+            if last == sys::CUresult::CUDA_SUCCESS {
+                reg.push((pa, pb));
+                return Ok(true);
+            }
+        }
+        crate::say!("warning: registering {} MB of expert pages failed ({last:?}); their staging goes through the ring", len >> 20);
+        Ok(false)
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
     fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
@@ -2055,7 +2100,11 @@ impl Backend for Gpu {
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+        let prof = crate::gpu_model::pf_prof::active();
+        if prof { self.wait()?; }
+        let t0 = std::time::Instant::now();
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
         Ok(())
     }
@@ -2169,7 +2218,16 @@ impl Backend for Gpu {
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let start = data.as_ptr() as usize;
-        self.pinned.lock().unwrap().iter().any(|&(p, n)| start >= p && start + data.len() <= p + n)
+        let inside = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
+        self.pinned.lock().unwrap().iter().any(inside) || SHARED_HOST.lock().unwrap().iter().any(inside)
+            || PINNED_FILE.lock().unwrap().iter().any(|&(s, e)| start >= s && start + data.len() <= e)
+    }
+
+    fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
+        let Ok(mut s) = (unsafe { self.ctx.alloc_pinned_with_flags::<f32>(n, sys::CU_MEMHOSTALLOC_PORTABLE) }) else { return Ok(None) };
+        let p = s.as_mut_ptr()? as usize;
+        SHARED_HOST.lock().unwrap().push((p, 4 * n));
+        Ok(Some(Box::new(CudaSharedHost(s, p))))
     }
 
     fn host_register(&self, p: usize, len: usize) -> anyhow::Result<Option<u64>> {
@@ -2194,6 +2252,29 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
+    /// same addresses with the same bytes, and writable (no device needed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remap_anon_keeps_bytes_and_addresses() {
+        const PAGE: usize = 4096;
+        let path = std::env::temp_dir().join(format!("strata_remap_{}", std::process::id()));
+        let data: Vec<u8> = (0..4 * PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        let base = map.as_ptr() as usize;
+        // The two middle pages, as `pin_host` would take them from a tensor spanning the file.
+        assert!(super::remap_anon(base + PAGE, 2 * PAGE));
+        assert_eq!(map.as_ptr() as usize, base);
+        assert_eq!(&map[..], &data[..]);
+        unsafe { *((base + PAGE) as *mut u8) ^= 0xff };
+        assert_eq!(map[PAGE], data[PAGE] ^ 0xff);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "the file itself is untouched");
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn prune_ptx_drops_only_stale_ptx() {
         let d = std::env::temp_dir().join(format!("strata_prune_{}", std::process::id()));
@@ -2414,9 +2495,9 @@ mod tests {
     /// them out. 469 names today (sm_80), 397 on sm_70.
     #[test]
     fn kernel_names() {
-        let (sm70, sm80) = (super::kernel_names(false), super::kernel_names(true));
-        assert_eq!(sm80.len(), 470);
-        assert_eq!(sm70.len(), 398);
+        let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
+        assert_eq!(sm80.len(), 539);
+        assert_eq!(sm70.len(), 467);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2427,7 +2508,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 446);
+        assert_eq!(tu11x.len(), 515);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -2814,11 +2895,62 @@ mod tests {
     }
 }
 
+/// Ranges of every live `CudaSharedHost`: portable pinned memory, so every device's `htod` may DMA from it directly.
+static SHARED_HOST: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+struct CudaSharedHost(PinnedHostSlice<f32>, usize);
+
+impl crate::backend::SharedHost for CudaSharedHost {
+    fn f32s(&mut self) -> &mut [f32] { self.0.as_mut_slice().expect("pinned host slice") }
+}
+
+impl Drop for CudaSharedHost {
+    fn drop(&mut self) { SHARED_HOST.lock().unwrap().retain(|&(p, _)| p != self.1); }
+}
+
+/// Replaces the pages `[pa, pa+len)` of a read-only file mapping with private anonymous pages holding the same bytes.
+/// Linux only (`STRATA_MLOCK_EXPERTS` locks nothing elsewhere); false on other systems.
+#[cfg(target_os = "linux")]
+fn remap_anon(pa: usize, len: usize) -> bool {
+    unsafe extern "C" {
+        fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+    }
+    const PROT_RW: i32 = 0x1 | 0x2;
+    const MAP_PRIVATE_ANON_FIXED: i32 = 0x02 | 0x20 | 0x10;
+    let mut tmp = Vec::<u8>::with_capacity(len);
+    unsafe {
+        std::ptr::copy_nonoverlapping(pa as *const u8, tmp.as_mut_ptr(), len);
+        tmp.set_len(len);
+        let r = mmap(pa as *mut _, len, PROT_RW, MAP_PRIVATE_ANON_FIXED, -1, 0);
+        if r as usize != pa { return false; }
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), pa as *mut u8, len);
+    }
+    true
+}
+#[cfg(not(target_os = "linux"))]
+fn remap_anon(_: usize, _: usize) -> bool { false }
+
+/// Pages of the mapped model file `pin_host` registered (start, end): portable, so every device's `htod` DMAs from
+/// them, whichever `Gpu` registered them. They stay registered until the last `Gpu` drops.
+static PINNED_FILE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// `Gpu`s alive (`new` and `share`), so `PINNED_FILE` outlives every device that may DMA from it.
+static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+        }
+        // The last `Gpu` unregisters the file pages (portable, so any context can). If its context cannot be bound
+        // the ranges stay listed: they are still registered.
+        // Counted under the registry's lock, which `pin_host` holds too: a `Gpu` created meanwhile either keeps the
+        // count above zero or finds the ranges already gone and registers them again.
+        let mut g = PINNED_FILE.lock().unwrap();
+        if LIVE_GPUS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            if !g.is_empty() && self.ctx.bind_to_thread().is_ok() {
+                for (p, _) in g.drain(..) { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+            }
         }
     }
 }

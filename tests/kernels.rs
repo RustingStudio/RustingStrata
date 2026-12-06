@@ -623,7 +623,7 @@ fn attn_prefill_matches_decode() {
         eprintln!("backend {bk}");
         // Long contexts give each split several 32-position chunks.
         for (pos0, t, nh, nkv, hd) in [(5, 100, 4, 2, 64), (5, 100, 4, 2, 128), (5, 100, 4, 2, 256), (5, 100, 16, 2, 256),
-                                       (5, 100, 8, 8, 128), (5, 100, 32, 8, 128), (2100, 3, 32, 8, 128), (1000, 3, 16, 2, 256), (0, 40, 24, 2, 256),
+                                       (5, 100, 8, 8, 128), (5, 100, 32, 8, 128), (2100, 3, 32, 8, 128), (2100, 3, 16, 2, 256), (1000, 3, 16, 2, 256), (0, 40, 24, 2, 256),
                                        (65536, 20, 2, 2, 64)] {
             let n = (pos0 + t) * nkv * hd;
             let (kf, vf) = (xs(n), xs(n + 5)[5..].to_vec());
@@ -1746,6 +1746,45 @@ fn gemv_partial_superblocks_and_q2_0() {
         gpu.swiglu(dg2.addr(), du.addr(), rows * n).unwrap();
         gpu.quant_xq(dg2.addr(), n, n, rows, q2.addr()).unwrap();
         assert_eq!(down::<u8>(gpu, &q1), down::<u8>(gpu, &q2), "{bk}: swiglu_q of 640");
+    }
+}
+
+/// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
+/// per-row dot products of `as_seen` x and the dequantized weights. CUDA sums on the int8 tensor-core mma and RDNA
+/// on the 8-bit WMMA; both scale the same per-16 sums and a scale32 type chains its two 16-column steps exactly, so
+/// the reference is the same value on both.
+#[test]
+fn int8_gemm_dense_matches_reference() {
+    for (bk, gpu) in common::backends_except(&[]) {
+        let gpu = &*gpu;
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0] {
+            if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
+            for cols in [640, 2560] {
+                if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
+                // 42 rows take the sm-sized tile (gemmis_*), 3600 the dense one (gemmi_*: 57 x 2 blocks >= 112);
+                // 130 positions are a full 128-position tile and a partial one.
+                for (rows, m) in [(42, 130), (3600, 130)] {
+                    let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32 + 7);
+                    let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+                    let b = gpu.alloc(t.data.len()).unwrap();
+                    gpu.htod(t.data, &b, 0).unwrap();
+                    let dt = GpuTensor::new(t.ty, t.rows, t.cols, b);
+                    let xm = xs(m * cols);
+                    let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
+                    gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                    let mut wr = vec![0f32; cols];
+                    let mut want = vec![0f32; m * rows];
+                    for r in 0..rows {
+                        t.row(r, &mut wr);
+                        for (i, xv) in xm.chunks(cols).enumerate() {
+                            want[i * rows + r] = wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum();
+                        }
+                    }
+                    let e = rel_l2(&down::<f32>(gpu, &dym), &want);
+                    assert!(e <= 1e-4, "{bk} {} cols {cols} rows {rows}: int8 gemm rel err {e}", ty.name());
+                }
+            }
+        }
     }
 }
 

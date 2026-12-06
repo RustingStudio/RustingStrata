@@ -2445,10 +2445,17 @@ const hfLabel = (file, list) => {
   const p = stripShard(file);
   return !list || !list.some(x => x !== file && stripShard(x) === p) ? p : file;
 };
+// The folder a model sits in under the models folder (`hf/<org>/...` gives the org), shown on every row so the source
+// does not appear only when two names collide. Empty for a file at the top or loaded by an absolute path.
+const source = id => {
+  const p = id.split(/[\\/]/), q = p[0] === 'hf' ? p.slice(1) : p;
+  return p[0] === '' || /^[a-z]:$/i.test(p[0]) || q.length < 2 ? '' : q[0];
+};
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
-  const n = modelName(m.id), t = [];
+  const n = modelName(m.id), t = [], src = source(m.id);
   const size = n.match(/(?:^|[-_.])(\d+(?:\.\d+)?)[bB](?=$|[-_.])/), quant = n.match(/(?:^|[-_.])((?:I?Q\d|TQ\d)[A-Za-z0-9_]*|BF16|F16|F32)(?=$|[-.])/i);
+  if (src) t.push(`<i title="Folder">${esc(src)}</i>`);
   if (rec) t.push('<i class="rec">recommended</i>');
   if (size) t.push(`<i>${size[1]}B</i>`);
   if (/(?:^|[-_.])A\d+(?:\.\d+)?B(?=$|[-_.])/i.test(n)) t.push('<i title="Mixture of experts">moe</i>');
@@ -2533,7 +2540,9 @@ async function models() {
   $('model').value = loaded ? loaded.id : '';
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
-    const b = el('button', m.loaded ? '' : 'primary', m.loaded ? ic('check') + 'loaded' : 'load'); b.type = 'button'; b.disabled = m.loaded;
+    const asleep = m.unloaded === true;
+    const b = el('button', m.loaded && !asleep ? '' : 'primary', asleep ? 'unloaded · reload' : m.loaded ? ic('check') + 'loaded' : 'load');
+    b.type = 'button'; b.disabled = m.loaded && !asleep;
     b.onclick = () => { $('dlg').close(); load(m.id); };
     d.append(b);
     return d;
@@ -2646,7 +2655,7 @@ async function stats() {
   if (firstStats) { models(); $('files').sync(); }   // the fit notes need this computer's memory
   const st = $('state');
   if (!s) { [st.textContent, st.className] = ['Offline', 'state']; return; }
-  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [`Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded, loads on the next message', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
+  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [`Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded from memory; next message reloads', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
   $('mname').textContent = s.model || 'No model loaded';
   $('minfo').innerHTML = s.model && !s.loading && !s.unloaded ? dl([
     ['Runs on', { cpu: 'Processor', cuda: 'CUDA', vulkan: 'Vulkan' }[s.backend]],
@@ -2758,6 +2767,8 @@ function selftest() {
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
+    ['source folder on every row', () => source('hf/AtomicChat/Qwen4-GGUF/m.gguf') === 'AtomicChat' && source('OpenUncensored/m.gguf') === 'OpenUncensored'
+      && source('m.gguf') === '' && source('/home/u/models/m.gguf') === '' && source('C:\\models\\m.gguf') === ''],
     ['split model name hides shard suffix without collisions', () => {
       const absPair = ['/home/u/models/Q4_K/model-00001-of-00002.gguf', '/home/u/models/Q6_K/model-00001-of-00002.gguf'];
       const sameDir = ['Q6_K/model-00001-of-00002.gguf', 'Q6_K/model.gguf'];
