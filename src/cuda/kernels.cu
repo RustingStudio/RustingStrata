@@ -6201,19 +6201,19 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
 }
 
 #define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
-    extern "C" __global__ void dequant_h_##NAME(const u8* w, __half* out, int cols, float sc) {                   \
+    extern "C" __global__ void dequant_h_##NAME(const u8* w, u16* out, int cols, float sc) {                   \
         const u8* r = w + blockIdx.x * ROWB(cols, SBB);                                                           \
         for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                \
             float v[8];                                                                                           \
             deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
-            __half* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
+            u16* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
             for (int i = 0; i < 8; i++) dst[i] = __float2half(v[i] * sc);                                         \
         }                                                                                                         \
     }                                                                                                             \
                                               \
-    extern "C" __global__ void dequant_hg_##NAME(const u64* ws, __half* out, int rows, int cols, float sc) {      \
+    extern "C" __global__ void dequant_hg_##NAME(const u64* ws, u16* out, int rows, int cols, float sc) {      \
         const u8* r = (const u8*)ws[blockIdx.x / rows] + (size_t)(blockIdx.x % rows) * ROWB(cols, SBB);            \
-        __half* o = out + (size_t)blockIdx.x * cols;                                                               \
+        u16* o = out + (size_t)blockIdx.x * cols;                                                               \
         for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                 \
             float v[8];                                                                                           \
             deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                        \
@@ -6223,7 +6223,7 @@ extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* 
 QTYPES(DEF_DEQUANT_H)
 
 extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* xrow, int m0, int cnt, int cols,
-                                      __half* out) {
+                                      u16* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cnt * cols) return;
     int r = i / cols, c = i % cols;
@@ -6232,7 +6232,7 @@ extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* x
 }
 
 extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* xrow, const u64* m0, const u64* cnt,
-                                       int P, int cols, int n, __half* out) {
+                                       int P, int cols, int n, u16* out) {
     int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
     int c = i % cols, r = (i / cols) % P, e = i / (P * cols);
