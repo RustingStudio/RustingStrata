@@ -20,6 +20,20 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
+/// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
+#[test]
+fn device_timer_reads_back() {
+    for (bk, g) in common::backends() {
+        let Some(mut t) = g.device_timer().unwrap() else { continue };
+        let a = g.zeros::<f32>(1 << 20).unwrap();
+        g.memset(&a).unwrap();
+        t.stop().unwrap();
+        let d = t.elapsed().unwrap();
+        assert!(d < std::time::Duration::from_secs(10), "{bk}: {d:?}");
+    }
+}
+
 #[test]
 fn large_copies_round_trip() {
     for (bk, g) in common::backends() {
