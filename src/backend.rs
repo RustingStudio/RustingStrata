@@ -11,6 +11,11 @@ pub const ATT_SPLITS: usize = 32;
 pub const ATT_SPLITS_1: usize = 16;
 /// Positions from which decode attention shares K/V loads across a GQA group (break-even measured near 2K).
 pub const ATT_GQA_MIN: i32 = 2048;
+/// ATT_GQA_MIN, or STRATA_ATT_GQA_MIN when set (a test knob for drivers that get one of the two kernels wrong).
+pub fn att_gqa_min() -> i32 {
+    static M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("STRATA_ATT_GQA_MIN").ok().and_then(|v| v.parse().ok()).filter(|&v: &i32| v >= 0).unwrap_or(ATT_GQA_MIN))
+}
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
@@ -153,6 +158,12 @@ pub trait PrefillRead {
     fn rows(&self) -> anyhow::Result<&[f32]>;
 }
 
+/// Page-locked host memory that every device may copy from and to directly (the prefill hand-off between the parts
+/// of a `--device` split). Freed on drop.
+pub trait SharedHost: Send {
+    fn f32s(&mut self) -> &mut [f32];
+}
+
 pub trait DeviceTimer {
     fn stop(&mut self) -> anyhow::Result<()>;
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
@@ -200,6 +211,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
+    /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
+    fn pin_cold_only(&self) -> bool { false }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
@@ -603,6 +617,15 @@ pub trait Backend: Send {
     /// words a row, rows up to `t` rounded up to 64; see `qsa_select`). `qm` 0: no mask. `sink` (0 = none): per-head
     /// attention-sink logits. `win` (0 = none): sliding-window width.
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()>;
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, act)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, _pos: usize) -> anyhow::Result<()> {
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
@@ -656,7 +679,7 @@ pub trait Backend: Send {
     /// Decode attention for `nt` query tokens, token t over positions 0 ..= step[2 t] (rows of q, qg, out and step per
     /// token, `part` holds `nh * ATT_SPLITS * (hd + 2)` floats per token). `qg` 0: no output gate.
     fn attn_decode(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize) -> anyhow::Result<()> {
-        self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, ATT_GQA_MIN, nt, 0, 0)
+        self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, att_gqa_min(), nt, 0, 0)
     }
     /// `attn_decode_gq`, also writing `out` quantized for `gemvq` into `xq` where supported; returns the xq to use (0: none).
     /// `sel` not 0: QSA cell lists from `qsa_select` (rows of `sst` ints per token). `sink` (0 = none): per-head
@@ -704,12 +727,16 @@ pub trait Backend: Send {
     /// Whether this range is already registered for direct host-to-device DMA.
     fn host_is_pinned(&self, _data: &[u8]) -> bool { false }
 
-    /// Pins `len` bytes at host address `p` and maps them for kernels at the same address (UVA).
+    /// Pins `len` bytes at host address `p` and maps them for kernels; returns the device address of `p` (on Windows it
+    /// can differ from `p`), or None when either step fails.
     /// The backend releases the registration on drop.
-    fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<bool> { Ok(false) }
+    fn host_register(&self, _p: usize, _len: usize) -> anyhow::Result<Option<u64>> { Ok(None) }
     /// The device address at which kernels read `data` in place over the bus, when `pin_host` registered the pages
     /// under it; None otherwise (CUDA, Vulkan, or bytes outside every registered range).
     fn host_ptr(&self, _data: &[u8]) -> Option<u64> { None }
+
+    /// `n` f32 of `SharedHost` memory, or None where the backend has none (the hand-off then copies through `Vec`s).
+    fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
 

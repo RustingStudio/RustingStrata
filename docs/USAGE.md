@@ -49,7 +49,7 @@ is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
 
 ## Chat page
 
-`rustingstrata` with no arguments opens the chat page. Chats are kept in the browser. The page offers these models:
+`rustingstrata` with no arguments opens the chat page. The page offers these models:
 
 - The models folder: `%LOCALAPPDATA%\rusting_strata\models` on Windows, `~/.local/share/rusting_strata/models`
   elsewhere, or `serve --models-dir`.
@@ -58,17 +58,26 @@ is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
 - Downloads from Hugging Face. Set `HF_TOKEN` for gated repos.
 - A `.gguf` file by the full path the server sees. In a container that is a path inside the container.
 
+Chats are kept on disk, one file per chat in `chats/` in the folder that holds `mcp.json` (see below). That works
+when the page is opened on the same computer, or with the admin key. Otherwise the page keeps them in the browser.
+The routes are `GET /api/chats` (`?q=` searches), `GET /api/chat?id=`, `POST /api/chat` and `POST /api/chat/delete`.
+
 Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
 checks.
 
 The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. `--threads`
-is not there: the thread pool is made once, at the first load. For a GPU model with no calibration file the page
-offers "calibrate".
+`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
+(`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
+no calibration file the page offers "calibrate".
+
+The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there too, by full path, and they belong to
+the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
+to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `status_interval`, `pretty` and `graph`.
+`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
+`pretty` and `graph`.
 
 ### Tools (MCP)
 
@@ -98,6 +107,36 @@ The routes are `GET /api/mcp`, `POST /api/mcp/reload` and `POST /api/mcp/call`. 
 key. Without keys they answer only requests from the same computer that name it `localhost`, `127.0.0.1` or `[::1]`
 and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
 `--api-key`: a proxy that adds no such header looks like a local browser.
+
+### Run commands
+
+The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker
+must be installed and running. The settings show a "set up" button that builds the image (a few hundred MB, once).
+
+- The container has no network, a read-only system, no extra rights, and limits on CPU (1), memory (512 MB),
+  processes and time (20 s by default, at most 60 s). Output past 64 KB is cut.
+- It runs as your user. Its only writable folder is `/workspace`, which is `workspaces/<chat id>` in the folder that
+  holds `mcp.json`. Files there stay until the chat is deleted. One file may be up to 32 MB.
+- `STRATA_SANDBOX_NET=1` turns the network on. `STRATA_SANDBOX_IMAGE` names another image; "set up" then pulls it.
+- Do not give a command anything secret: the model sees its output.
+
+Projects group chats. A project's chats share its instructions, which go before each chat's own system prompt, and
+one folder: `workspaces/<project id>`, kept until the project is deleted. A project can use a folder on this computer
+instead. Commands then change the real files there, so pick a folder you can lose or have a copy of. Every `.git`
+in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
+or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
+anything in it. A command can also lay out files that git reads as a bare repository; `git config --global
+safe.bareRepository explicit` makes git ignore those. The folder must exist. It cannot be the
+disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
+as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
+page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
+shows at most 1000 files. Deleting a project keeps its chats, outside any project. Projects are kept in `projects/`
+beside `chats/`. The routes are `GET /api/projects`, `POST /api/project` and `POST /api/project/delete`.
+
+The routes are `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
+`GET /api/sandbox/file`, `POST /api/sandbox/file` and `POST /api/sandbox/delete`. They are guarded like the MCP routes:
+with keys set they need the admin key, without keys they answer only this computer. Behind a reverse proxy or a tunnel
+always set `--api-key`: a proxy that adds no such header looks like a local browser.
 
 ## Flags
 
@@ -210,7 +249,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--chunk N` | calibrated, else 4096 | Prefill chunk in tokens (GPU). |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
-| `--mtp-model PATH` | none | Takes the MTP head from a companion GGUF. |
+| `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
 | `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. |
@@ -324,7 +363,14 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
+| `POST /api/unload` | Frees the model, as `--auto-unload` does. Also `/models/unload` as llama-server. See below. |
 | `GET /health` | See [HOSTING.md](HOSTING.md). |
+
+`POST /api/unload` needs the admin key. The body is empty, `{}`, or llama-server's `{"model": "name"}` (the name
+is not checked: one model is loaded at a time). A server with a key also takes a form post. A server without keys
+takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
+reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
+`"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
 
 ### Request fields
 
@@ -499,6 +545,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 
 | Variable | What it does |
 |---|---|
+| `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) the long-context kernel there runs one head per workgroup; setting this variable turns that off. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |

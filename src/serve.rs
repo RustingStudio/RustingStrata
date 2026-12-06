@@ -12,6 +12,8 @@ pub struct Request {
     pub host: String,
     pub auth: String,
     pub json: bool,
+    /// `application/x-www-form-urlencoded`.
+    pub form: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
     pub proxied: bool,
@@ -25,13 +27,17 @@ pub struct Request {
 
 /// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
 /// are present). Headers are capped at 64 KiB and the body at 8 MiB.
-pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
+pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> { read_request_with(r, &|_| false) }
+
+/// [`read_request`], but a saved chat may be 256 MiB and a sandbox file 48 MiB when `big` passes the request's head
+/// (its body still empty): the caller's guard, so a stranger cannot make the server hold that much.
+pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
     let mut h = r.take(64 << 10);
     let mut line = String::new();
     h.read_line(&mut line)?;
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
-    let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
     let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
@@ -47,7 +53,11 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             "authorization" => auth = v.to_string(),
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
-            "content-type" => json = v.starts_with("application/json"),
+            "content-type" => {
+                let ty = v.split(';').next().unwrap_or_default().trim();
+                json = v.starts_with("application/json");
+                form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
+            }
             "forwarded" | "x-real-ip" => proxied = true,
             "origin" => origin = v.to_string(),
             "access-control-request-headers" => cors_headers = v.to_string(),
@@ -55,7 +65,14 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             _ => {}
         }
     }
-    const MAX: usize = 8 << 20;
+    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+    // but only from someone the guard lets in.
+    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let max: usize = match q.path.split('?').next().unwrap_or_default() {
+        "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
+        "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
+        _ => 8 << 20,
+    };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
     // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
@@ -67,7 +84,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
             let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
             if n == 0 { break; }
-            if n > MAX - body.len() { bail!("body too large"); }
+            if n > max - body.len() { bail!("body too large"); }
             let at = body.len();
             r.by_ref().take(n as u64).read_to_end(&mut body)?;
             if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
@@ -81,11 +98,12 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
         }
     } else {
-        if len > MAX { bail!("body too large"); }
+        if len > max { bail!("body too large"); }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
-    Ok(Request { method, path, host, auth, json, proxied, origin, cors_headers, body, queued: None })
+    q.body = body;
+    Ok(q)
 }
 
 /// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
@@ -502,12 +520,12 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
 }
 
 /// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
-/// `--draft-model` (a DFlash drafter) takes: the list leaves those out (issue #211). A file whose header does not
-/// read stays listed, so loading it says why.
+/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// A file whose header does not read stays listed, so loading it says why.
 fn loads(p: &Path) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
-    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash")
+    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's

@@ -238,6 +238,38 @@ fn qwen4_gpu_matches_cpu() {
     spec_matches_greedy(&m, &tok);
 }
 
+/// An image prompt drops the MTP head. The states the prompt cache kept with it (a parked system prompt, the stash)
+/// hold the head's buffers, so they must not come back after that: a prompt that starts with such a system prompt
+/// failed with "saved state does not fit". The image prompt (here without images) gets the logits of a fresh prefill.
+#[test]
+fn qwen4_image_prompt_after_cached_system_prompts() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let (a, b) = (enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n"), enc("<|im_start|>system\nYou are a pirate.<|im_end|>\n"));
+    let user = enc("<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\n");
+    let qa = [&a[..], &user].concat();
+    let prompt = rusting_strata::vision::Prompt { ids: qa.clone(), positions: (0..qa.len() as i32).map(|i| [i; 4]).collect(),
+        images: vec![], next_position: qa.len() as i32 };
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 16, 512 << 20, 1).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        for s in [&a, &b] { gm.prefill_cached(&[&s[..], &user].concat(), s.len(), s.len()).unwrap(); }
+        let (got, _) = gm.prefill_image_with(&prompt, &[], &[], a.len(), &mut |_| Ok(())).unwrap();
+        gm.reset().unwrap();
+        let want = gm.prefill_image(&prompt, &[]).unwrap();
+        let diff = got.iter().zip(&want).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+        eprintln!("{bk}: max |dlogit| {diff}");
+        assert_eq!(ops::argmax(&got), ops::argmax(&want), "{bk}");
+        assert!(diff < 1e-2, "{bk}: {diff}");
+        gm.prefill_cached(&[&b[..], &user].concat(), b.len(), b.len()).unwrap();
+    }
+}
+
 /// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
 /// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
 /// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.
@@ -347,7 +379,9 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
                 let (spec, (made, ok)) = run(k, short);
                 eprintln!("short {short} k {k}: drafts accepted {ok}/{made}");
                 assert_eq!(spec, plain, "short {short} k {k}");
-                if k == 1 && short > 1 { assert!(2 * ok >= made, "acceptance {ok}/{made}"); }
+                // A broken head drafts near 0%. A weak one lands near 50%, where near-tie drafts move it between
+                // backends (a Qwen4-35B finetune: 37/64 drafts right on the CPU reference, 12/25 accepted on Vulkan).
+                if k == 1 && short > 1 { assert!(3 * ok >= made, "acceptance {ok}/{made}"); }
             }
         }
     }
@@ -499,7 +533,8 @@ fn prefill_cached_reuses_history() {
         assert_eq!(r, 0, "stash dropped once its KV was rewritten");
 
         // With host memory for replaced states, a side request with another prompt in between costs nothing.
-        gm.cache_ram = 64 << 20;
+        // Room for a few states: a Qwen4-35B one is just over 64 MB.
+        gm.cache_ram = 256 << 20;
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (sys.len(), &want1));
         for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
@@ -528,7 +563,7 @@ fn prefill_cached_reuses_history() {
         let (c, d) = (enc("<|im_start|>system\nYou are a history tutor. Answer in one sentence.<|im_end|>\n"),
                       enc("<|im_start|>system\nYou are a chemistry tutor. Answer in three sentences.<|im_end|>\n"));
         let lakes = enc("<|im_start|>user\nAnd lakes?<|im_end|>\n");
-        gm.cache_ram = 256 << 20; // room for both system prompts next to the conversations parked above
+        gm.cache_ram = 512 << 20; // room for both system prompts next to the conversations parked above
         let turn = |s: &[u32], h: &[u32]| ([s, h].concat(), [s, h, &tail[..]].concat());
         let ((c1, qc1), (d1, qd1), (c2, qc2), (d2, qd2)) = (turn(&c, &h1), turn(&d, &h1), turn(&c, &lakes), turn(&d, &lakes));
         let (want_c, want_d) = (fresh(&mut gm, &[&c, &lakes, &tail]), fresh(&mut gm, &[&d, &lakes, &tail]));

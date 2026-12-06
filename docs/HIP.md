@@ -95,6 +95,21 @@ A 128k prompt costs more VRAM in the KV cache than a 16 GB card has left for exp
 host memory. A shorter `--ctx` or `--kv q8` gives expert slots back. Token-by-token prefill (`--chunk 0`) does not
 help.
 
+Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
+activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
+It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
+
+| | pp 512 | pp 4096 |
+|---|---|---|
+| int8 WMMA | 3295 tok/s | 3196 tok/s |
+| f16 GEMM (`STRATA_MMQ=`) | 2589 tok/s | 2338 tok/s |
+
+Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
+unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
+
+`STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
+int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
+
 ## Run GigaChat 4 on a 16 GB card
 
 ```bash
@@ -243,7 +258,8 @@ Environment variables for tests and tuning.
 
 | Variable | What it does |
 |---|---|
-| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill. Prefill at pp 1024: 737 tok/s, against 1684. |
+| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
+| `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |

@@ -14,6 +14,9 @@
   --accent: #1d7a34; --accent-ink: #ffffff; --accent-soft: #dcebdd; --bad: #b3261e; --num: #8a5a00;
   --l-sys: #6d7c8b; --l-cache: #1d7a34; --l-new: #8a5a00; --l-reply: #3a6ea5;
   --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+  /* A raised surface (messages, cards), shadow and motion. Corners are square everywhere. */
+  --raised: #fbfcf9; --shadow: 0 1px 2px rgba(20, 30, 22, .06), 0 2px 8px rgba(20, 30, 22, .04);
+  --shadow-up: 0 12px 40px rgba(20, 30, 22, .18); --fast: 120ms; --mid: 200ms; --ease: cubic-bezier(.2, .7, .2, 1);
 }
 :root[data-tint=purple] { --accent: #6a3fc0; --accent-soft: #e9e1f8; }
 :root[data-tint=blue] { --accent: #1f5fc4; --accent-soft: #dde8f8; }
@@ -21,7 +24,8 @@
 :root[data-tint=gemma] { --accent: #1a62d0; --accent-soft: #dfe9fa; }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b0d0c; --surface: #121514; --sunk: #0b0d0c; --ink: #d6dbd4; --muted: #6f7a72; --line: #1f2623;
+    --bg: #0b0d0c; --surface: #121514; --sunk: #0b0d0c; --ink: #d6dbd4; --muted: #808b83; --line: #232b27;
+    --raised: #101312; --shadow: 0 1px 2px rgba(0, 0, 0, .4); --shadow-up: 0 16px 48px rgba(0, 0, 0, .6);
     --accent: #7fd18b; --accent-ink: #07100a; --accent-soft: #14251a; --bad: #f08a80; --num: #d9b36c;
     --l-sys: #8796a5; --l-cache: #7fd18b; --l-new: #d9b36c; --l-reply: #6e9fd6;
   }
@@ -39,10 +43,11 @@
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--ink); font: 13px/1.55 var(--mono); display: grid; grid-template-columns: 220px minmax(0, 1fr); overflow: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
-button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); border-radius: 2px; padding: 4px 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--surface); padding: 4px 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+  transition: background var(--fast), border-color var(--fast), color var(--fast), opacity var(--fast), transform var(--fast), box-shadow var(--fast); }
 button .icon { width: 14px; height: 14px; flex: none; }
-button:hover:not(:disabled) { background: var(--accent-soft); }
-button:hover { border-color: var(--accent); }
+button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
+button:active:not(:disabled) { transform: translateY(1px); }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
 button.ghost { border-color: transparent; background: transparent; }
@@ -51,21 +56,26 @@ button.primary:hover:not(:disabled) { background: var(--accent); filter: brightn
 button.act { padding: 2px 8px; gap: 5px; font-size: 12px; color: var(--muted); background: var(--bg); }
 button.act:hover:not(:disabled) { color: var(--accent); }
 button.act .icon { width: 12px; height: 12px; }
-button.act.only { padding: 3px; }
+button.act.only { padding: 4px; }
 button.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); background: none; }
 input[type=range] { appearance: none; -webkit-appearance: none; padding: 0; border: 0; height: 20px; background: none; cursor: pointer; }
 input[type=range]::-webkit-slider-runnable-track { height: 4px; background: var(--line); }
-input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 9px; height: 16px; margin-top: -6px; background: var(--accent); border-radius: 1px; }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 9px; height: 16px; margin-top: -6px; background: var(--accent); }
 input[type=range]::-moz-range-track { height: 4px; background: var(--line); }
 input[type=range]::-moz-range-progress { height: 4px; background: var(--accent); }
-input[type=range]::-moz-range-thumb { width: 9px; height: 16px; border: 0; background: var(--accent); border-radius: 1px; }
+input[type=range]::-moz-range-thumb { width: 9px; height: 16px; border: 0; background: var(--accent); }
 label output { float: right; color: var(--accent); font-variant-numeric: tabular-nums; }
+input[type=checkbox] { appearance: none; -webkit-appearance: none; flex: none; width: 14px; height: 14px; margin: 0; padding: 0; display: inline-grid; place-content: center; border: 1px solid var(--muted); background: var(--bg); cursor: pointer; }
+input[type=checkbox]::before { content: ""; width: 6px; height: 6px; background: var(--accent); transform: scale(0); transition: transform var(--fast) var(--ease); }
+input[type=checkbox]:checked { border-color: var(--accent); }
+input[type=checkbox]:checked::before { transform: scale(1); }
+input[type=checkbox]:disabled { opacity: .45; cursor: default; }
 
 /* Dropdown that stands in for a <select> */
 .drop { position: relative; flex: 1; min-width: 0; }
 .dropbtn { width: 100%; justify-content: space-between; background: var(--bg); }
 .dropbtn span { overflow: hidden; text-overflow: ellipsis; }
-.droplist { position: absolute; left: 0; top: calc(100% + 2px); z-index: 8; min-width: 100%; max-width: min(640px, 94vw); max-height: 56vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--accent); border-radius: 2px; padding: 2px; }
+.droplist { position: absolute; left: 0; top: calc(100% + 2px); z-index: 8; min-width: 100%; max-width: min(640px, 94vw); width: max-content; max-height: 56vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--accent); padding: 3px; box-shadow: var(--shadow-up); animation: pop var(--fast) var(--ease); }
 .droplist[hidden] { display: none; }
 .droplist button { display: flex; width: 100%; justify-content: flex-start; border-color: transparent; background: none; padding: 5px 8px; white-space: normal; text-align: left; }
 .droplist button.on { box-shadow: inset 2px 0 0 var(--accent); background: var(--bg); }
@@ -73,130 +83,357 @@ label output { float: right; color: var(--accent); font-variant-numeric: tabular
 .mrow b { font-weight: 400; overflow-wrap: anywhere; }
 .mrow .sz { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
 .tags { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; }
-.tags i { font-style: normal; padding: 0 5px; border: 1px solid var(--line); border-radius: 2px; color: var(--muted); }
+.tags i { font-style: normal; padding: 0 5px; border: 1px solid var(--line); color: var(--muted); }
 .tags i.rec { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
 .fit { font-size: 11px; text-align: right; color: var(--muted); }
 .fit.ok { color: var(--accent); } .fit.mid { color: var(--num); } .fit.no { color: var(--bad); }
-:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
-input, select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 2px; padding: 4px 8px; width: 100%; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input, select, textarea { background: var(--bg); border: 1px solid var(--line); padding: 4px 8px; width: 100%; transition: border-color var(--fast), box-shadow var(--fast); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
 .icon { width: 16px; height: 16px; display: block; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
 /* Chat list */
 #side { background: var(--bg); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-.brand { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; font-weight: 700; text-transform: lowercase; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 14px 14px 12px; font-weight: 700; text-transform: lowercase; }
 .brand svg { width: 18px; height: 18px; }
-#new { margin: 0 10px; justify-content: flex-start; }
+#new { margin: 0 10px; justify-content: flex-start; padding: 6px 10px; }
 #find { margin: 8px 10px 4px; width: auto; }
-#list { flex: 1; overflow-y: auto; padding: 2px 6px 8px; }
-.day { font-size: 11px; color: var(--muted); padding: 10px 8px 2px; text-transform: uppercase; letter-spacing: .08em; }
-.item { display: flex; align-items: center; }
-.item a { flex: 1; min-width: 0; padding: 3px 8px; color: var(--muted); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.item input { flex: 1; min-width: 0; margin: 1px 4px; padding: 1px 4px; }
+#list { flex: 1; overflow-y: auto; padding: 2px 8px 8px; }
+.day { font-size: 11px; color: var(--muted); padding: 12px 8px 4px; text-transform: uppercase; letter-spacing: .08em; }
+.empty { color: var(--muted); font-size: 12px; margin: 14px 4px; padding: 12px; border: 1px dashed var(--line); text-align: center; }
+.item { display: flex; align-items: center; gap: 2px; margin: 1px 0; padding-right: 3px; transition: background var(--fast), box-shadow var(--fast); }
+.item a { flex: 1; min-width: 0; padding: 5px 8px; color: var(--muted); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color var(--fast); }
+.item a:focus-visible { outline-offset: -2px; }
+.item input { flex: 1; min-width: 0; margin: 2px 4px; padding: 2px 6px; }
 .item:hover { background: var(--surface); }
-.item.on { background: var(--surface); box-shadow: inset 2px 0 0 var(--accent); }
+.item:hover a { color: var(--ink); }
+.item.on { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 .item.on a { color: var(--ink); }
-.item button { opacity: 0; margin-right: 3px; }
-.item:hover button, .item.on button, .item button:focus-visible { opacity: 1; }
+.item button { opacity: 0; border-color: transparent; background: none; }
+.item:hover button, .item:focus-within button { opacity: 1; }
+/* Hidden actions give their room to the title until hover or focus (keyboard focus still reaches them). */
+@media (hover: hover) and (min-width: 761px) { .item:not(:hover):not(:focus-within) button { width: 0; padding: 0; border-width: 0; overflow: hidden; } }
 .foot { padding: 8px 10px 10px; border-top: 1px solid var(--line); display: flex; }
 .foot button { flex: 1; justify-content: flex-start; }
 
+/* Projects: a bordered block in the chat list, and the page of one project */
+#projs { margin: 10px 10px 0; border: 1px solid var(--line); background: var(--bg); }
+#projs > header { display: flex; align-items: center; justify-content: space-between; padding: 2px 2px 2px 9px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid var(--line); }
+#projs > header button { padding: 3px; border-color: transparent; background: none; }
+#projs > header button:hover { color: var(--accent); border-color: var(--accent); }
+#plist { max-height: 28vh; overflow-y: auto; padding: 2px 3px; }
+#plist .item a { display: flex; gap: 8px; }
+#plist .item a span { overflow: hidden; text-overflow: ellipsis; }
+#plist .item a small { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+#plist .note { margin: 5px 6px 6px; }
+.pview { width: 100%; max-width: 680px; margin: 4vh auto 16px; display: grid; gap: 10px; animation: rise var(--mid) var(--ease); }
+.pview > .ptitle { display: flex; align-items: center; gap: 6px; }
+.pview > .ptitle::before { content: ">"; color: var(--muted); font-weight: 700; }
+.pview .pname { font-size: 16px; font-weight: 700; color: var(--accent); border-color: transparent; background: none; padding: 3px 6px; }
+.pview .pname:hover { border-color: var(--line); }
+.pview > .note { margin: -4px 0 4px 22px; }
+.pview .srv { margin: 0; border-left-color: var(--accent); }
+.pview .srv > header { position: relative; font-size: 12px; }
+.pview .srv > header > b { color: var(--ink); text-transform: lowercase; }
+.pview .srv > header .drop { flex: 0 1 280px; margin-left: auto; }
+.pview .srv > header .drop + .state { margin-left: 0; }
+.pview .srv > header .info { align-self: center; height: 20px; border: 1px solid var(--line); }
+.pview .srv > header .tip { left: auto; right: 0; }
+.pview textarea { display: block; min-height: 88px; resize: vertical; border-width: 1px 0 0; }
+.pview .prow { display: flex; gap: 6px; padding: 0 10px 8px; }
+.pview .prow input { flex: 1; }
+.pview .srv > .note.warn { margin: 0 10px 10px; padding: 6px 9px; color: var(--ink); border-left: 2px solid var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+.pview .srv > .note.warn b { color: var(--bad); }
+.pchats { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.pchats button { justify-content: space-between; gap: 12px; border: 0; border-bottom: 1px solid var(--line); background: none; padding: 6px 10px; text-align: left; }
+.pchats button:last-child { border-bottom: 0; }
+.pchats button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pchats button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+.pchats small { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pview .pfoot { display: flex; justify-content: flex-end; }
+#top .ptag .dropbtn span::before { content: "project "; color: var(--muted); }
+#top .ptag.set .dropbtn { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+@media (max-width: 760px) { #top .ptag .dropbtn span::before { content: ""; } #top .ptag { max-width: 30vw; } }
+
 /* Conversation */
 #main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-#top { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+#top { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
 #top .ghost { padding: 4px; }
 #menu { display: none; }
 #top .drop { flex: 0 1 auto; max-width: min(420px, 50vw); }
 #top .droplist { min-width: min(520px, 94vw); }
+#top > button.act { padding: 4px 9px; }
+body.showfiles #fbtn, body.showrun #csys { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 #status { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
-#status.bad { color: var(--bad); white-space: normal; }
-#chat { flex: 1; overflow-y: auto; padding: 18px 20px 8px; }
-#msgs { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+#status.bad { color: var(--bad); white-space: normal; flex: 0 1 auto; margin-left: auto; padding: 3px 10px; border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); text-align: left; animation: rise var(--mid) var(--ease); }
+#status.work::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 8px; background: var(--l-new); vertical-align: 1px; animation: pulse 1.1s ease-in-out infinite; }
+#chat { flex: 1; overflow-y: auto; padding: 22px 20px 12px; container-type: inline-size; }
+#msgs { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+/* A message: a bordered card with a header line. A reply card holds every step of its turn (tool calls, results, the answer). */
+.msg { min-width: 0; border: 1px solid var(--line); background: var(--raised); box-shadow: var(--shadow); padding: 9px 14px 8px; }
+.msg.you { background: color-mix(in srgb, var(--accent-soft) 55%, var(--raised)); border-color: color-mix(in srgb, var(--accent) 22%, var(--line)); }
+.msg.bot > * + * { margin-top: 10px; }
+.enter { animation: rise var(--mid) var(--ease) both; }
+.mhead { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; min-width: 0; }
+.mhead b { color: var(--ink); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.msg.bot .mhead b::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; background: var(--accent); vertical-align: 1px; }
+.mhead time { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
 .u { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 2ch; text-indent: -2ch; }
-.u::before { content: "> "; color: var(--accent); }
-.u img { display: block; width: 64px; height: 64px; object-fit: cover; margin-top: 6px; border: 1px solid var(--line); }
-.umsg textarea { margin: 0 0 4px; }
+.u::before { content: "> "; color: var(--accent); font-weight: 700; }
+.u img { display: block; max-width: min(240px, 100%); max-height: 180px; object-fit: cover; margin-top: 8px; border: 1px solid var(--line); }
+.umsg textarea { margin: 0 0 6px; }
 .umsg > button { margin-right: 6px; }
-.meta span { margin-right: 6px; }
-.umsg .meta { margin-top: 2px; opacity: 0; }
-.umsg:hover .meta, .umsg:focus-within .meta { opacity: 1; }
 .a { overflow-wrap: anywhere; }
-.a.error .body { color: var(--bad); }
+.a.error .body { color: var(--bad); padding: 8px 10px; border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
 .body > :first-child { margin-top: 0; } .body > :last-child { margin-bottom: 0; }
 .body p, .body ul, .body ol { margin: 0 0 10px; }
 .body h3 { font-size: 1em; margin: 14px 0 6px; color: var(--accent); }
 .body ul, .body ol { padding-left: 3ch; }
 .body li > ul, .body li > ol { margin: 0; }
 .body a { color: var(--accent); }
-.body code { background: var(--surface); padding: 0 4px; border-radius: 2px; }
+.body code { background: var(--surface); padding: 0 4px; }
 .body blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--line); color: var(--muted); }
 .body hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
-.tbl { overflow-x: auto; margin: 0 0 10px; }
+.tbl { overflow-x: auto; margin: 0 0 10px; border: 1px solid var(--line); width: fit-content; max-width: 100%; }
 .body table { border-collapse: collapse; }
-.body th, .body td { border: 1px solid var(--line); padding: 3px 10px; text-align: left; vertical-align: top; }
-.body th { color: var(--muted); font-weight: 700; }
-.code { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; background: var(--surface); }
-.code header { display: flex; justify-content: space-between; align-items: center; padding: 3px 4px 3px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
-.code pre { margin: 0; padding: 10px; overflow-x: auto; }
+.body th, .body td { border-bottom: 1px solid var(--line); padding: 4px 12px; text-align: left; vertical-align: top; }
+.body th + th, .body td + td { border-left: 1px solid var(--line); }
+.body tbody tr:last-child td { border-bottom: 0; }
+.body th { color: var(--muted); font-weight: 700; background: var(--surface); }
+.code { margin: 0 0 10px; border: 1px solid var(--line); overflow: hidden; background: var(--surface); }
+.code header { display: flex; justify-content: space-between; align-items: center; gap: 2px; padding: 2px 4px 2px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.code header .act { border-color: transparent; background: none; }
+.code header .act:hover:not(:disabled) { border-color: var(--line); background: var(--bg); }
+.code pre { margin: 0; padding: 10px 12px; overflow-x: auto; }
+.code header span { margin-right: auto; }
 .code pre code { background: none; padding: 0; }
 .code .k { color: var(--accent); } .code .s, .code .n { color: var(--num); } .code .c { color: var(--muted); }
 .katex-display { margin: 6px 0 10px; overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
-details.think { margin: 0 0 10px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 12px; }
-details.think summary { cursor: pointer; }
-details.think div { white-space: pre-wrap; }
-.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.caret::after { content: ""; display: inline-block; width: 1ch; height: 1.1em; margin-left: 2px; vertical-align: text-bottom; background: var(--accent); animation: blink 1s steps(2) infinite; }
-@keyframes blink { 50% { opacity: 0; } }
-.hello { margin: 12vh auto 0; max-width: 560px; }
-.hello h2 { font-size: 15px; margin: 0 0 4px; color: var(--accent); }
-.hello p { color: var(--muted); margin: 0 0 16px; }
-.chips { display: grid; gap: 6px; }
-.chips button { justify-content: flex-start; white-space: normal; text-align: left; padding: 6px 10px; }
-.chips button.primary { justify-self: start; }
-#form { padding: 8px 20px 10px; }
-.box { max-width: 760px; margin: 0 auto; background: var(--surface); border: 1px solid var(--line); border-radius: 2px; padding: 8px 8px 6px 12px; }
-.box:focus-within { border-color: var(--accent); }
-.line { display: flex; gap: 1ch; }
-.line > span { color: var(--accent); padding: 2px 0; }
-#input { border: 0; background: none; padding: 2px 0; resize: none; max-height: 40vh; display: block; }
-#input:focus-visible { outline: none; }
-.tools { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; }
-.tools label { display: flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; padding: 2px 8px; border: 1px solid var(--line); border-radius: 2px; }
-.tools label:has(input:checked) { color: var(--accent); border-color: var(--accent); }
-.tools input { width: auto; margin: 0; accent-color: var(--accent); }
-.tools label select { width: auto; padding: 0; border: 0; background: none; }
-.tools label:has(option:checked:not([value="off"])) { color: var(--accent); border-color: var(--accent); }
-.tools .hint { flex: 1; color: var(--muted); text-align: right; }
-.tcall { margin: 6px 0; border: 1px solid var(--line); border-radius: 2px; font-size: 12px; }
-.tcall summary { padding: 4px 8px; cursor: pointer; color: var(--muted); }
+/* Cards inside a reply: thinking, tool calls. */
+details.think, .tcall { margin: 0 0 10px; border: 1px solid var(--line); background: var(--bg); font-size: 12px; }
+details.think summary, .tcall summary { padding: 5px 10px; cursor: pointer; color: var(--muted); list-style: none; display: flex; align-items: center; gap: 8px; transition: color var(--fast); }
+details.think summary::-webkit-details-marker, .tcall summary::-webkit-details-marker { display: none; }
+details.think summary::before, .tcall summary::before { content: ""; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform var(--fast); flex: none; }
+details.think[open] summary::before, .tcall[open] summary::before { transform: rotate(45deg); }
+details.think summary:hover, .tcall summary:hover { color: var(--accent); }
+details.think[open] summary, .tcall[open] summary { border-bottom: 1px solid var(--line); }
+details.think div { white-space: pre-wrap; color: var(--muted); padding: 8px 12px; max-height: 320px; overflow-y: auto; line-height: 1.5; }
+details.think.live summary { color: var(--accent); }
+details.think.live summary span { background: linear-gradient(90deg, var(--muted) 30%, var(--accent) 50%, var(--muted) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shine 1.6s linear infinite; }
+.tcall { margin: 0; }
+.tcall.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
 .tcall.bad summary { color: var(--bad); }
-.tcall pre { margin: 0; padding: 8px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
-#mcplist .srv { margin: 6px 0; }
-#mcplist .srv label { display: flex; gap: 6px; align-items: baseline; }
-#mcplist .srv .t { margin-left: 22px; color: var(--muted); }
-#mcplist input { width: auto; }
+.tcall pre { margin: 0; padding: 8px 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+/* Actions under a message: quiet icons, shown on hover or focus, always on the last message and on touch screens. */
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.msg .meta { gap: 2px; margin: 6px -6px 0; min-height: 26px; }
+.msg .meta > button.act, .vers button.act { border-color: transparent; background: none; }
+.msg .meta > button.act:hover:not(:disabled), .vers button.act:hover:not(:disabled) { background: var(--surface); border-color: var(--line); }
+.msg .meta > button.act { opacity: 0; }
+.msg .meta > span { order: 2; } .msg .meta > span:first-of-type { margin-left: auto; padding-left: 10px; }
+.msg .meta > span + span::before { content: "·"; margin-right: 6px; opacity: .6; }
+.umsg:hover .meta > button.act, .umsg:focus-within .meta > button.act, .a:hover .meta > button.act, .a:focus-within .meta > button.act, .last .meta > button.act { opacity: 1; }
+@media (hover: none) { .msg .meta > button.act { opacity: 1; } }
+.vers { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px; margin-right: 4px; border: 1px solid var(--line); background: var(--bg); }
+.vers > span { min-width: 3ch; text-align: center; color: var(--ink); }
+.vers button.act.only { padding: 3px; }
+.vers > button.act:not(.only) { margin-left: 2px; }
+/* Compare: two versions of a turn side by side, wider than the reading column. */
+.cmp { align-self: center; width: min(1180px, 100cqw - 40px); display: flex; flex-direction: column; gap: 10px; }
+.cmp.enter { animation: none; } .cmp.enter .col { animation: rise var(--mid) var(--ease) both; } .cmp.enter .col + .col { animation-delay: 60ms; }
+.cmp > .meta { margin: 0; padding: 4px 6px 4px 12px; border: 1px solid var(--line); background: var(--surface); }
+.cmp > .meta > span:first-child { color: var(--ink); font-weight: 700; margin-right: 8px; }
+.cmp > .meta > .act:last-child { margin-left: auto; }
+.cmp > .meta label { display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 2px 8px; border: 1px solid var(--line); transition: border-color var(--fast), color var(--fast); }
+.cmp > .meta label:has(input:checked) { color: var(--accent); border-color: var(--accent); }
+.cmp > .meta input { width: auto; margin: 0; accent-color: var(--accent); }
+.cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.col { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.col > .meta { margin: 0; padding: 4px 2px 8px; border-bottom: 2px solid var(--line); gap: 4px 8px; }
+.col > .meta b { color: var(--accent-ink); background: var(--accent); padding: 0 7px; }
+.col > .meta > span { overflow-wrap: anywhere; }
+.col > .meta > span:first-of-type { color: var(--ink); }
+.col .mhead { display: none; }
+.col > .meta > .act:last-child { margin-left: auto; }
+.body.plain { white-space: pre-wrap; }
+mark { background: var(--accent-soft); color: var(--accent); }
+.choose { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; animation: rise var(--fast) var(--ease); }
+.choose .drop, .tools .drop { flex: none; }
+.choose .drop { max-width: 18em; }
+.choose .dropbtn { padding: 2px 8px; }
+.choose .droplist, .tools .droplist { top: auto; bottom: calc(100% + 8px); min-width: 9em; }
+.caret::after { content: ""; display: inline-block; width: .6em; height: 1.1em; margin-left: 2px; vertical-align: text-bottom; background: var(--accent); animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+@keyframes slidein { from { opacity: 0; transform: translateX(24px); } }
+@keyframes slideleft { from { transform: translateX(-100%); } }
+@keyframes pulse { 50% { opacity: .25; transform: scale(.7); } }
+@keyframes shine { to { background-position: -150% 0; } }
+/* Empty states: a new chat, no model, no server. */
+.hello { margin: 8vh auto 0; width: 100%; max-width: 620px; animation: fade var(--mid) var(--ease); }
+.hello h2 { font-size: 16px; margin: 0 0 6px; color: var(--accent); }
+.hello h2::before { content: "> "; color: var(--muted); }
+.hello > p { color: var(--muted); margin: 0 0 18px; }
+.hello.bad h2 { color: var(--bad); }
+.can { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 18px; padding: 0; list-style: none; }
+.can li { padding: 8px 12px; border: 1px solid var(--line); background: var(--raised); font-size: 12px; color: var(--muted); }
+.can li b { display: block; color: var(--ink); margin-bottom: 2px; }
+.chips { display: grid; gap: 6px; }
+.chips button { justify-content: flex-start; white-space: normal; text-align: left; padding: 8px 12px; background: var(--raised); }
+.chips button:not(.primary)::before { content: ">"; color: var(--accent); font-weight: 700; }
+.chips button.primary { justify-self: start; background: var(--accent); }
+/* Composer: one box with every control inside. */
+#form { padding: 6px 20px 12px; container-type: inline-size; }
+.box { max-width: 780px; margin: 0 auto; background: var(--raised); border: 1px solid var(--line); padding: 10px 10px 8px 14px; box-shadow: var(--shadow); transition: border-color var(--fast), box-shadow var(--fast); }
+.box:focus-within { border-color: var(--accent); box-shadow: var(--shadow), 0 0 0 3px var(--accent-soft); }
+.line { display: flex; gap: 1ch; }
+.line > span { color: var(--accent); padding: 2px 0; font-weight: 700; }
+#input { border: 0; background: none; padding: 2px 0; resize: none; max-height: 40vh; display: block; box-shadow: none; }
+#input:focus-visible { outline: none; }
+.tools { position: relative; display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; min-width: 0; }
+.tools > button:not(#send), .opt { display: flex; align-items: center; color: var(--muted); border: 1px solid var(--line); background: none; white-space: nowrap; transition: border-color var(--fast), color var(--fast), background var(--fast); }
+.tools > button:not(#send) { gap: 6px; padding: 3px 10px; cursor: pointer; }
+.opt label { display: flex; align-items: center; gap: 7px; padding: 3px 9px; cursor: pointer; }
+.tools > button:not(#send):hover:not(:disabled), .opt:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.opt:has(:focus-visible) { border-color: var(--accent); }
+.opt:has(input:checked), .opt:has(option:checked:not([value="off"], [value="none"])) { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.opt .dropbtn { width: auto; gap: 4px; padding: 0; border: 0; background: none; color: inherit; }
+/* The "i" beside an option: what the option does, shown above the row on hover, focus or tap. */
+.info { align-self: stretch; width: 20px; padding: 0; border: 0; border-left: 1px solid color-mix(in srgb, currentColor 35%, transparent); background: none; color: inherit; font-size: 11px; font-weight: 700; cursor: help; }
+.info:hover:not(:disabled), .info:focus-visible { background: var(--accent); color: var(--accent-ink); }
+.info:active:not(:disabled) { transform: none; }
+.tip { display: none; position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 9; width: max-content; max-width: min(440px, 100%); padding: 8px 10px; white-space: normal; text-align: left; font-weight: 400; font-size: 12px; line-height: 1.5; color: var(--ink); background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow-up); cursor: default; }
+.tip b { display: block; color: var(--accent); }
+.info:hover .tip, .info:focus .tip { display: block; animation: pop var(--fast) var(--ease); }
+.tools .hint { flex: 1; min-width: 0; color: var(--muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .8; }
+@container (max-width: 660px) { .tools .hint { display: none; } }
+.fchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fchips .act { padding: 2px 10px; }
+/* The right panel: files, run settings and the server, one tab at a time. */
+#dock { display: none; flex-direction: column; min-height: 0; position: fixed; right: 0; top: 0; bottom: 0; width: min(440px, 92vw); z-index: 5; border-left: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-up); }
+body:is(.showfiles, .showpanel, .showrun) #dock { display: flex; animation: slidein var(--mid) var(--ease); }
+@media (min-width: 1100px) {
+  body:is(.showfiles, .showpanel, .showrun) { grid-template-columns: 220px minmax(0, 1fr) min(460px, 36vw); }
+  #dock { position: static; grid-column: 3; grid-row: 1; width: auto; z-index: auto; box-shadow: none; }
+}
+.docktabs { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0 10px; border-bottom: 1px solid var(--line); flex: none; }
+.docktabs button[role=tab], dialog header button[role=tab] { border: 0; border-bottom: 2px solid transparent; background: none; padding: 6px 10px; color: var(--muted); }
+.docktabs button[role=tab]:hover, dialog header button[role=tab]:hover { color: var(--ink); background: var(--bg); }
+.docktabs button[aria-selected=true], dialog header button[aria-selected=true] { color: var(--accent); border-bottom-color: var(--accent); }
+.docktabs .act.only { margin-left: auto; border-color: transparent; background: none; }
+body:not(.showfiles) #fpanel, body:not(.showfiles) #fclose, body:not(.showpanel) #panel, body:not(.showpanel) #pclose, body:not(.showrun) #run, body:not(.showrun) #rclose { display: none; }
+#fpanel, #run, #panel { flex: 1; min-height: 0; animation: fade var(--mid) var(--ease); }
+#fpanel { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px 14px; }
+#fpanel [hidden] { display: none !important; }
+#fpanel.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; background: var(--accent-soft); }
+#fpanel header, #fpanel .fbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#fpanel header small { margin-left: auto; color: var(--muted); font-size: 11px; }
+#fpanel .note { margin: 0; }
+#fnote:empty { display: none; }
+#fnote:not(.bad) { padding: 14px; border: 1px dashed var(--line); text-align: center; }
+#fname { margin-right: auto; overflow-wrap: anywhere; }
+#flist { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.fitem { display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left; background: none; border: 1px solid transparent; padding: 6px 8px; color: inherit; font: inherit; cursor: pointer; }
+.fitem span { overflow-wrap: anywhere; white-space: normal; }
+.fitem span::before { content: ""; display: inline-block; width: 8px; height: 10px; margin-right: 8px; border: 1.5px solid var(--muted); vertical-align: -1px; }
+.fitem:hover:not(:disabled) { color: var(--accent); background: var(--bg); border-color: var(--line); }
+.fitem small { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#fview { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; animation: fade var(--mid) var(--ease); }
+#fbody { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+#fbody iframe, #ftext { flex: 1; width: 100%; min-height: 50vh; border: 1px solid var(--line); }
+#fbody iframe { background: #fff; box-shadow: var(--shadow); }
+#ftext { background: var(--bg); color: inherit; font: 12px/1.5 var(--mono); resize: none; padding: 10px; }
+#fbody img { max-width: 100%; align-self: flex-start; border: 1px solid var(--line); }
+#fbody pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); flex: 1; }
+#run { overflow-y: auto; padding: 4px 16px 24px; }
+#run h4 { font-size: 11px; font-weight: 400; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin: 18px 0 0; padding-top: 14px; border-top: 1px solid var(--line); }
+#tab-chat h4 { border-top: 0; padding-top: 8px; margin-top: 0; }
+#run .row { flex-wrap: wrap; }
+#run .row > div { min-width: 110px; }
+#run h5 { font: inherit; font-size: 12px; color: var(--muted); margin: 16px 0 6px; }
+.srv { margin: 6px 0; border: 1px solid var(--line); border-left: 2px solid var(--line); background: var(--bg); transition: border-color var(--fast); }
+.srv:has(> header input:checked) { border-left-color: var(--accent); }
+.srv > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 10px; }
+#run .srv label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--ink); cursor: pointer; overflow-wrap: anywhere; }
+.srv > header .state { margin-left: auto; }
+.srv > .note { margin: 0; padding: 0 10px 9px; }
+.srv > button { margin: 0 10px 10px; }
+.srv .t { padding: 5px 10px 6px; border-top: 1px solid var(--line); }
+#run .srv .t label { font-size: 12px; }
+.srv .t small { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin: 1px 0 0 22px; font-size: 11px; color: var(--muted); }
+.ex { margin: 6px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.5; background: var(--bg); border: 1px solid var(--line); border-left: 2px solid var(--accent); overflow-x: auto; }
+.state.bad { color: var(--bad); }
 #send { min-width: 64px; margin-left: auto; }
 #preview { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 0 2px; }
 #preview[hidden] { display: none; }
 .thumb { position: relative; width: 64px; height: 64px; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; border: 1px solid var(--line); }
 .thumb button { position: absolute; top: -7px; right: -7px; width: 18px; height: 18px; padding: 0; line-height: 1; background: var(--surface); border-color: var(--line); }
+/* Slash commands: the list above the composer, the goal and loop bars, the context meter, a summary card. */
+.box { position: relative; }
+#cmdlist { top: auto; bottom: calc(100% + 4px); left: -1px; right: -1px; width: auto; max-width: none; max-height: 46vh; }
+.crow { display: grid; grid-template-columns: 31ch minmax(0, 1fr); gap: 2px 16px; width: 100%; align-items: baseline; }
+.crow b { color: var(--accent); font-weight: 700; }
+@container (max-width: 640px) { .crow { grid-template-columns: minmax(0, 1fr); } }
+.crow i { font-style: normal; font-weight: 400; color: var(--muted); }
+.crow span { color: var(--muted); font-size: 12px; }
+.crow.mine b::after { content: "yours"; margin-left: 8px; padding: 0 5px; border: 1px solid var(--line); color: var(--muted); font-size: 10px; font-weight: 400; vertical-align: 1px; }
+#bars { max-width: 780px; margin: 0 auto 6px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.strip { display: flex; align-items: center; gap: 10px; min-height: 28px; padding-right: 3px; border: 1px solid var(--line); border-left: 0; background: var(--raised); font-size: 12px; box-shadow: var(--shadow); animation: rise var(--fast) var(--ease); }
+.strip > b { align-self: stretch; display: flex; align-items: center; gap: 7px; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.strip.run > b::before { content: ""; width: 6px; height: 6px; background: currentColor; animation: blink 1s steps(2) infinite; }
+.strip.done > b { background: var(--muted); }
+.strip > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip > small { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; padding: 0 2px; }
+.strip > small + small { padding-left: 10px; border-left: 1px solid var(--line); }
+.strip .act { border-color: transparent; background: none; }
+.strip .act:hover:not(:disabled) { border-color: var(--line); background: var(--surface); }
+#ctxm { gap: 7px; font-variant-numeric: tabular-nums; }
+#ctxm .cbar { display: block; width: 34px; height: 4px; background: var(--line); }
+#ctxm .cbar i { display: block; height: 100%; background: currentColor; transition: width .4s ease; }
+.tools > #ctxm.hot { color: var(--num); border-color: var(--num); }
+.tools > #ctxm.over { color: var(--bad); border-color: var(--bad); }
+#ctxm:hover .tip, #ctxm:focus-visible .tip { display: block; animation: pop var(--fast) var(--ease); }
+@container (max-width: 640px) { .tools { flex-wrap: wrap; } #ctxm .cbar { display: none; } }
+.msg.old { opacity: .5; transition: opacity var(--fast); }
+.msg.old:hover { opacity: .85; }
+.cpt { padding: 0; border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--surface); }
+.cpt > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 4px 4px 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cpt > header b { align-self: stretch; display: flex; align-items: center; padding: 0 9px; background: var(--accent); color: var(--accent-ink); text-transform: uppercase; letter-spacing: .08em; font-size: 11px; }
+.cpt > header .act { margin-left: auto; border-color: transparent; background: none; }
+.cpt summary { padding: 5px 12px; border-top: 1px solid var(--line); cursor: pointer; color: var(--muted); font-size: 12px; list-style: none; transition: color var(--fast); }
+.cpt summary::-webkit-details-marker { display: none; }
+.cpt summary::before { content: "+ "; color: var(--accent); } .cpt details[open] summary::before { content: "- "; }
+.cpt summary:hover { color: var(--accent); }
+.cpt .a { padding: 8px 14px 10px; border-top: 1px dashed var(--line); }
+.say { border-left: 2px solid var(--accent); }
+.say dl { display: grid; margin: 0; grid-template-columns: max-content 1fr; gap: 3px 16px; font-size: 12px; }
+.say dt { color: var(--accent); } .say dd { text-align: left; white-space: normal; color: var(--muted); }
+.srv > .f { padding: 2px 10px 10px; border-top: 1px solid var(--line); }
+.tab .srv > header label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: var(--ink); cursor: pointer; }
+.srv > header > span:not(.tags):not(.state) { font-size: 13px; }
+.t.cmd { display: flex; align-items: center; gap: 10px; }
+.t.cmd b { color: var(--accent); white-space: nowrap; }
+.t.cmd small { flex: 1; min-width: 0; margin: 0 !important; }
+.t.cmd .act { border-color: transparent; background: none; }
 
 /* Status bar: always visible; a click opens the details drawer. */
-#sbar { display: flex; justify-content: flex-start; gap: 18px; width: 100%; min-height: 24px; flex: none; padding: 3px 12px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--muted); font-size: 12px; text-align: left; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
+#sbar { display: flex; justify-content: flex-start; gap: 18px; width: 100%; min-height: 24px; flex: none; padding: 3px 12px; border: 0; border-top: 1px solid var(--line); background: var(--bg); color: var(--muted); font-size: 12px; text-align: left; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; }
 #sbar:hover { background: var(--surface); }
 #sbar b { color: var(--accent); font-weight: 400; }
 #sbar .dev { margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
 
 /* Details drawer */
-#panel { position: fixed; right: 0; top: 0; bottom: 0; width: min(340px, 92vw); z-index: 5; border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; padding: 4px 16px 24px; font-variant-numeric: tabular-nums; }
-body:not(.showpanel) #panel { display: none; }
-#pclose { float: right; margin-top: 10px; }
-#panel section { padding: 12px 0; border-bottom: 1px solid var(--line); clear: both; }
+#panel { overflow-y: auto; padding: 4px 16px 24px; font-variant-numeric: tabular-nums; }
+#panel section { padding: 12px 0; border-bottom: 1px solid var(--line); }
 #panel section:last-child { border-bottom: 0; }
 #panel h3 { font-size: 11px; font-weight: 400; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin: 0 0 8px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 #panel h3 small { text-transform: none; letter-spacing: 0; font-size: 12px; }
 .state { display: inline-flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0; font-size: 12px; color: var(--muted); }
-.state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.state::before { content: ""; width: 7px; height: 7px; background: currentColor; }
 .state.ready { color: var(--accent); }
 .state.busy { color: var(--l-new); }
 .state.busy::before { animation: blink 1s steps(2) infinite; }
@@ -228,15 +465,16 @@ dd { margin: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; wh
 .none { color: var(--muted); margin: 0; }
 
 /* Settings dialog */
-dialog { border: 1px solid var(--line); border-radius: 2px; background: var(--surface); color: var(--ink); padding: 0; width: min(600px, calc(100vw - 32px)); }
-dialog::backdrop { background: rgba(0, 0, 0, .55); }
-dialog header { display: flex; align-items: center; gap: 4px; padding: 6px 8px 0 12px; border-bottom: 1px solid var(--line); }
-dialog header button[role=tab] { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 8px; color: var(--muted); }
-dialog header button[aria-selected=true] { color: var(--accent); border-bottom-color: var(--accent); }
+dialog { border: 1px solid var(--line); background: var(--surface); color: var(--ink); padding: 0; width: min(620px, calc(100vw - 32px)); box-shadow: var(--shadow-up); }
+dialog[open] { animation: pop var(--mid) var(--ease); }
+dialog::backdrop { background: rgba(0, 0, 0, .5); }
+dialog[open]::backdrop { animation: fade var(--mid) var(--ease); }
+dialog header { display: flex; align-items: center; gap: 2px; padding: 6px 8px 0 12px; border-bottom: 1px solid var(--line); }
 dialog header .ghost { margin-left: auto; padding: 4px; }
-.tab { padding: 14px; max-height: 74vh; overflow-y: auto; }
-.tab label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+.tab { padding: 16px; max-height: 74vh; overflow-y: auto; animation: fade var(--mid) var(--ease); }
+.tab label, #run label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
 .tab label:first-child { margin-top: 0; }
+#run h4 + label { margin-top: 10px; }
 .row { display: flex; gap: 8px; }
 .row input, .row select { flex: 1; min-width: 0; }
 .row > div { flex: 1; min-width: 0; }
@@ -247,20 +485,26 @@ dialog header .ghost { margin-left: auto; padding: 4px; }
 .note.bad { color: var(--bad); }
 progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10px; }
 #local { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
-#local > div { display: flex; align-items: center; gap: 12px; padding: 5px 8px; background: var(--bg); border: 1px solid var(--line); }
+#local > div { display: flex; align-items: center; gap: 12px; padding: 5px 8px; background: var(--bg); border: 1px solid var(--line); transition: border-color var(--fast); }
+#local > div:hover { border-color: var(--accent); }
 #selftest { position: fixed; left: 0; bottom: 0; margin: 0; padding: 6px 10px; background: var(--surface); border: 1px solid var(--line); z-index: 9; }
 
 @media (max-width: 760px) {
   body { grid-template-columns: minmax(0, 1fr); }
   #menu { display: block; }
-  #side { position: fixed; left: 0; top: 0; bottom: 0; width: min(300px, 86vw); z-index: 5; }
+  #side { position: fixed; left: 0; top: 0; bottom: 0; width: min(300px, 86vw); z-index: 7; box-shadow: var(--shadow-up); animation: slideleft var(--mid) var(--ease); }
   body:not(.showside) #side { display: none; }
+  body.showside::after { content: ""; position: fixed; inset: 0; z-index: 6; background: rgba(0, 0, 0, .35); animation: fade var(--mid) var(--ease); }
   #chat { padding: 12px 12px 8px; }
-  #form { padding: 8px 12px 10px; }
+  #form { padding: 6px 10px 10px; }
   .wide, .tools .hint { display: none; }
-  .umsg .meta { opacity: 1; }
+  .msg .meta > button.act { opacity: 1; }
+  .msg { padding: 8px 10px 6px; }
+  .can { grid-template-columns: 1fr; }
+  .hello { margin-top: 3vh; }
+  .cmp { width: 100%; } .cols { grid-template-columns: minmax(0, 1fr); }
 }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
@@ -270,6 +514,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     RustingStrata
   </div>
   <button id="new" type="button" data-ic="plus">new chat</button>
+  <section id="projs" aria-label="Projects" hidden>
+    <header>projects<button id="pnew" class="act only" type="button" aria-label="New project" title="New project" data-ic="plus"></button></header>
+    <div id="plist"></div>
+  </section>
   <input id="find" type="search" placeholder="search chats" aria-label="Search chats">
   <div id="list"></div>
   <div class="foot">
@@ -281,29 +529,124 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
   <div id="top">
     <button id="menu" class="ghost" type="button" aria-label="Chats"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     <select id="model" aria-label="Model"></select>
+    <select id="cproj" aria-label="Project of this chat"></select>
     <button id="csys" class="act" type="button" title="Instructions for this chat" data-ic="prompt">system</button>
-    <div id="status" role="status">connecting…</div>
+    <button id="fbtn" class="act" type="button" title="Files of this chat" data-ic="file">files</button>
+    <div id="status" class="work" role="status">connecting…</div>
   </div>
   <div id="chat"><div id="msgs"></div></div>
   <form id="form">
+    <div id="bars" hidden></div>
     <div class="box">
-      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="message" aria-label="Message"></textarea></div>
+      <div class="line"><span aria-hidden="true">&gt;</span><textarea id="input" rows="1" placeholder="message, or / for commands" aria-label="Message"></textarea></div><div id="cmdlist" class="droplist" role="listbox" aria-label="Commands" hidden></div>
       <div id="preview" hidden></div>
       <div class="tools">
         <button id="attach" type="button" title="Attach an image" data-ic="image">image</button>
         <input id="file" type="file" accept="image/*" hidden>
-        <label title="How much the model reasons before it answers. Higher is slower, often better on hard questions; off turns thinking off.">think<select id="think"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-        <label id="toolsl" hidden title="The model may call the tools of your MCP servers. Choose them in settings."><input id="tools" type="checkbox"><span id="toolsn">tools</span></label>
-        <span class="hint">Enter sends, Shift+Enter adds a line</span>
+        <span class="opt"><label>think<select id="think" aria-label="Thinking"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label><button class="info" type="button" aria-label="About think" aria-describedby="tip-think">i<span class="tip" id="tip-think" role="tooltip"><b>think</b>How much the model reasons before it answers. Higher is slower and often better on hard questions. The lowest level turns thinking off.</span></button></span>
+        <span class="opt" id="toolsl" hidden><label><input id="tools" type="checkbox"><span id="toolsn">tools</span></label><button class="info" type="button" aria-label="About tools" aria-describedby="tip-tools">i<span class="tip" id="tip-tools" role="tooltip"><b>tools</b>The model may run commands and write files in this chat's folder, and call the tools of your MCP servers. Choose which under "run", Tools. Each call asks you first unless you turn that off there.</span></button></span>
+        <span class="opt"><label><input id="cmpon" type="checkbox">compare</label><button class="info" type="button" aria-label="About compare" aria-describedby="tip-cmp">i<span class="tip" id="tip-cmp" role="tooltip"><b>compare</b>Answers your next message twice and shows both side by side. A uses the model and settings in use. B uses the ones you choose in the row below.</span></button></span>
+        <button id="ctxm" type="button" hidden aria-describedby="tip-ctx"><span id="ctxv"></span><i class="cbar"><i></i></i><span class="tip" id="tip-ctx" role="tooltip"><b>context</b>How much of the model's memory this chat fills, from its last reply. When it is full the model cannot read the start of the chat. Auto compact sums up older messages at the mark set in settings, chat. Click for details.</span></button>
+        <span class="hint">Enter sends, Shift+Enter adds a line, / for commands</span>
         <button id="send" class="primary" type="submit" data-ic="send">send</button>
       </div>
+      <div id="cmprow" class="choose" hidden></div>
     </div>
   </form>
   <button id="sbar" type="button" aria-label="Server details" title="Server details"></button>
 </div>
 
-<aside id="panel" aria-label="Server">
+<aside id="dock" aria-label="Side panel">
+<div class="docktabs" role="tablist" aria-label="Side panel">
+  <button role="tab" data-dock="files" type="button" aria-selected="false" data-ic="file">files</button>
+  <button role="tab" data-dock="run" type="button" aria-selected="false" data-ic="sliders">run</button>
+  <button role="tab" data-dock="server" type="button" aria-selected="false" data-ic="server">server</button>
+  <button id="fclose" class="act only" type="button" aria-label="Close files" title="Close" data-ic="x"></button>
+  <button id="rclose" class="act only" type="button" aria-label="Close run settings" title="Close" data-ic="x"></button>
   <button id="pclose" class="act only" type="button" aria-label="Close details" title="Close" data-ic="x"></button>
+</div>
+<div id="fpanel" role="tabpanel" aria-label="Files">
+  <header>
+    <button id="fnew" class="act" type="button" data-ic="plus">new</button>
+    <button id="fup" class="act" type="button" data-ic="up">upload</button>
+    <input id="fupfile" type="file" multiple hidden>
+  </header>
+  <p class="note" id="fnote"></p>
+  <div id="flist"></div>
+  <div id="fview" hidden>
+    <div class="fbar">
+      <b id="fname"></b>
+      <button id="fedit" class="act" type="button" data-ic="edit">edit</button>
+      <button id="fsave" class="act" type="button" data-ic="check">save</button>
+      <button id="fdown" class="act" type="button" data-ic="down">download</button>
+      <button id="fdel" class="act danger" type="button" data-ic="trash">delete</button>
+      <button id="fback" class="act only" type="button" aria-label="Back to the list" title="Back to the list" data-ic="prev"></button>
+    </div>
+    <div id="fbody"></div>
+  </div>
+</div>
+<div id="run" role="tabpanel" aria-label="Run settings">
+  <div id="tab-chat">
+    <h4>Replies</h4>
+    <label for="preset">preset</label>
+    <div class="row">
+      <select id="preset" aria-label="Preset"></select>
+      <button id="papply" type="button" data-ic="check">apply</button>
+      <button id="pdel" class="danger" type="button" data-ic="trash">delete</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="pname" placeholder="name for the current values" autocomplete="off" aria-label="Preset name">
+      <button id="psave" type="button" data-ic="plus">save</button>
+    </div>
+    <label for="csystem">instructions for this chat only (empty: use the ones below)</label>
+    <textarea id="csystem" rows="3"></textarea>
+    <label for="system">instructions for every chat (system prompt)</label>
+    <textarea id="system" rows="4" placeholder="You are a helpful assistant."></textarea>
+    <div class="row" style="gap:20px">
+      <div><label for="temp">temperature <output id="temp-o"></output></label><input id="temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
+      <div><label for="topp">top_p <output id="topp-o"></output></label><input id="topp" type="range" min="0" max="1" step="0.01" value="0"></div>
+      <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
+    </div>
+    <div class="row">
+      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
+      <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
+    </div>
+    <label for="stop">stop strings, one per line (at most 16)</label>
+    <textarea id="stop" rows="2"></textarea>
+    <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
+  </div>
+  <div id="tab-tools">
+    <h4>Tools</h4>
+    <h5>Run commands and files</h5>
+    <div class="srv">
+      <header><label><input id="sbxon" type="checkbox"><span>sandbox</span></label><span class="tags"><i>run_command</i><i>write_file</i></span><span id="sbxstate" class="state"></span></header>
+      <p class="note" id="sbxnote">looking for Docker…</p>
+      <button id="sbxsetup" class="primary" type="button" hidden data-ic="down">set up</button>
+    </div>
+    <h5>MCP servers</h5>
+    <div id="mcplist"></div>
+    <p class="note" id="mcpnote"></p>
+    <pre class="ex" id="mcpex" hidden>{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/some/folder"]
+    }
+  }
+}</pre>
+    <div class="row" style="margin-top:8px"><button id="mcpreload" type="button" data-ic="regen">read the file again and restart servers</button></div>
+    <h5>Options</h5>
+    <div class="srv">
+      <header><label><input id="mcpauto" type="checkbox"><span>run tools without asking</span></label></header>
+      <p class="note">Off: every call waits for your answer. A tool can read and change things outside this page.</p>
+    </div>
+    <div class="row" style="gap:12px">
+      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
+      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
+    </div>
+  </div>
+</div>
+<div id="panel" role="tabpanel" aria-label="Server">
   <section>
     <h3>Model <span class="state" id="state">Offline</span></h3>
     <div class="name" id="mname">No model loaded</div>
@@ -336,13 +679,13 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <h3>This computer <small id="threads"></small></h3>
     <div id="meters"></div>
   </section>
+</div>
 </aside>
 
 <dialog id="dlg" aria-label="Settings">
   <header role="tablist">
     <button role="tab" data-tab="models" aria-selected="true" type="button">models</button>
-    <button role="tab" data-tab="chat" aria-selected="false" type="button">replies</button>
-    <button role="tab" data-tab="tools" aria-selected="false" type="button">tools</button>
+    <button role="tab" data-tab="chatset" aria-selected="false" type="button">chat</button>
     <button role="tab" data-tab="conn" aria-selected="false" type="button">connection and data</button>
     <button class="ghost" id="close" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </header>
@@ -379,55 +722,54 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <div class="row">
       <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="number" min="0" step="64"></div>
       <div><label for="echunk">prefill chunk, tokens</label><input id="echunk" type="number" min="0" step="256"></div>
+      <div><label for="ethreads">CPU threads (0: default)</label><input id="ethreads" type="number" min="0" max="1024" step="1"></div>
     </div>
     <div class="row">
       <div><label for="eparallel">parallel slots</label><input id="eparallel" type="number" min="1" max="255" step="1"></div>
       <div><label for="edevice">GPUs (such as 0 or 0,1)</label><input id="edevice" type="text" inputmode="numeric"></div>
       <div><label for="eunload">auto unload, seconds (0: never)</label><input id="eunload" type="number" min="0" step="60"></div>
     </div>
+    <div class="row">
+      <div><label for="emmproj">image projector (mmproj): full path, or none</label><input id="emmproj" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
+      <div><label for="eple">n-gram table (PLE): full path</label><input id="eple" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
+    </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
   </div>
-  <div class="tab" id="tab-chat" hidden>
-    <label for="preset">preset</label>
-    <div class="row">
-      <select id="preset" aria-label="Preset"></select>
-      <button id="papply" type="button" data-ic="check">apply</button>
-      <button id="pdel" class="danger" type="button" data-ic="trash">delete</button>
+  <div class="tab" id="tab-chatset" hidden>
+    <div class="srv">
+      <header><label><input id="acon" type="checkbox"><span>compact by itself</span></label><span class="tags"><i>/compact</i><i>/autocompact</i></span></header>
+      <p class="note">When a chat fills the context window up to the mark, the model first sums up the older messages, then your message goes. The old messages stay on screen.</p>
+      <div class="f">
+        <div class="row">
+          <div><label for="acpct">at, % of the context window</label><input id="acpct" type="number" min="10" max="99" step="5" value="80"></div>
+          <div><label for="ackeep">last messages kept as they are</label><input id="ackeep" type="number" min="0" max="20" step="1" value="2"></div>
+        </div>
+        <label for="acextra">extra instructions for the summary (also for /compact)</label>
+        <textarea id="acextra" rows="2" placeholder="Keep every file name and command."></textarea>
+      </div>
     </div>
-    <div class="row" style="margin-top:8px">
-      <input id="pname" placeholder="name for the current values" autocomplete="off" aria-label="Preset name">
-      <button id="psave" type="button" data-ic="plus">save</button>
+    <div class="srv">
+      <header><span>goal and loop</span><span class="tags"><i>/goal</i><i>/loop</i></span></header>
+      <div class="f">
+        <div class="row">
+          <div><label for="goalmax">goal: most replies before it stops</label><input id="goalmax" type="number" min="1" max="200" step="1" value="10"></div>
+          <div><label for="loopmax">loop with no count: most rounds</label><input id="loopmax" type="number" min="1" max="500" step="1" value="20"></div>
+        </div>
+      </div>
     </div>
-    <label for="csystem">instructions for this chat only (empty: use the ones below)</label>
-    <textarea id="csystem" rows="3"></textarea>
-    <label for="system">instructions for every chat (system prompt)</label>
-    <textarea id="system" rows="4" placeholder="You are a helpful assistant."></textarea>
-    <div class="row" style="gap:20px">
-      <div><label for="temp">temperature <output id="temp-o"></output></label><input id="temp" type="range" min="0" max="2" step="0.05" value="0.7"></div>
-      <div><label for="topp">top_p <output id="topp-o"></output></label><input id="topp" type="range" min="0" max="1" step="0.01" value="0"></div>
-      <div><label for="topk">top_k <output id="topk-o"></output></label><input id="topk" type="range" min="0" max="200" step="1" value="0"></div>
+    <div class="srv">
+      <header><span>your commands</span><span class="tags"><i>$ARGS</i></span></header>
+      <p class="note">Type /name and some text in the message box: the prompt is sent, with $ARGS replaced by that text.</p>
+      <div id="cmdrows"></div>
+      <div class="f">
+        <div class="row">
+          <div style="flex:0 0 12em"><label for="cname">name</label><input id="cname" placeholder="review" autocomplete="off" spellcheck="false"></div>
+          <div><label for="ctext">prompt</label><input id="ctext" placeholder="Review this code and list the bugs: $ARGS" autocomplete="off"></div>
+        </div>
+        <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="cnote" style="flex:1;margin:0"></p><button id="csave" type="button" data-ic="plus">save</button></div>
+      </div>
     </div>
-    <div class="row">
-      <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
-      <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
-    </div>
-    <label for="stop">stop strings, one per line (at most 16)</label>
-    <textarea id="stop" rows="2"></textarea>
-    <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
-  </div>
-  <div class="tab" id="tab-tools" hidden>
-    <label>MCP servers</label>
-    <div id="mcplist"></div>
-    <p class="note" id="mcpnote"></p>
-    <div class="row"><button id="mcpreload" type="button" data-ic="regen">read the file again and restart servers</button></div>
-    <label>Options</label>
-    <div class="row" style="gap:20px">
-      <label style="display:flex;align-items:center;gap:6px"><input id="mcpauto" type="checkbox" style="width:auto;flex:none">run tools without asking</label>
-      <div><label for="mcprounds">tool rounds per reply</label><input id="mcprounds" type="number" min="1" max="50" step="1" value="8"></div>
-      <div><label for="mcpmax">longest tool result, characters</label><input id="mcpmax" type="number" min="1000" step="1000" value="16000"></div>
-    </div>
-    <p class="note">A tool can read and change things outside this page. Without "run tools without asking", every call waits for your answer.</p>
   </div>
   <div class="tab" id="tab-conn" hidden>
     <label for="tint">color theme</label>
@@ -435,7 +777,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
     <label for="key">API key, only if the server was started with --api-key</label>
     <input id="key" type="password" autocomplete="off">
     <p class="note">Other apps (Open WebUI, Jan, SillyTavern, code editors) can use this server: give them <code id="base"></code> as an OpenAI-compatible address.</p>
-    <label>Chats (kept only in this browser)</label>
+    <label id="chatsl">Chats (kept only in this browser)</label>
     <div class="row">
       <button id="exmd" type="button" data-ic="down">this chat as .md</button>
       <button id="exone" type="button" data-ic="down">this chat as .json</button>
@@ -470,7 +812,10 @@ const IC = {
   regen: '<path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7"/>', cont: '<path d="M5 5l9 7-9 7zM19 5v14"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>', prompt: '<path d="M5 8l4 4-4 4M12 16h7"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M3 17l5-5 4 4 3-3 6 6"/>', send: '<path d="M5 12h14M13 6l6 6-6 6"/>', stop: '<rect x="7" y="7" width="10" height="10"/>',
-  down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
+  prev: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', branch: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 7v10M18 8c0 6-12 4-12 9"/>',
+  cmp: '<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/>',
+  server: '<rect x="4" y="4" width="16" height="7" rx="1"/><rect x="4" y="13" width="16" height="7" rx="1"/><path d="M8 7.5h.01M8 16.5h.01"/>',
+  file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>', down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>', up: '<path d="M12 16V5M7 9l5-5 5 5M5 20h14"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
 };
 const ic = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
 for (const b of document.querySelectorAll('[data-ic]')) b.insertAdjacentHTML('afterbegin', ic(b.dataset.ic));
@@ -500,10 +845,10 @@ function drop(sel, row = o => esc(o.textContent)) {
     const step = e.key === 'ArrowDown' ? 'nextSibling' : e.key === 'ArrowUp' ? 'previousSibling' : '';
     if (step && list.contains(document.activeElement)) { e.preventDefault(); document.activeElement[step]?.focus(); }
   };
-  document.addEventListener('click', e => { if (!box.contains(e.target)) open(false); });
   new MutationObserver(sel.sync).observe(sel, { childList: true });
   sel.sync();
 }
+document.addEventListener('click', e => { for (const l of document.querySelectorAll('.droplist:not([hidden])')) if (!l.parentElement.contains(e.target)) { l.hidden = true; l.previousSibling.setAttribute('aria-expanded', false); } });
 
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
@@ -513,6 +858,7 @@ if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get
 $('think').value = store.get('think', 'off');
 if (!$('think').value) $('think').value = 'off';   // a level of another model: `thinkOpts` takes it from the store
 $('think').onchange = () => store.set('think', $('think').value);
+drop($('think'));
 // The think dropdown offers the loaded model's `reasoning_effort` levels (/api/models).
 function thinkOpts(levels) {
   if (!levels?.length) return;   // no model in memory (none, or one that was unloaded): the list stays as it is
@@ -533,39 +879,45 @@ async function api(path, body, signal) {
   if (!r.ok) throw new Error(j.error?.message || r.statusText);
   return j;
 }
-const status = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
+const status = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : t.endsWith('…') ? 'work' : ''; };
 
 // MCP tools. The server runs them (GET /api/mcp, POST /api/mcp/call); which are on is kept in this browser.
 let mcp = { servers: [] };
 const mcpOff = new Set(JSON.parse(store.get('mcp.off', '[]')));          // "server" or "server/tool"
 const toolName = (s, t) => (s + '__' + t).replace(/[^A-Za-z0-9_-]/g, '_');
-// The enabled tools as the chat API takes them, and the way back from a model-facing name to its server.
-function toolset(servers = mcp.servers, off = mcpOff) {
+// The enabled tools as the chat API takes them, and the way back from a model-facing name to its server. `sb` (the
+// sandbox status) adds the built-in `sandbox` server when its image is ready; its entries in `by` have `builtin`.
+function toolset(servers = mcp.servers, off = mcpOff, sb = sbx) {
   const defs = [], by = {};
-  for (const s of servers) for (const t of s.tools || []) {
+  for (const s of [...(sb?.ready ? [SANDBOX] : []), ...servers]) for (const t of s.tools || []) {
     if (off.has(s.name) || off.has(s.name + '/' + t.name)) continue;
     const name = toolName(s.name, t.name);
     if (by[name]) continue;                                            // two names that sanitize alike: the first wins
-    by[name] = { server: s.name, tool: t.name };
+    by[name] = { server: s.name, tool: t.name, ...(s === SANDBOX ? { builtin: true } : {}) };
     defs.push({ type: 'function', function: { name, description: t.description || '', parameters: t.inputSchema || { type: 'object', properties: {} } } });
   }
   return { defs, by };
 }
 function mcpShow() {
-  const n = toolset().defs.length, any = mcp.servers.some(s => (s.tools || []).length);
+  const n = toolset().defs.length, any = sbx.ready || mcp.servers.some(s => (s.tools || []).length);
   $('toolsl').hidden = !any;
   $('toolsn').textContent = n ? `tools ${n}` : 'tools';
-  $('mcpnote').textContent = mcp.error ? mcp.error : mcp.servers.length ? `Servers come from ${mcp.path}.`
-    : `No servers. Put a file at ${mcp.path || 'the --mcp path'} like {"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/some/folder"]}}} and press the button below.`;
+  const none = !mcp.error && !mcp.servers.length;
+  $('mcpnote').textContent = mcp.error ? mcp.error : none ? `No servers yet. Put a file like this at ${mcp.path || 'the --mcp path'} and press the button below.` : `Servers come from ${mcp.path}.`;
+  $('mcpex').hidden = !none;
   $('mcplist').replaceChildren(...mcp.servers.map(s => {
-    const d = el('div', 'srv'), row = (key, text, title) => {
+    const d = el('div', 'srv'), h = el('header'), n = el('span', 'state ' + (s.error ? 'bad' : 'ready')), row = (key, text) => {
       const l = el('label'), c = el('input'); c.type = 'checkbox'; c.checked = !mcpOff.has(key);
       c.onchange = () => { c.checked ? mcpOff.delete(key) : mcpOff.add(key); store.set('mcp.off', JSON.stringify([...mcpOff])); mcpShow(); };
-      const t = el('span'); t.textContent = text; if (title) l.title = title;
+      const t = el('span'); t.textContent = text;
       l.append(c, t); return l;
     };
-    d.append(row(s.name, s.error ? `${s.name}: ${s.error}` : `${s.name} (${(s.tools || []).length} tools)`));
-    if (!mcpOff.has(s.name)) for (const t of s.tools || []) { const r = row(s.name + '/' + t.name, t.name, t.description); r.className = 't'; d.append(r); }
+    n.textContent = s.error || `${(s.tools || []).length} tools`; h.append(row(s.name, s.name), n); d.append(h);
+    if (!mcpOff.has(s.name)) for (const t of s.tools || []) {
+      const r = el('div', 't'); r.append(row(s.name + '/' + t.name, t.name));
+      if (t.description) { const x = el('small'); x.textContent = x.title = t.description; r.append(x); }
+      d.append(r);
+    }
     return d;
   }));
 }
@@ -574,40 +926,380 @@ async function mcpLoad(reload) {
   mcpShow();
 }
 $('mcpreload').onclick = () => { $('mcpnote').textContent = 'starting servers…'; mcpLoad(true); };
+
+// The built-in sandbox: the model runs commands in a container, in a folder of its own for each chat (GET /api/sandbox,
+// POST /api/sandbox/setup). On and off like an MCP server, under the name "sandbox".
+let sbx = { available: false, ready: false };
+const SANDBOX = { name: 'sandbox', tools: [
+  { name: 'run_command', description: 'Run a shell command (Alpine Linux, /bin/sh) in this chat\'s folder, /workspace. There is no network. Returns the exit code, stdout, stderr and the files the command created or changed.',
+    inputSchema: { type: 'object', properties: { command: { type: 'string', description: 'The command line' }, timeout_seconds: { type: 'integer', description: 'Seconds before it is stopped: default 20, at most 60' } }, required: ['command'] } },
+  { name: 'write_file', description: 'Write a text file in this chat\'s folder, /workspace. Folders are made as needed.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Path inside the folder, such as src/main.py' }, content: { type: 'string' } }, required: ['path', 'content'] } },
+] };
+function sbxShow() {
+  const on = !mcpOff.has('sandbox');
+  $('sbxon').checked = on; $('sbxon').disabled = !sbx.ready;
+  $('sbxsetup').hidden = !sbx.available || sbx.ready;
+  $('sbxstate').className = 'state ' + (sbx.ready ? 'ready' : sbx.available ? '' : 'bad'); $('sbxstate').textContent = sbx.ready ? 'ready' : sbx.available ? 'not set up' : 'no Docker';
+  if (!$('sbxsetup').disabled) $('sbxnote').textContent = sbx.forbidden ? sbx.error
+    : !sbx.available ? 'Docker is not installed here, or it does not answer, so the model cannot run commands. Install Docker and open this page again.'
+    : !sbx.ready ? 'The model can run commands in a locked-down container with no network, one folder per chat. Set it up once: it makes a small image, about a minute.'
+    : 'Commands run in a container with no network. Each chat has its own folder: see "files" at the top.';
+  mcpShow();
+}
+async function sbxLoad() {
+  try { sbx = await api('/api/sandbox'); } catch (e) { sbx = { available: false, ready: false, error: e.message, forbidden: true }; }
+  sbxShow();
+}
+$('sbxon').onchange = () => { $('sbxon').checked ? mcpOff.delete('sandbox') : mcpOff.add('sandbox'); store.set('mcp.off', JSON.stringify([...mcpOff])); sbxShow(); };
+$('sbxsetup').onclick = async () => {
+  const b = $('sbxsetup'), t0 = Date.now();
+  b.disabled = true;
+  const tick = () => { $('sbxnote').textContent = `Making the sandbox image… ${Math.round((Date.now() - t0) / 1000)} s (about a minute; you can keep chatting)`; };
+  tick(); const timer = setInterval(tick, 1000);
+  try { await api('/api/sandbox/setup', {}); $('sbxnote').textContent = 'The sandbox is ready.'; }
+  catch (e) { $('sbxnote').textContent = 'Setup failed: ' + e.message; }
+  clearInterval(timer); b.disabled = false;
+  const note = $('sbxnote').textContent;
+  await sbxLoad();
+  if (!sbx.ready) $('sbxnote').textContent = note;
+};
 for (const id of ['mcpauto', 'tools']) { $(id).checked = store.get(id, '') === '1'; $(id).onchange = () => store.set(id, $(id).checked ? '1' : ''); }
 for (const id of ['mcprounds', 'mcpmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => store.set(id, $(id).value); }
 
 // Panels and dialog.
-$('sbar').onclick = () => document.body.classList.toggle('showpanel');
-$('pclose').onclick = () => document.body.classList.remove('showpanel');
-document.addEventListener('keydown', e => { if (e.key === 'Escape') document.body.classList.remove('showpanel', 'showside'); });
-$('menu').onclick = () => document.body.classList.toggle('showside');
-function tab(name) {
-  for (const b of document.querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', b.dataset.tab === name);
-  for (const t of document.querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + name;
+// The right panel shows one of files (body class showfiles), run settings (showrun) and the server (showpanel).
+const DOCK = { files: 'showfiles', run: 'showrun', server: 'showpanel' };
+function dock(name) {
+  document.body.classList.remove(...Object.values(DOCK));
+  if (name === 'files') return filesOpen();
+  if (name) document.body.classList.add(DOCK[name]);
 }
-for (const b of document.querySelectorAll('[role=tab]')) b.onclick = () => tab(b.dataset.tab);
+for (const b of document.querySelectorAll('[data-dock]')) b.onclick = () => dock(b.dataset.dock);
+new MutationObserver(() => {
+  const on = Object.keys(DOCK).find(k => document.body.classList.contains(DOCK[k]));
+  for (const b of document.querySelectorAll('[data-dock]')) b.setAttribute('aria-selected', b.dataset.dock === on);
+  store.set('dock', on || '');
+}).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+$('sbar').onclick = () => { document.body.classList.toggle('showpanel'); document.body.classList.remove('showrun'); };
+$('pclose').onclick = () => document.body.classList.remove('showpanel');
+$('rclose').onclick = () => document.body.classList.remove('showrun');
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  document.body.classList.remove('showpanel', 'showside');
+  if (!e.target.closest?.('#run textarea, #run input')) document.body.classList.remove('showrun');
+});
+$('menu').onclick = () => document.body.classList.toggle('showside');
+// A click on the dark backdrop of the narrow-screen chat list closes it.
+document.addEventListener('click', e => { if (e.target === document.body && document.body.classList.contains('showside')) document.body.classList.remove('showside'); });
+function tab(name) {
+  for (const b of $('dlg').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', b.dataset.tab === name);
+  for (const t of $('dlg').querySelectorAll('.tab')) t.hidden = t.id !== 'tab-' + name;
+}
+for (const b of $('dlg').querySelectorAll('[role=tab]')) b.onclick = () => tab(b.dataset.tab);
 const openSettings = name => { tab(name); if (!$('dlg').open) $('dlg').showModal(); };
 $('settings').onclick = () => openSettings('models');
 $('close').onclick = () => $('dlg').close();
 $('dlg').addEventListener('click', e => { if (e.target === $('dlg')) $('dlg').close(); });
 
-// Chats, kept in this browser: {id, title, at, system, msgs: [{role, content, think, thinkS, finish, meta, error, images}]}.
+// Chats, kept in this browser: {id, title, at, system, nodes, leaf}. A chat is a tree: each node is a message
+// {role, content, think, thinkS, finish, meta, error, images, calls} plus `nid`, `up` (parent nid or null), `at`, and on
+// generated replies `model` and `set`. `pick` is the child last used, so a version switch comes back to the same tip.
+// `leaf` ends the active path. Nodes are stored parents first (add, migrate, branch and import keep that).
+const node = (chat, id) => chat.nodes.find(n => n.nid === id);
+const kids = (chat, id) => chat.nodes.filter(n => n.up === id);
+function path(chat) { const out = []; for (let n = chat && node(chat, chat.leaf); n; n = node(chat, n.up)) out.unshift(n); return out; }
+function add(chat, msg) {
+  let nid; do nid = Math.random().toString(36).slice(2, 8); while (node(chat, nid));
+  const up = node(chat, chat.leaf);
+  if (up) up.pick = nid;
+  chat.nodes.push(Object.assign(msg, { nid, up: up ? up.nid : null, at: Date.now() }));
+  chat.leaf = nid;
+  return msg;
+}
+function goto(chat, nid) {
+  let n = node(chat, nid);
+  if (!n) return;
+  for (let k; (k = kids(chat, n.nid)).length;) n = k.find(x => x.nid === n.pick) || k.at(-1);
+  chat.leaf = n.nid;
+  path(chat).forEach((x, i, p) => { if (p[i + 1]) x.pick = p[i + 1].nid; });
+}
+// Removes a node and everything under it; when the leaf was there, shows a sibling or else the parent.
+function cut(chat, nid) {
+  const n = node(chat, nid), gone = new Set([nid]);
+  if (!n) return;
+  for (const x of chat.nodes) if (gone.has(x.up)) gone.add(x.nid);
+  const s = kids(chat, n.up), i = s.indexOf(n), next = s[i - 1] || s[i + 1];
+  chat.nodes = chat.nodes.filter(x => !gone.has(x.nid));
+  if (!gone.has(chat.leaf)) return;
+  if (next) goto(chat, next.nid); else chat.leaf = n.up;
+}
+// A new chat holding a copy of the active path up to `nid`.
+function branch(chat, nid) {
+  const p = path(chat), nodes = structuredClone(p.slice(0, p.findIndex(n => n.nid === nid) + 1));
+  return { id: chatId(), title: chat.title + ' (branch)', at: Date.now(), system: chat.system, project: chat.project, nodes, leaf: nodes.at(-1)?.nid ?? null };
+}
+// One version of a turn: reply `v` and what follows it (by `pick`) up to the next user message, such as a reply that
+// called tools, the results and the answer after them.
+function turn(chat, v) {
+  const out = [];
+  for (let n = v, k; n && n.role !== 'user'; n = k.find(x => x.nid === n.pick) || k.at(-1)) { out.push(n); k = kids(chat, n.nid); }
+  return out;
+}
+// The two versions of the turn under user message `u` that compare shows: the one on the active path `p`, and `u.cmp`
+// (else the newest other one). Null when the turn has a single version. `u.cmp` is set while the turn is open in compare.
+function pair(chat, u, p = path(chat)) {
+  const s = kids(chat, u.nid), a = p.find(n => n.up === u.nid), b = s.find(n => n.nid === u.cmp && n !== a) || s.findLast(n => n !== a);
+  return a && b ? [a, b] : null;
+}
+// Two texts as escaped HTML, with <mark> around the words that are not in their longest common sequence of words.
+function wdiff(a, b) {
+  const A = a.split(/(\s+)/), B = b.split(/(\s+)/), x = A.filter((_, i) => !(i % 2)), y = B.filter((_, i) => !(i % 2));
+  let s = 0, ex = x.length, ey = y.length;
+  while (s < ex && s < ey && x[s] === y[s]) s++;
+  while (ex > s && ey > s && x[ex - 1] === y[ey - 1]) { ex--; ey--; }
+  const kx = x.map((_, i) => i < s || i >= ex), ky = y.map((_, i) => i < s || i >= ey), n = ex - s, m = ey - s, W = m + 1;
+  // ponytail: plain LCS table, so the differing middle is capped at 16M cells (about 4000 x 4000 words, 32 MB); past
+  // that the whole middle is marked. Myers' O(ND) diff if longer answers need a real diff.
+  if (n * m <= 16e6) {
+    const L = new Uint16Array((n + 1) * W);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      L[i * W + j] = x[s + i] === y[s + j] ? L[(i + 1) * W + j + 1] + 1 : Math.max(L[(i + 1) * W + j], L[i * W + j + 1]);
+    for (let i = 0, j = 0; i < n && j < m;)
+      if (x[s + i] === y[s + j]) kx[s + i++] = ky[s + j++] = true;
+      else if (L[(i + 1) * W + j] >= L[i * W + j + 1]) i++; else j++;
+  }
+  const html = (T, keep) => T.map((t, i) => i % 2 || keep[i / 2] || !t ? esc(t) : `<mark>${esc(t)}</mark>`).join('');
+  return [html(A, kx), html(B, ky)];
+}
+// The settings of `s` that differ from `o`, as short text.
+const setDiff = (s = {}, o = {}) => [...new Set([...Object.keys(s), ...Object.keys(o)])].filter(k => JSON.stringify(s[k]) !== JSON.stringify(o[k]))
+  .map(k => k + ' ' + (s[k] === undefined ? '–' : (typeof s[k] === 'string' ? s[k] || '(none)' : JSON.stringify(s[k])).slice(0, 24)));
+// A chat of the old flat format ({msgs}) becomes a line of nodes.
+function migrate(c) {
+  if (Array.isArray(c.nodes)) return c;
+  c.nodes = []; c.leaf = null;
+  for (const m of c.msgs || []) add(c, m).at = c.at;
+  delete c.msgs;
+  return c;
+}
+const chatId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 let chats = [];
-try { chats = JSON.parse(store.get('chats', '[]')); } catch {}
+try { chats = JSON.parse(store.get('chats', '[]')); chats.forEach(migrate); } catch {}
 let cur = chats.find(c => c.id === store.get('cur', '')) || null;
 let busy = null;   // AbortController of the running reply
-const save = () => { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); store.set('cur', cur?.id || ''); };
+// Chats on disk: when the server's chat routes answer (this computer, or the admin key), each chat is a file there
+// (`chats/<id>.json`) and `chats` holds the index {id, title, at}; a chat's `nodes` load when it is opened (`opened`).
+// Otherwise everything stays in this browser's localStorage. `save(c)` writes chat `c` (default: the open one).
+let disk = false;
+const dirty = new Set();   // ids of chats to write to disk
+let flushTimer = 0;
+const diskOk = st => st === 200;   // GET /api/chats answered: the store is on; any refusal keeps the browser
+const chatOk = id => /^[a-z0-9]{6,40}$/.test(id);   // ids the server takes
+function save(c = cur) {
+  store.set('cur', cur?.id || '');
+  if (!disk) { if (!store.set('chats', JSON.stringify(chats))) status('Browser storage is full: delete some chats to keep new ones', true); return; }
+  if (c) dirty.add(c.id);
+  // While a reply streams, writes wait; `reply` saves again when it ends.
+  clearTimeout(flushTimer); flushTimer = setTimeout(flush, busy ? 2000 : 300);
+}
+async function flush(leaving) {
+  clearTimeout(flushTimer);
+  for (const id of [...dirty]) {
+    const c = chats.find(x => x.id === id);
+    dirty.delete(id);
+    if (!c?.nodes) continue;   // deleted, or never opened
+    const b = JSON.stringify(c);
+    try {
+      const r = await fetch('/api/chat', { method: 'POST', headers: headers(), body: b, keepalive: !!leaving && b.length < 6e4 });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || r.statusText);
+    } catch (e) { dirty.add(id); if (!leaving) status('Could not save the chat: ' + e.message, true); }
+  }
+}
+addEventListener('pagehide', () => { if (dirty.size) flush(true); });
+// Loads the messages of a chat from the index.
+async function opened(c) {
+  if (c && !c.nodes) Object.assign(c, migrate(await api('/api/chat?id=' + encodeURIComponent(c.id))));
+  return c;
+}
+// Switches to the disk store when the server takes it, and moves the chats still in this browser there (removed from
+// the browser only after every one was written).
+async function diskStart() {
+  let r;
+  try { r = await fetch('/api/chats', { headers: headers() }); } catch { return; }
+  if (!diskOk(r.status)) return;
+  const index = (await r.json()).chats;
+  let ok = true;
+  for (const c of chats) {
+    if (!chatOk(c.id)) c.id = chatId();
+    const there = index.find(x => x.id === c.id);
+    if (there && there.at >= c.at) continue;
+    try { await api('/api/chat', c); if (!there) index.push({ id: c.id, title: c.title, at: c.at, project: c.project }); else there.at = c.at; } catch { ok = false; }
+  }
+  if (!ok) { status('Some chats could not be moved to this computer\'s disk; they stay in this browser', true); return; }
+  try { localStorage.removeItem('strata.chats'); } catch {}
+  disk = true;
+  await projLoad();
+  $('chatsl').textContent = 'Chats (kept on the server\'s disk)';
+  const want = cur?.id || store.get('cur', '');
+  chats = index;
+  cur = chats.find(c => c.id === want) || null;
+  try { await opened(cur); } catch { cur = null; }
+  if (!busy) show(); else list();
+}
+// Deletes a chat and its files.
+function forget(c) {
+  chats = chats.filter(x => x !== c);
+  dirty.delete(c.id);
+  if (disk) api('/api/chat/delete', { id: c.id }).catch(e => status('Could not delete the chat: ' + e.message, true));
+  api('/api/sandbox/delete', { chat: c.id }).catch(() => {});
+}
 
-// Request fields from the settings; empty ones are left to the server's flags.
-function sampler() {
-  const o = { temperature: Number($('temp').value) || 0, max_tokens: Number($('maxtok').value) || 4096 }, v = id => $(id).value.trim();
+// Projects, only with the disk store: `{id, name, at, system, folder?}` (GET /api/projects). A chat's `project` names
+// one. Its chats get the project's instructions before their own, and share one folder of files: the project's
+// (`wsKey`), a folder the server keeps or, when `folder` is set, that folder on this computer.
+let projects = [], proj = store.get('proj', '');   // the project the chat list shows; '' for all chats
+const wsKey = c => c.project || c.id;
+const projOf = c => projects.find(p => p.id === c?.project);
+const inProj = (c, id) => !id || c.project === id;
+const sysJoin = (a, b) => [a, b].map(s => (s || '').trim()).filter(Boolean).join('\n\n');
+const projNow = () => (disk && projects.find(p => p.id === proj)) || null;
+const fkey = () => cur ? wsKey(cur) : projNow()?.id || '';   // the folder the files panel shows
+async function projLoad() { try { projects = (await api('/api/projects')).projects; } catch { projects = []; } }
+// Saves project `p`; '' or the server's refusal.
+const projSave = p => api('/api/project', p).then(() => '', e => e.message);
+function projPick(id) { halt(); proj = id; store.set('proj', id); cur = null; save(); show(); document.body.classList.remove('showside'); }
+function projList() {
+  $('projs').hidden = !disk;
+  if (!disk) return;
+  const row = (id, name, n) => {
+    const it = el('div', 'item' + (proj === id ? ' on' : '')), a = el('a', '', `<span>${esc(name)}</span><small>${n}</small>`);
+    a.href = '#'; a.onclick = e => { e.preventDefault(); projPick(id); }; it.append(a); return it;
+  };
+  $('plist').replaceChildren(...(projects.length ? [row('', 'all chats', chats.length), ...projects.map(p => row(p.id, p.name, chats.filter(c => c.project === p.id).length))]
+    : [el('p', 'note', 'Group chats that share instructions and files.')]));
+}
+$('pnew').onclick = async () => {
+  const p = { id: chatId(), name: 'New project', at: Date.now(), system: '' }, e = await projSave(p);
+  if (e) return status('Could not make the project: ' + e, true);
+  projects.unshift(p); projPick(p.id);
+  const n = document.querySelector('.pview .pname'); n?.focus(); n?.select();
+};
+// `/project`: no argument lists them, `all` shows every chat, `new <name>` makes one, else opens the first whose name has it.
+async function projCmd(a) {
+  if (!disk) return status('Projects need chats kept on this computer.', true);
+  const [w, ...r] = a.split(/\s+/), low = a.toLowerCase();
+  if (!a) return say('projects', projects.length ? projects.map(p => [p.name, `${chats.filter(c => c.project === p.id).length} chats` + (p.folder ? ', ' + p.folder : '')]) : [['none yet', '/project new <name>']]);
+  if (low === 'all') return projPick('');
+  if (w.toLowerCase() === 'new') {
+    const p = { id: chatId(), name: r.join(' ').slice(0, 80) || 'New project', at: Date.now(), system: '' }, e = await projSave(p);
+    if (e) return status('Could not make the project: ' + e, true);
+    projects.unshift(p); return projPick(p.id);
+  }
+  const p = projects.find(p => p.name.toLowerCase() === low) || projects.find(p => p.name.toLowerCase().includes(low));
+  p ? projPick(p.id) : status(`No project named "${a}". /project lists them.`, true);
+}
+// The project of the open chat, in the top bar: the chat moves in or out of a project here.
+drop($('cproj'));
+function projTag() {
+  const s = $('cproj'), box = s.nextElementSibling;
+  box.hidden = !(disk && cur && projects.length);
+  if (box.hidden) return;
+  s.replaceChildren(opt('none', 'none'), ...projects.map(p => opt(p.id, p.name)));
+  s.value = projOf(cur) ? cur.project : 'none'; s.sync();
+  box.classList.add('ptag'); box.classList.toggle('set', s.value !== 'none');
+}
+$('cproj').onchange = () => {
+  if (!cur) return;
+  const v = $('cproj').value;
+  if (v === 'none') delete cur.project; else cur.project = v;
+  if (proj) { proj = v === 'none' ? '' : v; store.set('proj', proj); }   // the list follows the chat
+  fview(null); save(); show();
+};
+// The page of project `p`: name, instructions, where its files live, its files and chats.
+function projView(p) {
+  const v = el('div', 'pview'), mine = chats.filter(c => c.project === p.id).sort((a, b) => b.at - a.at);
+  const card = (title, ...rest) => { const c = el('div', 'srv p' + title), h = el('header'), b = el('b'); b.textContent = title; h.append(b, ...rest); c.append(h); return c; };
+  const later = (() => { let t = 0; return () => { clearTimeout(t); t = setTimeout(async () => { const e = await projSave(p); if (e) status('Could not save the project: ' + e, true); }, 400); }; })();
+  const title = el('div', 'ptitle'), name = el('input', 'pname');
+  name.value = p.name; name.maxLength = 80; name.setAttribute('aria-label', 'Project name');
+  name.oninput = () => { p.name = name.value.trim() || 'Untitled project'; later(); projList(); };
+  title.append(name);
+  const hint = el('p', 'note', 'Chats you start here share these instructions and one folder of files. Type below to start one.');
+  // Instructions.
+  const sys = el('textarea'); sys.value = p.system || ''; sys.placeholder = 'For example: You help with the code in this folder. Answer briefly.';
+  sys.setAttribute('aria-label', 'Instructions for every chat in this project');
+  sys.oninput = () => { p.system = sys.value; later(); };
+  const ins = card('instructions', el('span', 'state', 'go before each chat\'s own')); ins.append(sys);
+  // Folder: one the server keeps, or one on this computer.
+  const kind = el('select'); kind.setAttribute('aria-label', 'Where the files live');
+  kind.append(opt('own', 'a folder the server keeps'), opt('real', 'a folder on this computer'));
+  kind.value = p.folder ? 'real' : 'own';
+  const tip = el('button', 'info', 'i<span class="tip" role="tooltip"><b>folder</b>By default the server keeps a folder for the project in its own store, and deletes it with the project. A folder on this computer is used in place: commands run in it inside the sandbox and see only that folder. It is never deleted, not even with the project. Home, its hidden folders, system folders and folders another project uses cannot be chosen.</span>');
+  tip.type = 'button'; tip.setAttribute('aria-label', 'About the folder');
+  const fold = card('folder', kind, tip), path = el('input'), use = act('check', 'use', 'Use this folder'), msg = el('p', 'note');
+  path.value = p.folder || ''; path.placeholder = '/full/path/to/a/folder'; path.setAttribute('aria-label', 'Full path of the folder'); path.spellcheck = false;
+  const row = el('div', 'prow'); row.append(path, use);
+  const warn = el('p', 'note warn', '<b>The model can change, add and delete any file in this folder, including scripts you run later.</b> Git history is read-only to it. Use a folder you can check with git diff before you run anything in it.');
+  const shown = () => {
+    const real = kind.value === 'real';
+    row.hidden = warn.hidden = !real;
+    msg.className = 'note'; msg.textContent = real ? (p.folder ? 'In use: ' + p.folder : 'Not set yet: type the full path and press use.') : 'Kept by the server. Deleted with the project.';
+  };
+  const setFolder = async f => {
+    const e = await projSave({ ...p, folder: f });
+    if (e) { msg.className = 'note bad'; msg.textContent = e; return; }
+    await projLoad(); show();
+  };
+  kind.onchange = () => { shown(); if (kind.value === 'own' && p.folder) setFolder(''); };
+  use.onclick = () => path.value.trim() && setFolder(path.value.trim());
+  path.onkeydown = e => { if (e.key === 'Enter') use.click(); };
+  fold.append(msg, row, warn);
+  // Files.
+  const fcount = el('span', 'state', '…'), fbtn = act('file', 'open files', 'Open the files of this project');
+  fbtn.onclick = () => filesOpen();
+  const fl = card('files', fcount, fbtn);
+  sfetch('/api/sandbox/files?chat=' + p.id).then(r => r.json()).then(j => { fcount.textContent = j.files.length === 1 ? '1 file' : j.files.length + ' files'; fcount.classList.add('ready'); },
+    e => { fcount.textContent = e.busy ? 'a command is running' : 'cannot list'; fcount.classList.toggle('busy', !!e.busy); fcount.classList.toggle('bad', !e.busy); });
+  // Chats.
+  const cl = card('chats', el('span', 'state', mine.length === 1 ? '1 chat' : mine.length + ' chats')), box = el('div', 'pchats');
+  for (const c of mine) {
+    const b = el('button', '', `<span>${esc(c.title)}</span><small>${esc(new Date(c.at).toLocaleDateString())}</small>`); b.type = 'button';
+    b.onclick = async () => { try { await opened(c); } catch (e) { return status('Could not open the chat: ' + e.message, true); } cur = c; store.set('cur', c.id); show(); };
+    box.append(b);
+  }
+  if (mine.length) cl.append(box); else cl.append(el('p', 'note', 'No chats yet.'));
+  // Delete.
+  const del = act('trash', 'delete project', 'Delete this project'); del.classList.add('danger');
+  del.onclick = async () => {
+    if (!confirm(`Delete the project "${p.name}"? Its chats stay, without a project. ` + (p.folder ? 'The folder on this computer is not touched.' : 'Its files are deleted.'))) return;
+    try { await api('/api/project/delete', { id: p.id }); } catch (e) { return status('Could not delete the project: ' + e.message, true); }
+    for (const c of chats) if (c.project === p.id) delete c.project;
+    projects = projects.filter(x => x !== p); projPick('');
+  };
+  const foot = el('div', 'pfoot'); foot.append(del);
+  v.append(title, hint, ins, fold, fl, cl, foot);
+  drop(kind); shown();
+  return v;
+}
+
+// Request fields from the settings (or from `get`, such as a preset's values); empty ones are left to the server's flags.
+function sampler(get = id => $(id).value) {
+  const v = id => String(get(id) ?? '').trim(), o = { temperature: Number(v('temp')) || 0, max_tokens: Number(v('maxtok')) || 4096 };
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
-  const stop = $('stop').value.split('\n').filter(Boolean).slice(0, 16);
+  const stop = String(get('stop') ?? '').split('\n').filter(Boolean).slice(0, 16);
   if (stop.length) o.stop = stop;
   return o;
+}
+// The settings of one reply (`set` on its node): the current ones, or preset `p`'s (with its system prompt), and a think
+// level. Nothing is saved: the settings in the dialog stay as they are.
+const runSet = (p, think = $('think').value) => ({ ...(p ? { ...sampler(id => p[id]), system: p.system || '' } : sampler()), think });
+// A reply's settings as request fields.
+function fields({ think, system, ...o }) {
+  // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
+  return { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
 }
 // Presets: named sets of the system prompt and sampler values.
 const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop'];
@@ -627,25 +1319,31 @@ presetList();
 let nextSystem = '';   // per-chat instructions typed before the chat exists
 const sysMark = () => { $('csys').style.color = $('csystem').value.trim() ? 'var(--accent)' : ''; };
 $('csystem').oninput = () => { if (cur) { cur.system = $('csystem').value; save(); } else nextSystem = $('csystem').value; sysMark(); };
-$('csys').onclick = () => { openSettings('chat'); $('csystem').focus(); };
+$('csys').onclick = () => { dock('run'); $('csystem').focus(); };
 
 // Export and import.
 const download = (name, text, type) => { const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
-const pack = list => JSON.stringify({ version: 1, chats: list }, null, 1);
-const chatMd = c => `# ${c.title}\n\n` + c.msgs.filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
-// Takes chats from an export file; an existing chat is replaced only by a newer one. Throws on any other file.
-function merge(text) {
+const pack = list => JSON.stringify({ version: 2, chats: list }, null, 1);
+const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : m.compact ? `**summary of the chat so far:**\n\n${m.content}` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
+// Takes chats from an export file (version 1: msgs, version 2: nodes); an existing chat is replaced only by a newer one.
+// Throws on any other file. Every node's parent must come before it, so a file cannot make a loop. With `reid` (the disk
+// store), a chat whose id the server would refuse gets a new one. The chats taken are marked to be saved.
+function merge(text, reid = disk) {
   const j = JSON.parse(text), inc = Array.isArray(j) ? j : j?.chats;
   const okCall = c => c && typeof c.id === 'string' && typeof c.name === 'string' && typeof c.args === 'string';
-  const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall));
-  if (!Array.isArray(inc) || !inc.every(c => c && typeof c.id === 'string' && typeof c.title === 'string' && typeof c.at === 'number' && Array.isArray(c.msgs) && c.msgs.every(okMsg)))
+  const okMsg = m => m && ['user', 'assistant', 'tool'].includes(m.role) && typeof m.content === 'string' && (m.calls == null || Array.isArray(m.calls) && m.calls.every(okCall))
+    && (m.files == null || Array.isArray(m.files) && m.files.every(f => typeof f === 'string'));
+  const okTree = c => { const seen = new Set(); return Array.isArray(c.nodes) && (c.leaf === null || typeof c.leaf === 'string')
+    && c.nodes.every(n => okMsg(n) && typeof n.nid === 'string' && !seen.has(n.nid) && (n.up === null || seen.has(n.up)) && seen.add(n.nid)); };
+  if (!Array.isArray(inc) || !inc.every(c => c && typeof c.id === 'string' && typeof c.title === 'string' && typeof c.at === 'number' && (okTree(c) || !c.nodes && Array.isArray(c.msgs) && c.msgs.every(okMsg))))
     throw new Error('not a RustingStrata chat export');
   let n = 0;
   for (const c of inc) {
     // Images are shown with <img src>: only inline data is kept, so an imported file cannot make the page fetch a URL.
-    for (const m of c.msgs) if (m.images) m.images = Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('data:image/')) : [];
+    for (const m of migrate(c).nodes) if (m.images) m.images = Array.isArray(m.images) ? m.images.filter(u => typeof u === 'string' && u.startsWith('data:image/')) : [];
+    if (reid && !chatOk(c.id)) c.id = chatId();
     const k = chats.findIndex(x => x.id === c.id);
-    if (k < 0) { chats.push(c); n++; } else if (c.at > chats[k].at) { chats[k] = c; n++; }
+    if (k < 0) { chats.push(c); n++; dirty.add(c.id); } else if (c.at > chats[k].at) { chats[k] = c; n++; dirty.add(c.id); }
   }
   return n;
 }
@@ -653,7 +1351,10 @@ const datanote = (t, bad) => { $('datanote').textContent = t; $('datanote').clas
 const fname = c => c.title.replace(/[^\w.-]+/g, '_').slice(0, 40) || 'chat';
 $('exmd').onclick = () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : datanote('Open a chat first.', true);
 $('exone').onclick = () => cur ? download(fname(cur) + '.json', pack([cur]), 'application/json') : datanote('Open a chat first.', true);
-$('exall').onclick = () => download('rustingstrata-chats.json', pack(chats), 'application/json');
+$('exall').onclick = async () => {
+  try { for (const c of chats) await opened(c); } catch (e) { return datanote('Export failed: ' + e.message, true); }
+  download('rustingstrata-chats.json', pack(chats), 'application/json');
+};
 $('imp').onclick = () => $('impfile').click();
 $('impfile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = '';
@@ -661,7 +1362,8 @@ $('impfile').onchange = async e => {
   try {
     const n = merge(await f.text());
     cur = chats.find(c => c.id === cur?.id) || null;
-    save(); show();
+    await opened(cur);
+    save(null); show();
     datanote(`${n} chat${n === 1 ? '' : 's'} imported.`);
   } catch (err) { datanote('Import failed: ' + err.message, true); }
 };
@@ -710,26 +1412,49 @@ function list() {
   box.replaceChildren();
   let last = '';
   for (const c of [...chats].sort((a, b) => b.at - a.at)) {
-    if (q && !c.title.toLowerCase().includes(q) && !c.msgs.some(m => m.content.toLowerCase().includes(q))) continue;
+    // On disk, chats not opened yet are searched by the server (`found`).
+    if (!inProj(c, projNow()?.id)) continue;
+    const has = m => m.content.toLowerCase().includes(q), hit = q && c.nodes?.find(has);
+    if (q && !c.title.toLowerCase().includes(q) && !hit && !(!c.nodes && found?.has(c.id))) continue;
     const d = day(c.at);
     if (d !== last) { box.append(el('div', 'day', d)); last = d; }
     const it = el('div', 'item' + (c === cur ? ' on' : ''));
     const a = el('a'); a.href = '#'; a.textContent = c.title;
-    a.onclick = e => { e.preventDefault(); if (busy) busy.abort(); cur = c; save(); show(); document.body.classList.remove('showside'); };
+    // A match on another branch: that branch opens.
+    a.onclick = async e => {
+      e.preventDefault(); halt();
+      try { await opened(c); } catch (err) { return status('Could not open the chat: ' + err.message, true); }
+      cur = c; const h = q && c.nodes.find(has);
+      if (h && !path(c).some(has)) { goto(c, h.nid); save(); } else store.set('cur', c.id);
+      show(); document.body.classList.remove('showside');
+    };
     const ren = act('edit', '', 'Rename chat ' + c.title);
     ren.onclick = () => rename(c, a);
     const del = act('trash', '', 'Delete chat ' + c.title); del.classList.add('danger');
-    del.onclick = () => { if (c === cur) { if (busy) busy.abort(); cur = null; } chats = chats.filter(x => x !== c); save(); show(); };
+    del.onclick = () => { if (c === cur) { halt(); cur = null; } forget(c); save(null); show(); };
     it.append(a, ren, del);
     box.append(it);
   }
-  if (!box.childElementCount) box.append(el('div', 'day', q ? 'No chats match.' : 'Chats you start show up here.'));
+  if (!box.childElementCount) box.append(el('div', 'empty', q ? 'No chats match.' : projNow() ? 'No chats in this project yet.' : 'No chats yet. The ones you start show up here.'));
 }
-$('find').oninput = list;
+let found = null, findTimer = 0;   // ids of the chats on disk whose file has the search text
+$('find').oninput = () => {
+  list();
+  clearTimeout(findTimer);
+  const q = $('find').value.trim();
+  if (disk && q) findTimer = setTimeout(async () => {
+    try { found = new Set((await api('/api/chats?q=' + encodeURIComponent(q))).chats.map(c => c.id)); } catch { found = null; }
+    if ($('find').value.trim() === q) list();
+  }, 250);
+};
 function rename(c, a) {
   const i = el('input'); i.value = c.title; i.setAttribute('aria-label', 'Chat name');
   let done = false;
-  const end = keep => { if (done) return; done = true; if (keep && i.value.trim()) { c.title = i.value.trim().slice(0, 80); save(); } list(); };
+  const end = async keep => {
+    if (done) return; done = true;
+    if (keep && i.value.trim() && i.value.trim() !== c.title) { try { await opened(c); c.title = i.value.trim().slice(0, 80); save(c); } catch (e) { status(e.message, true); } }
+    list();
+  };
   i.onkeydown = e => { if (e.key === 'Enter') end(true); if (e.key === 'Escape') { e.stopPropagation(); end(false); } };
   i.onblur = () => end(true);
   a.replaceWith(i); i.focus(); i.select();
@@ -823,7 +1548,8 @@ function md(s) {
   return s.split(/^```/m).map((part, i) => {
     if (!(i % 2)) return blocks(part);
     const nl = part.indexOf('\n'), lang = nl < 0 ? '' : part.slice(0, nl).trim().toLowerCase(), code = nl < 0 ? '' : part.slice(nl + 1).replace(/\n$/, '');
-    return `<div class="code"><header><span>${esc(lang || 'code')}</span><button type="button" class="act copy">${ic('copy')}copy</button></header><pre><code>${hl(code, lang)}</code></pre></div>`;
+    const extra = (/^(html?|svg)$/.test(lang) ? `<button type="button" class="act cprev">${ic('file')}preview</button>` : '') + `<button type="button" class="act csave">${ic('down')}save to files</button>`;
+    return `<div class="code"><header><span>${esc(lang || 'code')}</span>${extra}<button type="button" class="act copy">${ic('copy')}copy</button></header><pre><code>${hl(code, lang)}</code></pre></div>`;
   }).join('');
 }
 document.addEventListener('click', e => {
@@ -833,88 +1559,331 @@ document.addEventListener('click', e => {
   navigator.clipboard?.writeText(text).then(() => { const o = b.innerHTML; b.innerHTML = ic('check') + 'copied'; setTimeout(() => b.innerHTML = o, 1200); });
 });
 
+// The files of the open chat: its sandbox folder (GET /api/sandbox/files, GET and POST /api/sandbox/file, POST
+// /api/sandbox/delete). Bytes come with the API key (`headers`) and are shown from blob URLs or as text; HTML and SVG
+// show in a frame that may run script but has no access to this page. While a command runs in the chat the server
+// answers 409: the panel says so and tries again.
+let fsel = null, furl = '';   // the file open in the panel {chat, path, text, blob, kind, saved}; its blob URL
+const fkind = p => /\.(png|jpe?g|gif|webp)$/i.test(p) ? 'image' : /\.(html?|svg)$/i.test(p) ? 'page' : 'text';
+const kb = n => n < 1024 ? n + ' B' : n < 2 ** 20 ? (n / 1024).toFixed(1) + ' KB' : (n / 2 ** 20).toFixed(1) + ' MB';
+const fnote = (t, bad) => { $('fnote').textContent = t; $('fnote').className = 'note' + (bad ? ' bad' : ''); };
+const fbusy = e => e.busy ? fnote('A command is running in this chat. Try again when it ends.') : fnote(e.message, true);
+const fopenp = () => document.body.classList.contains('showfiles');
+async function sfetch(path, body) {
+  const r = await fetch(path, body ? { method: 'POST', headers: headers(), body: JSON.stringify(body) } : { headers: headers() });
+  if (r.ok) return r;
+  const e = new Error((await r.json().catch(() => ({}))).error?.message || r.statusText);
+  e.busy = r.status === 409; throw e;
+}
+const fq = (c, p) => `/api/sandbox/file?chat=${c}&path=${encodeURIComponent(p)}`;
+let fretry = 0;
+async function files() {
+  if (!fopenp()) return;
+  const k = fkey();
+  $('fnew').disabled = $('fup').disabled = !k;
+  if (fsel && fsel.chat !== k) fview(null);
+  if (!k) { $('flist').replaceChildren(); return fnote('Each chat has its own folder of files. Send a first message, then add files here.'); }
+  try {
+    const j = await (await sfetch('/api/sandbox/files?chat=' + k)).json();
+    if (k !== fkey()) return;
+    fnote(j.files.length ? '' : 'No files yet. Upload or make one here, or let the model write them (turn on tools). A branched chat starts with no files.');
+    $('flist').replaceChildren(...j.files.map(f => {
+      const b = el('button', 'fitem', `<span>${esc(f.path)}</span><small>${kb(f.bytes)}</small>`); b.type = 'button';
+      b.onclick = () => fopen(f.path); return b;
+    }));
+  } catch (e) {
+    fbusy(e);
+    if (e.busy) { clearTimeout(fretry); fretry = setTimeout(files, 2000); }
+  }
+}
+async function fopen(path) {
+  const k = fkey();
+  let blob;
+  try { blob = await (await sfetch(fq(k, path))).blob(); } catch (e) { return fbusy(e); }
+  if (k !== fkey()) return;
+  let text;
+  if (fkind(path) !== 'image' && blob.size <= 2 << 20) try { text = new TextDecoder('utf-8', { fatal: true }).decode(await blob.arrayBuffer()); } catch {}
+  fsel = { chat: k, path, blob, text, kind: fkind(path), saved: true };
+  fnote(''); fview('view');
+}
+// Shows `fsel`: mode 'view' or 'edit', or null for the list.
+function fview(mode) {
+  URL.revokeObjectURL(furl); furl = '';
+  $('fview').hidden = !mode; $('flist').hidden = !!mode;
+  const b = $('fbody'), f = fsel;
+  if (!mode) { fsel = null; b.replaceChildren(); return; }
+  const text = typeof f.text === 'string';
+  $('fname').textContent = f.path;
+  $('fedit').hidden = mode === 'edit' || !text; $('fsave').hidden = mode !== 'edit';
+  $('fdown').hidden = !f.blob; $('fdel').hidden = !f.saved;
+  if (mode === 'edit') { const t = el('textarea'); t.id = 'ftext'; t.spellcheck = false; t.value = f.text; t.setAttribute('aria-label', 'Text of ' + f.path); b.replaceChildren(t); t.focus(); return; }
+  if (f.kind === 'image') { const i = el('img'); i.alt = f.path; i.src = furl = URL.createObjectURL(f.blob); b.replaceChildren(i); return; }
+  if (f.kind === 'page' && text) {
+    // Never allow-same-origin: with it the page's script could reach this page and its API key.
+    const fr = el('iframe'); fr.setAttribute('sandbox', 'allow-scripts'); fr.title = 'Preview of ' + f.path; fr.srcdoc = f.text;
+    b.replaceChildren(fr); return;
+  }
+  if (text) { const pre = el('pre'), code = el('code'); code.innerHTML = hl(f.text, f.path.split('.').pop().toLowerCase()); pre.append(code); b.replaceChildren(pre); return; }
+  b.replaceChildren(el('p', 'note', 'No preview for this file. Download it to open it.'));
+}
+// Opens the panel, and file `path` in it.
+function filesOpen(path) {
+  document.body.classList.add('showfiles'); document.body.classList.remove('showpanel', 'showrun');
+  files();
+  if (path) fopen(path);
+}
+const chips = paths => { const d = el('div', 'fchips'); for (const p of paths) { const b = act('file', p, 'Open ' + p); b.onclick = () => filesOpen(p); d.append(b); } return d; };
+async function fwrite(f, body) {
+  try { await sfetch('/api/sandbox/file', { chat: f.chat, path: f.path, ...body }); return true; } catch (e) { fbusy(e); return false; }
+}
+async function fupload(list) {
+  const k = fkey();
+  if (!k) return;
+  for (const f of list) {
+    if (f.size > 32 << 20) { fnote(`${f.name} is over 32 MB.`, true); continue; }
+    const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.slice(fr.result.indexOf(',') + 1)); fr.readAsDataURL(f); });
+    if (!await fwrite({ chat: k, path: f.name }, { base64: b64 })) return;
+  }
+  files();
+}
+$('fbtn').onclick = () => fopenp() ? document.body.classList.remove('showfiles') : filesOpen();
+$('fclose').onclick = () => document.body.classList.remove('showfiles');
+$('sbar').addEventListener('click', () => document.body.classList.remove('showfiles'));
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.target.closest?.('#ftext')) document.body.classList.remove('showfiles'); });
+$('fback').onclick = () => { fview(null); files(); };
+$('fedit').onclick = () => fview('edit');
+$('fsave').onclick = async () => {
+  const f = fsel, t = $('ftext').value;
+  if (!await fwrite(f, { content: t })) return;
+  fsel = { ...f, text: t, blob: new Blob([t], { type: 'text/plain' }), saved: true };
+  fnote(''); fview('view');
+};
+$('fdown').onclick = () => download(fsel.path.split('/').pop(), fsel.blob, fsel.blob.type);
+$('fdel').onclick = async () => {
+  const f = fsel;
+  if (!confirm(`Delete ${f.path}?`)) return;
+  try { await sfetch('/api/sandbox/delete', { chat: f.chat, path: f.path }); } catch (e) { return fbusy(e); }
+  fview(null); files();
+};
+$('fnew').onclick = () => {
+  const p = prompt('Name of the new file', 'notes.txt')?.trim();
+  if (!p || !fkey()) return;
+  fsel = { chat: fkey(), path: p, text: '', kind: fkind(p) }; fview('edit');
+};
+$('fup').onclick = () => $('fupfile').click();
+$('fupfile').onchange = e => { fupload([...e.target.files]); e.target.value = ''; };
+$('fpanel').addEventListener('dragover', e => { if (cur && e.dataTransfer.types.includes('Files')) { e.preventDefault(); $('fpanel').classList.add('dropping'); } });
+$('fpanel').addEventListener('dragleave', e => { if (!$('fpanel').contains(e.relatedTarget)) $('fpanel').classList.remove('dropping'); });
+$('fpanel').addEventListener('drop', e => { e.preventDefault(); $('fpanel').classList.remove('dropping'); fupload([...e.dataTransfer.files]); });
+// Code blocks of a reply: "preview" (HTML, SVG) shows the code in the panel, "save to files" writes it to the folder.
+const EXT = { javascript: 'js', python: 'py', rust: 'rs', bash: 'sh', shell: 'sh', zsh: 'sh', typescript: 'ts', markdown: 'md', yaml: 'yml', text: 'txt', code: 'txt', plain: 'txt' };
+document.addEventListener('click', async e => {
+  const b = e.target.closest('.cprev, .csave');
+  if (!b || !cur) return;
+  const box = b.closest('.code'), text = box.querySelector('code').textContent, lang = box.querySelector('header span').textContent;
+  const ext = EXT[lang] || (/^[a-z0-9]{1,8}$/.test(lang) ? lang : 'txt');
+  if (b.classList.contains('cprev')) { filesOpen(); fsel = { chat: wsKey(cur), path: 'preview.' + ext, text, kind: 'page' }; fview('view'); return; }
+  const p = prompt('Save in this chat\'s files as', 'snippet.' + ext)?.trim();
+  if (p && await fwrite({ chat: wsKey(cur), path: p }, { content: text })) filesOpen(p);
+});
+
 // Thinking is shown folded above the answer.
 function body(node, m, live) {
   const thinking = live && !m.content;
   const label = thinking ? 'thinking…' : m.thinkS ? `thought ${secs(m.thinkS)}` : 'thought';
-  const think = m.think ? `<details class="think"${thinking ? ' open' : ''}><summary>${label}</summary><div>${esc(m.think)}</div></details>` : '';
+  const think = m.think ? `<details class="think${thinking ? ' live" open' : '"'}><summary><span>${label}</span></summary><div>${esc(m.think)}</div></details>` : '';
   node.innerHTML = think + md(m.content);
+  node.classList.remove('caret');
   if (!live) return;
   const lastEl = node.lastElementChild;
   (lastEl && !lastEl.matches('details') ? (lastEl.matches('ul, ol') ? lastEl.lastElementChild : lastEl.matches('.code') ? lastEl.querySelector('code') : lastEl) : node).classList.add('caret');
 }
-function metaLine(m, i, isLast) {
-  const d = el('div', 'meta');
-  for (const t of m.meta || []) d.append(el('span', '', esc(t)));
-  const btn = (icon, label, fn) => { const b = act(icon, label); if (fn) b.onclick = fn; d.append(b); return b; };
-  if (m.role === 'user') btn('edit', 'edit', () => edit(i, d.parentElement));
-  else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
-  if (isLast && m.role === 'assistant') {
-    btn('regen', 'regenerate', regenerate);
-    // A reply cut inside its thinking has no answer text to continue.
-    if (!m.error && m.content && (m.finish === 'length' || m.finish === 'abort')) btn('cont', 'continue', () => { if (!busy) reply(true); });
+// `‹ 2/3 ›` over the siblings of a node; null when it has none. `pick(node)` switches (default: the active path, and a
+// reply's versions get "compare"); `false` draws nothing.
+function vers(m, pick) {
+  const s = kids(cur, m.up), i = s.indexOf(m);
+  if (s.length < 2 || pick === false) return null;
+  const d = el('div', 'vers'), go = k => { if (!busy && s[k]) { flashFrom = s[k].nid; flash.add(s[k].nid); pick ? pick(s[k]) : goto(cur, s[k].nid); save(); show(); } };
+  const a = act('prev', '', 'Previous version'), b = act('next', '', 'Next version');
+  a.disabled = !i; b.disabled = i === s.length - 1; a.onclick = () => go(i - 1); b.onclick = () => go(i + 1);
+  d.append(a, el('span', '', `${i + 1}/${s.length}`), b);
+  const u = node(cur, m.up);
+  if (!pick && m.role === 'assistant' && u?.role === 'user') {
+    const c = act('cmp', 'compare', 'Show two versions side by side');
+    c.onclick = () => { if (!busy) { u.cmp = pair(cur, u)[1].nid; save(); show(); } };
+    d.append(c);
   }
-  btn('trash', 'delete', () => delMsg(i)).classList.add('danger');
   return d;
 }
-function edit(i, node) {
+function metaLine(m, isLast, pick) {
+  const d = el('div', 'meta'), v = vers(m, pick);
+  if (v) d.append(v);
+  if (pick !== false) for (const t of m.meta || []) d.append(el('span', '', esc(t)));   // compare shows the speed in its column header
+  const btn = (icon, label, fn) => { const b = act(icon, '', label); if (fn) b.onclick = fn; d.append(b); return b; };
+  if (m.role === 'user') btn('edit', 'edit', () => edit(m, d.parentElement));
+  else if (!m.error) { const c = btn('copy', 'copy'); c.classList.add('copy'); c.dataset.text = m.content; }
+  // A user message at the end (after a branch or a delete) can be answered.
+  if (m.role === 'assistant' || isLast) btn('regen', m.role === 'user' ? 'reply' : 'regenerate', () => regenerate(m));
+  if (m.role === 'assistant') btn('sliders', 'regenerate with…', () => {
+    if (busy || d.nextElementSibling?.matches('.choose')) return;
+    const c = chooser(), go = act('regen', 'regenerate'), no = act('x', 'cancel');
+    go.onclick = () => { if (!busy) { c.box.remove(); regenerate(m, c.get()); } };
+    no.onclick = () => c.box.remove();
+    c.box.append(go, no); d.after(c.box); c.box.querySelector('select')?.focus();
+  });
+  // A reply cut inside its thinking has no answer text to continue.
+  if (isLast && m.role === 'assistant' && !m.error && m.content && (m.finish === 'length' || m.finish === 'abort')) btn('cont', 'continue', () => { if (!busy) reply(true); });
+  btn('branch', 'branch', () => { if (busy) return; cur = branch(cur, m.nid); chats.push(cur); save(); show(); });
+  btn('trash', 'delete', () => delMsg(m)).classList.add('danger');
+  return d;
+}
+// The edited text becomes a new version of the message; the old one and its replies stay.
+function edit(m, node) {
   if (busy) return;
-  const m = cur.msgs[i], ta = el('textarea'); ta.value = m.content; ta.rows = Math.min(12, m.content.split('\n').length + 1); ta.setAttribute('aria-label', 'Edit message');
+  const ta = el('textarea'); ta.value = m.content; ta.rows = Math.min(12, m.content.split('\n').length + 1); ta.setAttribute('aria-label', 'Edit message');
   const ok = act('send', 'send'), no = act('x', 'cancel');
-  ok.onclick = () => { const t = ta.value.trim(); if (!t || busy) return; m.content = t; cur.msgs.length = i + 1; cur.at = Date.now(); save(); reply(); };
+  ok.onclick = () => { const t = ta.value.trim(); if (!t || busy) return; cur.leaf = m.up; add(cur, { role: 'user', content: t, images: m.images || [] }); cur.at = Date.now(); save(); reply(); };
   no.onclick = show;
   node.replaceChildren(ta, ok, no); ta.focus();
 }
-function delMsg(i) {
+function delMsg(m) {
   if (busy) return;
-  // A user message goes with its reply; a reply goes whole (tool calls and their results cannot stay without each other).
-  let n = 1;
-  if (cur.msgs[i].role !== 'user') while (i > 0 && cur.msgs[i - 1].role !== 'user') { i--; n++; }
-  while (cur.msgs[i + n] && cur.msgs[i + n].role !== 'user') n++;
-  cur.msgs.splice(i, n);
+  // A message goes with everything under it; a reply goes whole, from its turn's start (tool calls and their results
+  // cannot stay without each other).
+  for (let up; m.role !== 'user' && (up = node(cur, m.up)) && up.role !== 'user';) m = up;
+  cut(cur, m.nid);
   save(); show();
 }
 const suggestions = ['Explain in simple words how a graphics card runs a language model', 'Write a Python script that renames photos by the date they were taken', 'Plan three days in Lisbon on a small budget'];
 function show() {
-  list();
+  list(); files(); projList(); projTag();
   $('csystem').value = cur ? cur.system || '' : nextSystem; sysMark();
   const box = $('msgs');
   box.replaceChildren();
-  if (!cur || !cur.msgs.length) {
-    const h = el('div', 'hello'), ready = $('model').value;
-    h.innerHTML = ready ? '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>'
-      : '<h2>no model loaded</h2><p>Pick a model in the list at the top, or download one.</p>';
-    const chips = el('div', 'chips');
-    if (ready) for (const s of suggestions) { const b = el('button'); b.type = 'button'; b.textContent = s; b.onclick = () => send(s); chips.append(b); }
-    else { const b = el('button', 'primary'); b.type = 'button'; b.textContent = 'Download a model'; b.onclick = () => openSettings('models'); chips.append(b); }
+  const p = path(cur);
+  if (!cur && projNow()) { box.append(projView(projNow())); return; }
+  bars(); ctxShow();
+  dim = new Set(p.slice(0, view(p).start).map(n => n.nid));   // in the summary: dimmed
+  if (!p.length) {
+    const ready = $('model').value, h = el('div', 'hello' + (offline ? ' bad' : '')), chips = el('div', 'chips');
+    const go = (text, fn, cls) => { const b = el('button', cls); b.type = 'button'; b.textContent = text; b.onclick = fn; chips.append(b); };
+    if (offline) {
+      h.innerHTML = '<h2>server not reachable</h2><p>The page cannot reach rustingstrata. Check that the server still runs, then try again.</p>';
+      go('Try again', () => { status('connecting…'); models(); }, 'primary');
+    } else if (!ready) {
+      h.innerHTML = known.length ? '<h2>no model loaded</h2><p>Choose a model in the list at the top. It loads into memory once and stays there.</p>'
+        : '<h2>no models yet</h2><p>Download a model from Hugging Face, or load a .gguf file you already have.</p>';
+      if (known.length) go('Choose a model', () => $('model').nextElementSibling.querySelector('.dropbtn').click(), 'primary');
+      else go('Download a model', () => openSettings('models'), 'primary');
+    } else {
+      h.innerHTML = '<h2>start a chat</h2><p>Everything runs on this computer. Nothing you type leaves it.</p>';
+      const can = el('ul', 'can');
+      for (const [b, t] of [['Ask and write', 'Markdown, code, tables and math come out formatted.'], ['Attach images', 'With a model that reads them: "image" below.'],
+        ['Run commands', 'Turn on tools: the model works in a folder of its own, see "files".'], ['Compare', 'Answer twice, side by side, with another model or settings.']]) {
+        const li = el('li'), x = el('b'); x.textContent = b; li.append(x, t); can.append(li);
+      }
+      h.append(can);
+      for (const s of suggestions) go(s, () => send(s));
+    }
     h.append(chips);
     box.append(h);
     return;
   }
-  cur.msgs.forEach((m, i) => {
-    if (m.role === 'user') {
-      const w = el('div', 'umsg'), d = el('div', 'u'); d.textContent = m.content;
-      for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
-      w.append(d, metaLine(m, i, false));
-      box.append(w); return;
-    }
-    if (m.role === 'tool') {
-      const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), p = el('pre');
-      const call = cur.msgs.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
-      s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
-      p.textContent = (call ? call.args + '\n\n' : '') + m.content;
-      d.append(s, p); box.append(d); return;
-    }
-    // A reply that only called tools has no text of its own: its tool blocks follow.
-    if (m.calls?.length && !m.content && !m.think) return;
-    const a = el('div', 'a' + (m.error ? ' error' : '')), b = el('div', 'body');
-    if (m.error) b.textContent = m.content; else body(b, m, false);
-    a.append(b, metaLine(m, i, i === cur.msgs.length - 1));
-    box.append(a);
+  // Messages and versions shown just now ease in; a redraw of the same ones does not (`isNew`).
+  const fi = p.findIndex(n => n.nid === flashFrom);
+  if (fi >= 0) for (const n of p.slice(fi)) flash.add(n.nid);
+  flashFrom = null;
+  // A turn open in compare shows its two versions instead of the one on the path; the turns after it follow below.
+  const end = p.at(-1);
+  let from = 0;
+  p.forEach((u, i) => {
+    const two = u.cmp && pair(cur, u, p);
+    if (!two) return;
+    draw(box, p.slice(from, i + 1), end);
+    box.append(compare(u, two, end));
+    for (from = i + 1; p[from] && p[from].role !== 'user'; from++);
   });
+  draw(box, p.slice(from), end);
   $('chat').scrollTop = $('chat').scrollHeight;
 }
-$('new').onclick = () => { if (busy) busy.abort(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
+// Draws messages into `box`. `end` is the last message of the active path; `pick` goes to `vers`.
+// Each user message is a card; the steps of a reply (answers, tool calls, their results) share one card.
+function draw(box, list, end, pick) {
+  let card = null;
+  const head = (cls, who, m) => {
+    const c = el('div', 'msg ' + cls), h = el('div', 'mhead'), b = el('b'), t = el('time');
+    b.textContent = who; h.append(b);
+    if (m.at) { t.textContent = new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); t.dateTime = new Date(m.at).toISOString(); h.append(t); }
+    if (dim.has(m.nid)) c.classList.add('old');
+    c.append(h); box.append(c); return c;
+  };
+  list.forEach((m, i) => {
+    const fresh = isNew(m);
+    if (m.compact) { card = null; box.append(compactCard(m, fresh)); return; }
+    if (m.role === 'user') {
+      card = null;
+      const c = head('you', 'you', m), w = el('div', 'umsg' + (m === end ? ' last' : '')), d = el('div', 'u'); d.textContent = m.content;
+      for (const url of m.images || []) { const img = el('img'); img.src = url; img.alt = 'Attached image'; d.append(img); }
+      w.append(d, metaLine(m, m === end, pick));
+      c.append(w); if (fresh) c.classList.add('enter'); return;
+    }
+    const start = !card;
+    if (start) { card = head('bot', m.model ? modelLabel(m.model, known.map(x => x.id)) : 'model', m); if (fresh) card.classList.add('enter'); }
+    const put = x => { card.append(x); if (fresh && !start) x.classList.add('enter'); };
+    if (m.role === 'tool') {
+      const d = el('details', 'tcall' + (m.error ? ' bad' : '')), s = el('summary'), pre = el('pre');
+      const call = list.slice(0, i).reverse().flatMap(x => x.calls || []).find(c => c.id === m.id);
+      s.textContent = `${m.error ? 'tool failed' : 'tool'}: ${m.name}`;
+      pre.textContent = (call ? call.args + '\n\n' : '') + m.content;
+      d.append(s, pre); put(d);
+      if (m.files?.length) put(chips(m.files));
+      return;
+    }
+    // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
+    if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick), d = el('div', 'meta'); if (v) { d.append(v); put(d); } return; }
+    const a = el('div', 'a' + (m.error ? ' error' : '') + (m === end ? ' last' : '')), b = el('div', 'body');
+    a.dataset.nid = m.nid;
+    if (m.error) b.textContent = m.content; else body(b, m, false);
+    a.append(b, metaLine(m, m === end, pick));
+    put(a);
+  });
+}
+// Nodes drawn before do not ease in again. New ones are those made in the last seconds, and the ones a version switch
+// brought in (`flash`, `flashFrom`: from there to the end of the path).
+const seen = new Set(), flash = new Set();
+let flashFrom = null, offline = false;
+const isNew = m => { const n = flash.delete(m.nid) || (!seen.has(m.nid) && Date.now() - m.at < 4000); seen.add(m.nid); return n; };
+let diffs = false;   // compare marks the words that differ
+// Versions `a` (on the active path) and `b` of the turn under user message `u`, side by side. Each column has its own
+// switcher and a header: model, the settings that differ from the other column, speed. Column B's choice is `u.cmp`.
+function compare(u, [a, b], end) {
+  const w = el('div', 'cmp'), bar = el('div', 'meta'), cols = el('div', 'cols'), ids = known.map(x => x.id);
+  const tg = el('label'), cb = el('input'), x = act('x', 'close', 'Close compare');
+  cb.type = 'checkbox'; cb.checked = diffs; cb.onchange = () => { diffs = cb.checked; show(); };
+  tg.append(cb, 'show differences');
+  x.onclick = () => { delete u.cmp; save(); show(); };
+  bar.append(el('span', '', 'compare'), tg, x);
+  const answer = v => turn(cur, v).findLast(n => n.role === 'assistant' && !n.error && n.content);
+  const marked = diffs && wdiff(answer(a)?.content || '', answer(b)?.content || '');
+  [a, b].forEach((v, k) => {
+    const c = el('div', 'col'), h = el('div', 'meta'), nodes = turn(cur, v), other = k ? a : b;
+    const sw = vers(v, k ? n => { u.cmp = n.nid; } : n => goto(cur, n.nid)), use = act('check', 'use this one');
+    use.onclick = () => { if (!busy) { goto(cur, v.nid); delete u.cmp; save(); show(); } };
+    const diff = setDiff(v.set, other.set), speed = nodes.findLast(n => n.meta)?.meta.join(' · ');
+    h.append(el('b', '', 'AB'[k]), sw || '', el('span', '', esc(v.model ? modelLabel(v.model, ids) : 'model not recorded')),
+      ...(diff.length ? diff : [v.model === other.model ? 'same settings' : '']).filter(Boolean).map(t => el('span', '', esc(t))),
+      ...(speed ? [el('span', '', esc(speed))] : []), use);
+    c.append(h);
+    draw(c, nodes, end, false);
+    const t = marked && [...c.querySelectorAll('.a')].find(e => e.dataset.nid === answer(v)?.nid);
+    if (t) { const bd = t.querySelector('.body'); bd.classList.add('plain'); bd.innerHTML = marked[k]; }
+    cols.append(c);
+  });
+  w.append(bar, cols);
+  if (isNew({ nid: `cmp ${u.nid} ${a.nid} ${b.nid}`, at: Date.now() })) w.classList.add('enter');
+  return w;
+}
+$('new').onclick = () => { halt(); cur = null; pendingImages = []; renderPreview(); save(); show(); $('input').focus(); document.body.classList.remove('showside'); };
 
 // Asks for a reply to the chat. `cont` continues the last reply instead: the server takes an assistant message at the
 // end of the request as the start of its answer and returns only the new text.
@@ -933,15 +1902,20 @@ function wire(msgs, open) {
   });
 }
 // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
-async function reply(cont, round = 0) {
-  const chat = cur, sys = chat.system?.trim() || $('system').value.trim();
-  const m = cont ? chat.msgs.at(-1) : { role: 'assistant', content: '', think: '' };
+// `set` (from `runSet`) gives the settings of this reply only; by default the current ones. With `sum` {extra, keep,
+// before} the reply is a summary of the chat instead (`compact`): a node {compact, keep, n} that later requests start from.
+async function reply(cont, round = 0, set = runSet(), sum) {
+  const chat = cur, base = sysJoin(projOf(chat)?.system, chat.system?.trim() || (set.system ?? $('system').value));
+  delete path(chat).findLast(n => n.role === 'user')?.cmp;   // the reply streams into the plain view of its turn
+  const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
+  const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
   if (cont) m.content = m.content.trimEnd();
-  const history = wire(chat.msgs, m), ts = !cont && $('tools').checked ? toolset() : { defs: [], by: {} };
-  if (!cont) chat.msgs.push(m);
+  const history = wire(msgs, m).concat(sum ? [{ role: 'user', content: SUMQ + (sum.extra ? '\n\n' + sum.extra : '') }] : []);
+  const ts = !cont && !sum && $('tools').checked ? toolset() : { defs: [], by: {} };
+  if (!cont) add(chat, m);
   show();
-  const b = $('msgs').lastElementChild.querySelector('.body');
-  $('msgs').lastElementChild.querySelector('.meta')?.remove();
+  const last = [...$('msgs').querySelectorAll('.a')].at(-1), b = last.querySelector('.body');
+  last.querySelector('.meta')?.remove();
   if (cont) body(b, m, true); else b.innerHTML = '<span class="caret"></span>';
   busy = new AbortController();
   $('send').innerHTML = ic('stop') + 'stop';
@@ -950,9 +1924,7 @@ async function reply(cont, round = 0) {
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
       messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
-      stream: true, stream_options: { include_usage: true }, ...sampler(),
-      // Both fields: the level for the models that read one, on/off for the others (and for `serve --think false`).
-      reasoning_effort: $('think').value, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes($('think').value) }, ...(ts.defs.length ? { tools: ts.defs } : {}),
+      stream: true, stream_options: { include_usage: true }, ...fields(set), ...(ts.defs.length ? { tools: ts.defs } : {}),
     }) });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
     const rd = r.body.getReader(), dec = new TextDecoder();
@@ -1002,80 +1974,448 @@ async function reply(cont, round = 0) {
       const gen = (performance.now() - first) / 1000, k = usage.completion_tokens;
       m.meta = [`${k} tok`, ...(k > 1 ? [`${((k - 1) / gen).toFixed(1)} tok/s`] : []), `ttft ${secs((first - t0) / 1000)}`];
     }
+    if (usage) m.used = usage.prompt_tokens + usage.completion_tokens;   // the context this chat fills now
   }
+  // A summary that failed, was stopped or was cut leaves the chat as it was.
+  if (sum && (err || finish !== 'stop' || !m.content.trim())) {
+    unlink(chat, m, pick0);
+    if (!err) status('The summary did not finish. Nothing changed.', finish !== 'abort');
+  } else if (sum && usage) { m.used = usage.completion_tokens; m.tokens = [sum.before || usage.prompt_tokens, usage.completion_tokens]; }
   // Tool round: run each call, add its result as a tool message and ask again. A call that was not run (stopped,
   // refused by the round limit, a reply cut inside the call) must not stay in the history without its result, so
   // the calls are dropped then.
   let again = false;
   if (m.calls?.length) {
-    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value || 16000, results = [];
+    const max = +$('mcprounds').value || 8, cap = +$('mcpmax').value, results = [];
     if (err || finish !== 'tool_calls') {}
-    else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in settings, tools.`, true);
+    else if (round >= max) status(`Stopped after ${max} tool rounds. Raise the limit in run, tools.`, true);
     else {
       busy = new AbortController();
       $('send').innerHTML = ic('stop') + 'stop';
       for (const c of m.calls) {
-        const at = ts.by[c.name];
-        let content, bad = true;
         if (busy.signal.aborted) break;
-        if (!at) content = `There is no tool ${c.name}.`;
-        // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
-        else if (!$('mcpauto').checked && !confirm(`Run ${at.server} / ${at.tool}?\n\n${c.args}`)) content = 'The user did not allow this tool call.';
-        else {
-          status(`running ${at.server} / ${at.tool}…`);
-          try {
-            let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
-            // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
-            const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, busy.signal);
-            content = r.content.length > cap ? r.content.slice(0, cap) + `\n[cut: ${r.content.length - cap} more characters]` : r.content;
-            bad = r.is_error;
-          } catch (e) { content = 'The tool failed: ' + e.message; }
-        }
-        results.push({ role: 'tool', id: c.id, name: c.name, content, error: bad });
+        results.push(await runTool(chat, c, ts, busy.signal, cap));
       }
       again = results.length === m.calls.length && !busy.signal.aborted;
       busy = null;
       $('send').innerHTML = ic('send') + 'send';
       status('');
-      if (again) chat.msgs.push(...results);
+      if (again) { chat.leaf = m.nid; for (const x of results) add(chat, x); }
     }
     if (!again) {
       delete m.calls;
-      if (!m.content && !m.think && !m.error) chat.msgs.splice(chat.msgs.indexOf(m), 1);   // nothing but the dropped calls
+      if (!m.content && !m.think && !m.error) cut(chat, m.nid);   // nothing but the dropped calls
     }
   }
   chat.at = Date.now();
-  save();
+  save(chat);
   if (chat === cur) show(); else list();
   stats();
-  if (again) return reply(false, round + 1);
+  if (again) return reply(false, round + 1, set);
 }
-function send(text) {
-  if (busy) return;
+// Runs one tool call `c` {id, name, args} of a reply in `chat`: the tool message for it {role, id, name, content, error},
+// with `files` (paths) when the sandbox made or changed files. `ts` is the `toolset` of the reply; `signal` stops the
+// wait; `cap` cuts long results; `ask` asks first (the browser's confirm box).
+async function runTool(chat, c, ts = toolset(), signal, cap = +$('mcpmax').value, ask = !$('mcpauto').checked) {
+  const at = ts.by[c.name], out = { role: 'tool', id: c.id, name: c.name, content: '', error: true };
+  if (!at) return { ...out, content: `There is no tool ${c.name}.` };
+  let args = {}; try { args = JSON.parse(c.args || '{}'); } catch {}
+  // ponytail: the browser's own confirm box; replace with an inline allow/deny row if it annoys.
+  const q = !at.builtin ? `Run ${at.server} / ${at.tool}?\n\n${c.args}` : at.tool === 'run_command' ? `Run this command in the sandbox?\n\n${args.command}`
+    : `Write the file ${args.path} in the sandbox?\n\n${String(args.content ?? '').slice(0, 2000)}`;
+  if (ask && !confirm(q)) return { ...out, content: 'The user did not allow this tool call.' };
+  status(`running ${at.server} / ${at.tool}…`);
+  try {
+    if (!at.builtin) {
+      // "stop" ends the wait here; the server still waits for the tool's answer (up to STRATA_MCP_TIMEOUT).
+      const r = await api('/api/mcp/call', { server: at.server, tool: at.tool, arguments: args }, signal);
+      Object.assign(out, { content: r.content, error: r.is_error });
+    } else if (at.tool === 'run_command') {
+      const r = await api('/api/sandbox/run', { chat: wsKey(chat), command: String(args.command ?? ''), ...(args.timeout_seconds ? { timeout_seconds: +args.timeout_seconds } : {}) }, signal);
+      Object.assign(out, { content: sandboxText(r), error: false, files: r.files.map(f => f.path) });
+    } else {
+      const r = await api('/api/sandbox/file', { chat: wsKey(chat), path: String(args.path ?? ''), content: String(args.content ?? '') }, signal);
+      Object.assign(out, { content: `Wrote ${args.path} (${r.bytes} bytes).`, error: false, files: [String(args.path)] });
+    }
+  } catch (e) { out.content = 'The tool failed: ' + e.message; }
+  status('');
+  if (at.builtin && chat === cur) files();
+  const k = cap || 16000;
+  if (out.content.length > k) out.content = out.content.slice(0, k) + `\n[cut: ${out.content.length - k} more characters]`;
+  if (!out.files?.length) delete out.files;
+  return out;
+}
+// The result of a sandbox run as the model reads it: short, the parts that are there.
+function sandboxText(r) {
+  const t = [r.timed_out ? 'timed out: the command was stopped' : `exit code ${r.exit_code}`];
+  if (r.stdout) t.push('stdout:\n' + r.stdout.trimEnd());
+  if (r.stderr) t.push('stderr:\n' + r.stderr.trimEnd());
+  if (r.truncated) t.push('[the output was cut at 64 KB]');
+  if (r.files?.length) t.push('files created or changed: ' + r.files.map(f => `${f.path} (${f.bytes} bytes)`).join(', '));
+  return t.join('\n');
+}
+let flow = null;   // AbortController of a run of replies (`runs`); "stop" ends the whole run
+const halt = () => { busy?.abort(); flow?.abort(); loopStop(); };
+// Answers user message `u` once per job {model, set}, one after the other. A job with another model loads it first (one
+// model fits in memory at a time); the model loaded last stays loaded. With two versions made, the turn opens in compare.
+// Returns false when it was stopped.
+async function runs(u, jobs) {
+  const chat = cur, f = flow = new AbortController(), made = [];
+  for (const j of jobs) {
+    if (j.model && j.model !== $('model').value) {
+      busy = f; $('send').innerHTML = ic('stop') + 'stop';   // "stop" also works while the model loads
+      const ok = await load(j.model);
+      busy = null; $('send').innerHTML = ic('send') + 'send';
+      if (!ok) break;
+    }
+    if (f.signal.aborted) break;
+    const n = kids(chat, u.nid).length;
+    chat.leaf = u.nid;
+    await reply(false, 0, j.set);
+    if (kids(chat, u.nid).length > n) made.push(kids(chat, u.nid).at(-1));
+    if (f.signal.aborted) break;
+  }
+  if (flow === f) flow = null;
+  if (made.length < 2) return !f.signal.aborted;
+  goto(chat, made[0].nid); u.cmp = made[1].nid;
+  save(chat);
+  if (chat === cur) show();
+  return !f.signal.aborted;
+}
+const fresh = title => { cur = { id: chatId(), title, at: Date.now(), system: nextSystem, nodes: [], leaf: null, ...(projNow() ? { project: proj } : {}) }; nextSystem = ''; chats.push(cur); };
+// Sends `text` and answers it, after an auto compact when the chat is full enough. While the chat has a goal that is not
+// met, it goes on by itself. `auto`: the page sent it (a goal or loop round). Returns whether the last reply ended normally.
+async function send(text, auto) {
+  if (busy) return false;
   const images = pendingImages.splice(0);
   renderPreview();
-  if (!text && !images.length) return;
-  if (!cur) { cur = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: text.slice(0, 60) || 'image', at: Date.now(), system: nextSystem, msgs: [] }; nextSystem = ''; chats.push(cur); }
-  cur.msgs.push({ role: 'user', content: text, images });
-  cur.at = Date.now();
+  if (!text && !images.length) return false;
+  if (!await autoCompact()) {
+    if (!auto) { $('input').value = text; pendingImages = images; renderPreview(); }
+    if (!$('status').classList.contains('bad')) status('Not sent: the summary did not finish. Send again, or turn off auto compact in settings, chat.', true);
+    return false;
+  }
+  if (!cur) fresh(text.slice(0, 60) || 'image');
+  const chat = cur, g = chat.goal;
+  if (g && !auto) g.round = 0;   // a message of yours starts the goal's rounds again
+  const u = add(chat, { role: 'user', content: text, images });
+  chat.at = Date.now();
   save();
-  reply();
+  const m = await runs(u, $('cmpon').checked && cmpC ? [{ model: cmpA }, cmpC.get()] : [{}]) && path(chat).at(-1);
+  const ok = !!m && m.role === 'assistant' && !m.error && m.finish !== 'abort';
+  if (!ok || !g || g.done || chat.goal !== g || chat !== cur) return ok;
+  g.round++;
+  if (goalMet(m.content)) {
+    m.content = goalCut(m.content); (m.meta ||= []).push('goal met'); g.done = true;
+    save(chat); show(); status('Goal met'); return ok;
+  }
+  save(chat); bars();
+  if (g.round >= g.max) { status(`The goal is not met after ${g.max} replies. Send a message to go on.`); return ok; }
+  return send('Continue toward the goal.', true);
 }
-function regenerate() {
+// A new reply to the user message of `m`'s turn, beside the replies it has (versions of that turn). `job` {model, set}
+// makes it with another model or settings (`chooser().get()`).
+function regenerate(m, job = {}) {
   if (busy || !cur) return;
-  while (cur.msgs.length && cur.msgs.at(-1).role !== 'user') cur.msgs.pop();
-  if (cur.msgs.length) reply();
+  while (m && m.role !== 'user') m = node(cur, m.up);
+  if (m) runs(m, [job]);
 }
+// Selects for another run: model, preset (or the current settings) and think level. `v` {model, preset, think} sets
+// them, `onchange(v)` hears changes; `get()` gives the job for `runs`.
+function chooser(v = {}, onchange) {
+  const box = el('div', 'choose'), ids = known.map(m => m.id), pick = () => ({ model: ms.value, preset: ps.value, think: ts.value });
+  const sel = (label, opts, val) => {
+    const s = el('select'); s.setAttribute('aria-label', label); s.append(...opts);
+    if (val != null) s.value = val;
+    if (s.selectedIndex < 0) s.selectedIndex = 0;
+    s.onchange = () => onchange?.(pick()); box.append(s); drop(s); return s;
+  };
+  const ms = sel('Model', known.map(m => opt(m.id, modelLabel(m.id, ids))), v.model || $('model').value);
+  const ps = sel('Preset', [opt('', 'current settings'), ...presets.map(p => opt(p.name, p.name))], v.preset);
+  const ts = sel('Think', [...$('think').options].map(o => opt(o.value, 'think ' + o.value)), v.think || $('think').value);
+  return { box, get: () => ({ model: ms.value, set: runSet(presets.find(p => p.name === ps.value), ts.value) }) };
+}
+// Compare at the composer: A is the model picked at the top (`cmpA`, kept while B's model is loaded for a run) with the
+// current settings; B is chosen here and kept in this browser.
+let cmpA = '', cmpC = null;
+function cmpShow() {
+  const on = $('cmpon').checked;
+  $('cmprow').hidden = !on; cmpC = null;
+  if (!on) return;
+  let keep = {}; try { keep = JSON.parse(store.get('cmpb', '{}')); } catch {}
+  cmpC = chooser(keep, v => store.set('cmpb', JSON.stringify(v)));
+  $('cmprow').replaceChildren(el('span', '', esc(`A: ${cmpA ? modelLabel(cmpA, known.map(x => x.id)) : 'no model'}, current settings. B:`)), ...cmpC.box.children);
+}
+$('cmpon').onchange = () => { cmpA = $('model').value; cmpShow(); };
 $('form').onsubmit = e => {
   e.preventDefault();
-  if (busy) { busy.abort(); return; }
+  if (busy) { halt(); return; }
   const t = $('input').value.trim();
   if (!t && !pendingImages.length) return;
-  $('input').value = ''; $('input').style.height = '';
-  send(t);
+  const c = parse(t);
+  if (c.bad) return status(`No command /${c.bad}. Type /help.`);
+  $('input').value = ''; $('input').style.height = ''; cmdShow();
+  c.cmd ? c.cmd.run(c.arg) : send(c.text);
 };
-$('input').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); } };
-$('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; };
+$('input').onkeydown = e => {
+  const k = e.key, n = cmdHits.length;
+  if (!$('cmdlist').hidden && n) {
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); cmdSel = (cmdSel + (k === 'ArrowDown' ? 1 : n - 1)) % n; return cmdShow(); }
+    if (k === 'Escape') { e.preventDefault(); e.stopPropagation(); cmdShut = $('input').value; return cmdShow(); }
+    // Enter on a name typed in full runs it; otherwise Enter, like Tab, completes the name.
+    const c = cmdHits[cmdSel];
+    if ((k === 'Tab' || k === 'Enter' && !e.shiftKey) && $('input').value !== '/' + c.name) { e.preventDefault(); return cmdPick(c); }
+  }
+  if (k === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); }
+};
+$('input').oninput = () => { $('input').style.height = ''; $('input').style.height = $('input').scrollHeight + 'px'; cmdSel = 0; cmdShow(); };
+
+// Slash commands. Text that starts with "/" and a known name runs the command; "//" sends the rest as it is.
+// The parts of a request: from the last summary on the path (a `compact` node), its `keep` messages before it (from a
+// user turn) and what follows; `start` is where that part begins (the nodes before it are in the summary).
+function view(p) {
+  const i = p.findLastIndex(n => n.compact);
+  if (i < 0) return { start: 0, summary: '', msgs: p };
+  let s = Math.max(0, i - (p[i].keep || 0));
+  while (s < i && p[s].role !== 'user') s++;
+  return { start: s, summary: p[i].content, msgs: [...p.slice(s, i), ...p.slice(i + 1)].filter(n => !n.compact) };
+}
+// The system message and messages of a request for `chat`: `base` (the system prompt), then the summary and the goal.
+function prompt(chat, base, p = path(chat)) {
+  const v = view(p), g = chat.goal && !chat.goal.done && chat.goal.text;
+  const sys = [base, v.summary && 'Summary of the conversation so far:\n' + v.summary,
+    g && `A goal is set: ${g}\nKeep working toward it. End your reply with the line GOAL MET only when the goal is fully met.`].filter(Boolean).join('\n\n');
+  return { sys, msgs: v.msgs };
+}
+const SUMQ = 'Write a summary of our conversation so far. It replaces the messages, so keep every fact, name, number, decision, piece of code and open task that later messages may need. Write only the summary.';
+const GOAL = /(^|\n)[^\w\n]*GOAL MET[^\w\n]*\s*$/;
+const goalMet = t => GOAL.test(t || ''), goalCut = t => t.replace(GOAL, '').trimEnd();
+// Takes node `m` out of the tree; its children move up to its parent, which then picks `pick` (default: what `m` picked).
+function unlink(chat, m, pick) {
+  for (const k of kids(chat, m.nid)) k.up = m.up;
+  const up = node(chat, m.up);
+  if (up) up.pick = pick ?? m.pick;
+  chat.nodes.splice(chat.nodes.indexOf(m), 1);
+  if (chat.leaf === m.nid) chat.leaf = m.up;
+}
+let dim = new Set();   // nids drawn dimmed (they went into a summary)
+// The divider card of a summary: how much went in, and the summary itself, folded.
+function compactCard(m, fresh) {
+  const c = el('div', 'msg cpt' + (fresh ? ' enter' : '')), h = el('header'), d = el('details'), s = el('summary'), a = el('div', 'a'), b = el('div', 'body');
+  const live = !m.content && !m.tokens, t = m.tokens;
+  h.append(el('b', '', live ? 'compacting…' : 'compacted'), el('span', '', esc(`${m.n} message${m.n === 1 ? '' : 's'} summed up`)));
+  if (t) h.append(el('span', '', esc(`${num(t[0])} → ${num(t[1])} tokens`)));
+  if (!live) {
+    const u = act('x', 'undo', 'Take the summary out: requests send every message again');
+    u.onclick = () => { if (!busy) { unlink(cur, m); save(); show(); } };
+    h.append(u);
+  }
+  a.dataset.nid = m.nid; s.textContent = 'summary'; d.open = live;
+  if (m.content) body(b, m, false);
+  a.append(b); d.append(s, a); c.append(h, d);
+  return c;
+}
+// Context use of the open chat, from its last reply: {used, ctx, pct}; null when not known.
+function ctxUse(chat = cur, ctx = lastStats?.ctx) {
+  const used = path(chat).findLast(n => n.used)?.used;
+  return used && ctx ? { used, ctx, pct: 100 * used / ctx } : null;
+}
+const acPct = () => +$('acpct').value || 80;
+const autoDue = (u, on, pct) => !!(on && u && u.pct >= pct);
+function ctxShow() {
+  const u = ctxUse(), b = $('ctxm'), at = acPct();
+  b.hidden = !u;
+  if (!u) return;
+  b.className = u.pct >= at ? 'over' : u.pct >= at - 10 ? 'hot' : '';
+  $('ctxv').textContent = `ctx ${Math.min(100, u.pct).toFixed(0)}%`;
+  b.querySelector('.cbar i').style.width = Math.min(100, u.pct) + '%';
+}
+$('ctxm').onclick = () => cmd('context');
+// Sums up the chat on the active path (`extra`: more instructions). Returns whether a summary was made.
+async function compact(extra = '') {
+  const p = path(cur), keep = Math.max(0, Math.floor(+$('ackeep').value || 0));
+  if (busy) return false;
+  if (!$('model').value) { status('Load a model first.', true); return false; }
+  if (view(p).msgs.length <= keep) { status('Nothing to compact yet.'); return false; }
+  status('Summing up the chat…');
+  await reply(false, 0, { ...runSet(), think: $('think').options[0]?.value || 'off' }, { extra: [$('acextra').value.trim(), extra].filter(Boolean).join('\n'), keep, before: ctxUse()?.used });
+  return !!path(cur).at(-1)?.compact;
+}
+// Before a message goes: a summary first when auto compact is on and the chat is full enough.
+async function autoCompact() {
+  if (!autoDue(ctxUse(), $('acon').checked, acPct()) || path(cur).at(-1)?.compact) return true;
+  return compact();
+}
+// Goal and loop bars above the composer.
+let loop = null;   // the running /loop {prompt, count, every, round, max, at, timer, wake}; a reload ends it
+function bars() {
+  const g = cur?.goal, strip = (tag, text, cls, info, stop) => {
+    const d = el('div', 'strip ' + cls), t = el('span'); t.textContent = text; t.title = text;
+    const x = act('x', stop[0], stop[0] + ' the ' + tag); x.onclick = stop[1];
+    d.append(el('b', '', tag), t, ...info.filter(Boolean).map(i => el('small', '', esc(i))), x);
+    return d;
+  };
+  const L = loop, left = L?.at ? Math.max(0, Math.ceil((L.at - Date.now()) / 1000)) : 0;
+  $('bars').replaceChildren(...[
+    g && strip('goal', g.text, g.done ? 'done' : flow ? 'run' : '', [g.done ? 'met' : `reply ${g.round}/${g.max}`], ['clear', () => goalCmd('clear')]),
+    L && strip('loop', L.prompt, 'run', [`round ${L.round}${L.max < Infinity ? '/' + L.max : ''}`, L.every && (left ? `next in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'running')],
+      ['stop', () => { loopStop(); status('Loop stopped'); }]),
+  ].filter(Boolean));
+  $('bars').hidden = !$('bars').children.length;
+}
+setInterval(() => { if (loop?.at) bars(); }, 1000);
+function goalCmd(a) {
+  if (!a) return status(cur?.goal ? `Goal: ${cur.goal.text}${cur.goal.done ? ' (met)' : ''}` : 'No goal. /goal and a text sets one.');
+  if (a === 'clear') { if (cur?.goal) { delete cur.goal; save(); } bars(); return status('Goal cleared'); }
+  if (!cur) fresh(a.slice(0, 60));
+  cur.goal = { text: a, round: 0, max: Math.max(1, +$('goalmax').value || 10), done: false };
+  save(); show(); status('Goal set. Send a message to start on it.');
+}
+// `/loop` arguments: {count} or {every} (ms) and the prompt; {stop} for "stop".
+function loopArg(a) {
+  if (a === 'stop') return { stop: true };
+  const m = a.match(/^(\d+)([smh]?)\s+(\S[\s\S]*)$/);
+  if (!m || !+m[1]) return { prompt: a };
+  return m[2] ? { every: m[1] * { s: 1e3, m: 6e4, h: 36e5 }[m[2]], prompt: m[3] } : { count: +m[1], prompt: m[3] };
+}
+function loopCmd(a) {
+  const L = loopArg(a);
+  if (L.stop) { if (loop) { loopStop(); status('Loop stopped'); } else status('No loop runs.'); return; }
+  if (!L.prompt) return status('Use /loop 5 <prompt>, /loop 10m <prompt>, /loop <prompt> or /loop stop.');
+  if (busy || loop) return status('Wait for the reply or loop to end, or stop it first.');
+  loop = { ...L, round: 0, max: L.count || (L.every ? Infinity : Math.max(1, +$('loopmax').value || 20)), at: 0 };
+  loopGo(loop);
+}
+async function loopGo(L) {
+  while (loop === L && L.round < L.max) {
+    if (L.round && L.every) {
+      L.at = Date.now() + L.every; bars();
+      await new Promise(r => { L.wake = r; L.timer = setTimeout(r, L.every); });
+      L.at = 0;
+    }
+    while (busy && loop === L) await new Promise(r => setTimeout(r, 500));   // a reply you asked for ends first
+    if (loop !== L) break;
+    L.round++; bars();
+    const c = parse(L.prompt);
+    if (await (c.cmd ? c.cmd.run(c.arg) : send(c.text ?? L.prompt, true)) === false) break;   // an error or a stop ends it
+  }
+  if (loop !== L) return;
+  loop = null; bars();
+  if (L.round >= L.max) status(`Loop done: ${L.round} round${L.round === 1 ? '' : 's'}`);
+}
+function loopStop() { if (!loop) return; clearTimeout(loop.timer); const w = loop.wake; loop = null; w?.(); bars(); }
+// A note from a command in the chat: not saved, gone at the next redraw.
+function say(title, rows) {
+  const c = el('div', 'msg say enter', `<div class="mhead"><b>${esc(title)}</b></div>`);
+  c.append(el('dl', '', rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')));
+  $('msgs').append(c); c.scrollIntoView({ block: 'end' });
+}
+const onoff = (a, now, what, set) => a === 'on' || a === 'off' ? set(a === 'on') : status(`${what} is ${now ? 'on' : 'off'}. Add on or off.`);
+const acState = () => `Auto compact is ${$('acon').checked ? 'on' : 'off'}, at ${acPct()}% of the context window, keeps the last ${+$('ackeep').value || 0} messages.`;
+const CMDS = [
+  { name: 'help', about: 'list the commands', run: () => say('commands', allCmds().map(c => ['/' + c.name + (c.args ? ' ' + c.args : ''), c.about])) },
+  { name: 'new', about: 'start a new chat', run: () => $('new').click() },
+  { name: 'clear', about: 'start a new chat', run: () => $('new').click() },
+  { name: 'compact', args: '[what to keep]', about: 'sum up the chat so far; later requests start from the summary', run: a => compact(a) },
+  { name: 'autocompact', args: '[on | off | 80%]', about: 'compact by itself when the chat is this full', run: a => {
+    const p = a.match(/^(\d+)\s*%?$/);
+    if (a === 'on' || a === 'off') { $('acon').checked = a === 'on'; $('acon').onchange(); }
+    else if (p && +p[1] >= 10 && +p[1] <= 99) { $('acpct').value = p[1]; $('acpct').oninput(); }
+    else if (a) return status('Use /autocompact on, off or a percent from 10 to 99.');
+    status(acState());
+  } },
+  { name: 'goal', args: '<text> | clear', about: 'keep going until the model says the goal is met', run: goalCmd },
+  { name: 'loop', args: '<5 | 10m> <prompt> | stop', about: 'send a prompt 5 times, every 10m (s, m, h), or until stopped', run: loopCmd },
+  { name: 'stop', about: 'stop the reply and the loop', run: () => { const was = busy || loop; halt(); status(was ? 'Stopped' : 'Nothing runs.'); } },
+  { name: 'system', args: '<text>', about: 'instructions for this chat only (empty: clear them)', run: a => {
+    if (cur) { cur.system = a; save(); } else nextSystem = a;
+    $('csystem').value = a; sysMark(); status(a ? 'Instructions for this chat set' : 'Instructions for this chat cleared');
+  } },
+  { name: 'think', args: '<level>', about: 'how much the model reasons first', run: a => {
+    const v = [...$('think').options].map(o => o.value);
+    if (!v.includes(a)) return status(`Think levels: ${v.join(', ')}.`);
+    $('think').value = a; $('think').sync(); store.set('think', a); status('Think ' + a);
+  } },
+  { name: 'model', args: '<part of a name>', about: 'load a model', run: a => {
+    const m = a && known.find(m => modelName(m.id).toLowerCase().includes(a.toLowerCase()));
+    if (!m) return status(a ? `No model matches "${a}".` : 'Add a part of a model name.');
+    if (busy) return status('Wait for the reply to end.');
+    $('model').value = m.id; $('model').sync(); $('model').onchange();
+  } },
+  { name: 'tools', args: 'on | off', about: 'let the model run commands and tools', run: a => $('toolsl').hidden ? status('No tools are set up yet: see run, Tools.')
+    : onoff(a, $('tools').checked, 'Tools', v => { $('tools').checked = v; $('tools').onchange(); status('Tools ' + a); }) },
+  { name: 'compare', args: 'on | off', about: 'answer twice, side by side', run: a => onoff(a, $('cmpon').checked, 'Compare', v => { $('cmpon').checked = v; $('cmpon').onchange(); status('Compare ' + a); }) },
+  { name: 'regen', about: 'answer the last message again', run: () => { const m = path(cur).findLast(n => !n.compact); m && !busy ? regenerate(m) : status('Nothing to answer again.'); } },
+  { name: 'continue', about: 'go on with a reply that was cut', run: () => {
+    const m = path(cur).at(-1);
+    m?.role === 'assistant' && !m.compact && !m.error && m.content && !busy ? reply(true) : status('There is no reply to continue.');
+  } },
+  { name: 'rename', args: '<title>', about: 'rename this chat', run: a => { if (!cur || !a) return status(cur ? 'Add the new title.' : 'Open a chat first.'); cur.title = a.slice(0, 80); save(); list(); } },
+  { name: 'project', args: '[name | new <name> | all]', about: 'open a project, make one, or show all chats', run: projCmd },
+  { name: 'export', about:'download this chat as Markdown', run: () => cur ? download(fname(cur) + '.md', chatMd(cur), 'text/markdown') : status('Open a chat first.') },
+  { name: 'context', about: 'how full the context window is', run: () => {
+    const u = ctxUse(), p = path(cur), v = view(p);
+    say('context', [
+      ['used', u ? `${num(u.used)} of ${num(u.ctx)} tokens, ${u.pct.toFixed(0)}%` : 'not known yet: it shows after a reply'],
+      ['compacts at', `${acPct()}%${u ? ` (${num(u.ctx * acPct() / 100)} tokens)` : ''}, auto compact ${$('acon').checked ? 'on' : 'off'}`],
+      ['messages sent', `${v.msgs.length} of ${p.filter(n => !n.compact).length}` + (v.summary ? ', the rest as a summary' : '')],
+    ]);
+  } },
+];
+const cmd = (name, a = '') => CMDS.find(c => c.name === name).run(a);
+// Your own commands: {name, text} in this browser; `$ARGS` is what follows the name.
+let mine = [];
+try { mine = JSON.parse(store.get('cmds', '[]')); } catch {}
+const expand = (text, a) => text.replaceAll('$ARGS', a);
+const allCmds = (list = mine) => [...CMDS, ...list.map(c => ({ name: c.name, mine: true, args: c.text.includes('$ARGS') ? '<text>' : '', about: c.text.replace(/\s+/g, ' ').slice(0, 90), run: a => send(expand(c.text, a)) }))];
+// What the composer text asks for: {cmd, arg} for a command, {text} to send, {bad} for an unknown name.
+function parse(t, cmds = allCmds()) {
+  if (t.startsWith('//')) return { text: t.slice(1) };
+  const m = t.match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return { text: t };
+  const c = cmds.find(c => c.name === m[1].toLowerCase());
+  return c ? { cmd: c, arg: (m[2] || '').trim() } : { bad: m[1] };
+}
+// Why a name cannot be one of yours; '' when it can.
+const badName = n => !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(n) ? 'A name is letters, digits, - and _, at most 24.' : CMDS.some(c => c.name === n) ? `/${n} is a built-in command. Choose another name.` : '';
+let cmdHits = [], cmdSel = 0, cmdShut = null;   // the list: commands shown, the one picked, the text it was closed at
+function cmdShow() {
+  const t = $('input').value, m = t !== cmdShut && t.match(/^\/([^\s/]*)$/), l = $('cmdlist');
+  cmdHits = m ? allCmds().filter(c => c.name.startsWith(m[1].toLowerCase())) : [];
+  l.hidden = !cmdHits.length;
+  if (l.hidden) return;
+  cmdSel = Math.min(cmdSel, cmdHits.length - 1);
+  l.replaceChildren(...cmdHits.map((c, i) => {
+    const b = el('button', i === cmdSel ? 'on' : '', `<span class="crow${c.mine ? ' mine' : ''}"><b>/${esc(c.name)}${c.args ? ` <i>${esc(c.args)}</i>` : ''}</b><span>${esc(c.about)}</span></span>`);
+    b.type = 'button'; b.tabIndex = -1; b.setAttribute('role', 'option'); b.setAttribute('aria-selected', i === cmdSel);
+    b.onmousedown = e => e.preventDefault(); b.onclick = () => cmdPick(c);
+    return b;
+  }));
+  l.children[cmdSel].scrollIntoView({ block: 'nearest' });
+}
+const cmdPick = c => { $('input').value = '/' + c.name + (c.args ? ' ' : ''); $('input').focus(); cmdSel = 0; cmdShow(); };
+// Settings, chat tab.
+for (const id of ['acpct', 'ackeep', 'acextra', 'goalmax', 'loopmax']) { $(id).value = store.get(id, $(id).value); $(id).oninput = () => { store.set(id, $(id).value); ctxShow(); }; }
+$('acon').checked = store.get('acon', '') === '1'; $('acon').onchange = () => store.set('acon', $('acon').checked ? '1' : '');
+function cmdRows() {
+  $('cmdrows').replaceChildren(...mine.map(c => {
+    const r = el('div', 't cmd'), t = el('small'), ed = act('edit', '', 'Edit /' + c.name), del = act('trash', '', 'Delete /' + c.name);
+    t.textContent = t.title = c.text; del.classList.add('danger');
+    ed.onclick = () => { $('cname').value = c.name; $('ctext').value = c.text; $('ctext').focus(); };
+    del.onclick = () => { mine = mine.filter(x => x !== c); store.set('cmds', JSON.stringify(mine)); cmdRows(); };
+    r.append(el('b', '', '/' + esc(c.name)), t, ed, del); return r;
+  }));
+  if (!mine.length) $('cmdrows').append(el('p', 'note', 'None yet.'));
+}
+$('csave').onclick = () => {
+  const name = $('cname').value.trim().replace(/^\//, '').toLowerCase(), text = $('ctext').value.trim(), bad = !text ? 'Write the prompt too.' : badName(name);
+  $('cnote').className = 'note' + (bad ? ' bad' : '');
+  $('cnote').textContent = bad || `Saved. Type /${name} in the message box.`;
+  if (bad) return;
+  mine = mine.filter(c => c.name !== name).concat({ name, text });
+  store.set('cmds', JSON.stringify(mine)); cmdRows(); $('cname').value = $('ctext').value = '';
+};
+cmdRows();
 
 // Models: the server's models folder; picking one loads it (the request returns once loaded).
 // A model file's name as the page shows it: without `.gguf` and without a split model's first-shard suffix (issue #210).
@@ -1105,10 +2445,17 @@ const hfLabel = (file, list) => {
   const p = stripShard(file);
   return !list || !list.some(x => x !== file && stripShard(x) === p) ? p : file;
 };
+// The folder a model sits in under the models folder (`hf/<org>/...` gives the org), shown on every row so the source
+// does not appear only when two names collide. Empty for a file at the top or loaded by an absolute path.
+const source = id => {
+  const p = id.split(/[\\/]/), q = p[0] === 'hf' ? p.slice(1) : p;
+  return p[0] === '' || /^[a-z]:$/i.test(p[0]) || q.length < 2 ? '' : q[0];
+};
 // What a model file name says: parameter count, mixture of experts, quantization.
 function tags(m, rec) {
-  const n = modelName(m.id), t = [];
+  const n = modelName(m.id), t = [], src = source(m.id);
   const size = n.match(/(?:^|[-_.])(\d+(?:\.\d+)?)[bB](?=$|[-_.])/), quant = n.match(/(?:^|[-_.])((?:I?Q\d|TQ\d)[A-Za-z0-9_]*|BF16|F16|F32)(?=$|[-.])/i);
+  if (src) t.push(`<i title="Folder">${esc(src)}</i>`);
   if (rec) t.push('<i class="rec">recommended</i>');
   if (size) t.push(`<i>${size[1]}B</i>`);
   if (/(?:^|[-_.])A\d+(?:\.\d+)?B(?=$|[-_.])/i.test(n)) t.push('<i title="Mixture of experts">moe</i>');
@@ -1139,21 +2486,25 @@ let known = [], hfFiles = [];   // models on this computer; files of the Hugging
 drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known), modelLabel(m.id, known.map(x => x.id))) : esc(o.textContent); });
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
+// The projector and n-gram table are kept per model: they go with the model that loads next, "" for the default.
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple' };
+const EO_TEXT = ['ekv', 'edevice', 'emmproj', 'eple'];
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' || id === 'edevice' ? $(id).value : Number($(id).value);
+  for (const id in EO) if ($(id).dataset.dirty && ($(id).value !== '' || id === 'emmproj' || id === 'eple'))
+    o[EO[id]] = EO_TEXT.includes(id) ? $(id).value.trim().replace(/^"(.*)"$/, '$1') : Number($(id).value);
   return o;
 }
 function showOpts(o) {
   if (!o) return;
   if (o.ctx_train) $('ectx').max = Math.max(o.ctx_train, o.ctx);
   for (const id in EO) if (!$(id).dataset.dirty) setv(id, o[EO[id]] ?? '');
+  $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
   $('ekv').sync();
   $('ecal').hidden = o.calibrated !== false;
-  $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context applies. ') + 'Changes apply when a model loads and stay until the server restarts.';
+  $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context and CPU threads apply. ') + 'Changes apply when a model loads and stay until the server restarts.';
 }
 $('eapply').onclick = () => {
   const m = known.find(m => m.loaded);
@@ -1174,7 +2525,12 @@ $('tint').value = store.get('tint', 'auto'); $('tint').sync(); tint();
 $('tint').onchange = () => { store.set('tint', $('tint').value); tint(); };
 async function models() {
   let j;
-  try { j = await api('/api/models'); } catch (e) { status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true); return; }
+  try { j = await api('/api/models'); } catch (e) {
+    status(e.message === 'Failed to fetch' ? 'Server not reachable' : e.message, true);
+    if (e.message === 'Failed to fetch' && !offline) { offline = true; if (!path(cur).length) show(); }
+    return;
+  }
+  if (offline) { offline = false; status(''); }
   known = j.models;
   listed = true; showOpts(j.options); tint();
   thinkOpts(j.reasoning_effort);
@@ -1184,7 +2540,9 @@ async function models() {
   $('model').value = loaded ? loaded.id : '';
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
-    const b = el('button', m.loaded ? '' : 'primary', m.loaded ? ic('check') + 'loaded' : 'load'); b.type = 'button'; b.disabled = m.loaded;
+    const asleep = m.unloaded === true;
+    const b = el('button', m.loaded && !asleep ? '' : 'primary', asleep ? 'unloaded · reload' : m.loaded ? ic('check') + 'loaded' : 'load');
+    b.type = 'button'; b.disabled = m.loaded && !asleep;
     b.onclick = () => { $('dlg').close(); load(m.id); };
     d.append(b);
     return d;
@@ -1193,24 +2551,29 @@ async function models() {
   $('dir').textContent = `Kept in ${j.dir}. Other .gguf files you put there show up too.`;
   if (!$('status').classList.contains('bad') && !busy) status(loaded ? (j.options.calibrated === false ? 'Not calibrated on this computer: settings, models, "calibrate" makes this model faster' : '') : j.models.length ? 'Pick a model to start' : '');
   if (!j.models.length && !$('dlg').open) openSettings('models');
-  if (!cur || !cur.msgs.length) show();
+  if (!path(cur).length) show();
+  if ($('cmpon').checked) cmpShow();
 }
+// Returns whether the model loaded. Inside a run (`busy` set) "send" stays a working "stop" that ends the wait.
 async function load(id, calibrate, path) {
   $('model').value = id;
-  $('model').disabled = $('send').disabled = true; $('model').sync();
+  $('model').disabled = true; $('send').disabled = !busy; $('model').sync();
   const label = modelLabel(id, known.map(x => x.id));
   status(calibrate ? 'Calibrating ' + label + '… a few minutes' : 'Loading ' + label + '… large models take a minute');
   stats();
+  let ok = false;
   try {
     // Calibration replaces chunk and MTP, so the page's values for them are not sent with it.
-    await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }); status('');
+    await api('/api/load', calibrate ? { model: id, calibrate: true } : { model: id, path, options: engineOpts() }, busy?.signal); status('');
     if (path) { store.set('paths', JSON.stringify([path, ...paths().filter(p => p !== path)].slice(0, 8))); $('path').value = ''; showPaths(); }
     for (const i in EO) if (!calibrate || i === 'emtp' || i === 'echunk') delete $(i).dataset.dirty;
-  } catch (e) { status(e.message, true); }
+    ok = true;
+  } catch (e) { e.name === 'AbortError' ? status('Stopped. The server still finishes loading ' + label + '.') : status(e.message, true); }
   $('model').disabled = $('send').disabled = false; $('model').sync();
-  models(); stats();
+  await models(); stats();   // waited for: a reply right after a load records the picker's model and think level
+  return ok;
 }
-$('model').onchange = () => $('model').value && load($('model').value);
+$('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.
 const paths = () => { try { return JSON.parse(store.get('paths', '[]')); } catch { return []; } };
 const showPaths = () => $('paths').replaceChildren(...paths().map(p => opt(p, p)));
@@ -1287,11 +2650,12 @@ async function stats() {
   clearTimeout(statsTimer);   // another call may have set one while this one waited
   statsTimer = setTimeout(stats, document.hidden ? 10000 : s?.busy || s?.loading ? 700 : 2500);
   const firstStats = !lastStats;
-  lastStats = s; sbar();
+  if (lastStats?.loading && s && !s.loading) models();   // a load ended that the page stopped waiting for
+  lastStats = s; sbar(); ctxShow();
   if (firstStats) { models(); $('files').sync(); }   // the fit notes need this computer's memory
   const st = $('state');
   if (!s) { [st.textContent, st.className] = ['Offline', 'state']; return; }
-  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [`Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded, loads on the next message', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
+  [st.textContent, st.className] = s.loading ? ['Loading', 'state busy'] : s.busy ? [`Writing${s.busy > 1 ? ' ' + s.busy + ' replies' : ''}, ${s.live_tokens} tokens`, 'state busy'] : s.unloaded ? ['Unloaded from memory; next message reloads', 'state'] : s.model ? ['Ready', 'state ready'] : ['No model', 'state'];
   $('mname').textContent = s.model || 'No model loaded';
   $('minfo').innerHTML = s.model && !s.loading && !s.unloaded ? dl([
     ['Runs on', { cpu: 'Processor', cuda: 'CUDA', vulkan: 'Vulkan' }[s.backend]],
@@ -1358,11 +2722,19 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) stat
 // Self-check of the renderer and of export/import: open the page with #selftest in the address.
 function selftest() {
   const swap = (list, f) => { const keep = chats; chats = list; try { return f(); } finally { chats = keep; } };
+  const v1 = list => JSON.stringify({ version: 1, chats: list }), text = c => path(c).map(n => n.content).join();
+  // q → a1 → q2 → a2, and b as a second reply to q, made last (so it is the leaf).
+  const tree = () => {
+    const c = { id: 'tr', title: 't', at: 1, nodes: [], leaf: null }, u = add(c, { role: 'user', content: 'q' }), a1 = add(c, { role: 'assistant', content: 'a1' });
+    const u2 = add(c, { role: 'user', content: 'q2' }), a2 = add(c, { role: 'assistant', content: 'a2' });
+    c.leaf = u.nid; const b = add(c, { role: 'assistant', content: 'b' });
+    return { c, u, a1, u2, a2, b };
+  };
   const tests = [
     ['tool names', () => toolName('my files', 'read.file') === 'my_files__read_file'],
     ['toolset skips what is off', () => {
       const sv = [{ name: 'a', tools: [{ name: 'x', description: 'd', inputSchema: { type: 'object' } }, { name: 'y' }] }, { name: 'b', tools: [{ name: 'x' }] }];
-      const t = toolset(sv, new Set(['a/y', 'b']));
+      const t = toolset(sv, new Set(['a/y', 'b']), {});
       return t.defs.length === 1 && t.defs[0].function.name === 'a__x' && t.by.a__x.server === 'a' && t.by.a__x.tool === 'x' && t.defs[0].function.parameters.type === 'object';
     }],
     ['history carries calls and results', () => {
@@ -1379,9 +2751,9 @@ function selftest() {
     }],
     ['tool messages export and import', () => {
       const c = { id: 't1', title: 't', at: 1, msgs: [{ role: 'user', content: 'q' }, { role: 'assistant', content: '', calls: [{ id: 'c1', name: 'a__x', args: '{}' }] }, { role: 'tool', id: 'c1', name: 'a__x', content: 'r' }, { role: 'assistant', content: 'done' }] };
-      const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(c);
-      return swap([], () => merge(pack([c])) === 1 && chats[0].msgs[2].role === 'tool' && chats[0].msgs[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
-        && swap([], () => { try { merge(pack([bad])); return false; } catch { return true; } });
+      const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(migrate(structuredClone(c)));
+      return swap([], () => merge(v1([c])) === 1 && path(chats[0])[2].role === 'tool' && path(chats[0])[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
+        && swap([], () => { try { merge(v1([bad])); return false; } catch { return true; } });
     }],
     ['table', () => { const h = md('| a | b |\n|---|---|\n| 1 | 2 |'); return h.includes('<th>a</th>') && h.includes('<td>2</td>'); }],
     ['quote', () => md('> hi').includes('<blockquote><p>hi</p></blockquote>')],
@@ -1395,6 +2767,8 @@ function selftest() {
     ['hash is a comment only where it is one', () => !hl('#include <x>', 'c').includes('class="c"') && hl('# x', 'python').includes('class="c"')],
     ['plain block untouched', () => md('```\nif x\n```').includes('<code>if x</code>')],
     ['theme by model', () => ['Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf', '/m/DeepSeek-V4.1-Flash.gguf', 'gemma-4-12b.gguf', 'flint-UD-Q5_K_XL.gguf', 'GLM-5.3-Flash.gguf', 'llama-3.gguf'].map(family).join() === 'purple,blue,gemma,gray,gray,green'],
+    ['source folder on every row', () => source('hf/AtomicChat/Qwen4-GGUF/m.gguf') === 'AtomicChat' && source('OpenUncensored/m.gguf') === 'OpenUncensored'
+      && source('m.gguf') === '' && source('/home/u/models/m.gguf') === '' && source('C:\\models\\m.gguf') === ''],
     ['split model name hides shard suffix without collisions', () => {
       const absPair = ['/home/u/models/Q4_K/model-00001-of-00002.gguf', '/home/u/models/Q6_K/model-00001-of-00002.gguf'];
       const sameDir = ['Q6_K/model-00001-of-00002.gguf', 'Q6_K/model.gguf'];
@@ -1411,10 +2785,116 @@ function selftest() {
         && modelRow({ id: 'Q6_K/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf', bytes: 1e9 }, false).includes('<b>Qwen4-35B-A3B-Q6_K</b>')
         && modelRow({ id: absPair[1], bytes: 1e9 }, false, modelLabel(absPair[1], absPair)).includes('<b>Q6_K/model</b>');
     }],
-    ['export round trip', () => swap([], () => merge(pack([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && chats[0].msgs[0].content === 'q')],
-    ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, msgs: [] }], () => merge(pack([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
+    ['version 1 import', () => swap([], () => merge(v1([{ id: 'x', title: 't', at: 2, msgs: [{ role: 'user', content: 'q' }] }])) === 1 && text(chats[0]) === 'q')],
+    ['version 2 round trip', () => { const { c, a1 } = tree(); goto(c, a1.nid); return swap([], () => merge(pack([c])) === 1 && chats[0].nodes.length === 5 && text(chats[0]) === 'q,a1,q2,a2' && JSON.parse(pack([c])).version === 2); }],
+    ['import rejects a loop', () => { try { merge(pack([{ id: 'l', title: 't', at: 1, leaf: 'a', nodes: [{ nid: 'a', up: 'b', role: 'user', content: '' }, { nid: 'b', up: 'a', role: 'user', content: '' }] }])); return false; } catch { return true; } }],
+    ['import keeps the newer chat', () => swap([{ id: 'x', title: 'new', at: 5, nodes: [], leaf: null }], () => merge(v1([{ id: 'x', title: 'old', at: 1, msgs: [] }])) === 0 && chats[0].title === 'new')],
+    ['migrate twice', () => {
+      const c = migrate(migrate({ id: 'm', title: 't', at: 3, msgs: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a' }] })), p = path(c);
+      return !c.msgs && c.nodes.length === 2 && text(c) === 'q,a' && p[0].up === null && p[1].up === p[0].nid && p[0].at === 3;
+    }],
+    ['path, kids, add', () => { const { c, u, b } = tree(); return text(c) === 'q,b' && kids(c, u.nid).map(n => n.content).join() === 'a1,b' && kids(c, null).length === 1 && b.up === u.nid && c.leaf === b.nid; }],
+    ['goto comes back to the last tip', () => { const { c, a1, a2, b } = tree(); goto(c, a1.nid); const l1 = c.leaf; goto(c, b.nid); const l2 = c.leaf; goto(c, a1.nid); return l1 === a2.nid && l2 === b.nid && c.leaf === a2.nid; }],
+    ['delete takes the subtree', () => { const { c, u, a1, b } = tree(); goto(c, a1.nid); cut(c, a1.nid); const ok = c.nodes.length === 2 && c.leaf === b.nid; cut(c, b.nid); return ok && c.leaf === u.nid && c.nodes.length === 1; }],
+    ['branch copies the path', () => { const { c, a1, u2 } = tree(); goto(c, a1.nid); const n = branch(c, u2.nid); return n.id !== c.id && text(n) === 'q,a1,q2' && n.nodes.length === 3 && n.nodes[0] !== c.nodes[0] && n.leaf === u2.nid; }],
+    ['word diff', () => {
+      const [a, b] = wdiff('the cat  sat\non <b>', 'the dog sat\non <i>');
+      return a === 'the <mark>cat</mark>  sat\non <mark>&lt;b&gt;</mark>' && b === 'the <mark>dog</mark> sat\non <mark>&lt;i&gt;</mark>' && wdiff('same text', 'same text')[0] === 'same text'
+        && wdiff('', 'new')[1] === '<mark>new</mark>' && wdiff('a b c d', 'a c d e').join('|') === 'a <mark>b</mark> c d|a c d <mark>e</mark>';
+    }],
+    ['word diff of long answers is fast and capped', () => {
+      const words = (n, k) => Array.from({ length: n }, (_, i) => 'w' + (i * k % 997)).join(' '), t = performance.now();
+      const [a] = wdiff(words(3000, 7), words(3000, 11)), fast = performance.now() - t < 2000;
+      const [c] = wdiff('x ' + words(5000, 7), 'y ' + words(5000, 11));   // past the cap: the whole middle is marked
+      return fast && a.includes('<mark>') && a.startsWith('w0 ') && c.split('<mark>').length === 5002;
+    }],
+    ['the two versions of a turn', () => {
+      const { c, u, a1, b, u2 } = tree();
+      const one = pair(c, u).map(n => n.content).join(); u.cmp = b.nid; const same = pair(c, u).map(n => n.content).join();
+      goto(c, a1.nid); const two = pair(c, u).map(n => n.content).join();
+      // A tool round is one version: the call, its result and the answer after it.
+      c.leaf = u.nid; const k = add(c, { role: 'assistant', content: '', calls: [{ id: 'k', name: 'x', args: '{}' }] });
+      add(c, { role: 'tool', id: 'k', name: 'x', content: 'r' }); add(c, { role: 'assistant', content: 'f' });
+      return one === 'b,a1' && same === 'b,a1' && two === 'a1,b' && pair(c, u2) === null && turn(c, k).map(n => n.content).join() === ',r,f'
+        && turn(c, a1).length === 1 && pair(c, u).map(n => n.nid).join() === k.nid + ',' + b.nid;
+    }],
+    ['settings of one reply', () => {
+      const keep = [$('temp').value, store.get('temp', '')], p = { name: 'p', system: 'S', temp: '0.2', maxtok: '100', topp: '0', topk: '5', seed: '', stop: 'x\ny' };
+      const s = runSet(p, 'off'), f = fields(s), d = fields(runSet(undefined, 'high'));
+      return s.temperature === 0.2 && s.max_tokens === 100 && s.top_k === 5 && !('top_p' in s) && !('seed' in s) && s.stop.join() === 'x,y' && s.system === 'S' && s.think === 'off'
+        && !('think' in f) && !('system' in f) && f.reasoning_effort === 'off' && !f.chat_template_kwargs.enable_thinking && f.temperature === 0.2
+        && d.temperature === Number($('temp').value) && d.chat_template_kwargs.enable_thinking && $('temp').value === keep[0] && store.get('temp', '') === keep[1]
+        && setDiff(s, { ...s, temperature: 0.7, think: 'high' }).join() === 'temperature 0.2,think off' && setDiff({ a: 1 }, {}).join() === 'a 1';
+    }],
+    ['import rejects files that are not names', () => { try { merge(v1([{ id: 'z', title: 't', at: 1, msgs: [{ role: 'tool', content: '', files: [{}] }] }])); return false; } catch { return true; } }],
+    ['a file chip shows its name as text', () => chips(['<img src=x onerror=1>.txt']).querySelector('img') === null],
     ['import rejects other files', () => { try { merge('{"chats":[{"id":1}]}'); return false; } catch { return true; } }],
-    ['import drops remote images', () => swap([], () => { merge(pack([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].msgs[0].images.length === 1; })],
+    ['toolset has the sandbox when it is ready and on', () => {
+      const on = toolset([], new Set(), { ready: true }), names = on.defs.map(d => d.function.name).join();
+      return names === 'sandbox__run_command,sandbox__write_file' && on.by.sandbox__run_command.builtin && on.defs[0].function.parameters.required[0] === 'command'
+        && !toolset([], new Set(), { ready: false }).defs.length && !toolset([], new Set(['sandbox']), { ready: true }).defs.length
+        && !toolset([{ name: 'a', tools: [{ name: 'x' }] }], new Set(), {}).by.a__x.builtin;
+    }],
+    ['the result of a run, as the model reads it', () => {
+      const a = sandboxText({ exit_code: 0, stdout: 'hi\n', stderr: '', timed_out: false, truncated: false, files: [{ path: 'out/f.txt', bytes: 3 }] });
+      const b = sandboxText({ exit_code: null, stdout: '', stderr: 'e\n', timed_out: true, truncated: true, files: [] });
+      return a === 'exit code 0\nstdout:\nhi\nfiles created or changed: out/f.txt (3 bytes)' && b === 'timed out: the command was stopped\nstderr:\ne\n[the output was cut at 64 KB]';
+    }],
+    ['chats go to disk only when the server takes them', () => diskOk(200) && ![401, 403, 404, 500].some(diskOk) && chatOk('m1abc2xyz') && chatOk(chatId()) && !chatOk('t1') && !chatOk('Ab_cdef') && !chatOk('../abcdef')],
+    ['import gives a new id to a chat the server would refuse', () => {
+      const c = { id: 'Not/ok', title: 't', at: 1, msgs: [{ role: 'user', content: 'q' }] };
+      const re = swap([], () => merge(v1([c]), true) === 1 && chatOk(chats[0].id)), keep = swap([], () => merge(v1([c]), false) === 1 && chats[0].id === 'Not/ok');
+      const good = swap([], () => merge(v1([{ ...c, id: 'abcdef12' }]), true) === 1 && chats[0].id === 'abcdef12');
+      return re && keep && good;
+    }],
+    ['files of a chat in a project are the project\'s', () => wsKey({ id: 'chat01', project: 'proj01' }) === 'proj01' && wsKey({ id: 'chat01' }) === 'chat01' && wsKey({ id: 'chat01', project: null }) === 'chat01'],
+    ['project filter', () => {
+      const cs = [{ id: 'a', project: 'p1' }, { id: 'b' }, { id: 'c', project: 'p2' }];
+      return cs.filter(c => inProj(c, 'p1')).map(c => c.id).join() === 'a' && cs.filter(c => inProj(c, '')).length === 3 && cs.filter(c => inProj(c, undefined)).length === 3;
+    }],
+    ['project instructions go first', () => sysJoin(' Use the repo. ', 'Be brief.') === 'Use the repo.\n\nBe brief.' && sysJoin('', 'Be brief.') === 'Be brief.' && sysJoin(undefined, ' ') === '' && sysJoin('P', '') === 'P'],
+    ['import drops remote images', () => swap([], () => { merge(v1([{ id: 'y', title: 't', at: 1, msgs: [{ role: 'user', content: '', images: ['https://example.com/a.png', 'data:image/png;base64,AA=='] }] }])); return chats[0].nodes[0].images.length === 1; })],
+    ['command parsing', () => {
+      const cs = allCmds([{ name: 'rv', text: 'Review: $ARGS' }]), p = t => parse(t, cs);
+      return p('//help me').text === '/help me' && p('/compact keep names').cmd.name === 'compact' && p('/compact keep names').arg === 'keep names'
+        && p('/HELP').cmd.name === 'help' && p('/nope x').bad === 'nope' && p('hi /help').text === 'hi /help' && p('/usr/bin is a path').text === '/usr/bin is a path'
+        && p('/rv a b').cmd.mine && expand(cs.find(c => c.name === 'rv') && 'Review: $ARGS ($ARGS)', 'x') === 'Review: x (x)'
+        && badName('help') !== '' && badName('Bad Name') !== '' && badName('rv') === '';
+    }],
+    ['request from a summary', () => {
+      // q1 a1 q2 a2 [summary keep 2] q3: the summary in the system message, then q2 a2 q3.
+      const c = { id: 'cp', title: 't', at: 1, nodes: [], leaf: null };
+      for (const [role, content] of [['user', 'q1'], ['assistant', 'a1'], ['user', 'q2'], ['assistant', 'a2']]) add(c, { role, content });
+      add(c, { role: 'assistant', compact: true, keep: 2, content: 'S' }); add(c, { role: 'user', content: 'q3' });
+      const r = prompt(c, 'base'), r1 = prompt(c, '', path(c).map(n => n.compact ? { ...n, keep: 1 } : n));   // keep 1 would start on a reply: none kept
+      const none = prompt({ ...c, nodes: c.nodes.filter(n => !n.compact), leaf: c.nodes[3].nid }, 'base');
+      return r.sys === 'base\n\nSummary of the conversation so far:\nS' && r.msgs.map(n => n.content).join() === 'q2,a2,q3'
+        && r1.sys === 'Summary of the conversation so far:\nS' && r1.msgs.map(n => n.content).join() === 'q3'
+        && none.sys === 'base' && none.msgs.length === 4 && view(path(c)).start === 2;
+    }],
+    ['goal in the request', () => {
+      const c = { nodes: [], leaf: null, goal: { text: 'ship it', round: 0, max: 3, done: false } };
+      const on = prompt(c, 'b').sys; c.goal.done = true;
+      return on.startsWith('b\n\nA goal is set: ship it') && on.includes('GOAL MET') && prompt(c, 'b').sys === 'b';
+    }],
+    ['goal marker', () => goalMet('Done.\n\nGOAL MET') && goalMet('Done.\n**GOAL MET**\n') && goalMet('GOAL MET.') && !goalMet('Is the GOAL MET yet? No.') && !goalMet('GOAL MET\nmore')
+      && goalCut('Done.\n\n**GOAL MET**') === 'Done.' && goalCut('ok') === 'ok'],
+    ['loop arguments', () => {
+      const a = loopArg('5 say hi'), b = loopArg('10m check\nit'), c = loopArg('2h x'), d = loopArg('say 5 things'), e = loopArg('0 x');
+      return a.count === 5 && a.prompt === 'say hi' && b.every === 6e5 && b.prompt === 'check\nit' && c.every === 72e5 && d.prompt === 'say 5 things' && !d.count
+        && e.prompt === '0 x' && loopArg('stop').stop && loopArg('30s').prompt === '30s';
+    }],
+    ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
+      && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
+    ['load options', () => {
+      const ids = ['emmproj', 'eple', 'ecache'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
+      try {
+        $('emmproj').value = ' "/m/mmproj.gguf" '; $('eple').value = ''; $('ecache').value = '';
+        for (const i of ids) $(i).dataset.dirty = 1;
+        const o = engineOpts();
+        return o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o);
+      } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
+    }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';
@@ -1423,10 +2903,13 @@ function selftest() {
 if (location.hash === '#selftest') selftest();
 
 show();
+if (matchMedia('(min-width: 1100px)').matches && DOCK[store.get('dock', '')]) dock(store.get('dock', ''));   // the panel open last time
 models();
 poll(true);
 stats();
 mcpLoad();
+sbxLoad();
+diskStart();
 </script>
 </body>
 </html>

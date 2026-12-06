@@ -134,12 +134,26 @@ impl Gguf {
             let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
+                let missing = !p.exists();
+                // If `--ple` is given and this sibling shard holds only the n-gram table (and no later shard is
+                // missing), load the table straight from `--ple` without mapping or preloading the sibling copy.
+                let replace_ple_shard = !missing && ple.is_some()
+                    && (i + 1..n).all(|j| path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", j + 1)).exists())
+                    && Self::head(&p).is_ok_and(|h| Self::is_ple_only(&h.tensors));
                 // A missing shard and `--ple`: the file is that shard kept in another folder (unsloth's Qwen4 has the
                 // n-gram table alone in the last one), or another file with the table, and then the shard is skipped.
                 // One `--ple` file stands in for one shard; a second missing shard fails in `open_one` below.
-                let from_ple = !p.exists() && ple.is_some();
+                let from_ple = (missing || replace_ple_shard) && ple.is_some();
                 if from_ple { p = ple.take().unwrap(); }
-                let mut s = Self::open_one(&p, g.files.len(), true, moe).with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                let mut s = if replace_ple_shard {
+                    Self::open_one(&p, g.files.len(), false, MoeOptions::default())
+                } else {
+                    Self::open_one(&p, g.files.len(), true, moe)
+                }.with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                if replace_ple_shard {
+                    g.take_ple(s, &p)?;
+                    continue;
+                }
                 let no = s.meta.get("split.no").and_then(Value::as_u64);
                 if from_ple && no != Some(i as u64) && s.tensors.contains_key(PLE_TENSOR) {
                     crate::say!("shard {} of {n} is missing, skipped", i + 1);
@@ -147,6 +161,9 @@ impl Gguf {
                     continue;
                 }
                 anyhow::ensure!(no.is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                if from_ple && Self::is_ple_only(&s.tensors) {
+                    crate::say!("n-gram table: {PLE_TENSOR} from {}", p.display());
+                }
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
@@ -200,14 +217,27 @@ impl Gguf {
                 }
             }
         };
-        let s = Self::open_one(&file, self.files.len(), true, self.moe)?;
+        let s = Self::open_one(&file, self.files.len(), false, MoeOptions::default())?;
         self.take_ple(s, &file)
+    }
+
+    /// Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
+    fn is_ple_only(tensors: &BTreeMap<String, TensorInfo>) -> bool {
+        !tensors.is_empty() && tensors.keys().all(|n| n == PLE_TENSOR)
     }
 
     /// Takes the n-gram table, and only it, from the opened `file`.
     fn take_ple(&mut self, mut s: Gguf, file: &Path) -> anyhow::Result<()> {
         let t = s.tensors.remove(PLE_TENSOR).with_context(|| format!("{}: no tensor {PLE_TENSOR}", file.display()))?;
         crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
+        // The file supplies only sparsely read n-gram rows, so it must not count toward mapped RAM even when it was
+        // cut from a multi-tensor GGUF.
+        for (m, _) in &mut s.files {
+            if m.2 {
+                crate::weights::unmapped(m.0.len());
+                m.2 = false;
+            }
+        }
         self.files.append(&mut s.files);
         self.tensors.insert(PLE_TENSOR.into(), t);
         Ok(())
@@ -276,6 +306,11 @@ impl Gguf {
     /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
     pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
+    /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
+    pub fn is_mtp_head(&self) -> bool {
+        self.tensors.keys().any(|k| k.contains(".nextn.eh_proj.")) && !self.tensors.keys().any(|k| k.starts_with("blk.0."))
+    }
+
     fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
@@ -284,8 +319,7 @@ impl Gguf {
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
-        crate::weights::preload(&mmap, read && !crate::weights::net_fs(path));
-        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), true);
+        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
@@ -317,12 +351,12 @@ impl Gguf {
             }
         }
         // A file that holds only the Qwen3.8 Flash-Next n-gram table (27 GB, a few rows read a token, by `pread`) does
-        // not count toward the model's size in RAM: with it, a model whose weights fit was taken for one that does
-        // not, and the experts placed on the GPU were dropped from the page cache, so a later miss on one read it
-        // from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
-        if !tensors.is_empty() && tensors.keys().all(|n| n == PLE_TENSOR) {
-            crate::weights::unmapped(mmap.0.len());
-            mmap.2 = false;
+        // not count toward the model's size in RAM and is not preloaded into the page cache: with it, a model whose
+        // weights fit was taken for one that does not (or had its experts pushed out of the page cache by the table),
+        // so a later miss on an expert read it from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
+        if !Self::is_ple_only(&tensors) {
+            crate::weights::preload(&mmap.0, read && !crate::weights::net_fs(path));
+            mmap.2 = true;
         }
         #[cfg(target_os = "linux")]
         if read { crate::weights::warn_compressed_fs(path); }
@@ -986,6 +1020,18 @@ mod tests {
             "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] { assert!(!is_expert(n), "{n}"); }
     }
 
+    /// A file with the nextn block and no layer 0 is an MTP head; a model that carries its own head is not.
+    #[test]
+    fn mtp_head_is_the_nextn_block_alone() {
+        let p = std::env::temp_dir().join(format!("strata-{}-mtp.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.40.nextn.eh_proj.weight", 64), ("blk.40.attn_norm.weight", 64)]);
+        let head = Gguf::head(&p).unwrap().is_mtp_head();
+        write_gguf(&p, &[("blk.0.attn_norm.weight", 64), ("blk.40.nextn.eh_proj.weight", 64)]);
+        let full = Gguf::head(&p).unwrap().is_mtp_head();
+        std::fs::remove_file(&p).unwrap();
+        assert!(head && !full);
+    }
+
     /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
     #[test]
     fn page_ranges_merge_once() {
@@ -1020,5 +1066,91 @@ mod tests {
         assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
         drop(g);
         std::fs::remove_file(&p).ok();
+    }
+
+    /// A PLE-only n-gram table GGUF (and truncated files) must never trigger page-cache preloading or count toward mapped RAM.
+    #[test]
+    fn ple_only_file_is_not_preloaded() {
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-preload", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ple = d.join("engram.gguf");
+        let weights = d.join("weights.gguf");
+        let truncated = d.join("truncated.gguf");
+        write_gguf(&ple, &[(PLE_TENSOR, 64)]);
+        write_gguf(&weights, &[("blk.0.attn_norm.weight", 64)]);
+        let raw = std::fs::read(&weights).unwrap();
+        std::fs::write(&truncated, &raw[..raw.len() - 4]).unwrap();
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g_ple = Gguf::open(&ple).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert!(!g_ple.files[0].0.2, "PLE-only file must not count toward mapped RAM");
+        assert_eq!((t1, r1, s1), (t0, r0, s0), "PLE-only file must not call weights::preload");
+
+        assert!(Gguf::open(&truncated).is_err());
+        let (t2, r2, s2) = crate::weights::thread_preload_counts();
+        assert_eq!((t2, r2, s2), (t1, r1, s1), "truncated GGUF must not call weights::preload");
+
+        let g_w = Gguf::open(&weights).unwrap();
+        let (t3, r3, s3) = crate::weights::thread_preload_counts();
+        assert!(g_w.files[0].0.2, "normal weight file must count toward mapped RAM");
+        assert_eq!((t3, r3), (t2 + 1, r2 + 1), "normal weight file should call weights::preload with read=true");
+        if crate::weights::fits_ram() {
+            assert_eq!(s3, s2 + 1, "normal weight file should start background preload when fitting RAM");
+        }
+
+        drop((g_ple, g_w));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When `--ple` replaces an existing PLE-only sibling shard, the sibling is never retained in `files` and only the
+    /// weight shard is preloaded/counted toward mapped RAM.
+    #[test]
+    fn ple_sibling_override_does_not_map_or_preload_sibling() {
+        fn write_split(path: &Path, tensor: &str, split_no: u16) {
+            let mut b = Vec::new();
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(2u64.to_le_bytes());
+            push_gguf_str(&mut b, "split.count");
+            b.extend(2u32.to_le_bytes());
+            b.extend(2u16.to_le_bytes());
+            push_gguf_str(&mut b, "split.no");
+            b.extend(2u32.to_le_bytes());
+            b.extend(split_no.to_le_bytes());
+            push_gguf_str(&mut b, tensor);
+            b.extend(1u32.to_le_bytes());
+            b.extend(4u64.to_le_bytes());
+            b.extend(GGML_TYPE_F32.to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+            b.resize(b.len() + 16, 0);
+            std::fs::write(path, &b).unwrap();
+        }
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-sibling-files", std::process::id()));
+        let ssd = d.join("ssd");
+        std::fs::create_dir_all(&ssd).unwrap();
+        let p1 = d.join("m-00001-of-00002.gguf");
+        let hdd_p2 = d.join("m-00002-of-00002.gguf");
+        let ssd_p2 = ssd.join("m-00002-of-00002.gguf");
+        write_split(&p1, "blk.0.attn_norm.weight", 0);
+        write_split(&hdd_p2, PLE_TENSOR, 1);
+        write_split(&ssd_p2, PLE_TENSOR, 1);
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ssd_p2.clone())).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert_eq!(g.files.len(), 2, "sibling HDD shard must not stay mapped in files");
+        assert_eq!(g.files[0].0.1, p1);
+        assert_eq!(g.files[1].0.1, ssd_p2);
+        assert!(g.files[0].0.2, "main weight shard counts toward mapped RAM");
+        assert!(!g.files[1].0.2, "PLE shard does not count toward mapped RAM");
+        assert_eq!((t1, r1), (t0 + 1, r0 + 1), "only the main weight shard should call weights::preload");
+        if crate::weights::fits_ram() {
+            assert_eq!(s1, s0 + 1);
+        }
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

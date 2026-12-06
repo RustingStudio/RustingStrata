@@ -454,13 +454,29 @@ pub fn trim_working_set() {
 
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
+    // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
+    // it the model on a hard disk was read a page fault at a time while it decoded.
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Range { va: usize, n: usize }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
+        }
+        let r = Range { va: p & !4095, n: p + n - (p & !4095) };
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+    }
     // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
     // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
-    let (mut a, end) = (p & !4095, p + n);
-    while a < end {
-        let l = (end - a).min(128 << 10);
-        madvise(a, l, 3);
-        a += l;
+    #[cfg(not(windows))]
+    {
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
     }
 }
 
@@ -655,14 +671,35 @@ fn direct_rows_read_what_the_file_holds() {
     std::fs::remove_file(&path).ok();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `(total_calls, read_calls, started_reads)` recorded by `preload` on the current thread.
+    static THREAD_PRELOAD: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn thread_preload_counts() -> (usize, usize, usize) {
+    THREAD_PRELOAD.with(std::cell::Cell::get)
+}
+
 /// Counts a newly mapped model file; with `read`, when the files fit in RAM (`fits_ram`), a background thread starts
 /// reading it into the page cache, so experts that run on the CPU do not wait for the drive on their first use
 /// (issue #49).
 pub fn preload(b: &[u8], read: bool) {
+    #[cfg(test)]
+    THREAD_PRELOAD.with(|c| {
+        let (total, reads, starts) = c.get();
+        c.set((total + 1, reads + usize::from(read), starts));
+    });
     MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let (p, n) = (b.as_ptr() as usize, b.len());
     // The thread holds no borrow: MADV_WILLNEED on a range unmapped in the meantime fails without a fault.
     if read && fits_ram() {
+        #[cfg(test)]
+        THREAD_PRELOAD.with(|c| {
+            let (total, reads, starts) = c.get();
+            c.set((total, reads, starts + 1));
+        });
         PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
