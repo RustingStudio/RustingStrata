@@ -6174,6 +6174,56 @@ mod calibrate_cli_tests {
     }
 
     #[test]
+    fn bench_sample_args_maps_direct_and_indexed_knobs() {
+        let parse = |args: Vec<std::ffi::OsString>| {
+            let mut argv = vec![std::ffi::OsString::from("rustingstrata")];
+            argv.extend(args);
+            let Some(Cmd::Bench { engine, .. }) = Cli::try_parse_from(&argv).unwrap().cmd else { panic!("wrong command") };
+            engine
+        };
+
+        // Main calibration: chunk, short, and mtp knobs are literal values (no --spec-* flags).
+        let s = CalibSettings::new(PathBuf::from("m.gguf"));
+        let mut main_knobs = Knobs::default();
+        main_knobs.set("chunk", 1024.0);
+        main_knobs.set("short", 513.0);
+        main_knobs.set("mtp", 3.0);
+        let main_args = bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None);
+        assert!(!main_args.iter().any(|a| a == "--spec-type"));
+        let bench = parse(main_args);
+        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+
+        // Spec sweep: mtp, spec_type, draft_max, and ngram_n are indices (distinct from values) and clamp at len - 1.
+        let mut spec = CalibSettings::new(PathBuf::from("m.gguf"));
+        spec.spec_types = vec!["none".into(), "ngram-simple".into(), "ngram-mod".into()];
+        spec.draft_max = vec![4, 10, 16];
+        spec.ngram_n = vec![3, 7, 12];
+        spec.mtp_values = vec![0, 4, 2];
+        let mut spec_knobs = Knobs::default();
+        spec_knobs.set("mtp", 1.0);       // index 1 -> value 4 (not literal 1)
+        spec_knobs.set("spec_type", 2.0); // index 2 -> "ngram-mod"
+        spec_knobs.set("draft_max", 1.0); // index 1 -> value 10 (not literal 1)
+        spec_knobs.set("ngram_n", 99.0);  // out-of-range -> clamps to last element 12
+        let bench = parse(bench_sample_args(&spec, &spec_knobs, &[512], 2, Path::new("out.json"), None));
+        assert_eq!(bench.mtp, Some(4));
+        assert_eq!(bench.spec_type, "ngram-mod");
+        assert_eq!(bench.spec_draft_n_max, 10);
+        assert_eq!(bench.spec_ngram_size_n, 12);
+
+        // Out-of-range mtp / spec_type / draft_max indices also clamp safely to the last entry.
+        let mut clamped = Knobs::default();
+        clamped.set("mtp", 99.0);
+        clamped.set("spec_type", 99.0);
+        clamped.set("draft_max", 99.0);
+        clamped.set("ngram_n", 1.0);      // index 1 -> value 7
+        let bench = parse(bench_sample_args(&spec, &clamped, &[512], 2, Path::new("out.json"), None));
+        assert_eq!(bench.mtp, Some(2));
+        assert_eq!(bench.spec_type, "ngram-mod");
+        assert_eq!(bench.spec_draft_n_max, 16);
+        assert_eq!(bench.spec_ngram_size_n, 7);
+    }
+
+    #[test]
     fn cli_parses_the_spec_subcommand() {
         let cli = Cli::try_parse_from([
             "rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--tasks", "prose,coding",
