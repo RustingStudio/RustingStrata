@@ -236,7 +236,8 @@ An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is
 - Not measured: what happens when the host runs short of memory while the pages are registered.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
-set it for every command, `calibrate` included.
+set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it: that variable asks for the expert
+pool, and the log line says the switch is ignored.
 
 ```bash
 STRATA_MAP_EXPERTS=1 rustingstrata serve --model model.gguf --gpu --backend hip

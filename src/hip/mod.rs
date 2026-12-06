@@ -699,8 +699,8 @@ impl Backend for Gpu {
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
     }
-    /// Unregister every range `pin_host` registered inside `data`. A range that only overlaps is left: it is part
-    /// of another registration, and the caller's bytes would come back with the range's own address.
+    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
     fn unpin_host(&self, data: &[u8]) {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         self.pinned.write().unwrap().retain(|&(s, e, _)| {

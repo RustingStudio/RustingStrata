@@ -98,20 +98,17 @@ fn profile_path(m: &Model) -> PathBuf {
 /// `STRATA_MAP_EXPERTS=1`, for an integrated GPU (unified memory): register the expert tensors' pages of the mapped
 /// model file with the device and return, per layer, the device address of each of its three tensors. The kernels
 /// then read every expert in place: no copy into device memory, and the CPU and the GPU share the page cache.
-/// None (the pools are used) when the switch is off, the model does not fit RAM (registered pages cannot be
-/// reclaimed, so nothing else can use the room), the backend registers no host memory, a tensor is not readable in
-/// place, or a LoRA changes the weights after the load. A registration that fails partway releases what it took, so
-/// the fallback is not left with pages pinned.
-fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>]) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
-    let on = std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0");
-    if !on || !m.loras.is_empty() { return Ok(None); }
-    if !crate::weights::fits_ram() {
+/// None (the pools are used) when the model does not fit RAM (registered pages cannot be reclaimed, so nothing else
+/// can use the room), the backend registers no host memory, or a tensor is not readable in place. A registration
+/// that fails partway, or a tensor lookup after all of them, releases what it took.
+fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>], fits_ram: bool) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
+    if !fits_ram {
         crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory (STRATA_MAP_EXPERTS)");
         return Ok(None);
     }
     let t0 = std::time::Instant::now();
     // Whole merged ranges: the page-rounded ranges of two neighbouring tensors share a page, and the runtime refuses
-    // a range that overlaps a registered one.
+    // a range that overlaps a registered one. A `--device` split registers the whole expert region on each part.
     let ranges = m.w.g.expert_ranges();
     let unregistered = std::cell::Cell::new(0usize);
     let give_back = || for &(_, start, len) in &ranges[..unregistered.get()] { gpu.unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) }) };
@@ -136,7 +133,7 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
     for (il, l) in layers.iter().enumerate() {
         let Some((_, mats)) = l else { continue };
         for (i, name) in MATS.iter().enumerate() {
-            let w = m.w.layer(il, name)?;
+            let Ok(w) = m.w.layer(il, name) else { give_back(); return Ok(None) };
             // A slot starts on an 8-byte word and is a whole number of them; F32 and BF16 rows are read as 16-byte
             // vectors, so the GEMV of such a tensor needs 16. Q4_K checks its own 16-byte load.
             let align = if matches!(w.ty, GgmlType::F32 | GgmlType::BF16) { 16 } else { 8 };
@@ -153,6 +150,17 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
     }
     crate::say!("expert pages: {} MB of the model file mapped for the GPU in {:.1} s, every expert is read in place (STRATA_MAP_EXPERTS)", bytes >> 20, t0.elapsed().as_secs_f64());
     Ok(Some(out))
+}
+
+/// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
+/// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
+fn map_wanted(m: &Model) -> bool {
+    if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
+    if std::env::var_os("STRATA_EXPERT_MB").is_some() {
+        crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
+        return false;
+    }
+    true
 }
 
 impl ExpertCache {
@@ -201,7 +209,7 @@ impl ExpertCache {
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
 
-        let host = map_experts(m, gpu, &layers)?;
+        let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
         if mapped { pool_specs.clear(); }
         let pools = alloc_pools(gpu, &pool_specs, frac, 0)?;
@@ -588,27 +596,9 @@ mod tests {
         fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
     }
 
-    /// A load makes the model's file the `MAPPED` bytes `fits_ram` counts, and the switch is process-wide: both are
-    /// set and put back here so the tests of one process do not see each other's model.
-    struct MapOn { had_var: bool, mapped: u64 }
-    impl MapOn {
-        fn set(m: &Model) -> MapOn {
-            let had_var = std::env::var_os("STRATA_MAP_EXPERTS").is_some();
-            unsafe { std::env::set_var("STRATA_MAP_EXPERTS", "1") };
-            let had = crate::weights::mapped();
-            crate::weights::add_mapped(m.w.g.expert_ranges().iter().map(|r| r.2 as u64).sum());
-            MapOn { had_var, mapped: had }
-        }
-    }
-    impl Drop for MapOn {
-        fn drop(&mut self) {
-            if !self.had_var { unsafe { std::env::remove_var("STRATA_MAP_EXPERTS") } }
-            crate::weights::set_mapped(self.mapped);
-        }
-    }
-
     /// Every way `map_experts` gives up ends in the pools and not in a half-registered file: no host mapping, a
-    /// register error, and a model that does not fit in RAM. A success returns the tensors' device addresses.
+    /// register error, a register that fails partway, and a model that does not fit in RAM. A success returns the
+    /// tensors' device addresses. The switch and the fit answer are parameters, so no process-wide state moves here.
     #[test]
     fn map_experts_falls_back_cleanly() {
         let p = std::env::temp_dir().join(format!("strata-{}-map-experts.gguf", std::process::id()));
@@ -628,17 +618,20 @@ mod tests {
             *slot = Some((0, mats));
         }
         let under: Vec<(usize, usize, u64)> = g.expert_ranges().iter().map(|&(_, s, l)| (s, s + l, 0x1_0000_0000 + s as u64)).collect();
-        let _on = MapOn::set(&m);
 
         let no_map = StubPin::new(|_| Ok(false), under.clone());
-        assert!(map_experts(&m, &no_map, &layers).unwrap().is_none(), "a backend without mapped host memory falls back");
+        assert!(map_experts(&m, &no_map, &layers, true).unwrap().is_none(), "a backend without mapped host memory falls back");
         assert_eq!(no_map.left_pinned(), 0);
 
         let err = StubPin::new(|_| Err(anyhow::anyhow!("hipHostRegister: out of resources")), under.clone());
-        assert!(map_experts(&m, &err, &layers).unwrap().is_none(), "a register error falls back instead of ending the load");
+        assert!(map_experts(&m, &err, &layers, true).unwrap().is_none(), "a register error falls back instead of ending the load");
+
+        let big = StubPin::new(|_| Ok(true), under.clone());
+        assert!(map_experts(&m, &big, &layers, false).unwrap().is_none(), "a model that does not fit RAM is not pinned");
+        assert_eq!(big.left_pinned(), 0, "nothing is registered when the fit check fails");
 
         let ok = StubPin::new(|_| Ok(true), under.clone());
-        let addr = map_experts(&m, &ok, &layers).unwrap().expect("every tensor is readable in place");
+        let addr = map_experts(&m, &ok, &layers, true).unwrap().expect("every tensor is readable in place");
         let lx = layers.iter().position(Option::is_some).unwrap();
         let w = m.w.layer(lx, MATS[0]).unwrap();
         assert_eq!(addr[lx][0], ok.host_ptr(w.data).unwrap());
@@ -647,10 +640,35 @@ mod tests {
         // A register that fails partway releases what it took: the second range fails here.
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let half = StubPin::new(move |_| Ok(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0), under.clone());
-        assert!(map_experts(&m, &half, &layers).unwrap().is_none());
+        assert!(map_experts(&m, &half, &layers, true).unwrap().is_none());
         assert_eq!(half.left_pinned(), 0, "the range the failed attempt registered is released again");
 
-        drop(_on);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// `STRATA_EXPERT_MB` is an explicit choice of the pools, so it wins over the switch; a LoRA rewrites the
+    /// weights after the load, so mapping them would read the file instead of the adapter.
+    #[test]
+    fn the_switch_yields_to_an_explicit_budget_and_to_lora() {
+        let p = std::env::temp_dir().join(format!("strata-{}-map-wanted.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&p);
+        let g = crate::gguf::Gguf::open(&p).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        let had = (std::env::var_os("STRATA_MAP_EXPERTS"), std::env::var_os("STRATA_EXPERT_MB"));
+        unsafe {
+            std::env::set_var("STRATA_MAP_EXPERTS", "1");
+            std::env::remove_var("STRATA_EXPERT_MB");
+        }
+        assert!(map_wanted(&m));
+        unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+        assert!(!map_wanted(&m), "STRATA_EXPERT_MB=0 asks for every expert on the CPU");
+        unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+        m.loras.push(crate::model::Lora { scale: 1.0, alpha: 1.0, entries: Default::default() });
+        assert!(!map_wanted(&m), "a LoRA's weights are not in the file");
+        unsafe {
+            match had.0 { Some(v) => std::env::set_var("STRATA_MAP_EXPERTS", v), None => std::env::remove_var("STRATA_MAP_EXPERTS") }
+            if let Some(v) = had.1 { std::env::set_var("STRATA_EXPERT_MB", v) }
+        }
         std::fs::remove_file(&p).ok();
     }
 
