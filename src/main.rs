@@ -1545,7 +1545,7 @@ enum Cmd {
         #[arg(long, default_value_t = 64)]
         tg: usize,
         /// Prefill chunk sizes to search, comma-separated. [default: 1024,2048,4096]
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
@@ -3568,11 +3568,15 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
     let mut dropped: Vec<(String, Vec<usize>)> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     let mut drop = |c: usize, reason: String| match dropped.iter_mut().find(|(r, _)| *r == reason) {
-        Some((_, values)) => values.push(c),
+        Some((_, values)) => if !values.contains(&c) { values.push(c) },
         None => dropped.push((reason, vec![c])),
     };
     let mut chunks: Vec<usize> = Vec::new();
     for &c in &s.chunk_values {
+        if chunks.contains(&c) {
+            // A repeated value would measure the same point twice.
+            continue;
+        }
         if c > s.ctx {
             // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
             drop(c, format!("larger than --ctx {}", s.ctx));
@@ -6198,6 +6202,7 @@ mod calibrate_cli_tests {
             }
             _other => panic!("wrong command"),
         }
+        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
     }
 
     #[test]
@@ -6461,6 +6466,10 @@ mod calibrate_cli_tests {
             "chunk 8192 dropped: no --pp is longer than 4096, so each ties the default 4096 on every prompt",
             "chunk 4096 added: the engine default is the baseline",
         ]);
+        (s.pp, s.chunk_values) = (vec![4096], vec![1024, 1024, 16384, 16384]);
+        let (chunks, notes) = chunk_candidates("qwen35moe", &s).unwrap();
+        assert_eq!(chunks, [1024.0, 4096.0], "a repeated value is searched once");
+        assert_eq!(notes, ["chunk 16384 dropped: larger than --ctx 8192", "chunk 4096 added: the engine default is the baseline"]);
         s.chunk_values = vec![256, 4096];
         s.pp = vec![4096];
         assert!(chunk_candidates("qwen35moe", &s).unwrap().1.is_empty());
