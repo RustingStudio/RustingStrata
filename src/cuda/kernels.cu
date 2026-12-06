@@ -1717,7 +1717,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 // sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path, and RDNA3/4 (gfx11/gfx12) int8 WMMA.
 // SM: as in gemm_q (gemmis_*, the tiles of at most 32 positions, 16 x 16 outputs per warp).
 // HIP has neither mma.sync nor CUDA's int8 tensor cores: it takes the __dp4a body or, where compat.h has the 8-bit
-// WMMA intrinsic, the GEMMI_WMMA body. Both keep the selection inside this family: a global `#define MMA_FMA 1` would
+// WMMA intrinsic, the GEMMI_WMMA body. Both keep the selection inside this family: a global MMA_FMA define would
 // also flip the f16 prefill attention's CUDA-core branch, whose guards exclude STRATA_HIP but whose comment then lies
 // about why.
 #if STRATA_HIP
