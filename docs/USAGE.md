@@ -210,6 +210,44 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 - Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
 - Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
 
+#### KV cache in host RAM
+
+`STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
+holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA only: the other
+backends ignore the variable and keep the cache in VRAM.
+
+- The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
+  on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
+  whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
+  instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
+- It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
+  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
+- A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
+  whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
+  turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.
+- A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
+  to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
+  whole cache over PCIe.
+- Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
+  it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
+
+GTX 1660 SUPER (6 GB) at a 1300 MHz clock lock, Ryzen 7 5700X with 32 GB of DDR4-3000, one slot, `--ctx 262144 --kv
+q4`, `STRATA_HA_THREADS` unset (16 threads). Decode after a short prompt and after a 28K-token one, and the prefill of
+that prompt, in tok/s:
+
+| Model | Setting | Experts in VRAM | Decode | Decode at 28K | Prefill |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B UD-IQ2_XXS | cache in VRAM | 333 | 37.6 | 34.3 | 315 |
+| | `STRATA_KV_HOST=all` | 1825 | 42.7 | 38.1 | 321 |
+| | `STRATA_KV_HOST=all --chunk 2048` | 2453 | 44.3 | 40.0 | 311 |
+| Qwen3.6-35B-A3B UD-Q2_K_XL | cache in VRAM | 1693 | 53.1 | 39.8 | 373 |
+| | `STRATA_KV_HOST=all` | 3019 | 48.6 | 17.9 | 372 |
+
+The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
+extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
+and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
+
 ### Sampling
 
 Decoding is greedy unless `--temp` is above 0. The penalties and DRY also need a temperature above 0. They count only
@@ -561,6 +599,11 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA only. See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
+| `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
+| `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
+| `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
