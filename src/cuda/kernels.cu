@@ -6075,7 +6075,7 @@ extern "C" __global__ void kv_to_h(const u16* kc, const u16* vc, u16* k16, u16* 
     *(uint4*)(v16 + off) = *(uint4*)o;
 }
 
-extern "C" __global__ void q_to_h(const float* q, __half* out, int n, float scale) {
+extern "C" __global__ void q_to_h(const float* q, u16* out, int n, float scale) {
     int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
     float4 v = *(const float4*)(q + i);

@@ -94,7 +94,7 @@ impl Drop for Blas {
 
 impl Blas {
     pub fn open() -> anyhow::Result<Blas> {
-        let want = candidates(std::env::var_os("STRATA_HIPBLAS").map(Into::into),
+        let want = candidates(std::env::var_os("STRATA_HIPBLAS_LIB").map(Into::into),
                               &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"]);
         let mut tried = Vec::new();
         for path in &want {
