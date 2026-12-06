@@ -924,7 +924,8 @@ impl Backend for Gpu {
         let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
         let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
         if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
-            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
             return dot2(self);
         }
         MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
