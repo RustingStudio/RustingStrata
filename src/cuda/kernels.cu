@@ -7010,6 +7010,83 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     }
 }
 
+// Exclusive prefix sum over a block of any whole number of warps (<= 1024 threads); `tot` gets the total.
+__device__ int block_scan_n(int v, int* tot) {
+    __shared__ int ws2[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5, x = v;
+    for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) ws2[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int s = lane < nw ? ws2[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, s, o); if (lane >= o) s += y; }
+        if (lane < nw) ws2[lane] = s;
+    }
+    __syncthreads();
+    *tot = ws2[nw - 1];
+    return x - v + (w ? ws2[w - 1] : 0);
+}
+
+// qsa_select for the gather path only (mw = 0: cell lists), same output as qsa_select (STRATA_QSA_SELECT=old keeps
+// that one). grid = rows, block = 512 (two or three rows an SM at once instead of one). The radix passes read the row
+// coalesced (element it * 512 + tid) and add to the histogram once per distinct bin of a warp (__match_any_sync)
+// instead of once per element: most scores share their top byte. The ordered compaction walks the row in coalesced
+// tiles with a block scan per tile instead of one strided chunk per thread.
+extern "C" __global__ void __launch_bounds__(512) qsa_select_g(const float* score, int* sel, const int* step, int r0, int nbs,
+                                                               int top, int sst) {
+    int r = blockIdx.x, pos = step[0] + r0 + r, nb = (pos + 1) / 4, tid = threadIdx.x, lane = tid & 31;
+    const unsigned* u = (const unsigned*)score + (size_t)r * nbs;  // scores are >= +0: their bits order as the values
+    sel += (size_t)r * sst;
+    if (nb <= top) {
+        if (tid == 0) sel[0] = -1;
+        return;
+    }
+    __shared__ int hist[256];
+    __shared__ unsigned sthr;
+    __shared__ int skk;
+    unsigned thr = 0, hi = 0;
+    int kk = top;
+    int nloop = (nb + blockDim.x - 1) / blockDim.x;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int it = 0; it < nloop; it++) {
+            int i = it * blockDim.x + tid;
+            unsigned v = i < nb ? u[i] : 0u;
+            bool in = i < nb && (v & hi) == thr;
+            int bin = in ? (int)((v >> sh) & 255u) : -1;
+            unsigned m = __match_any_sync(0xffffffffu, bin);
+            if (in && lane == __ffs(m) - 1) atomicAdd(&hist[bin], __popc(m));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255;
+            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
+            sthr = thr | (unsigned)bin << sh; skk = kk;
+        }
+        __syncthreads();
+        thr = sthr; kk = skk; hi |= 255u << sh;
+        __syncthreads();
+    }
+    int base = 0, eqbase = 0;
+    for (int it = 0; it < nloop; it++) {
+        int i = it * blockDim.x + tid;
+        unsigned v = i < nb ? u[i] : 0u;
+        int g = i < nb && v > thr, e = i < nb && v == thr, tg, te;
+        int pg = block_scan_n(g, &tg);
+        int pe = block_scan_n(e, &te);
+        int eqr = eqbase + pe;
+        if (g || (e && eqr < kk)) {
+            int o = base + pg + min(eqr, kk);
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        base += tg; eqbase += te;
+    }
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
+}
+
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
 // ha_post copies the queries and positions into mapped memory, then raises the request (word 0) with a fresh
 // sequence number and the layer's context address (words 4-5). The CPU worker spins on it, computes, writes the

@@ -17,8 +17,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 91] = [
-    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 92] = [
+    "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_select", "qsa_select_g", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -675,6 +675,11 @@ static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| st
 /// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both score
 /// kernels and print the largest abs / rel score difference and how many rows pick a different top-k block set.
 static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
+/// `STRATA_QSA_SELECT=old`: `qsa_select` on the gather path too, instead of `qsa_select_g` (A/B).
+static QSA_SELECT_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SELECT_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both
+/// selects on the same scores and print how many rows' cell lists differ.
+static QSA_SELECT_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -1301,6 +1306,30 @@ impl Gpu {
         unsafe { result::memcpy_dtoh_async(bytes, addr, self.stream.cu_stream()) }?;
         self.stream.synchronize()?;
         Ok(v)
+    }
+
+    /// See `QSA_SELECT_CHECK`: both selects on the scores already in `score` (rows r0 = 0 ..), compared row by row.
+    fn qsa_select_check(&self, score: u64, sel: u64, step: u64, rows: usize, nbs: usize, top: usize, sst: usize) -> anyhow::Result<()> {
+        let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
+        if (p0 + rows) / 4 <= top { return Ok(()); }
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, 0u64, step, 0i32, nbs as i32, top as i32, sst as i32, 0i32);
+        let a = self.raw_get::<i32>(sel, rows * sst)?;
+        launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, 0i32, nbs as i32, top as i32, sst as i32);
+        let b = self.raw_get::<i32>(sel, rows * sst)?;
+        let (mut diff_rows, mut diff_cells, mut checked) = (0usize, 0usize, 0usize);
+        for r in 0..rows {
+            let (x, y) = (&a[r * sst..(r + 1) * sst], &b[r * sst..(r + 1) * sst]);
+            if x[0] < 0 && y[0] < 0 { continue; }
+            checked += 1;
+            let (nx, ny) = (x[0].max(0) as usize, y[0].max(0) as usize);
+            if x[0] != y[0] || x[1..=nx] != y[1..=ny] {
+                diff_rows += 1;
+                let sy: std::collections::HashSet<i32> = y[1..=ny.min(sst - 1)].iter().copied().collect();
+                diff_cells += x[1..=nx.min(sst - 1)].iter().filter(|c| !sy.contains(c)).count();
+            }
+        }
+        crate::say!("qsa_select_check pos {p0} rows {checked} top {top}: rows with a different cell list {diff_rows}, cells missing {diff_cells}");
+        Ok(())
     }
 
     /// See `QSA_SCORE_CHECK`. Leaves `score` as the old kernel wrote it (the caller then writes the chosen kernel's).
@@ -2157,7 +2186,13 @@ impl Backend for Gpu {
         } else {
             launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         }
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        if mw == 0 && *QSA_SELECT_CHECK && r0 == 0 && rows >= 64 { self.wait()?; self.qsa_select_check(score, sel, step, rows, nbs, top, sst)?; }
+        // Decode and verify steps (a few rows) keep the 1024-thread select: one row a step is latency, not throughput.
+        if mw == 0 && !*QSA_SELECT_OLD && rows >= 16 {
+            launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        }
         Ok(())
     }
 
