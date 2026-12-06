@@ -779,8 +779,30 @@ pub fn use_gpu(kind: Option<String>, device: usize) {
 pub fn gpu_enabled() -> bool { GPU_AT.get().is_some() }
 
 fn is_oom_error(e: &anyhow::Error) -> bool {
-    let s = format!("{e:#}").to_lowercase();
-    ["out_of_memory", "out of memory", "outofmemory", "out_of_device_memory"].iter().any(|k| s.contains(k))
+    if let Some(err) = e.downcast_ref::<cudarc::driver::result::DriverError>() {
+        return err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if let Some(err) = e.downcast_ref::<ash::vk::Result>() {
+        return matches!(*err, ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    }
+    if e.downcast_ref::<std::io::Error>().is_some_and(|err| err.kind() == std::io::ErrorKind::OutOfMemory) {
+        return true;
+    }
+    // HIP and some backend wrappers expose only a diagnostic string.
+    let s = format!("{e:#}").to_lowercase().replace('_', " ");
+    s.rsplit(':').next().is_some_and(|msg| msg.trim() == "device memory")
+        || s.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "oom")
+        || ["out of memory", "outofmemory", "out of device memory", "out of host memory",
+            "allocation failed", "alloc failed", "failed to allocate", "insufficient device memory",
+            "not enough device memory", "device memory exhausted", "hiperrormemoryallocation"].iter().any(|k| s.contains(k))
+}
+
+fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Error) {
+    if is_oom_error(error) {
+        *backend = None;
+    } else {
+        off.store(true, Relaxed);
+    }
 }
 
 /// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A non-OOM
@@ -801,7 +823,7 @@ fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>
     }
     let b = g.as_ref()?.as_deref()?;
     f(b).inspect_err(|e| {
-        if !is_oom_error(e) { off.store(true, Relaxed); }
+        gpu_failure(&mut *g, off, e);
         crate::say!("vision: {e:#}; that part runs on the CPU");
     }).ok()
 }
@@ -1014,6 +1036,21 @@ mod tests {
         assert!(is_oom_error(&anyhow::anyhow!("alloc failed: out of memory")));
         assert!(is_oom_error(&anyhow::anyhow!("VK_ERROR_OUT_OF_DEVICE_MEMORY")));
         assert!(!is_oom_error(&anyhow::anyhow!("vit_attn: head dim 256 not supported")));
+    }
+
+    #[test]
+    fn allocation_failures_discard_backend_for_retry() {
+        let off = AtomicBool::new(false);
+        let vk_oom = anyhow::Error::from(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).context("allocate buffer");
+        assert!(is_oom_error(&vk_oom));
+        for msg in ["memory allocation failed", "OOM", "allocation failed", "insufficient device memory", "device memory"] {
+            let mut backend = Some(());
+            gpu_failure(&mut backend, &off, &anyhow::anyhow!(msg));
+            assert!(backend.is_none() && !off.load(Relaxed), "{msg}");
+        }
+        let mut backend = Some(());
+        gpu_failure(&mut backend, &off, &anyhow::anyhow!("invalid device memory address"));
+        assert!(backend.is_some() && off.load(Relaxed));
     }
 
     #[test]
