@@ -728,6 +728,10 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="edevice">GPUs (such as 0 or 0,1)</label><input id="edevice" type="text" inputmode="numeric"></div>
       <div><label for="eunload">auto unload, seconds (0: never)</label><input id="eunload" type="number" min="0" step="60"></div>
     </div>
+    <div class="row">
+      <div><label for="emmproj">image projector (mmproj): full path, or none</label><input id="emmproj" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
+      <div><label for="eple">n-gram table (PLE): full path</label><input id="eple" placeholder="next to the model" autocomplete="off" spellcheck="false"></div>
+    </div>
     <div class="row" id="ecal" hidden style="margin-top:8px;align-items:center"><p class="note" style="flex:1">This model is not calibrated on this computer. Calibration measures the best prefill chunk and MTP drafts once (a few minutes) and later loads use them.</p><button id="ecalb" class="primary" type="button">calibrate</button></div>
     <div class="row" style="margin-top:8px;align-items:center"><p class="note" id="enote" style="flex:1">Changes apply when a model loads and stay until the server restarts.</p><button id="eapply" class="primary" type="button" data-ic="check">apply and reload</button></div>
   </div>
@@ -2474,18 +2478,22 @@ let known = [], hfFiles = [];   // models on this computer; files of the Hugging
 drop($('model'), o => { const m = known.find(m => m.id === o.value); return m ? modelRow(m, m === best(known), modelLabel(m.id, known.map(x => x.id))) : esc(o.textContent); });
 drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return f ? modelRow({ id: f.file, bytes: f.bytes }, f === best(hfFiles), hfLabel(f.file, hfFiles.map(x => x.file))) : esc(o.textContent); });
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
-const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload' };
+// The projector and n-gram table are kept per model: they go with the model that loads next, "" for the default.
+const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', emmproj: 'mmproj', eple: 'ple' };
+const EO_TEXT = ['ekv', 'edevice', 'emmproj', 'eple'];
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && $(id).value !== '') o[EO[id]] = id === 'ekv' || id === 'edevice' ? $(id).value : Number($(id).value);
+  for (const id in EO) if ($(id).dataset.dirty && ($(id).value !== '' || id === 'emmproj' || id === 'eple'))
+    o[EO[id]] = EO_TEXT.includes(id) ? $(id).value.trim().replace(/^"(.*)"$/, '$1') : Number($(id).value);
   return o;
 }
 function showOpts(o) {
   if (!o) return;
   if (o.ctx_train) $('ectx').max = Math.max(o.ctx_train, o.ctx);
   for (const id in EO) if (!$(id).dataset.dirty) setv(id, o[EO[id]] ?? '');
+  $('emmproj').placeholder = o.mmproj_used ? 'now ' + o.mmproj_used : 'next to the model';
   $('ekv').sync();
   $('ecal').hidden = o.calibrated !== false;
   $('enote').textContent = (o.gpu ? '' : 'Running on the CPU: only context applies. ') + 'Changes apply when a model loads and stay until the server restarts.';
@@ -2866,6 +2874,15 @@ function selftest() {
     }],
     ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
       && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
+    ['load options', () => {
+      const ids = ['emmproj', 'eple', 'ecache'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
+      try {
+        $('emmproj').value = ' "/m/mmproj.gguf" '; $('eple').value = ''; $('ecache').value = '';
+        for (const i of ids) $(i).dataset.dirty = 1;
+        const o = engineOpts();
+        return o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o);
+      } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
+    }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
   const pre = el('pre'); pre.id = 'selftest'; pre.textContent = bad.length ? bad.join('\n') : 'selftest: ok';
