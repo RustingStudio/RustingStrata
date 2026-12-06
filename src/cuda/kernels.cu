@@ -1714,14 +1714,30 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 }
 #endif
 
-// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path.
+// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path, and RDNA3/4 (gfx11/gfx12) int8 WMMA.
 // SM: as in gemm_q (gemmis_*, the tiles of at most 32 positions, 16 x 16 outputs per warp).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || MMA_FMA
+// HIP has neither mma.sync nor CUDA's int8 tensor cores: it takes the __dp4a body or, where compat.h has the 8-bit
+// WMMA intrinsic, the GEMMI_WMMA body. Both keep the selection inside this family: a global `#define MMA_FMA 1` would
+// also flip the f16 prefill attention's CUDA-core branch, whose guards exclude STRATA_HIP but whose comment then lies
+// about why.
+#if STRATA_HIP
+#define GEMMI_DP4A 1
+#else
+#define GEMMI_DP4A MMA_FMA
+#endif
+// The 8-bit WMMA (compat.h): ~3 cycles a 16x16x16 tile against the f16 form's 16, but it accumulates int32, so a
+// weight scale needs its own fold. It runs where the card has the intrinsic and STRATA_HIP_WMMA is on.
+#if STRATA_HIP && STRATA_WMMA && GEMM_WMMA
+#define GEMMI_WMMA 1
+#else
+#define GEMMI_WMMA 0
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 80, XM = SM ? 32 : BM;  // smem pitch in bytes: 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
     constexpr int NB = 1;
 #else
     constexpr int NB = 2;
@@ -1739,7 +1755,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         int b = 0;
 #else
         int b = kb & 1;
@@ -1756,6 +1772,13 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
     const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
     float acc[2][4][4] = {};
+#if GEMMI_WMMA
+    // The WMMA path's own f32 accumulator, a float2 per slot as the 8-bit intrinsic's output: accw[t * NTW + nt][i]
+    // is position STRATA_WMMA_ROW(lane, i) of tile t, weight row wn + nt * 16 + (lane & 15) — the layout the tail of
+    // this function stores. It is separate from `acc` because a sum of int32 (the WMMA's D) is folded here with the
+    // activation and weight scales, while `acc` keeps the dp4a and tensor-core paths' per-lane shape untouched.
+    float accw[4][8] = {};
+#endif
     const int nk = n64;
     // W step kb is decoded into registers during step kb - 1's mma and stored after it.
     int lo0, hi0, lo1, hi1; float wd0, wm0;
@@ -1780,19 +1803,21 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb++) {
-#if !MMA_FMA
+#if !GEMMI_DP4A && !GEMMI_WMMA
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         const int b = 0;
 #else
         const int b = kb & 1;
 #endif
         constexpr int KS = scale32<T>() ? 32 : 16;  // depth of one mma (one weight scale)
         constexpr int MT = SM ? 1 : 2, NT8 = SM ? 2 : 4;
+        // The three bodies below fold the same int32 sums into acc[mt][nt][i]; GEMMI_WMMA writes the 8-bit WMMA's
+        // slots directly (i2f_small) and leaves the per-i scale to the store, since a lane's 8 slots share one X row.
         // X scales and sums of the step for this thread's rows (g, g + 8 of each mt), one vector load each.
         float2 xdv[2][2]; float4 xsv[2][2];
         #pragma unroll
@@ -1803,7 +1828,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                 xdv[mt][i] = *(const float2*)xd[b][r];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)xsum[b][r];
             }
-#if MMA_FMA
+#if GEMMI_DP4A && !GEMMI_WMMA
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -1866,6 +1891,44 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         }
         __syncthreads();
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#elif GEMMI_WMMA
+        // One int8 WMMA per 16 columns, its int32 sum folded into the f32 accumulator with this position's activation
+        // scale and the 16-group's weight scale d (and min m). A lane's 8 slots are 8 positions of one weight row:
+        // accw[mt * NTW + nt][i] is position STRATA_WMMA_ROW(lane, i) of tile mt, weight row wn + nt * 16 + (lane & 15).
+        constexpr int NTW = SM ? 1 : 2;
+        const int l16 = lane & 15, w0 = STRATA_WMMA_K0(lane);
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            #pragma unroll
+            for (int s = 0; s < KS / 16; s++) {
+                const int kk = h * KS + s * 16, gi = kk / 16;
+                strata_hip::strata_i8 sum[2][NTW];
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        strata_hip::strata_ik a = strata_hip::strata_ld_wmma_i8(&xq[0][(wm + mt * 16 + l16) * P + kk + w0]);
+                        strata_hip::strata_ik bw = strata_hip::strata_ld_wmma_i8(&wq[(wn + nt * 16 + l16) * P + kk + w0]);
+                        sum[mt][nt] = strata_hip::strata_wmma_i8(a, bw, strata_hip::strata_i8_zero());
+                    }
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        const float2 dm = *(const float2*)&wdm[gi][wn + nt * 16 + l16];
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                            const float2 xs = *(const float2*)&xd[0][r];
+                            float f = (float)sum[mt][nt][i] * ((kk / 32 ? xs.y : xs.x) * dm.x);
+                            if (QI<T>::MIN) f -= ((const float*)&xsum[0][r])[gi] * dm.y;
+                            accw[mt * NTW + nt][i] += f;
+                        }
+                    }
+            }
+        }
+        __syncthreads();
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
@@ -1912,6 +1975,30 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         if (kb + 1 < nk) stw();
 #endif
     }
+#if GEMMI_WMMA
+    // [mt][nt] slot i is weight row n0 + wn + nt * 16 + (lane & 15) of position wm + mt * 16 +
+    // STRATA_WMMA_ROW(lane, i); the two differently-shaped tiles (SM's 32 x 32, the big one's 64 x 64) fall out of
+    // (NTW, MT) alone.
+    {
+        constexpr int NTW = SM ? 1 : 2, MTT = SM ? 1 : 2;
+        const int l16 = lane & 15;
+        #pragma unroll
+        for (int mt = 0; mt < MTT; mt++)
+            #pragma unroll
+            for (int nt = 0; nt < NTW; nt++) {
+                int n = n0 + wn + nt * 16 + l16;
+                if (n >= rows) continue;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                    if (r >= tl.cnt) continue;
+                    float* yr = y + (size_t)(tl.m0 + r) * y_stride;
+                    float v = (float)accw[mt * NTW + nt][i] * sc;
+                    yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
+                }
+            }
+    }
+#else
     #pragma unroll
     for (int mt = 0; mt < (SM ? 1 : 2); mt++)
         #pragma unroll
@@ -1928,6 +2015,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                     yr[n + e] = act == 0 ? v : act == 1 ? silu(yr[n + e]) * v : yr[n + e] + v;
                 }
             }
+#endif
 }
 
 // gemmi_q in steps of S (64-deep K steps per barrier), taken only by gemmis_q6_k on sm_80+. Its loop shape makes ptxas
@@ -1939,7 +2027,7 @@ template <int T, int SBB, int BM, bool SM, int S = 1>
 __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 64 * S + 16, XM = SM ? 32 : BM;  // smem pitch in bytes: S * 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+#if GEMMI_DP4A
     constexpr int NB = 1;
     static_assert(S == 1, "the dp4a path steps 64 deep");
 #else
@@ -1960,7 +2048,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A
         int b = 0;
 #else
         int b = (kb / S) & 1;
@@ -2010,13 +2098,13 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb += S) {
-#if !MMA_FMA
+#if !GEMMI_DP4A
         if (kb + S < nk) ldx(kb + S);
         if (kb + S < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + S < nk) ldw(kb + S);
-#if MMA_FMA
+#if GEMMI_DP4A
         const int b = 0;
 #else
         const int b = (kb / S) & 1;
@@ -2035,7 +2123,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
                 xdv[mt][i] = *(const float2*)&xd[b][r][2 * s];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)&xsum[b][r][4 * s];
             }
-#if MMA_FMA
+#if GEMMI_DP4A
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -2142,7 +2230,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 #endif
         }
         __syncthreads();
-#if MMA_FMA
+#if GEMMI_DP4A
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         if (kb + S < nk) stw();
@@ -2166,8 +2254,10 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
             }
 }
 
-#if MMA_FMA
+#if GEMMI_DP4A
 #define GEMMIS_S 0
+#elif GEMMI_WMMA
+#define GEMMIS_S 0  // gemmi_qs has no int8 WMMA body yet
 #else
 #define GEMMIS_S 1  // gemmis_q6_k takes gemmi_qs (not measured on the dp4a path)
 #endif

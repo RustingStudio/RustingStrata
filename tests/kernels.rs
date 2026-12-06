@@ -1749,6 +1749,45 @@ fn gemv_partial_superblocks_and_q2_0() {
     }
 }
 
+/// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
+/// per-row dot products of `as_seen` x and the dequantized weights. HIP runs it on the RDNA int8 dot (compat.h's
+/// `dp4a`), which sums a different integer order than the CUDA tensor-core mma: the reference is the same value
+/// (`gemmi_q` scales the same per-16 sums), so this holds on both.
+#[test]
+fn int8_gemm_dense_matches_reference() {
+    for (bk, gpu) in common::backends_except(&[]) {
+        let gpu = &*gpu;
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0] {
+            if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
+            for cols in [640, 2560] {
+                if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
+                // 42 rows take the sm-sized tile (gemmis_*), 3600 the dense one (gemmi_*: 57 x 2 blocks >= 112);
+                // 130 positions are a full 128-position tile and a partial one.
+                for (rows, m) in [(42, 130), (3600, 130)] {
+                    let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32 + 7);
+                    let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+                    let b = gpu.alloc(t.data.len()).unwrap();
+                    gpu.htod(t.data, &b, 0).unwrap();
+                    let dt = GpuTensor::new(t.ty, t.rows, t.cols, b);
+                    let xm = xs(m * cols);
+                    let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
+                    gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                    let mut wr = vec![0f32; cols];
+                    let mut want = vec![0f32; m * rows];
+                    for r in 0..rows {
+                        t.row(r, &mut wr);
+                        for (i, xv) in xm.chunks(cols).enumerate() {
+                            want[i * rows + r] = wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum();
+                        }
+                    }
+                    let e = rel_l2(&down::<f32>(gpu, &dym), &want);
+                    assert!(e <= 1e-4, "{bk} {} cols {cols} rows {rows}: int8 gemm rel err {e}", ty.name());
+                }
+            }
+        }
+    }
+}
+
 /// Per-type Vulkan pass/fail matrix over all `GgmlType` variants: dequant, GEMV/GEMV-N/GEMV-Q, MoE GEMV, dense
 /// and tiled GEMM, plus each type's largest shared-memory request. Synthetic raw blocks bypass `Backend::upload`, so
 /// native kernels run even for F16, which the loader converts. Vulkan only: run it with

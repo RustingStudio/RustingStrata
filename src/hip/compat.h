@@ -156,6 +156,45 @@ __device__ __forceinline__ strata_hk strata_ld_wmma_t(const unsigned short* p, i
     for (int i = 0; i < STRATA_WMMA_K; i++) r[i] = *(const _Float16*)(p + i * stride);
     return r;
 }
+
+// ---- int8 matrix cores: D[16x16] += A[16x16] * B^T[16x16], int8 operands, int32 accumulator ----
+// The fragment map is the f16 one above, at a byte a value: a lane's operand is STRATA_WMMA_K int8 of its own row at
+// its half-wave's k offset (gfx12: row lane & 15, k 8 * (lane >> 4); gfx11: the whole 16 bytes of row lane & 15,
+// lanes 16-31 repeating 0-15). The B side takes a [n][k] tile (the prefill GEMM's weight staging), which is the same
+// addressing. D: slot i is column lane & 15 and row STRATA_WMMA_ROW(lane, i), as for f16. The mapping is undocumented
+// by AMD (ROCm issue #6025); the evidence is radiance's libr4d/r4d_fp8_wmma.h, which measured it on gfx1201, and
+// llama.cpp's mma.cuh for gfx11.
+typedef int strata_ik __attribute__((ext_vector_type(STRATA_WMMA_K / 4)));
+typedef int strata_i8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ strata_ik strata_ld_wmma_i8(const signed char* p) {
+    union { strata_ik v; int d[STRATA_WMMA_K / 4]; } c;
+#if STRATA_WMMA_K == 8
+    const uint2 u = *(const uint2*)p;
+    c.d[0] = (int)u.x; c.d[1] = (int)u.y;
+#else
+    const uint4 u = *(const uint4*)p;
+    c.d[0] = (int)u.x; c.d[1] = (int)u.y; c.d[2] = (int)u.z; c.d[3] = (int)u.w;
+#endif
+    return c.v;
+}
+
+/// `neg_a`/`neg_b` are set so both operands are signed (the 8-bit WMMA has no sign in its encoding otherwise); the
+/// int32 accumulator fits this GEMM's 64-deep K step (64 * 127 * 127 = 2^20) with no clamping.
+__device__ __forceinline__ strata_i8 strata_wmma_i8(strata_ik a, strata_ik b, strata_i8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+#else
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#endif
+}
+
+__device__ __forceinline__ strata_i8 strata_i8_zero() {
+    strata_i8 z;
+#pragma unroll
+    for (int i = 0; i < 8; i++) z[i] = 0;
+    return z;
+}
 #endif
 
 }  // namespace strata_hip
