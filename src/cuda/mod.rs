@@ -1357,6 +1357,9 @@ impl Backend for Gpu {
         // Held through the registration, so two devices handed the same range cannot both register (or remap) it.
         let mut reg = PINNED_FILE.lock().unwrap();
         if reg.iter().any(|&(s, e)| s <= pa && pb <= e) { return Ok(true); }
+        // Ranges are the whole pages inside distinct tensors, so they never partly overlap; if one ever did, leave
+        // it to the ring rather than register (or remap) pages another range holds.
+        if reg.iter().any(|&(s, e)| s < pb && pa < e) { return Ok(false); }
         self.ctx.bind_to_thread()?;
         let mut last = sys::CUresult::CUDA_SUCCESS;
         for flags in [sys::CU_MEMHOSTREGISTER_READ_ONLY | sys::CU_MEMHOSTREGISTER_PORTABLE, sys::CU_MEMHOSTREGISTER_PORTABLE] {
@@ -2919,8 +2922,10 @@ impl Drop for Gpu {
         }
         // The last `Gpu` unregisters the file pages (portable, so any context can). If its context cannot be bound
         // the ranges stay listed: they are still registered.
+        // Counted under the registry's lock, which `pin_host` holds too: a `Gpu` created meanwhile either keeps the
+        // count above zero or finds the ranges already gone and registers them again.
+        let mut g = PINNED_FILE.lock().unwrap();
         if LIVE_GPUS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            let mut g = PINNED_FILE.lock().unwrap();
             if !g.is_empty() && self.ctx.bind_to_thread().is_ok() {
                 for (p, _) in g.drain(..) { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
             }
