@@ -197,18 +197,8 @@ impl Gpu {
         Ok(b.as_ref().unwrap().addr())
     }
 
-    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
-                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        let full_act = act;
-        let (same, act) = (act & SAME_X != 0, act & 3);
-        let _ = (same, n_x);
-        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else {
-            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
-        };
-        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none()
-            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 {
-            return self.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
-        }
+    fn gemm_grouped_blas(&self, ty: GgmlType, rows: usize, cols: usize, tiles_host: &[u64],
+                         x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         let blas = self.blas.as_ref().unwrap();
         let mut ex: Vec<(u64, usize, usize)> = Vec::new();
         let mut i = 0;
@@ -246,6 +236,7 @@ impl Gpu {
         }
         Ok(())
     }
+
     fn moe_idx(&self, items: &[(u64, usize, usize, usize)]) -> anyhow::Result<u64> {
         const WORDS: usize = 3 * MOE_ITEMS_MAX;
         const SLOTS: usize = 128;
@@ -795,6 +786,7 @@ const MARKS: usize = 64;
 const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ATT_DENSE_MAX: usize = 1 << 40;
 const BLAS_W_BYTES: usize = 384 << 20;
 const MOE_BATCH: usize = 32;
@@ -877,6 +869,28 @@ fn wmma_arch(arch: &str) -> bool {
 }
 
 impl Backend for Gpu {
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let full_act = act;
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let _ = (same, n_x);
+        let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
+        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none()
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+            return dot2(self);
+        }
+        match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if !MOE_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::say!("hipblas experts: {e:#}; the dot2 kernel takes over");
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn name(&self) -> &'static str { "hip" }
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
