@@ -1131,7 +1131,7 @@ impl Backend for Gpu {
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         let (rows, cols) = (w.rows, w.cols);
         let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
-        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X | crate::backend::MOE_GATE_X) == 0;
+        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
         let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
             && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok
             && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
