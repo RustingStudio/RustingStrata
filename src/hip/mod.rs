@@ -619,6 +619,17 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
         let dev = e.path().join("device");
         let t = read(dev.join("mem_info_vram_total"))?;
         if !ours(&dev, t) { return None }
+        // Integrated GPU (unified memory): the VRAM figure is only the BIOS carve-out, and compute allocations come
+        // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
+        if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
+            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
+            if std::env::var_os("STRATA_VERBOSE").is_some() {
+                eprintln!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
+                          total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
+            }
+            return Some(gt.saturating_sub(gu).min(avail));
+        }
         Some(t.saturating_sub(read(dev.join("mem_info_vram_used"))?))
     });
     let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
