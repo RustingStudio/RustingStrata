@@ -1240,14 +1240,17 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
-        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
-        // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
-        // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
+        // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
+        // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
-        if cache.is_some() && std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram() {
+        // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
+        // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
+        if let Some(cache) = cache.as_ref().filter(|_| std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram()) {
             let t0 = std::time::Instant::now();
             let mut bytes = 0usize;
-            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
+            let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
                 for name in crate::expert_cache::MATS {
                     let Ok(w) = m.w.layer(il, name) else { continue };
                     match gpu.pin_host(w.data) {

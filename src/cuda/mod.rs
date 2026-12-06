@@ -1338,6 +1338,44 @@ impl Backend for Gpu {
     // marks are events: `side_mark`/`main_mark` record the point a stream has reached, `main_waits`/`side_waits`
     // hold the other stream there (the callers in `prefill_ffn_pool` order the staging slots with them).
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_to(src, dst, off, &self.side) }
+
+    /// `cuMemHostRegister` of the whole pages inside `data` (the mapped model file: read-only where the driver takes
+    /// that flag, else plain), portable, so every device's `htod` DMAs from them without the ring. The edge pages
+    /// stay unpinned: tensors that share a page with a neighbour another device pinned never overlap a registration
+    /// (a copy touching them goes through the ring as before). The ranges are kept in `PINNED_FILE`, which every
+    /// device reads, and unregistered when the `Gpu` that registered them drops (before the mapping goes).
+    fn pin_cold_only(&self) -> bool { true }
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (pa, pb) = (a.div_ceil(PAGE) * PAGE, b & !(PAGE - 1));
+        if pb <= pa { return Ok(false); }
+        if PINNED_FILE.lock().unwrap().iter().any(|&(s, e, _)| s <= pa && pb <= e) { return Ok(true); }
+        self.ctx.bind_to_thread()?;
+        let mut last = sys::CUresult::CUDA_SUCCESS;
+        for flags in [sys::CU_MEMHOSTREGISTER_READ_ONLY | sys::CU_MEMHOSTREGISTER_PORTABLE, sys::CU_MEMHOSTREGISTER_PORTABLE] {
+            last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, flags) };
+            if last == sys::CUresult::CUDA_SUCCESS {
+                PINNED_FILE.lock().unwrap().push((pa, pb, self as *const Gpu as usize));
+                return Ok(true);
+            }
+        }
+        // The model file is a shared read-only mapping, and cards without CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_
+        // SUPPORTED (GeForce) refuse to register it (CUDA_ERROR_INVALID_VALUE): swap these pages in place for private
+        // anonymous ones holding the same bytes (same addresses, so every tensor slice stays valid) and pin those.
+        // This costs their size in RAM; the caller hands only the experts that can stage (`pin_cold_only`). Only when
+        // the model fits in RAM: else `weights::cold` would drop the anonymous pages and leave zeros behind.
+        let len = pb - pa;
+        if last == sys::CUresult::CUDA_ERROR_INVALID_VALUE && crate::weights::fits_ram() && remap_anon(pa, len) {
+            last = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
+            if last == sys::CUresult::CUDA_SUCCESS {
+                PINNED_FILE.lock().unwrap().push((pa, pb, self as *const Gpu as usize));
+                return Ok(true);
+            }
+        }
+        crate::say!("warning: registering {} MB of expert pages failed ({last:?}); their staging goes through the ring", len >> 20);
+        Ok(false)
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
     fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
@@ -2175,6 +2213,7 @@ impl Backend for Gpu {
         let start = data.as_ptr() as usize;
         let inside = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
         self.pinned.lock().unwrap().iter().any(inside) || SHARED_HOST.lock().unwrap().iter().any(inside)
+            || PINNED_FILE.lock().unwrap().iter().any(|&(s, e, _)| start >= s && start + data.len() <= e)
     }
 
     fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
@@ -2839,11 +2878,49 @@ impl Drop for CudaSharedHost {
     fn drop(&mut self) { SHARED_HOST.lock().unwrap().retain(|&(p, _)| p != self.1); }
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+}
+
+#[cfg(not(target_os = "linux"))]
+fn remap_anon(_pa: usize, _len: usize) -> bool { false }
+
+/// Replaces the pages `[pa, pa+len)` of a read-only file mapping with private anonymous pages holding the same bytes.
+#[cfg(target_os = "linux")]
+fn remap_anon(pa: usize, len: usize) -> bool {
+    const PROT_RW: i32 = 0x1 | 0x2;
+    const MAP_PRIVATE_ANON_FIXED: i32 = 0x02 | 0x20 | 0x10;
+    let mut tmp = Vec::<u8>::with_capacity(len);
+    unsafe {
+        std::ptr::copy_nonoverlapping(pa as *const u8, tmp.as_mut_ptr(), len);
+        tmp.set_len(len);
+        let r = mmap(pa as *mut _, len, PROT_RW, MAP_PRIVATE_ANON_FIXED, -1, 0);
+        if r as usize != pa { return false; }
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), pa as *mut u8, len);
+    }
+    true
+}
+
+/// Pages of the mapped model file `pin_host` registered (start, end, the `Gpu` that registered them): portable, so
+/// every device's `htod` DMAs from them; the registering `Gpu` unregisters them when it drops.
+static PINNED_FILE: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+        }
+        let me = self as *const Gpu as usize;
+        let mine: Vec<usize> = {
+            let mut g = PINNED_FILE.lock().unwrap();
+            let v = g.iter().filter(|r| r.2 == me).map(|r| r.0).collect();
+            g.retain(|r| r.2 != me);
+            v
+        };
+        if !mine.is_empty() && self.ctx.bind_to_thread().is_ok() {
+            for p in mine { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
         }
     }
 }
