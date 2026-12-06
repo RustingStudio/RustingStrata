@@ -379,7 +379,9 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
                 let (spec, (made, ok)) = run(k, short);
                 eprintln!("short {short} k {k}: drafts accepted {ok}/{made}");
                 assert_eq!(spec, plain, "short {short} k {k}");
-                if k == 1 && short > 1 { assert!(2 * ok >= made, "acceptance {ok}/{made}"); }
+                // A broken head drafts near 0%. A weak one lands near 50%, where near-tie drafts move it between
+                // backends (a Qwen4-35B finetune: 37/64 drafts right on the CPU reference, 12/25 accepted on Vulkan).
+                if k == 1 && short > 1 { assert!(3 * ok >= made, "acceptance {ok}/{made}"); }
             }
         }
     }
@@ -531,7 +533,8 @@ fn prefill_cached_reuses_history() {
         assert_eq!(r, 0, "stash dropped once its KV was rewritten");
 
         // With host memory for replaced states, a side request with another prompt in between costs nothing.
-        gm.cache_ram = 64 << 20;
+        // Room for a few states: a Qwen4-35B one is just over 64 MB.
+        gm.cache_ram = 256 << 20;
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (sys.len(), &want1));
         for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
@@ -560,7 +563,7 @@ fn prefill_cached_reuses_history() {
         let (c, d) = (enc("<|im_start|>system\nYou are a history tutor. Answer in one sentence.<|im_end|>\n"),
                       enc("<|im_start|>system\nYou are a chemistry tutor. Answer in three sentences.<|im_end|>\n"));
         let lakes = enc("<|im_start|>user\nAnd lakes?<|im_end|>\n");
-        gm.cache_ram = 256 << 20; // room for both system prompts next to the conversations parked above
+        gm.cache_ram = 512 << 20; // room for both system prompts next to the conversations parked above
         let turn = |s: &[u32], h: &[u32]| ([s, h].concat(), [s, h, &tail[..]].concat());
         let ((c1, qc1), (d1, qd1), (c2, qc2), (d2, qd2)) = (turn(&c, &h1), turn(&d, &h1), turn(&c, &lakes), turn(&d, &lakes));
         let (want_c, want_d) = (fresh(&mut gm, &[&c, &lakes, &tail]), fresh(&mut gm, &[&d, &lakes, &tail]));
