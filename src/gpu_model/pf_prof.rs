@@ -56,10 +56,20 @@ pub struct Pp {
     last: Instant,
     gap: f64,
     acc: [f64; N],
+    reported: Cell<bool>,
 }
 
 impl Drop for Pp {
-    fn drop(&mut self) { if self.on { ACTIVE.with(|c| c.set(false)); } }
+    fn drop(&mut self) {
+        if !self.on { return; }
+        ACTIVE.with(|c| c.set(false));
+        // A chunk that failed before `report`: its score and waits must not land on the next chunk's line.
+        if !self.reported.get() {
+            SCORE.with(|c| c.set(0.0));
+            WAIT_IN.with(|c| c.set(0.0));
+            WAIT_OUT.with(|c| c.set(0.0));
+        }
+    }
 }
 
 impl Pp {
@@ -72,7 +82,7 @@ impl Pp {
         }
         let now = Instant::now();
         let gap = LAST.with(|c| c.get()).map_or(0.0, |l| (now - l).as_secs_f64());
-        Ok(Pp { on, start: now, last: now, gap, acc: [0.0; N] })
+        Ok(Pp { on, start: now, last: now, gap, acc: [0.0; N], reported: Cell::new(false) })
     }
 
     pub fn mark(&mut self, g: &dyn crate::backend::Backend, cat: usize) -> anyhow::Result<()> {
@@ -87,6 +97,7 @@ impl Pp {
     /// Print the chunk's line: part (first layer), chunk start position, tokens, total and each component in ms.
     pub fn report(&self, first: usize, pos: usize, t: usize) {
         if !self.on { return; }
+        self.reported.set(true);
         let score = SCORE.with(|c| c.replace(0.0));
         let (wi, wo) = (WAIT_IN.with(|c| c.replace(0.0)), WAIT_OUT.with(|c| c.replace(0.0)));
         let mut s = format!("pf_prof part L{first} pos {pos} t {t} total {:.1}", (self.last - self.start).as_secs_f64() * 1e3);

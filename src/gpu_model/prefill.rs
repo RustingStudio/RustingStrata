@@ -276,8 +276,9 @@ impl GpuModel<'_> {
         let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
         let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
         for part in rest.iter_mut() {
+            // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
             while pinned && part.hand.len() < 2 {
-                let Some(b) = part.gpu.alloc_shared_host(cap)? else { break };
+                let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
                 part.hand.push(b);
             }
             if part.hand.is_empty() { pools.push((None, None)); continue; }
@@ -298,7 +299,9 @@ impl GpuModel<'_> {
             Ok(ok)
         }
         let mut leftovers: Vec<(usize, Receiver<Pool>)> = Vec::new();
-        let res = std::thread::scope(|sc| -> anyhow::Result<()> {
+        // A panic on this (the head's) thread must not skip the reattachment below: the server catches a request's
+        // panic and keeps the model, which would be left without its later parts.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| std::thread::scope(|sc| -> anyhow::Result<()> {
             let (mut txs, mut rxs) = (Vec::with_capacity(n), Vec::with_capacity(n));
             for _ in 0..n { let (tx, rx) = sync_channel::<Hand>(1); txs.push(Some(tx)); rxs.push(Some(rx)); }
             let head_tx = txs[0].take().unwrap();
@@ -330,6 +333,8 @@ impl GpuModel<'_> {
                                 true
                             }
                         };
+                        // A part with a next part ends `prefill_chunk_to` with a blocking `dtoh` on the stream that ran
+                        // the upload, so that upload is done here too; only the last part needed the `sync` above.
                         if let (Some(b), Some(back)) = (hin.buf.take(), &back) { let _ = back.send(b); }
                         if !go { break; }
                     }
@@ -353,13 +358,13 @@ impl GpuModel<'_> {
                 }
             }
             r
-        });
+        })));
         // Every buffer is back in its hop's return channel (or lost with an error, then allocated again next time).
         for (i, rrx) in leftovers { rest[i].hand.extend(rrx.try_iter()); }
         let mut acc = None;
         for mut b in rest.into_iter().rev() { b.next = acc; acc = Some(b); }
         self.next = acc;
-        res
+        res.unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
 
     /// Image rows of a prompt in one batched forward, up to a chunk. Returns how many rows it ran: 0 when this model
