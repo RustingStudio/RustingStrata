@@ -53,6 +53,41 @@ fn to_rgb(img: DynamicImage) -> Rgb {
     img.to_rgb8()
 }
 
+/// Read raw encoded image bytes once from a file path, `data:` URL, or `http(s)` URL.
+pub fn load_bytes(src: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        return decode_data_url(rest);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return fetch_url(src);
+    }
+    let path = Path::new(src);
+    std::fs::read(path).with_context(|| format!("read image {}", path.display()))
+}
+
+/// Read an image's `(width, height)` from encoded bytes without decoding its pixels.
+pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().context("guess image format")?
+        .into_dimensions().context("read image dimensions")?;
+    Ok((w as usize, h as usize))
+}
+
+/// Read an image's `(width, height)` from a file path, `data:` URL, or `http(s)` URL without decoding its pixels.
+pub fn image_dimensions(src: &str) -> anyhow::Result<(usize, usize)> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        return dimensions_from_bytes(&decode_data_url(rest)?);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return dimensions_from_bytes(&fetch_url(src)?);
+    }
+    let path = Path::new(src);
+    let (w, h) = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?
+        .with_guessed_format().with_context(|| format!("guess image format {}", path.display()))?
+        .into_dimensions().with_context(|| format!("read image dimensions {}", path.display()))?;
+    Ok((w as usize, h as usize))
+}
+
 /// Load an image from a file path, a `data:` URL, or an `http(s)` URL.
 pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
     if let Some(rest) = src.strip_prefix("data:") {
@@ -355,5 +390,14 @@ mod tests {
         assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
         assert_eq!(r.status(), 302);
         assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn image_dimensions_reads_data_url_header() {
+        let img = RgbImage::new(37, 19);
+        let mut png = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+        assert_eq!(image_dimensions(&url).unwrap(), (37, 19));
     }
 }

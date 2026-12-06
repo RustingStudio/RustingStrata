@@ -455,6 +455,20 @@ impl Runner<'_> {
         live.prefill_cached(reused);
         Ok((logits, reused))
     }
+    /// Number of prefix rows `chat_image` would reuse for `keys` and `keep`, without mutating state.
+    fn cached_image_prefix(&self, keys: &[u32], keep: usize) -> usize {
+        match self {
+            Runner::Gpu(g) => g.cached_image_prefix(keys, keep),
+            _ => 0,
+        }
+    }
+    /// Temporarily ensure GPU 0 has at least `need` bytes of VRAM free while `f` runs.
+    fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        match self {
+            Runner::Gpu(g) => g.with_vram_room(need, f),
+            _ => f(),
+        }
+    }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
         match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
@@ -1092,30 +1106,181 @@ fn cpu_topology_groups(dir: &std::path::Path) -> usize {
     groups.len()
 }
 
-/// Decode and encode every `--image` with the projector at `mmproj`. The last call's encodings are kept by source:
-/// a chat client sends its images again with every turn.
-fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    use std::hash::{Hash, Hasher};
-    type Encoded = (u64, (usize, usize), Vec<Vec<f32>>);
-    static LAST: std::sync::Mutex<Vec<Encoded>> = std::sync::Mutex::new(Vec::new());
-    let mut last = std::mem::take(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut projector = None;
-    let mut kept = Vec::with_capacity(images.len());
-    for src in images {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (mmproj, src).hash(&mut h);
-        let key = h.finish();
-        if let Some(i) = last.iter().position(|e| e.0 == key) { kept.push(last.swap_remove(i)); continue; }
-        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
-        let img = vision::load_image(src)?;
-        let t0 = Instant::now();
-        let (feats, nx, ny) = vision::encode_image(projector, &img)?;
-        say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
-        kept.push((key, (nx, ny), feats));
+const IMAGE_CACHE_MAX_BYTES: usize = 512 << 20;
+const GRID_CACHE_MAX: usize = 1024;
+
+struct ImageCache {
+    entries: std::collections::VecDeque<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>, usize)>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl ImageCache {
+    const fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { entries: std::collections::VecDeque::new(), bytes: 0, max_bytes }
     }
-    let input = ImageInput { grids: kept.iter().map(|e| e.1).collect(), embeddings: kept.iter().map(|e| e.2.clone()).collect(), hashes: kept.iter().map(|e| e.0).collect() };
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = kept;
-    Ok(input)
+
+    fn get(&mut self, key: u64) -> Option<((usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> {
+        let i = self.entries.iter().position(|e| e.0 == key)?;
+        let e = self.entries.remove(i).unwrap();
+        let out = (e.1, std::sync::Arc::clone(&e.2));
+        self.entries.push_front(e);
+        Some(out)
+    }
+
+    fn insert(&mut self, key: u64, grid: (usize, usize), feats: std::sync::Arc<Vec<Vec<f32>>>) {
+        let sz: usize = feats.iter().map(|r| r.len() * 4).sum();
+        if sz > self.max_bytes { return; }
+        if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
+            self.bytes -= self.entries.remove(i).unwrap().3;
+        }
+        self.bytes += sz;
+        self.entries.push_front((key, grid, feats, sz));
+        while self.bytes > self.max_bytes {
+            if let Some(old) = self.entries.pop_back() { self.bytes -= old.3; } else { break; }
+        }
+    }
+}
+
+static IMAGE_CACHE: std::sync::Mutex<ImageCache> = std::sync::Mutex::new(ImageCache::with_max_bytes(IMAGE_CACHE_MAX_BYTES));
+static GRID_CACHE: std::sync::Mutex<std::collections::VecDeque<(u64, (usize, usize))>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn image_key(mmproj: &Path, src: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (mmproj, src).hash(&mut h);
+    h.finish()
+}
+
+fn cache_grid(key: u64, grid: (usize, usize)) {
+    let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|e| e.0 == key) { g.remove(i); }
+    g.push_front((key, grid));
+    while g.len() > GRID_CACHE_MAX { g.pop_back(); }
+}
+
+/// Compute the merged token grid `(nx, ny)` and cache hash for every image without running the vision encoder.
+/// When `keep_raw` is true, each cold miss reads the source once and returns its raw bytes so encoding decodes
+/// the exact same payload without re-fetching URLs or re-reading files.
+fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<u64>, Vec<Option<Vec<u8>>>)> {
+    let mut projector = None;
+    let mut grids = Vec::with_capacity(images.len());
+    let mut hashes = Vec::with_capacity(images.len());
+    let mut raw = Vec::with_capacity(images.len());
+    for src in images {
+        let key = image_key(mmproj, src);
+        hashes.push(key);
+        let hit = {
+            let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = g.iter().position(|e| e.0 == key) {
+                let e = g.remove(i).unwrap();
+                g.push_front(e);
+                Some(e.1)
+            } else {
+                None
+            }
+        };
+        if let Some(grid) = hit {
+            grids.push(grid);
+            raw.push(None);
+            continue;
+        }
+        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+        let (w, h, bytes) = if keep_raw {
+            let bytes = vision::load_bytes(src)?;
+            let (w, h) = vision::dimensions_from_bytes(&bytes)?;
+            (w, h, Some(bytes))
+        } else {
+            let (w, h) = vision::image_dimensions(src)?;
+            (w, h, None)
+        };
+        let grid = projector.count_tokens(w, h)?;
+        cache_grid(key, grid);
+        grids.push(grid);
+        raw.push(bytes);
+    }
+    Ok((grids, hashes, raw))
+}
+
+/// Encode only the images marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
+/// the peak VRAM required (when GPU vision is enabled) so `--vram-margin 0` can still run on the GPU.
+fn encode_images_for<F>(
+    mmproj: &Path,
+    images: &[String],
+    grids: &[(usize, usize)],
+    hashes: &[u64],
+    raw: &[Option<Vec<u8>>],
+    needed: &[bool],
+    reserve_vram: F,
+) -> anyhow::Result<Vec<Vec<Vec<f32>>>>
+where
+    F: FnOnce(usize, &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
+{
+    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); images.len()];
+    let mut missing: Vec<usize> = Vec::new();
+    {
+        let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, &key) in hashes.iter().enumerate() {
+            if !needed[i] { continue; }
+            if let Some((grid, feats)) = cache.get(key) {
+                anyhow::ensure!(grid == grids[i] && feats.len() == grids[i].0 * grids[i].1,
+                    "cached image grid {}x{} does not match prompt grid {}x{}", grid.0, grid.1, grids[i].0, grids[i].1);
+                out[i] = (*feats).clone();
+            } else {
+                missing.push(i);
+            }
+        }
+    }
+    if missing.is_empty() { return Ok(out); }
+    // Deduplicate missing images by cache key so repeated images in one prompt are encoded once.
+    let mut unique: Vec<usize> = Vec::new();
+    for &i in &missing {
+        if !unique.iter().any(|&j| hashes[j] == hashes[i]) { unique.push(i); }
+    }
+    let projector = VisionProjector::open(mmproj)?;
+    let vram_need = if vision::gpu_enabled() {
+        unique.iter().map(|&i| projector.vram_bytes(grids[i].0, grids[i].1)).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut encoded: Vec<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> = Vec::with_capacity(unique.len());
+    reserve_vram(vram_need, &mut || {
+        for &i in &unique {
+            let img = match raw.get(i).and_then(|b| b.as_deref()) {
+                Some(bytes) => vision::decode_bytes(bytes)?,
+                None => vision::load_image(&images[i])?,
+            };
+            let t0 = Instant::now();
+            let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
+            anyhow::ensure!((nx, ny) == grids[i] && feats.len() == grids[i].0 * grids[i].1,
+                "image changed between size check and encode ({}x{} vs {}x{})", nx, ny, grids[i].0, grids[i].1);
+            say!("image: {nx}x{ny} tokens encoded in {:.1} s", t0.elapsed().as_secs_f64());
+            encoded.push((hashes[i], (nx, ny), std::sync::Arc::new(feats)));
+        }
+        Ok(())
+    })?;
+    {
+        let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for &(key, grid, ref feats) in &encoded {
+            cache.insert(key, grid, std::sync::Arc::clone(feats));
+            cache_grid(key, grid);
+        }
+    }
+    for i in missing {
+        let key = hashes[i];
+        if let Some((_, _, feats)) = encoded.iter().find(|e| e.0 == key) {
+            out[i] = (**feats).clone();
+        }
+    }
+    Ok(out)
+}
+
+/// Decode and encode every `--image` with the projector at `mmproj`. Encodings are kept in a bounded LRU cache.
+fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
+    let (grids, hashes, raw) = image_grids(mmproj, images, true)?;
+    let needed = vec![true; images.len()];
+    let embeddings = encode_images_for(mmproj, images, &grids, &hashes, &raw, &needed, |_, f| f())?;
+    Ok(ImageInput { grids, embeddings, hashes })
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
@@ -5201,7 +5366,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let input = load_images(mmproj, &images)?;
+                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
+                    let input = ImageInput { grids, embeddings: vec![], hashes };
                     build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
                 })
             });
@@ -5289,17 +5455,26 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
-                let image_input = if images.is_empty() { None } else {
-                    let mmproj = e.mmproj_for(&l.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    Some(load_images(mmproj, &images)?)
-                };
-                let vision_prompt = match &image_input {
-                    Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
-                    None => None,
-                };
-                let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
-                Ok((image_input, vision_prompt, ids))
+                if images.is_empty() {
+                    return Ok((None, None, tok.encode(&prompt)?));
+                }
+                let mmproj = e.mmproj_for(&l.path);
+                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
+                let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
+                let grid_only = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
+                let p = build_image_prompt(tok, &grid_only, &images, &prompt)?;
+                // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
+                let first = ImageInput { grids: grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
+                let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                    .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
+                // Skip encoding images whose token spans are already in the KV prefix cache.
+                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&hashes), keep);
+                let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
+                let embeddings = encode_images_for(mmproj, &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
+                let ids = p.ids.clone();
+                Ok((Some(ImageInput { grids, embeddings, hashes }), Some((p, keep)), ids))
             })() {
                 Ok(x) => x,
                 Err(err) => {
@@ -5375,15 +5550,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => {
-                        // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                    Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
-                        let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
-                        let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
-                        let first = ImageInput { grids: input.grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
-                        let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
-                            .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, keep, &mut _live)?;
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
@@ -6594,5 +6763,27 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, Some(names(&["low", "medium", "high"]))), ["none", "low", "medium", "high"]);
         assert_eq!(e("raon1", Template::Xml, Some(names(&["none", "brief", "none"]))), ["none", "brief"]);
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
+    }
+
+    #[test]
+    fn image_cache_lru_keeps_multiple_contexts_and_evicts_oldest() {
+        // Budget of 32 bytes = two 16-byte (4-f32) entries.
+        let mut c = ImageCache::with_max_bytes(32);
+        let make = |n: usize, v: f32| std::sync::Arc::new(vec![vec![v; n]]);
+        c.insert(1, (2, 2), make(4, 1.0));
+        c.insert(2, (3, 3), make(4, 2.0));
+        // Accessing key 1 promotes it to MRU (and does not consume it).
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(1).unwrap().1[0][0], 1.0);
+        // Inserting key 3 evicts the LRU entry (key 2), keeping key 1 and key 3.
+        c.insert(3, (4, 4), make(4, 3.0));
+        assert!(c.get(2).is_none());
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(3).unwrap().0, (4, 4));
+        // An entry larger than the cache budget is skipped and does not evict existing entries.
+        c.insert(4, (8, 8), make(16, 4.0));
+        assert!(c.get(4).is_none());
+        assert_eq!(c.get(1).unwrap().0, (2, 2));
+        assert_eq!(c.get(3).unwrap().0, (4, 4));
     }
 }

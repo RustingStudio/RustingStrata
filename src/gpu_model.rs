@@ -1442,9 +1442,10 @@ impl<'a> GpuModel<'a> {
         };
         let mut i = from;
         for (span, e) in p.images.iter().zip(embs) {
-            let end = span.start + e.len();
+            let end = span.start + span.n_tokens();
             if end <= i { continue; }
             if span.start >= to { break; }
+            ensure!(e.len() == span.n_tokens(), "image at {} has {} embeddings, expected {}", span.start, e.len(), span.n_tokens());
             text(self, i, span.start.min(to), &mut logits, between)?;
             // `between` after each batched run, or after 64 rows one per forward.
             let (mut k, mut since) = (i.max(span.start) - span.start, 0);
@@ -1693,6 +1694,75 @@ impl<'a> GpuModel<'a> {
         Ok(serde_json::json!({"status": "ok", "reserve_mib": reserve.map(|r| r >> 20), "expert_slots": slots,
             "expert_slots_full": full_slots, "expert_cache_mib": bytes >> 20, "expert_cache_full_mib": full_bytes >> 20,
             "vram_free_mib": free_min >> 20, "devices": devices}))
+    }
+
+    /// Temporarily shrink GPU 0's expert cache so at least `need` bytes of VRAM are free while `f` runs (e.g.
+    /// vision encoding when `--vram-margin 0` left GPU 0 full), then grow the cache back to its previous budget.
+    pub fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut shrank = false;
+        let mut prev_budget = 0usize;
+        if need > 0 && let Some(cache) = self.cache.as_mut() {
+            self.gpu.sync_freed()?;
+            let free = self.gpu.mem_info()?.0;
+            if free < need {
+                prev_budget = cache.slot_bytes_total();
+                let want = (prev_budget + free).saturating_sub(need);
+                if cache.resize(self.m, &*self.gpu, want)? {
+                    self.gpu.graph_clear()?;
+                    self.gpu.sync_freed()?;
+                    shrank = true;
+                }
+            }
+        }
+        let res = f();
+        if shrank && let Some(cache) = self.cache.as_mut() {
+            let cur_budget = cache.slot_bytes_total();
+            let restore = (|| -> anyhow::Result<()> {
+                self.gpu.sync_freed()?;
+                let target = (cur_budget + self.gpu.mem_info()?.0)
+                    .saturating_sub(self.vram_margin)
+                    .min(prev_budget);
+                let resized = match cache.resize(self.m, &*self.gpu, target) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
+                        // (or 1-slot floor) so the cache is never left with empty pools.
+                        cache.resize(self.m, &*self.gpu, cur_budget)
+                            .or_else(|_| cache.resize(self.m, &*self.gpu, 0))
+                            .map_err(|r| anyhow::anyhow!("restoring expert cache failed ({r:#}) after {e:#}"))?;
+                        true
+                    }
+                };
+                if resized {
+                    self.gpu.graph_clear()?;
+                    self.gpu.sync_freed()?;
+                }
+                Ok(())
+            })();
+            restore?;
+        }
+        res
+    }
+
+    /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
+    /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
+    pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
+        let keep = keep.min(tokens.len().saturating_sub(1));
+        if keep == 0 { return 0; }
+        let t = self.tail();
+        let head = t.mtp.is_some() || t.dflash.is_some();
+        let (hit, own) = (self.saved_ids.len(), self.owner);
+        let stashed = if head { 0 } else {
+            self.sys.as_ref().filter(|_| self.sys_owner == own)
+                .map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 })
+        };
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        let best = if head { None } else {
+            self.parked.iter().filter(|p| p.owner == own && tokens[..keep].starts_with(&p.ids))
+                .map(|p| p.ids.len()).max()
+                .filter(|&n| n > stashed && !(extends && n <= hit))
+        };
+        if let Some(n) = best { n } else if extends { hit } else { stashed }
     }
 
     /// The part that computes the logits.
