@@ -221,17 +221,24 @@ impl Gpu {
         let w_buf = self.blas_buf(&self.blas_w, slot * 2)?;
         let xp = self.blas_buf(&self.blas_x, most * cols * 2)?;
         let yp = self.blas_buf(&self.blas_y, most * rows * 4)?;
-        for &(w, m0, cnt) in &ex {
-            launch!(self, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
-            launch!(self, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
-                    x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
-            if act == 0 {
-                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
-                                     0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
-            } else {
-                blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
-                launch!(self, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
-                        yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+        for (i, &(w, m0, cnt)) in ex.iter().enumerate() {
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
+                launch!(g, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
+                if act == 0 {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
+                                         0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
+                } else {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
+                    launch!(g, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
+                            yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+                }
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
             }
         }
         Ok(())
@@ -334,14 +341,21 @@ impl Gpu {
         while i < n {
             let (b, p) = round(i);
             let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
-            launch!(self, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
-                    wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
-            launch!(self, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
-                    x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
+                        wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
+                launch!(g, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
                 blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
-                                      xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
-                launch!(self, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
-                    c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+                                          xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                launch!(g, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                        c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
             i += b;
         }
         Ok(())
@@ -787,6 +801,7 @@ const ATT_QB: usize = 1024;
 const ATT_S_BYTES: usize = 768 << 20;
 static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ATT_DENSE_MAX: usize = 1 << 40;
 const BLAS_W_BYTES: usize = 384 << 20;
 const MOE_BATCH: usize = 32;
@@ -882,11 +897,12 @@ impl Backend for Gpu {
         }
         match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
             Ok(()) => Ok(()),
+            Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
             Err(e) => {
                 if !MOE_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::say!("hipblas experts: {e:#}; the dot2 kernel takes over");
                 }
-                Err(e)
+                dot2(self)
             }
         }
     }
