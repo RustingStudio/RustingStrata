@@ -363,7 +363,14 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
 | `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
 | `POST /api/load` | See [Chat page](#chat-page). |
+| `POST /api/unload` | Frees the model, as `--auto-unload` does. Also `/models/unload` as llama-server. See below. |
 | `GET /health` | See [HOSTING.md](HOSTING.md). |
+
+`POST /api/unload` needs the admin key. The body is empty, `{}`, or llama-server's `{"model": "name"}` (the name
+is not checked: one model is loaded at a time). A server with a key also takes a form post. A server without keys
+takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
+reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
+`"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
 
 ### Request fields
 
