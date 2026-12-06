@@ -133,7 +133,11 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
     for (il, l) in layers.iter().enumerate() {
         let Some((_, mats)) = l else { continue };
         for (i, name) in MATS.iter().enumerate() {
-            let Ok(w) = m.w.layer(il, name) else { give_back(); return Ok(None) };
+            let Ok(w) = m.w.layer(il, name) else {
+                give_back();
+                crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                return Ok(None);
+            };
             // A slot starts on an 8-byte word and is a whole number of them; F32 and BF16 rows are read as 16-byte
             // vectors, so the GEMV of such a tensor needs 16. Q4_K checks its own 16-byte load.
             let align = if matches!(w.ty, GgmlType::F32 | GgmlType::BF16) { 16 } else { 8 };
@@ -642,6 +646,13 @@ mod tests {
         let half = StubPin::new(move |_| Ok(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0), under.clone());
         assert!(map_experts(&m, &half, &layers, true).unwrap().is_none());
         assert_eq!(half.left_pinned(), 0, "the range the failed attempt registered is released again");
+
+        // A layer past the model's tensors: the lookup fails, and the fallback releases what it registered.
+        let mut gone = layers.clone();
+        gone.push(gone.iter().find(|l| l.is_some()).unwrap().clone());
+        let no_tensor = StubPin::new(|_| Ok(true), under.clone());
+        assert!(map_experts(&m, &no_tensor, &gone, true).unwrap().is_none(), "a missing tensor cannot be read in place");
+        assert_eq!(no_tensor.left_pinned(), 0, "the layers registered before the lookup are released");
 
         std::fs::remove_file(&p).ok();
     }
