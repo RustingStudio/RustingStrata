@@ -614,6 +614,7 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
 /// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
 /// Vulkan's memory budget already counts them.
 fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
+    static SHOWN_IGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok();
     let free_where = |ours: &dyn Fn(&std::path::Path, usize) -> bool| std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
         let dev = e.path().join("device");
@@ -621,12 +622,15 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
         if !ours(&dev, t) { return None }
         // Integrated GPU (unified memory): the VRAM figure is only the BIOS carve-out, and compute allocations come
         // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
+        // MemAvailable counts the pages of the model this process maps, so a pool sized from it over-allocates by
+        // that much; HIP.md says so where it explains the pool's placement.
         if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
             let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
                 .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
-            if std::env::var_os("STRATA_VERBOSE").is_some() {
-                eprintln!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
-                          total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
+            // Once per process: this runs on every mem_info, and the numbers are the load's, not each query's.
+            if std::env::var_os("STRATA_VERBOSE").is_some() && !SHOWN_IGPU.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
+                            total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
             }
             return Some(gt.saturating_sub(gu).min(avail));
         }
@@ -694,6 +698,15 @@ impl Backend for Gpu {
             }
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+    /// Unregister every range `pin_host` registered inside `data`. A range that only overlaps is left: it is part
+    /// of another registration, and the caller's bytes would come back with the range's own address.
+    fn unpin_host(&self, data: &[u8]) {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.write().unwrap().retain(|&(s, e, _)| {
+            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
+            true
+        });
     }
     /// `htod` from a range this registered reads `src` directly, without the ring.
     fn host_is_pinned(&self, data: &[u8]) -> bool {

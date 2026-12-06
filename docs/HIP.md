@@ -225,10 +225,14 @@ text can differ from the older kernels and from Vulkan at a near tie. `--fixed-e
 An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is system RAM from the GTT pool.
 
 - Free memory is read from the GTT pool, capped by the host's available RAM. amdgpu's VRAM figure is only the BIOS
-  carve-out (512 MB by default).
+  carve-out (512 MB by default). `MemAvailable` still counts the pages of the model file this process reads, so a
+  pool sized from it can over-allocate by the model's size and reclaim those pages back; leave a margin for them.
 - `STRATA_MAP_EXPERTS=1` registers the expert tensors' pages of the mapped model file with the device, and the
   kernels read every expert there. The experts take no device memory and are not copied at load. The CPU and the GPU
   share the page cache. The registered pages do not count against the GTT pool.
+- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check). Registered pages cannot be reclaimed, so a
+  model larger than RAM would leave nothing for the rest of the machine; the switch then falls back to the expert
+  pool with a message. A registration that fails does the same, and releases the ranges it had registered already.
 - Not measured: what happens when the host runs short of memory while the pages are registered.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
@@ -278,7 +282,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
-| `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. See [Integrated GPUs](#integrated-gpus). |
+| `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory; a model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
 | `STRATA_DS_PROF=1` | Prints timers of the forward (route, experts, attention). |

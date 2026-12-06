@@ -483,6 +483,14 @@ pub fn will_need(p: usize, n: usize) {
 /// Bytes of the GGUF files this process has mapped now.
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `MAPPED` as tests see it, and the ways to put it back after a fixture.
+#[cfg(test)]
+pub(crate) fn mapped() -> u64 { MAPPED.load(std::sync::atomic::Ordering::Relaxed) }
+#[cfg(test)]
+pub(crate) fn set_mapped(n: u64) { MAPPED.store(n, std::sync::atomic::Ordering::Relaxed) }
+#[cfg(test)]
+pub(crate) fn add_mapped(n: u64) { MAPPED.fetch_add(n, std::sync::atomic::Ordering::Relaxed); }
+
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
