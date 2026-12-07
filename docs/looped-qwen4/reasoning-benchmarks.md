@@ -17,9 +17,9 @@ target/release/rustingstrata serve --model $gguf --gpu --backend cuda --parallel
 
 For T=3, use `adapters/sushi/default_t3` and `--loop-depth 3`. For stock T=1, omit the loop options. Loop mode requires a context length divisible by four and within the model's trained limit. The server rejects calibration requests in loop mode because the calibrator measures stock inference. [Compatibility](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/docs/looped-qwen4/compatibility.md)
 
-## Setup
+## Baseline setup for the historical runs
 
-The quality and speed tables below describe the named experimental revisions on the original upstream baseline `90be912b`. The 128K tool-call retest identifies its own engine revision. The port to upstream `ef7877d4` has separate verification results in the pull request.
+The quality pilot and long-context measurements below used the named experimental revisions on upstream base `90be912b`. The 128K tool-call retest identifies its own engine revision. The final section reports the short speed and correctness checks repeated on upstream base `e24b563c`.
 
 All depths used Qwen4-35B-A3B UD-Q4_K_M with Q8_0 KV on a Windows workstation with an RTX 4070 Ti 12 GB. The RustingStrata build was `56176f45`, with six CPU threads, one slot, a 131,072-token context capacity, a prefill chunk size of 4,096 and MTP disabled. Each depth ran alone on the GPU. T=1 used the stock path. T=2 and T=3 used the pinned Sushi adapters for their respective depths. Generation was greedy with the same request and output budget within each suite. The published manifest records the selected IDs, pinned revisions and hashes. [Run manifest](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/docs/looped-qwen4/results/reasoning-q8-manifest.json)
 
@@ -97,3 +97,27 @@ The 130,753-token input leaves 319 output positions, so the larger Q8_0 cap was 
 The pinned BF16 reference picked the same next token as CUDA after a 39-token input at all depths. The T=3 CUDA replay reproduced every logit after restoring a 130,654-token prefix. In the 127-minute server test at T=3 and 128K, 14 of 21 cycles missed the expected repeat tool call. The cause is unresolved. [Correctness evidence](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/docs/looped-qwen4/correctness.md) · [Reference fixture generator](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/tools/looped_qwen4/adapter_fixtures.py)
 
 The small selections, one greedy attempt per item and specific hardware and quantization limit generalization. The BFCL result measures these short multi-turn scenarios. The separate 128K stability run still recorded missed repeat tool calls. [Known limitations](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/docs/looped-qwen4/known-limitations.md) · [Earlier speed runs](https://github.com/rislanov/RustingStrata/blob/fe4ebe371eda1e7bdb6f52961b349d5a567fcff8/docs/looped-qwen4/benchmarks.md)
+
+## Short CUDA benchmark on the synchronized branch
+
+This run used engine `d4142118` (upstream `e24b563c`), a locked Cargo release build (rustc 1.100.0) with the repository's native CPU flags, Windows 11, an i5-14600KF, 64 GB RAM and an RTX 4070 Ti 12 GB (driver 616.56, NVRTC 13.1). The UD-Q4_K_M GGUF revision was `85a51187d937d87d799be9a10fa30732ee31432c`. T=2 and T=3 used the corresponding Sushi bundles from the adapter revision above. Each process used one GPU, six CPU threads, Q8_0 KV, a 4,096-token context and MTP off. The built-in prose workload used 256 input tokens and generated 32 tokens. The table gives the engine's mean and range across five repetitions per depth.
+
+| Tokens/s, mean (min–max) | T=1 | T=2 | T=3 |
+| --- | ---: | ---: | ---: |
+| Prefill | 958.6 (692.0–1110.0) | 881.9 (521.0–1004.1) | 673.3 (487.4–755.2) |
+| Decode | 99.2 (96.6–100.6) | 75.6 (74.0–76.1) | 59.3 (57.8–59.8) |
+
+To repeat the timing with the same model and adapters, run from the repository root after the setup above. The JSON files contain the per-depth summaries.
+
+```powershell
+foreach ($depth in 1, 2, 3) {
+    $loopFlags = @()
+    if ($depth -gt 1) {
+        $loopFlags = @('--loop-adapter', "adapters/sushi/default_t$depth", '--loop-depth', "$depth")
+    }
+    target/release/rustingstrata bench --model $gguf --gpu --backend cuda --arena --prefill-cpu --threads 6 --kv q8 --mtp 0 --ctx 4096 --chunk 256 --vram-margin 512 --pp 256 --tg 32 --reps 5 --json-out "q8-t$depth.json" @loopFlags
+    if ($LASTEXITCODE) { throw "Benchmark failed at T=$depth" }
+}
+```
+
+**CUDA correctness on this build.** The compact T=2 and T=3 adapters matched the FP32 operator fixtures (largest absolute errors 2.86e−6 and 1.91e−6). All three depths reproduced logits exactly after checkpoint restore, reset, split prefill, cache branching and 1,024-token prefix replay. All three then failed the last assertion of the same test. A fresh 40-token prefill and a 39-token prefill followed by decode produced different logits (maximum absolute differences 0.597, 0.726 and 0.754 at T=1, T=2 and T=3). The incremental path selected token 279 at every depth, matching the archived BF16 reference for this input. The source of the full-logit difference remains open. To reproduce, set `STRATA_LOOP_GGUF` to the first GGUF shard and `STRATA_LOOP_BUNDLES` to the adapter root, then run `cargo test --release --locked --test loop_state -- checkpoint_and_reset --ignored --test-threads=1` on an exclusive CUDA device.
