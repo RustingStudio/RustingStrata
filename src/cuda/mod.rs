@@ -1520,6 +1520,8 @@ impl Backend for Gpu {
         r
     }
 
+    fn copy_beside_overlaps(&self) -> bool { true }
+
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
         self.copy_independent(f)
