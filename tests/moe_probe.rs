@@ -43,8 +43,12 @@ fn moe_probe() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         // (type, rows, cols, gate/up pair). The pair shares one x; down takes one x per slot.
-        for (ty, rows, cols, pair) in [(GgmlType::Q4K, 512, 2048, true), (GgmlType::Q5K, 2048, 512, false),
-                                       (GgmlType::Q6K, 2048, 512, false), (GgmlType::Q5K, 512, 2048, true)] {
+        // `PROBE_Q8=1` runs only the dense Q8_0 shapes below.
+        let only_q8 = std::env::var_os("PROBE_Q8").is_some();
+        let moe: &[(GgmlType, usize, usize, bool)] = if only_q8 { &[] } else {
+            &[(GgmlType::Q4K, 512, 2048, true), (GgmlType::Q5K, 2048, 512, false), (GgmlType::Q6K, 2048, 512, false), (GgmlType::Q5K, 512, 2048, true)]
+        };
+        for &(ty, rows, cols, pair) in moe {
             let mats = if pair { 2 } else { 1 };
             let d = data(ty, mats * ne * rows, cols, (rows ^ cols) as u32 + ty as u32);
             let dw = gpu.alloc(d.len()).unwrap();
@@ -76,9 +80,15 @@ fn moe_probe() {
                       ty.name(), if pair { " pair" } else { "     " }, digest(&down::<f32>(gpu, &dy)));
         }
         // Reference: dense GEMVs of about the same bytes, cold too (32 matrices in turn).
-        for (ty, rows, cols) in [(GgmlType::Q4K, 8192, 2048), (GgmlType::Q8_0, 4096, 2048), (GgmlType::Q8_0, 2048, 4096),
-                                 (GgmlType::Q5K, 8192, 2048), (GgmlType::Q6K, 8192, 2048)] {
-            let ts: Vec<GpuTensor> = (0..32).map(|i| {
+        // The Q8_0 ones are Qwen4's dense decode shapes: DeltaNet qkv and z, ssm_out / attn_output, attn_q, the
+        // hyper-connection up and down-inject, the shared expert's gate/up and down.
+        let dense = [(GgmlType::Q8_0, 8192, 2048), (GgmlType::Q8_0, 4096, 2048), (GgmlType::Q8_0, 2048, 4096),
+                     (GgmlType::Q8_0, 8192, 256), (GgmlType::Q8_0, 260, 8192), (GgmlType::Q8_0, 512, 2048),
+                     (GgmlType::Q8_0, 2048, 512), (GgmlType::Q4K, 8192, 2048), (GgmlType::Q5K, 8192, 2048),
+                     (GgmlType::Q6K, 8192, 2048), (GgmlType::Q6K, 248320, 2048)];
+        for (ty, rows, cols) in dense.into_iter().filter(|d| !only_q8 || d.0 == GgmlType::Q8_0) {
+            let nm = if rows * cols > 1 << 26 { 2 } else { 32 };
+            let ts: Vec<GpuTensor> = (0..nm).map(|i| {
                 let d = data(ty, rows, cols, i as u32 + 7);
                 let b = gpu.alloc(d.len()).unwrap();
                 gpu.htod(&d, &b, 0).unwrap();
@@ -90,9 +100,13 @@ fn moe_probe() {
             gpu.quant_xq(dx.addr(), cols, cols, 1, xq.addr()).unwrap();
             let dy = gpu.zeros::<f32>(rows).unwrap();
             let set = std::cell::Cell::new(0usize);
-            let run = || { let i = set.get(); set.set((i + 1) % 32); gpu.gemvq(&ts[i], 0, 0, xq.addr(), dy.addr(), rows, 1).unwrap(); };
+            let run = || { let i = set.get(); set.set((i + 1) % nm); gpu.gemvq(&ts[i], 0, 0, xq.addr(), dy.addr(), rows, 1).unwrap(); };
             let us = time(gpu, run);
-            eprintln!("{bk} {:5} dense    {rows:4}x{cols:4}         : {us:7.2} us {:6.1} GB/s", ty.name(), bytes as f64 / us / 1e3);
+            set.set(0);
+            run();
+            gpu.sync().unwrap();
+            eprintln!("{bk} {:5} dense    {rows:4}x{cols:4}         : {us:7.2} us {:6.1} GB/s digest {:016x}", ty.name(),
+                      bytes as f64 / us / 1e3, digest(&down::<f32>(gpu, &dy)));
         }
     }
 }
