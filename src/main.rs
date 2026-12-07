@@ -155,7 +155,7 @@ struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores with --gpu or --fast-cpu (Linux, Windows), else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores with --gpu or --fast-cpu (Linux, Windows, macOS), else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -620,7 +620,8 @@ impl Engine {
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
-        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize))
+        // `threads` 0 in a calibration file means unset.
+        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize).filter(|&n| n > 0))
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
@@ -1082,8 +1083,8 @@ fn global_pool(n: usize) {
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
-/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology, Windows asks for its processor cores;
-/// other platforms keep every logical CPU.
+/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology, Windows asks for its processor cores,
+/// macOS reads hw.physicalcpu; other platforms keep every logical CPU.
 fn physical_cores() -> Option<usize> {
     #[allow(unused_mut, unused_assignments)]
     let mut groups = 0;
@@ -1102,6 +1103,17 @@ fn physical_cores() -> Option<usize> {
         if len > 0 && unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } != 0 {
             groups = count_info_records(&buf[..(len as usize).min(buf.len())]);
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize,
+                            newp: *mut std::ffi::c_void, newlen: usize) -> std::ffi::c_int;
+        }
+        let (mut cores, mut len) = (0i32, size_of::<i32>());
+        // SAFETY: `cores` is an i32 and `len` its size, as hw.physicalcpu wants.
+        let ok = unsafe { sysctlbyname(c"hw.physicalcpu".as_ptr(), (&raw mut cores).cast(), &mut len, std::ptr::null_mut(), 0) };
+        if ok == 0 && cores > 0 { groups = cores as usize; }
     }
     let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
     (groups > 0).then(|| if avail > 0 { groups.min(avail) } else { groups })
