@@ -177,6 +177,30 @@ fn verify_matches_steps() {
     }
 }
 
+/// `verify` rows are bit for bit the same however the tokens are cut into forwards (one at a time, 4 at a time, all
+/// at once), so prefill and drafts may use any row count without changing greedy output.
+#[test]
+fn verify_rows_any_chunking() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris, the capital of Spain is Madrid, and the capital of Italy is Rome.").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        let ids = &ids[..ids.len().min(2 * gm.tmax())];
+        let mut runs = vec![];
+        for n in [1, 4, gm.tmax()] {
+            gm.reset().unwrap();
+            runs.push(ids.chunks(n).flat_map(|ch| gm.verify(ch).unwrap()).collect::<Vec<_>>());
+        }
+        eprintln!("{bk}: {} tokens, tmax {}", ids.len(), gm.tmax());
+        assert!(runs[1] == runs[0] && runs[2] == runs[0], "{bk}: verify rows depend on the chunking");
+    }
+}
+
 /// Greedy decoding with MTP speculation (`spec_step`, k = 1 to 3) gives the same tokens as plain steps. Same instance and fixed
 /// expert placement, so both runs see the same numerics.
 #[test]

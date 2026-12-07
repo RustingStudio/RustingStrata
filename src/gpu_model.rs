@@ -1641,7 +1641,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// The most rows `step_batch` takes (0: this model has no batched decode).
-    /// Most tokens of one `verify` forward on this backend (4 on CUDA, `TMAX` on Vulkan).
+    /// Most tokens of one `verify` forward on this backend (4 on HIP, `TMAX` on CUDA and Vulkan).
     pub fn tmax(&self) -> usize { self.gpu.verify_rows() }
 
     pub fn batch_cap(&self) -> usize { if self.parts().all(|p| p.bt.is_some()) { self.bt.as_ref().map_or(0, |b| b.cap) } else { 0 } }
