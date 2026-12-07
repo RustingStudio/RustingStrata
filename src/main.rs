@@ -155,7 +155,7 @@ struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores on Linux with --gpu or --fast-cpu, else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores with --gpu or --fast-cpu (Linux, Windows), else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -1075,24 +1075,48 @@ struct ImageInput {
     hashes: Vec<u64>,
 }
 
-/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
-/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology; other platforms keep every logical CPU.
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
 /// `threads`: that size is for that load only.
 fn global_pool(n: usize) {
     if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
 }
 
+/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
+/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology, Windows asks for its processor cores;
+/// other platforms keep every logical CPU.
 fn physical_cores() -> Option<usize> {
+    #[allow(unused_mut, unused_assignments)]
+    let mut groups = 0;
     #[cfg(target_os = "linux")]
+    { groups = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu")); }
+    #[cfg(windows)]
     {
-        let groups = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu"));
-        let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
-        if groups > 0 {
-            return Some(if avail > 0 { groups.min(avail) } else { groups });
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> i32;
+        }
+        const RELATION_PROCESSOR_CORE: u32 = 0;
+        let mut len = 0u32;
+        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+        let mut buf = vec![0u8; len as usize];
+        if len > 0 && unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } != 0 {
+            groups = count_info_records(&buf[..(len as usize).min(buf.len())]);
         }
     }
-    None
+    let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
+    (groups > 0).then(|| if avail > 0 { groups.min(avail) } else { groups })
+}
+
+/// Records in a `GetLogicalProcessorInformationEx` buffer: each starts with its relationship and its size (two u32).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_info_records(buf: &[u8]) -> usize {
+    let (mut off, mut n) = (0, 0);
+    while let Some(size) = buf.get(off + 4..off + 8).map(|b| u32::from_ne_bytes(b.try_into().unwrap()) as usize) {
+        if size < 8 { break; }
+        off += size;
+        n += 1;
+    }
+    n
 }
 
 /// Distinct `thread_siblings_list` values under `dir` (one per physical core).
@@ -3831,6 +3855,30 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     space
 }
 
+/// Whether trial `t`'s MTP depth is backed by its measurement. Drafts only speed decode, so a depth must beat the
+/// decode of every measured lower depth (0 included: the baseline) by `calibrate::MIN_GAIN`. Otherwise prefill
+/// noise or a near tie picks a depth whose drafts do not pay for themselves (mtp 2 almost won with decode 9.7 tok/s
+/// against 12.2 without drafts, on a higher prefill reading).
+fn mtp_supported(t: &calibrate::Trial, trials: &[calibrate::Trial]) -> bool {
+    let depth = |t: &calibrate::Trial| t.knobs.i("mtp").unwrap_or(0);
+    let decode = |t: &calibrate::Trial| {
+        let v: Vec<f64> = t.measurements.iter().filter(|m| m.valid()).map(|m| m.decode_tok_s).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    };
+    let d = depth(t);
+    if d == 0 { return true; }
+    let Some(own) = decode(t) else { return false };
+    trials.iter().filter(|u| u.error.is_none() && u.workloads == t.workloads && depth(u) < d)
+        .filter_map(decode).all(|lower| own >= calibrate::MIN_GAIN * lower)
+}
+
+/// The best full-matrix trial whose MTP depth its measurement backs; the search's own best when it is backed.
+fn backed_best(result: &calibrate::SearchResult) -> Option<calibrate::Trial> {
+    if mtp_supported(&result.best, &result.trials) { return None; }
+    result.trials.iter().filter(|t| t.error.is_none() && t.workloads == result.best.workloads && mtp_supported(t, &result.trials))
+        .max_by(|a, b| a.score.total_cmp(&b.score)).cloned()
+}
+
 /// A prompt plus its reply must fit the context the measurement will run at; the old calibrate checked this and the
 /// diagnostic is much more useful than a run of failed samples ending in "no successful measurement".
 fn check_workload_ctx(s: &CalibSettings) -> anyhow::Result<()> {
@@ -4039,8 +4087,12 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
-    let result = calibrate::search(&space, &workloads, &cfg, &Objective::balanced(), &base_knobs, baseline, &mut measure)?;
+    let mut result = calibrate::search(&space, &workloads, &cfg, &Objective::balanced(), &base_knobs, baseline, &mut measure)?;
     anyhow::ensure!(result.best.error.is_none(), "no successful measurement; calibration not written");
+    if let Some(b) = backed_best(&result) {
+        say!("{}: its decode does not beat fewer drafts, taking {} instead", result.best.knobs.label(), b.knobs.label());
+        result.best = b;
+    }
     // The baseline competes at score calibrate::MIN_GAIN, so this only happens when the baseline measurement itself failed. Never
     // write a setting that cannot be shown to beat the defaults.
     if result.best.score < 1.0 {
@@ -6055,6 +6107,44 @@ mod flag_tests {
         std::fs::create_dir_all(d.join("cpufreq")).unwrap();
         assert_eq!(cpu_topology_groups(&d), 2);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// One `GetLogicalProcessorInformationEx` record per core, each as long as its size field says.
+    #[test]
+    fn info_records_follow_their_sizes() {
+        let rec = |size: u32| { let mut r = vec![0u8; size as usize]; r[4..8].copy_from_slice(&size.to_ne_bytes()); r };
+        let buf: Vec<u8> = [48, 48, 80, 48].into_iter().flat_map(rec).collect();
+        assert_eq!(super::count_info_records(&buf), 4);
+        assert_eq!(super::count_info_records(&buf[..100]), 2);  // the third header is cut off
+        assert_eq!(super::count_info_records(&[]), 0);
+        assert_eq!(super::count_info_records(&[0; 16]), 0);  // a zero size ends the walk
+    }
+
+    /// An MTP depth wins only when its decode beats every lower depth measured; a prefill swing cannot carry it.
+    #[test]
+    fn calibrate_keeps_mtp_depths_the_decode_backs() {
+        use rusting_strata::calibrate::{Knobs, Measurement, SearchResult, Trial};
+        let t = |mtp: f64, prefill: f64, decode: f64, score: f64| {
+            let mut k = Knobs::default();
+            k.set("chunk", 4096.0); k.set("mtp", mtp); k.set("short", 32.0);
+            Trial { knobs: k, measurements: vec![Measurement { prefill_tok_s: prefill, decode_tok_s: decode, ..Default::default() }],
+                    score, error: None, elapsed_ms: 0, workloads: 1 }
+        };
+        // The 1.5.1 run of the issue: baseline 181/12.2, mtp 2 at 236/9.7 scored above it on prefill alone.
+        let base = t(0.0, 181.0, 12.2, 1.02);
+        let trials = vec![base.clone(), t(1.0, 239.0, 8.5, 0.959), t(4.0, 236.0, 8.7, 0.963), t(2.0, 236.0, 9.7, 1.03)];
+        let result = |best: &Trial| SearchResult { best: best.clone(), baseline: vec![], trials: trials.clone(), samples_used: 3,
+                                                    stop_reason: "converged".into(), elapsed_ms: 0, seed: 1 };
+        assert!(!super::mtp_supported(&trials[3], &trials));
+        assert_eq!(super::backed_best(&result(&trials[3])).unwrap().knobs, base.knobs);
+        // Depth 4 must also beat depth 1, not only the baseline.
+        let mut more = trials.clone();
+        more.push(t(1.0, 180.0, 20.0, 1.2));
+        assert!(super::mtp_supported(&more[4], &more));
+        assert!(!super::mtp_supported(&t(4.0, 180.0, 19.0, 1.3), &more));
+        assert!(super::mtp_supported(&t(4.0, 180.0, 21.0, 1.3), &more));
+        // A backed winner stays.
+        assert!(super::backed_best(&result(&base)).is_none());
     }
 
     #[test]
