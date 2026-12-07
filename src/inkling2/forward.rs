@@ -501,7 +501,7 @@ impl<'a> Inkling2Model<'a> {
             unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
-        crate::say!("inkling2: {} layers (core {}..{} x{}), n_embd {}, n_head {} @ head_dim {}, n_head_kv {}, n_expert {}, used {}, n_ff_exp {}, n_conv {}, window {}",
+        crate::detail!("inkling2: {} layers (core {}..{} x{}), n_embd {}, n_head {} @ head_dim {}, n_head_kv {}, n_expert {}, used {}, n_ff_exp {}, n_conv {}, window {}",
             cfg.n_layer, cfg.loop_start, cfg.loop_end, cfg.loop_count, cfg.n_embd, cfg.n_head, cfg.head_dim,
             cfg.n_head_kv, cfg.n_expert, cfg.n_used, cfg.n_ff_exp, cfg.n_conv, cfg.n_swa);
         let has = |n: &str| g.tensors.contains_key(n);
