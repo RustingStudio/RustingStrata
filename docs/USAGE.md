@@ -538,8 +538,10 @@ what every program holds. It needs the admin key and the main engine. `null` or 
 the model loaded with.
 
 - Experts that lose their slot run on the CPU, so answers go on, slower.
-- The answer has `status`, `reserve_mib`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
+- The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
   `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason.
+- `mapped: true` (`STRATA_MAP_EXPERTS`, see [HIP.md](HIP.md#integrated-gpus)) means the experts are read in place
+  and there are no slots to resize: the call is a no-op and only reports the memory still free.
 - The cache never goes below its floor, so check `vram_free_mib` against the reserve.
 - An error after the old slots are freed leaves the cache unusable. Load the model again.
 - The request follows PolyStrata's `POST /v1/vram`.
