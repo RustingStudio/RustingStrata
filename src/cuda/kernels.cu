@@ -6184,6 +6184,44 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
     x[i] += y;
 }
 
+// LoRA on expert rows, first half: tmp[row, r] = A_e[r] . x[row], 0 for a row that is skipped (gate[row] < 0 or e
+// out of range; e = ids[row], or 0 when the adapter has one expert slice). x rows of n floats, or with xq the int8
+// rows of quant_xq for `rows` rows. Grid (rows, rank).
+extern "C" __global__ void lora_a(const float* A, int rank, int n, int nexp, const float* x, const signed char* xq,
+                                  int rows, const int* ids, const int* gate, float* tmp) {
+    int row = blockIdx.x, r = blockIdx.y, e = nexp == 1 ? 0 : ids[row];
+    if (gate[row] < 0 || e < 0 || e >= nexp) { if (threadIdx.x == 0) tmp[row * rank + r] = 0.0f; return; }
+    const float* a = A + ((size_t)e * rank + r) * n;
+    float s = 0.0f;
+    if (xq) {
+        const signed char* q = xq + (size_t)row * n;
+        const float* sc = (const float*)(xq + (size_t)rows * n) + (size_t)row * (n / 32);
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s += a[i] * ((float)q[i] * sc[i >> 5]);
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s += a[i] * x[(size_t)row * n + i];
+    }
+    s = block_sum(s);
+    if (threadIdx.x == 0) tmp[row * rank + r] = s;
+}
+
+// Second half: y[d, o] += mult * sum over rows d*group .. of wts[row] * B_e[o] . tmp[row] (wts null: 1). Grid
+// (output rows, n / 256 rounded up): prefill has chunk * k rows, past the 65535 limit of y.
+extern "C" __global__ void lora_b(const float* B, int rank, int n, int nexp, const int* ids, const int* gate,
+                                  const float* wts, float mult, const float* tmp, int group, float* y) {
+    int o = blockIdx.y * blockDim.x + threadIdx.x, d = blockIdx.x;
+    if (o >= n) return;
+    float s = 0.0f;
+    for (int j = 0; j < group; j++) {
+        int row = d * group + j, e = nexp == 1 ? 0 : ids[row];
+        if (gate[row] < 0 || e < 0 || e >= nexp) continue;
+        const float* b = B + ((size_t)e * n + o) * rank;
+        float t = 0.0f;
+        for (int r = 0; r < rank; r++) t += b[r] * tmp[row * rank + r];
+        s += (wts ? wts[row] : 1.0f) * t;
+    }
+    y[(size_t)d * n + o] += mult * s;
+}
+
 extern "C" __global__ void kv_to_h(const u16* kc, const u16* vc, u16* k16, u16* v16, int rows, int n, int hd) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n / 8) return;

@@ -47,7 +47,9 @@ slice for that tensor is applied to every expert.
 
 - With `--fast-cpu` an adapter costs almost nothing: 8.7 tok/s against 8.5 without it (Ternary Bonsai 2B, rank-1
   adapter on 48 tensors, i5-8365U).
-- Without `--fast-cpu`, prefill runs token by token and decode is slower. MTP drafts still work.
+- On CUDA the per-expert `ffn_down_exps` part runs on the GPU, so prefill and decode keep their normal paths. On
+  Vulkan, and on files with rotated experts, an adapter makes prefill run token by token and decode slower. MTP
+  drafts still work.
 - Without `--fast-cpu`, targets such as `attn_output`, `ssm_out`, `ple_value` and `ffn_down_shexp` are held as F32 in
   host RAM and count toward `--max-ram`. The load prints the tensor count and the MB, and stops with an error when
   they do not fit. An adapter for every projection of a dense 27B model takes about 100 GB.

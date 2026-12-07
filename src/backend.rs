@@ -754,6 +754,17 @@ pub trait Backend: Send {
 
     fn moe_mailbox_optional(&self) -> bool { false }
 
+    /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
+    fn has_lora_rows(&self) -> bool { false }
+    /// LoRA delta of `rows` expert rows: y[d] += mult * sum over rows r of group d (r = d * group ..) of wts[r] *
+    /// B_e (A_e x[r]), where e = ids[r] (0 when `nexp` is 1) and rows with gate[r] < 0 are skipped (wts 0: weight 1).
+    /// A is nexp x rank x n, B nexp x ne x rank (f32). x rows of n floats, or with xq != 0 the `quant_xq` int8 rows of
+    /// all `rows`. tmp: rows * rank floats. y rows are ne apart.
+    fn lora_rows(&self, _a: u64, _b: u64, _rank: usize, _n: usize, _ne: usize, _nexp: usize, _x: u64, _xq: u64, _rows: usize,
+                 _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_rows not implemented", self.name())
+    }
+
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
     fn moe_prefetch_supported(&self) -> bool { false }
 

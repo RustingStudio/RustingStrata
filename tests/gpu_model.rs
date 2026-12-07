@@ -1244,3 +1244,103 @@ fn vram_reserve_shrinks_and_regrows_the_expert_cache() {
         if all_in { assert_eq!(argmaxes(&mut gm, &ids), before, "{bk}: every expert back in VRAM"); }
     }
 }
+
+/// A LoRA GGUF (F32, llama.cpp names `<target>.lora_a` / `.lora_b`) with `adapter.lora.alpha` = rank, so m = scale.
+/// Each target is (name, in_dim, out_dim, n_expert); the factors are small random values.
+fn lora_file(targets: &[(String, usize, usize, usize)], rank: usize, sa: f32, sb: f32) -> std::path::PathBuf {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0 };
+    let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+    let (mut b, mut data, mut off) = (Vec::new(), Vec::new(), 0u64);
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend((2 * targets.len() as u64).to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    s(&mut b, "adapter.lora.alpha");
+    b.extend(6u32.to_le_bytes());
+    b.extend((rank as f32).to_le_bytes());
+    for (name, in_dim, out_dim, ne) in targets {
+        for (suf, dims, sc) in [("lora_a", [*in_dim, rank, *ne], sa), ("lora_b", [rank, *out_dim, *ne], sb)] {
+            s(&mut b, &format!("{name}.{suf}"));
+            let nd = if *ne > 1 { 3 } else { 2 };
+            b.extend((nd as u32).to_le_bytes());
+            for d in &dims[..nd] { b.extend((*d as u64).to_le_bytes()); }
+            b.extend(0u32.to_le_bytes());
+            b.extend(off.to_le_bytes());
+            let n: usize = dims.iter().product();
+            for _ in 0..n { data.extend((rnd() * sc).to_le_bytes()); }
+            while data.len() % 32 != 0 { data.push(0); }
+            off = data.len() as u64;
+        }
+    }
+    while b.len() % 32 != 0 { b.push(0); }
+    b.extend(data);
+    let p = std::env::temp_dir().join(format!("strata-gpu-lora-{}.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    p
+}
+
+/// GPU with a LoRA on the last layer's routed `ffn_down_exps` (per expert, run time): decode matches the old path (host
+/// deltas), and decode and chunked prefill add the same delta as the CPU, with experts on the GPU and on the CPU
+/// worker. The last layer only: on an earlier one the delta moves near-tie routes after it, and a sum in another order
+/// is then a different token.
+#[test]
+fn gpu_lora_matches_cpu_reference() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let c = &m.cfg;
+    let Some(name) = (0..c.n_layer).rev().map(|i| format!("blk.{i}.ffn_down_exps.weight")).find(|n| m.w.get(n).is_ok()) else {
+        eprintln!("SKIP: no routed experts");
+        return;
+    };
+    let lp = lora_file(&[(name, c.n_ff_exp, c.n_embd, c.n_expert)], 4, 0.05, 3.0);
+    let ml = Model::load_with_lora(&g, &[(lp.to_str().unwrap().to_string(), 1.0)]);
+    std::fs::remove_file(&lp).ok();
+    let ml = ml.unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type \
+                          safety, and concurrency. It enforces memory safety without a garbage collector.").unwrap();
+    // Past `short` (32), so `prefill` takes the chunked path.
+    assert!(ids.len() > 32, "{} tokens", ids.len());
+    let cpu = |m: &Model| { let mut st = State::new(&m.cfg); let mut l = vec![]; for &t in &ids { l = m.step(&mut st, t); } l };
+    let (cb, cl) = (cpu(&m), cpu(&ml));
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+    let sub = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p - q).collect::<Vec<f32>>();
+    let effect = diff(&cb, &cl);
+    eprintln!("CPU LoRA effect max |dlogit| {effect:.4}");
+    assert!(effect > 0.5, "the adapter must change the logits: {effect}");
+    for margin in [usize::MAX / 2, 512 << 20] {
+        // (backend, prefill logits, last decode logits); `host`: the deltas added on the host as on the old path.
+        let run = |mm: &Model, host: bool| -> Vec<(&'static str, Vec<f32>, Vec<f32>)> {
+            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { if host { std::env::set_var(v, "1") } else { std::env::remove_var(v) } } }
+            let r = common::backends().into_iter().map(|(bk, gpu)| {
+                let mut gm = GpuModel::load(mm, gpu, 256, 16, margin, 0).unwrap();
+                gm.adapt_every = 0;
+                // Decode first: the prefill's CPU share follows timing and leaves its experts in the cache.
+                let mut dec = vec![];
+                for &t in &ids { dec = gm.step(t).unwrap(); }
+                gm.reset().unwrap();
+                let pre = gm.prefill(&ids).unwrap();
+                (bk, pre, dec)
+            }).collect();
+            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { std::env::remove_var(v) } }
+            r
+        };
+        let (base, lora, old) = (run(&m, false), run(&ml, false), run(&ml, true));
+        for (((bk, bp, bd), (_, lp, ld)), (_, _, od)) in base.into_iter().zip(lora).zip(old) {
+            let eo = diff(&ld, &od);
+            eprintln!("{bk}, margin {margin}: decode against the old path {eo:.5}");
+            assert!(eo < 0.01 * effect, "{bk}: decode {eo} off the old path, effect {effect}");
+            for (what, b, l) in [("prefill", &bp, &lp), ("decode", &bd, &ld)] {
+                // The delta on the GPU against the delta on the CPU: a missing or doubled one is off by the whole effect.
+                let (eb, el, ed) = (diff(b, &cb), diff(l, &cl), diff(&sub(l, b), &sub(&cl, &cb)));
+                eprintln!("{bk}, margin {margin}, {what}: error base {eb:.4} LoRA {el:.4}, delta error {ed:.4}");
+                assert!(el <= 1.5 * eb + 0.05 * effect, "{bk} {what}: LoRA error {el} against {eb} without");
+                assert!(ed < 0.35 * effect, "{bk} {what}: delta off by {ed}, effect {effect}");
+            }
+        }
+    }
+}

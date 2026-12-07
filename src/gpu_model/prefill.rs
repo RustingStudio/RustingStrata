@@ -164,7 +164,7 @@ impl Scratch {
             feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
             dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
+            ints: gpu.zeros::<i32>(4 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
             staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
         })
     }
@@ -1330,6 +1330,19 @@ impl GpuModel<'_> {
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
+                    }
+                    // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
+                    // (expert -1 here) come from `expert_rows` with their delta added.
+                    if let Some(ds) = self.lora_down.get(&il) {
+                        let mut rexp = vec![-1i32; t * k];
+                        for e in (0..c.n_expert).filter(|e| cpu_experts.binary_search(e).is_err()) {
+                            for s in row_ranges[e].clone() { rexp[s] = e as i32; }
+                        }
+                        g.put(&rexp, &pf.ints, 3 * n * k)?;
+                        let (re, tmp) = (pf.ints.addr() + 4 * (3 * n * k) as u64, self.lora_tmp.as_ref().unwrap().addr());
+                        for d in ds {
+                            g.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_ff_exp, ne, d.nexp, at(l.ge), 0, t * k, re, re, 0, d.mult, tmp, 1, at(l.ye))?;
+                        }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
                     if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
