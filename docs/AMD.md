@@ -7,6 +7,8 @@ An AMD card runs on Vulkan or on HIP. Without `--backend`, a machine without CUD
 | Vulkan | `--gpu --backend vulkan` | Vulkan 1.3 driver, subgroup size 32 or a fixed subgroup size 64 |
 | HIP (experimental) | `--gpu --backend hip` | ROCm and an RDNA card. See [HIP.md](HIP.md). |
 
+On an integrated GPU (Strix Halo), use HIP with `STRATA_MAP_EXPERTS=1`. See [Integrated GPUs](HIP.md#integrated-gpus).
+
 Vulkan on AMD is known from user reports only: RX 9070 XT on Linux with RADV, and on Windows with AMD's driver. The
 wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect problems. Tested cards are in
 [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md). The README benchmarks are from an NVIDIA RTX 3060.
