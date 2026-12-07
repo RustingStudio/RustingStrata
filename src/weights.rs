@@ -76,24 +76,28 @@ impl<'a> Tensor<'a> {
             }
             return;
         }
-        // For tiny batches, parallelize over weight rows; for larger batches (prefill / vision), decode bands of
-        // weight rows once and run a register-blocked GEMM in parallel over token strips directly into `out`.
+        // Row-outer: each weight row is decoded once, whatever n_tokens is. Blocks of rows that fit the L2 cache stay
+        // there while every token passes over them.
+        let block = (1 << 16) / self.cols.max(1) + 1;
+        let mut by_row = vec![0f32; out.len()];
+        by_row.par_chunks_mut(block * n_tokens).enumerate().for_each_init(|| vec![0f32; block * self.cols], |buf, (b, ys)| {
+            let nr = ys.len() / n_tokens;
+            for (r, w) in buf.chunks_exact_mut(self.cols).take(nr).enumerate() { self.row(b * block + r, w); }
+            for (t, xt) in x.chunks_exact(self.cols).enumerate() {
+                for (r, w) in buf.chunks_exact(self.cols).take(nr).enumerate() { ys[r * n_tokens + t] = dot(w, xt); }
+            }
+        });
+        out.par_chunks_mut(self.rows).enumerate().for_each(|(t, ys)| {
+            for (r, yv) in ys.iter_mut().enumerate() { *yv = by_row[r * n_tokens + t]; }
+        });
+    }
+
+    /// `matmul` through the register-blocked `sgemm_nt` for 8 or more tokens (vision encoder on the CPU). It sums in
+    /// another order than `dot`, so the text model keeps `matmul`.
+    pub fn matmul_tiled(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
+        assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if n_tokens < 8 { return self.matmul(x, n_tokens, out); }
         let n_threads = rayon::current_num_threads().max(1);
-        if n_tokens < 8 {
-            let block = (self.rows / (n_threads * 2).max(1)).clamp(16, 256);
-            let mut by_row = vec![0f32; out.len()];
-            by_row.par_chunks_mut(block * n_tokens).enumerate().for_each_init(|| vec![0f32; block * self.cols], |buf, (b, ys)| {
-                let nr = ys.len() / n_tokens;
-                for (r, w) in buf.chunks_exact_mut(self.cols).take(nr).enumerate() { self.row(b * block + r, w); }
-                for (t, xt) in x.chunks_exact(self.cols).enumerate() {
-                    for (r, w) in buf.chunks_exact_mut(self.cols).take(nr).enumerate() { ys[r * n_tokens + t] = dot(w, xt); }
-                }
-            });
-            out.par_chunks_mut(self.rows).enumerate().for_each(|(t, ys)| {
-                for (r, yv) in ys.iter_mut().enumerate() { *yv = by_row[r * n_tokens + t]; }
-            });
-            return;
-        }
         // Strip-mine weight rows so the decoded f32 band fits comfortably in L3 (~8-16 MB).
         let r_band = ((4 << 20) / self.cols.max(1)).clamp(64, 1024);
         let t_blk = (n_tokens.div_ceil(n_threads * 4)).clamp(16, 64);

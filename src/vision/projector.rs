@@ -956,7 +956,7 @@ fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
         b.gemm_dense(&gw, n, xb.addr(), cols, y.addr(), w.rows, 0)?;
         get(b, &y, out)
     });
-    if done.is_none() { w.matmul(x, n, out); }
+    if done.is_none() { w.matmul_tiled(x, n, out); }
 }
 
 /// Unmasked attention over `n` rows of `n_head` heads (`[n][n_head][d_head]`): on the GPU when there is one.

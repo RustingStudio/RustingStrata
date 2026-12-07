@@ -1928,7 +1928,8 @@ impl<'a> GpuModel<'a> {
     pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
         let t = self.tail();
         let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
-        if keys.is_empty() { return 0; }
+        // As `cache_begin`: a slot whose K/V slid starts over.
+        if keys.is_empty() || self.windowed(self.cur) { return 0; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
