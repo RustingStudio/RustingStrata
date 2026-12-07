@@ -713,7 +713,7 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps();
+        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;

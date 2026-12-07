@@ -241,6 +241,8 @@ pub trait Backend: Send {
     /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
     /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Whether `copy_beside` puts its copies on a queue of their own, beside the ops queued after them.
+    fn copy_beside_overlaps(&self) -> bool { false }
     /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
