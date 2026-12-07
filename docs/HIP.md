@@ -40,8 +40,8 @@ output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)
 
 HIP runs everything the Vulkan backend runs.
 
-- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), GigaChat 4 37B-A4B and
-  Inkling 2 Mini.
+- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
+  GigaChat 4 37B-A4B and Inkling 2 Mini.
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
   cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
 
@@ -109,6 +109,31 @@ unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
 
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
+
+## Qwen4-35B-A3B on a 16 GB card
+
+`Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB in two files) does not fit in VRAM; most experts run on the CPU. On the RX 9070 XT,
+`--ctx 8192 --mtp 0`, against `origin/main` of 2026-12-07 (prefill 4096, decode 64, two runs a row):
+
+| | main | this branch |
+|---|---|---|
+| weights and state | 4348 MB | 3841 MB |
+| experts resident | 4800 | 5051 |
+| prefill, pp 4096 | 2427 tok/s | 2494 tok/s |
+| decode, tg 64 | 76.2 tok/s | 91.8 tok/s |
+
+Four changes carry the difference:
+
+- The dense weights come from 64 MiB chunks instead of one `hipMalloc` each. `hipMalloc` rounds to 2 MiB, and Qwen4
+  has 487 dense tensors under 2 MiB, so the one-each plan spent 4281 MB where Vulkan's spent 3715. The arena takes
+  the tensors' own bytes; `STRATA_WEIGHT_ARENA=0` turns it off.
+- The dense GEMV sizes its rows a warp by the card's CU count, about two blocks a CU, instead of fixed row thresholds.
+  The old rule missed the small shapes: `hc_attn_up` 8192x256 Q8_0 runs 12.9/25.5/22.5/6.7/9.2 us at rows a warp
+  1/2/4/8/16. The MoE GEMV follows the same rule, and its down projection keeps 2.
+- The expert pools leave 16 MiB above `--vram-margin` for what is allocated after them (the cache's tables, the
+  worker's mailbox, HIP's 2 MiB rounding of each buffer). Without it the after-load check failed by a few MB.
+- `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
+  VRAM for experts.
 
 ## Run GigaChat 4 on a 16 GB card
 
