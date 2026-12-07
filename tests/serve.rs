@@ -1,8 +1,8 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
 use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
-/// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
-/// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
+/// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
+/// intentional preservation cases below; a request llama.cpp rejects must be rejected too.
 #[test]
 fn prompts_match_llama_cpp() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
@@ -15,6 +15,8 @@ fn prompts_match_llama_cpp() {
         for (case, body) in &reqs {
             // Qwen's own template drops a system message after the first two; ours keeps it in place (#143).
             if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
+            // Preserve structured MiniCPM5 arguments instead of llama.cpp's lossy Jinja string conversion.
+            if case == "value_types" && matches!(tpl, Template::MiniCpm5) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
                 // llama-server applies BOS when tokenizing, but MiniCPM5's renderer writes it explicitly.
@@ -26,7 +28,7 @@ fn prompts_match_llama_cpp() {
 }
 
 #[test]
-fn minicpm5_tool_separators_match_llama_cpp() {
+fn minicpm5_tool_separators_preserve_history() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
     let Json::Obj(reqs) = serde_json::from_str(&read("minicpm5-extra-requests.json")).unwrap() else { panic!() };
@@ -34,8 +36,28 @@ fn minicpm5_tool_separators_match_llama_cpp() {
     let tpl = Template::detect(Some(&read("minicpm5.jinja")));
     for (case, body) in reqs {
         let q = chat_request(body.dump().as_bytes()).unwrap();
-        assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), format!("<s>{}", want[&case].as_str().unwrap()), "{case}");
+        let prompt = tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true);
+        // The reference drops `middle` and `after`; keep them around the two calls instead.
+        let reference = want[&case].as_str().unwrap();
+        assert!(!reference.contains("middle") && !reference.contains("after<|im_end|>"));
+        assert!(prompt.contains("before<function name=\"get_weather\">"), "{prompt}");
+        assert!(prompt.contains("</function>middle<function name=\"get_time\">"), "{prompt}");
+        assert!(prompt.contains("</function>after<|im_end|>"), "{prompt}");
+        assert!(!prompt.contains("<tool_sep>"));
     }
+}
+
+#[test]
+fn minicpm5_structured_tool_arguments_survive_history() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    let body = &reqs.iter().find(|(name, _)| name == "value_types").unwrap().1;
+    let q = chat_request(body.dump().as_bytes()).unwrap();
+    let prompt = Template::MiniCpm5.render(&q.messages, &q.tools, false, false, true);
+    assert!(prompt.contains(r#"<param name="n">None</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="l">[1, "é\u0001"]</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="o">{"b": 1, "a": 2}</param>"#), "{prompt}");
 }
 
 #[test]

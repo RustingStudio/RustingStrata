@@ -470,16 +470,41 @@ fn split_think<'a>(m: &'a Msg, c: &'a str) -> (&'a str, &'a str) {
     (r.trim_start_matches('\n'), c.rsplit("</think>").next().unwrap().trim_start_matches('\n'))
 }
 
-/// MiniCPM5's official template includes BOS and renders tool calls without a `<tool_call>` wrapper.
-fn minicpm5_param(v: &Json) -> String {
-    // llama.cpp's Jinja string conversion for this template renders null/maps empty and concatenates arrays.
-    match v {
-        Json::Null | Json::Obj(_) => String::new(),
-        Json::Arr(a) => a.iter().map(minicpm5_param).collect(),
-        _ => v.param(),
+/// One native MiniCPM5 call. JSON-encode compound arguments to keep them intact in the conversation history.
+fn minicpm5_call(call: &Call) -> String {
+    let mut s = format!("<function name=\"{}\">", call.name);
+    if let Json::Obj(args) = &call.args {
+        for (key, val) in args {
+            let value = val.param();
+            s += &format!("<param name=\"{key}\">");
+            if value.contains(['<', '&', '\n']) || value.contains("]]>") {
+                s += "<![CDATA["; s += &value.replace("]]>", "]]]]><![CDATA[>"); s += "]]>";
+            } else { s += &value; }
+            s += "</param>";
+        }
     }
+    s += "</function>";
+    s
 }
 
+/// Replace each separator with its call; retain text on both sides and append any remaining calls.
+fn minicpm5_content(content: &str, calls: &[Call]) -> String {
+    if calls.is_empty() { return content.to_string(); }
+    let mut parts = content.split("<tool_sep>");
+    let mut out = parts.next().unwrap_or("").to_string();
+    let mut remaining = calls.iter();
+    for part in parts {
+        if let Some(call) = remaining.next() { out += &minicpm5_call(call); }
+        out += part;
+    }
+    for call in remaining {
+        if !out.is_empty() { out.push('\n'); }
+        out += &minicpm5_call(call);
+    }
+    out
+}
+
+/// MiniCPM5's official template includes BOS and renders tool calls without a `<tool_call>` wrapper.
 fn render_minicpm5(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> String {
     const HEAD: &str = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
     const TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
@@ -504,30 +529,14 @@ fn render_minicpm5(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) ->
             "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
             "assistant" => {
                 let (reasoning, content) = split_think(m, &m.content);
-                // llama.cpp's rendering of the official template retains the text before the first separator.
-                let content = if m.calls.is_empty() { content } else { content.split("<tool_sep>").next().unwrap_or(content) };
+                let content = minicpm5_content(content, &m.calls);
                 s += "<|im_start|>assistant\n";
                 if !reasoning.is_empty() {
                     s += &format!("<think>\n{}\n</think>\n\n{}", reasoning.trim_matches('\n'), content.trim_start_matches('\n'));
                 } else if !content.contains("<think>") && !content.contains("</think>") {
                     s += "<think>\n\n</think>\n\n";
                     s += content.trim_start_matches('\n');
-                } else { s += content; }
-                for (index, call) in m.calls.iter().enumerate() {
-                    if index != 0 || !content.is_empty() { s.push('\n'); }
-                    s += &format!("<function name=\"{}\">", call.name);
-                    if let Json::Obj(args) = &call.args {
-                        for (key, val) in args {
-                            let value = minicpm5_param(val);
-                            s += &format!("<param name=\"{key}\">");
-                            if matches!(val, Json::Str(_)) && value.contains(['<', '&', '\n']) {
-                                s += "<![CDATA["; s += &value; s += "]]>";
-                            } else { s += &value; }
-                            s += "</param>";
-                        }
-                    }
-                    s += "</function>";
-                }
+                } else { s += &content; }
                 s += "<|im_end|>\n";
             }
             "tool" => {
@@ -565,7 +574,8 @@ fn minicpm5_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, St
                 let (value, after) = value.split_once("</param>")?;
                 (value, after, false)
             };
-            let parsed = if cdata && props.get(key).get("type").as_str() == Some("string") { Json::Str(value.into()) } else { xml_value(value, props.get(key)) };
+            let value = if cdata { value.replace("]]]]><![CDATA[>", "]]>") } else { value.to_string() };
+            let parsed = if cdata && props.get(key).get("type").as_str() == Some("string") { Json::Str(value) } else { xml_value(&value, props.get(key)) };
             args.push((key.to_string(), parsed));
             r = after;
         }
@@ -1158,6 +1168,17 @@ mod minicpm5_tests {
         let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(args["code"], "a < b\n</param>");
         assert_eq!(args["n"], 3);
+    }
+
+    #[test]
+    fn minicpm5_cdata_terminator_round_trips() {
+        let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"}}}}}"#).unwrap();
+        let call = Call { name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b < c".into()))]) };
+        let xml = minicpm5_call(&call);
+        assert!(xml.contains("]]]]><![CDATA[>"));
+        let (_, calls) = Template::MiniCpm5.parse_calls(&xml, &[tool]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["code"], "a ]]> b < c");
     }
 
     #[test]
