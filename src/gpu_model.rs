@@ -65,6 +65,7 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+mod arena;
 mod host_share;
 mod prefill;
 pub mod pf_prof;
@@ -73,6 +74,27 @@ use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
+
+/// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
+/// token per expert used, `HostShare`'s hidden buffer, and the hyper-connection counts. Each takes an allocation of its
+/// own, which HIP rounds to 2 MiB and Vulkan gives its own block, so the reserve adds a granule per buffer. The prefill
+/// scratch is not in it (`small` covers it); the worker's mailbox is host memory on HIP and a BAR buffer on Vulkan.
+fn after_pools(gpu: &dyn Backend, m: &Model) -> usize {
+    let c = &m.cfg;
+    let mut buffers = 0usize;
+    let mut bytes = 0usize;
+    if c.is_moe() && gpu.moe_prefetch_supported()
+        && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0") {
+        buffers += 1;
+        bytes += 4 * (c.n_layer + 1) * c.n_expert_used;
+    }
+    if HostShare::will_build(m, gpu) {
+        buffers += 1;
+        bytes += HostShare::device_bytes(m);
+    }
+    if c.hc_n > 0 { buffers += 1 }
+    (buffers << 21) + bytes
+}
 
 /// A tensor `GpuModel::load_part` converts on upload (`Backend::upload`): F16 to F32. Expert tensors (`*_exps.`) are
 /// copied raw and keep their type.
@@ -824,7 +846,10 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
-        let up = |name: &str| -> anyhow::Result<GpuTensor> { gpu.upload(&m.w.get(name)?) };
+        // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
+        // the load: every view holds its chunk in the `Buf`'s keepalive.
+        let arena = arena::WeightArena::new(&*gpu);
+        let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
@@ -833,7 +858,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = gpu.upload(&m.w.layer(il, s)?)?;
+            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1337,7 +1362,10 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                // The buffers that follow the slots have no budget: without their room the slots end at the margin
+                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
+                // leaving rounding slack).
+                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, m)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
@@ -1380,6 +1408,9 @@ impl<'a> GpuModel<'a> {
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
+        if let Some((chunks, bytes)) = arena.summary() {
+            crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
+        }
         crate::say!(
             "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),

@@ -38,6 +38,17 @@ fn host_device_address(data: &[u8], pinned: &[(usize, usize, u64)]) -> Option<u6
 }
 
 impl HostShare {
+    /// Whether `new` can build a share for this model, without registering or allocating anything: `--host-share` at 2
+    /// or more, a backend that pins the arena, the model's expert arena there, no hadamard rotation and no LoRA. The
+    /// load asks this to size the room the share's hidden buffer takes after the expert slots.
+    pub(super) fn will_build(m: &Model, gpu: &dyn Backend) -> bool {
+        m.w.g.moe.host_share >= 2 && gpu.host_share() && !m.w.g.anon_spans().is_empty()
+            && m.cfg.hadamard.is_none() && m.loras.is_empty()
+    }
+
+    /// Bytes `new` allocates on the GPU for this model: the hidden buffer, a `TMAX` x `n_expert_used` i32 table.
+    pub(super) fn device_bytes(m: &Model) -> usize { 4 * crate::cpu_worker::TMAX * m.cfg.n_expert_used }
+
     pub(super) fn new(
         m: &Model,
         gpu: &dyn Backend,
@@ -45,7 +56,8 @@ impl HostShare {
     ) -> anyhow::Result<Option<HostShare>> {
         let c = &m.cfg;
         let hmin = m.w.g.moe.host_share;
-        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
+        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA. This runs
+        // before the build conditions, so a model without a share still gets the pinned staging.
         let mut pinned = Vec::new();
         if gpu.host_share() {
             for (host, len) in m.w.g.anon_spans() {
@@ -54,7 +66,9 @@ impl HostShare {
                 }
             }
         }
-        if hmin < 2 || pinned.is_empty() || c.hadamard.is_some() || !m.loras.is_empty() {
+        // `will_build` holds the conditions that do not need the arena registered, and it is what the load asks to
+        // size the room after the expert slots, so the two cannot disagree.
+        if !Self::will_build(m, gpu) || pinned.is_empty() {
             return Ok(None);
         }
         let device_address = |data: &[u8]| host_device_address(data, &pinned);
@@ -93,7 +107,7 @@ impl HostShare {
             "host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share)"
         );
         Ok(Some(HostShare {
-            hid: gpu.zeros::<i32>(crate::cpu_worker::TMAX * c.n_expert_used)?,
+            hid: gpu.zeros::<i32>(Self::device_bytes(m) / 4)?,
             hmin,
             layers,
         }))
