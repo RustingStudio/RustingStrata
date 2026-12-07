@@ -47,6 +47,9 @@ rustingstrata serve --model model.gguf --mmproj mmproj.gguf --gpu
 
 The chat page has an attach button, paste and previews. It sends `image_url` parts with the message.
 
+`serve` keeps encoded images in a 512 MiB LRU cache, skips encoding images already covered by the KV prefix cache, and
+reads only image headers on `POST /v1/messages/count_tokens` without running the vision encoder.
+
 An `http(s)` image is fetched only from a public address:
 
 - Loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused. This also holds for IPv4-mapped,
@@ -61,8 +64,11 @@ With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CU
 
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).
-- An operation that fails on the GPU, for example for lack of VRAM, is reported once. It stays on the CPU for the rest
-  of the run.
+- When GPU 0 has less free VRAM than the encoder needs (for example with `--vram-margin 0`), an MoE model's expert
+  cache is temporarily shrunk while images encode and restored afterward.
+- An operation that fails on the GPU for an unsupported shape or kernel is reported once and stays on the CPU for the
+  rest of the run. A transient out-of-VRAM failure falls back to the CPU for that image and retries the GPU once VRAM
+  is free.
 - The GPU encoder rounds differently, so its embeddings differ slightly from the CPU ones.
 
 ## Limits and errors

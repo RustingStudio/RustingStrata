@@ -102,6 +102,10 @@ pub fn next_text_position(p0: i32, width: usize, height: usize) -> i32 { p0 + wi
 /// Feed the expanded prompt through the CPU model: text tokens use the model's embeddings, image tokens the
 /// projector rows. Returns the logits after the last token and leaves `st.rope_pos` at the first text position.
 pub fn feed_prompt(m: &Model, st: &mut State, p: &Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(embs.len() == p.images.len(), "prompt has {} image(s), got {} embedding set(s)", p.images.len(), embs.len());
+    for (span, e) in p.images.iter().zip(embs) {
+        anyhow::ensure!(e.len() == span.n_tokens(), "image at {} has {} embeddings, expected {}", span.start, e.len(), span.n_tokens());
+    }
     let mut logits = Vec::new();
     let mut img = 0;
     let mut row = 0;
