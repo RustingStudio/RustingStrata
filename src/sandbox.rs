@@ -317,20 +317,27 @@ pub fn setup() -> R<()> {
     Ok(())
 }
 
-/// Docker Desktop takes a DOS drive path for a local mount. Keep the canonical path for host-side checks.
+#[cfg(windows)]
+fn windows_mount_path(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    use std::path::{Component, Prefix};
+
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    if !path.is_absolute() { return None; }
+    let source = path.to_str()?.strip_prefix(r"\\?\")?;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(_) => Some(source.into()),
+        Prefix::VerbatimUNC(_, _) => Some(format!(r"\\{}", source.strip_prefix(r"UNC\")?).into()),
+        _ => None,
+    }
+}
+
+/// Use an ordinary Windows mount path only after it resolves to the same canonical source.
 fn docker_bind_source(path: &Path) -> std::borrow::Cow<'_, str> {
     #[cfg(windows)]
+    if let Some(source) = windows_mount_path(path)
+        && std::fs::canonicalize(source.as_ref()).is_ok_and(|canonical| canonical == path)
     {
-        use std::path::{Component, Prefix};
-
-        if path.is_absolute()
-            && let Some(Component::Prefix(prefix)) = path.components().next()
-            && matches!(prefix.kind(), Prefix::VerbatimDisk(_))
-            && let Some(source) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
-            && std::fs::canonicalize(source).is_ok_and(|canonical| canonical == path)
-        {
-            return source.into();
-        }
+        return source;
     }
     path.to_string_lossy()
 }
@@ -591,10 +598,11 @@ mod tests {
         assert_eq!(workspace(&root, "proj0002").unwrap(), rc);
         assert_eq!(list(&rc).iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
         // Refused: the disk root, home, the store, inside it, around it, a file, a relative path; checked again on use.
-        let home = std::env::var("HOME").unwrap();
-        for f in ["/".to_string(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        let disk_root = rc.ancestors().last().unwrap().display().to_string();
+        for f in [disk_root.clone(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
             real.join("a.txt").display().to_string(), "real".into()] { assert!(real_folder(&root, &f).is_err(), "{f}"); }
-        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": "/"}).to_string()).unwrap();
+        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": disk_root}).to_string()).unwrap();
         assert!(workspace(&root, "proj0003").is_err());
         // The whole folder is never deleted through the route; one file is.
         let no = || false;
@@ -751,6 +759,28 @@ mod tests {
         delete(&ws, None).unwrap();
         assert_eq!(std::fs::read_to_string(outside.join("secret")).unwrap(), "s");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_docker_bind_paths() {
+        for (canonical, ordinary) in [
+            (r"\\?\C:\project, notes", r"C:\project, notes"),
+            (r"\\?\UNC\server\share\project", r"\\server\share\project"),
+        ] {
+            assert_eq!(windows_mount_path(Path::new(canonical)).as_deref(), Some(ordinary));
+        }
+        assert!(windows_mount_path(Path::new(r"C:\project")).is_none());
+
+        let canonical = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let ordinary = windows_mount_path(&canonical).unwrap();
+        assert_eq!(docker_bind_source(&canonical), ordinary);
+
+        let alternate = PathBuf::from(format!(r"{}\.", canonical.display()));
+        let normalized = windows_mount_path(&alternate).unwrap();
+        assert_eq!(std::fs::canonicalize(normalized.as_ref()).unwrap(), canonical);
+        assert_ne!(alternate, canonical);
+        assert_eq!(docker_bind_source(&alternate), alternate.to_str().unwrap());
     }
 
     #[test]
