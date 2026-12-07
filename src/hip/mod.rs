@@ -670,16 +670,23 @@ impl Gpu {
     /// `pair.1` (token stride `pair.2`).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
                   pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
-        // gemvn takes 4 inputs at most; a larger batch (Inkling 2's draft verify, up to 16 rows) runs 4 at a time and
-        // quantizes x itself, since xq holds the scales of all nt rows after all the rows (as on CUDA).
+        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
+        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
             for t0 in (0..nt).step_by(4) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
+                // The second matrix writes at y + pair.1 with a token stride of its own row count.
                 let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
-                self.gemvq_pair(w, xt, x_stride, 0, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
+                let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
             }
             return Ok(());
         }
+        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
+    }
+
+    /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
+    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
@@ -695,12 +702,12 @@ impl Gpu {
             }
             return Ok(());
         }
-        if nt == 1 {
+        if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
         let kn = k1.replacen("gemv", "gemvn", 1);
-        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
         Ok(())
     }
 

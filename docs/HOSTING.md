@@ -136,6 +136,18 @@ A request alone on a `--parallel 4` server decodes at 105 tok/s (106 with `--par
 `--kv q8` is about 6% slower to decode and 14% slower to prefill at 32K of actual context. Greedy output can differ
 from `--kv f16` at near-ties.
 
+A model much bigger than RAM gains little: decode waits on the disk. Qwen4-35B-A3B Q5_K_M (44 GB file) on a 12 GB GPU
+and 30 GB of RAM, `--parallel 16 --ctx 4096 --kv q8`, 2266 of 10240 experts on the GPU, 256-token replies, best of
+2 runs:
+
+| Requests | Total | Each request |
+|---|---|---|
+| 1 | 44 tok/s | 45 tok/s |
+| 2 | 62 tok/s | 31 tok/s |
+| 4 | 73 tok/s | 18 tok/s |
+| 8 | 72 tok/s | 9 tok/s |
+| 16 | 67 tok/s | 4 tok/s |
+
 A model whose experts mostly do not fit in VRAM gains less. Qwen3-Next-80B-A3B IQ1_S on the same 3060 (9199 of 24576
 experts resident with 4 slots), 4 requests: 56.5 tok/s with `--parallel 1`, 77.5 tok/s with `--parallel 4`.
 
