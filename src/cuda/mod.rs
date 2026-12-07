@@ -18,8 +18,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 94] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 95] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -686,6 +686,17 @@ pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
 /// Launch kernel `$name` with `cfg`; every argument is evaluated into a local so the builder can borrow it.
 /// `STRATA_CUDA_SYNC`: wait for every kernel right after its launch, so a device error (reported at the next sync
 /// otherwise) names the kernel that raised it. Debugging only: no graphs, and every launch pays a stream sync.
+/// `STRATA_QSA_SCORE=old`: prefill chunks score with the per-8-rows `qsa_score` instead of `qsa_score_s` (A/B; the
+/// scores are the same bits either way).
+static QSA_SCORE_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "old"));
+/// `STRATA_QSA_SCORE_ROWS`: query rows a `qsa_score_s` CTA scores per key read, a multiple of 8 from 8 to 24 (the rows'
+/// queries sit in the 48 KiB of shared memory every CUDA device gives a block without opt-in, 2 KiB a row). Default 16.
+static QSA_SCORE_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_QSA_SCORE_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |r| (r / 8 * 8).clamp(8, 24))
+});
+/// `STRATA_QSA_SCORE_CHECK=1` (prefill chunks): on the first 64 rows of each chunk, run `qsa_score` and `qsa_score_s`
+/// and print how many scores differ in any bit (expected 0) and how many rows pick a different top-k block set.
+static QSA_SCORE_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE_CHECK").is_ok_and(|v| v == "1"));
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -1345,6 +1356,57 @@ struct CudaTimer {
     stream: Arc<CudaStream>,
     start: CudaEvent,
     end: CudaEvent,
+}
+
+impl Gpu {
+    fn raw_get<T: Copy + Default>(&self, addr: u64, n: usize) -> anyhow::Result<Vec<T>> {
+        let mut v = vec![T::default(); n];
+        self.wait()?;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * std::mem::size_of::<T>()) };
+        unsafe { result::memcpy_dtoh_async(bytes, addr, self.stream.cu_stream()) }?;
+        self.stream.synchronize()?;
+        Ok(v)
+    }
+
+    fn qsa_score_launch(&self, s: bool, q: u64, pool: u64, score: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        if s {
+            let r = *QSA_SCORE_ROWS;
+            launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(r) as u32), 256, (r * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, r as i32);
+        } else {
+            launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        Ok(())
+    }
+
+    /// See `QSA_SCORE_CHECK`. Leaves `score` as `qsa_score` wrote it (the caller then writes the chosen kernel's).
+    fn qsa_score_check(&self, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
+        if (p0 + rows) / 4 <= top { return Ok(()); }
+        self.qsa_score_launch(true, q, pool, score, step, 0, rows, nbs, top)?;
+        let new = self.raw_get::<u32>(score, rows * nbs)?;
+        self.qsa_score_launch(false, q, pool, score, step, 0, rows, nbs, top)?;
+        let old = self.raw_get::<u32>(score, rows * nbs)?;
+        let topk = |v: &[u32]| -> Vec<usize> {
+            // Scores are >= +0, so their bits order as the values; larger first, ties to the lower block (as qsa_select).
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            idx.sort_unstable_by(|&a, &b| v[b].cmp(&v[a]).then(a.cmp(&b)));
+            idx.truncate(top);
+            idx.sort_unstable();
+            idx
+        };
+        let (mut checked, mut scores, mut diff, mut diff_rows) = (0usize, 0usize, 0usize, 0usize);
+        for r in 0..rows {
+            let nb = (p0 + r + 1) / 4;
+            if nb <= top { continue; }
+            checked += 1;
+            scores += nb;
+            let (a, b) = (&new[r * nbs..r * nbs + nb], &old[r * nbs..r * nbs + nb]);
+            diff += a.iter().zip(b).filter(|(x, y)| x != y).count();
+            if topk(a) != topk(b) { diff_rows += 1; }
+        }
+        crate::say!("qsa_score_check pos {p0} rows {checked}: {diff} of {scores} scores differ from qsa_score, {diff_rows} rows pick a different top-k set");
+        Ok(())
+    }
 }
 
 impl DeviceTimer for CudaTimer {
@@ -2324,7 +2386,9 @@ impl Backend for Gpu {
         let prof = crate::gpu_model::pf_prof::active();
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        if *QSA_SCORE_CHECK && r0 == 0 && rows >= 64 { self.qsa_score_check(q, pool, score, step, rows, nbs, top)?; }
+        // Decode and verify steps (a few rows) keep qsa_score; both kernels give the same bits.
+        self.qsa_score_launch(!*QSA_SCORE_OLD && rows >= 16, q, pool, score, step, r0, rows, nbs, top)?;
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
