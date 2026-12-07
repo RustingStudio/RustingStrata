@@ -1478,24 +1478,43 @@ fn held_stream_writes_a_comment_after_15_seconds() {
     assert!(held(&mut out, &mut last) && out.len() == 14, "the comment restarts the 15 s");
 }
 
-/// A stream whose prompt is still running gets an SSE comment at each interval and nothing after the prompt ends;
-/// a request that is not a stream gets nothing.
+/// A running prompt gets repeated SSE comments, and no comments follow the caller's final write.
 #[test]
 fn a_running_prompt_keeps_the_stream_alive() {
     use rusting_strata::serve::alive_every;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::time::Duration;
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
-    let (c, _) = l.accept().unwrap();
-    let work = || { std::thread::sleep(Duration::from_millis(330)); 7 };
-    assert_eq!(alive_every(&c, None, work), 7);
-    assert_eq!(alive_every(&c, Some(Duration::from_millis(100)), work), 7);
-    std::thread::sleep(Duration::from_millis(250));
+    let connect = || {
+        let peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (l.accept().unwrap().0, peer)
+    };
+    let (c, mut peer) = connect();
+    assert_eq!(alive_every(&c, None, || 7), 7);
     drop(c);
-    let mut got = String::new();
-    peer.read_to_string(&mut got).unwrap();
-    assert_eq!(got, ": keep-alive\n\n".repeat(3));
+    let mut plain = Vec::new();
+    peer.read_to_end(&mut plain).unwrap();
+    assert!(plain.is_empty());
+
+    let (mut c, mut peer) = connect();
+    let heartbeat = b": keep-alive\n\n";
+    let result = alive_every(&c, Some(Duration::from_millis(100)), || {
+        // Once the third complete comment arrives the simulated prompt can finish, even on a busy machine.
+        let mut frame = [0; 14];
+        for _ in 0..3 {
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(&frame, heartbeat);
+        }
+        7
+    });
+    assert_eq!(result, 7);
+    c.write_all(b"done\n").unwrap();
+    drop(c);
+    let mut tail = Vec::new();
+    peer.read_to_end(&mut tail).unwrap();
+    let queued = tail.strip_suffix(b"done\n").unwrap();
+    assert!(queued.chunks(heartbeat.len()).all(|frame| frame == heartbeat));
 }
 
 /// An image the server cannot use is answered with a 400 that names the reason, not a dropped connection: a model

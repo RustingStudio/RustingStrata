@@ -86,9 +86,12 @@ fn runs_a_real_container() {
     let l = run(&root, "proj0real", "ln -s /etc .git", None, &|| false).unwrap();
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err(), "{l}");
     // A .git link that is there anyway (made on this computer): no command runs.
-    std::os::unix::fs::symlink("/etc", real.join(".git")).unwrap();
-    let e = run(&root, "proj0real", "cat .git/hostname", None, &|| false).unwrap_err();
-    assert_eq!(e.1, "this folder's .git is a link, remove it first");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", real.join(".git")).unwrap();
+        let e = run(&root, "proj0real", "cat .git/hostname", None, &|| false).unwrap_err();
+        assert_eq!(e.1, "this folder's .git is a link, remove it first");
+    }
     // A managed folder may keep a .git it makes.
     let k = run(&root, chat, "mkdir .git", None, &|| false).unwrap();
     assert!(ws.join(".git").is_dir(), "{k}");
