@@ -56,19 +56,19 @@ impl HostShare {
     ) -> anyhow::Result<Option<HostShare>> {
         let c = &m.cfg;
         let hmin = m.w.g.moe.host_share;
-        // `will_build` holds the conditions that do not need the arena registered, and it is what the load asks to
-        // size the room after the expert slots, so the two cannot disagree.
-        if !Self::will_build(m, gpu) {
-            return Ok(None);
-        }
-        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
+        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA. This runs
+        // before the build conditions, so a model without a share still gets the pinned staging.
         let mut pinned = Vec::new();
-        for (host, len) in m.w.g.anon_spans() {
-            if let Some(device) = gpu.host_register(host, len)? {
-                pinned.push((host, len, device));
+        if gpu.host_share() {
+            for (host, len) in m.w.g.anon_spans() {
+                if let Some(device) = gpu.host_register(host, len)? {
+                    pinned.push((host, len, device));
+                }
             }
         }
-        if pinned.is_empty() {
+        // `will_build` holds the conditions that do not need the arena registered, and it is what the load asks to
+        // size the room after the expert slots, so the two cannot disagree.
+        if !Self::will_build(m, gpu) || pinned.is_empty() {
             return Ok(None);
         }
         let device_address = |data: &[u8]| host_device_address(data, &pinned);
