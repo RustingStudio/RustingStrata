@@ -173,7 +173,9 @@ impl Gguf {
         // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
         // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
         // Not when the model exceeds RAM: locked pages could not be reclaimed, and `weights::cold` relies on that.
-        if std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") {
+        if crate::weights::mlock_experts_asked() && !crate::weights::mlock_experts_on() {
+            crate::say!("expert pages: not locked, STRATA_MLOCK_EXPERTS works on Linux only");
+        } else if crate::weights::mlock_experts_on() {
             if crate::weights::fits_ram() { g.mlock_experts(); }
             else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
         }

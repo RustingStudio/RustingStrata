@@ -417,6 +417,13 @@ fn madvise(p: usize, n: usize, advice: i32) {
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
 
+/// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
+/// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
+pub fn mlock_experts_asked() -> bool {
+    std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0")
+}
+pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_asked() }
+
 /// Pins mapped pages in RAM (`mlock`): the kernel cannot reclaim them, so memory pressure leaves them in place and a
 /// prompt that streams them does not fault them back in. Returns 0, or -1 with the errno in
 /// `std::io::Error::last_os_error()` (`ENOMEM` when the pages would exceed the `ulimit -l` locked-memory limit). The
