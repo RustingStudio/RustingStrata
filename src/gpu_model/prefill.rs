@@ -32,6 +32,7 @@ const STAGE: usize = 16;
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
@@ -941,6 +942,9 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
+                    // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
+                    // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
+                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
