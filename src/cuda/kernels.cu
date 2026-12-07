@@ -961,11 +961,25 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 // held. The default keeps QS<T>::get whole (dec does the loads); Q4_K and Q5_K split, so a warp's NR rows of loads
 // go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
+    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (Q6_K head: 1871 -> 2123 us)
     const u8* b;
     __device__ __forceinline__ void load(const u8* p, int) { b = p; }
     __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const { QS<T>::get(b, sub, lo, hi, d, m); }
 };
+template <> struct QR<8> {  // Q8_0: the scale and the 8 quant bytes as 2-byte loads (blocks are 2-aligned)
+    static constexpr bool SPLIT = true;
+    u32 d, a, b, c, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* q = p + 34 * (sub >> 2);
+        d = ld16(q); q += 2 + (sub & 3) * 8;
+        a = ld16(q); b = ld16(q + 2); c = ld16(q + 4); e = ld16(q + 6);
+    }
+    __device__ __forceinline__ void dec(int, int& lo, int& hi, float& dd, float&) const {
+        dd = h2f((u16)d); lo = (int)(a | (b << 16)); hi = (int)(c | (e << 16));
+    }
+};
 template <> struct QR<12> {
+    static constexpr bool SPLIT = true;
     u32 dm, w0, w1, w2, q0, q1;
     __device__ __forceinline__ void load(const u8* p, int sub) {
         int e = sub * 8, j = e >> 6, l = e & 31;
@@ -979,6 +993,7 @@ template <> struct QR<12> {
     }
 };
 template <> struct QR<13> {
+    static constexpr bool SPLIT = true;
     u32 dm, w0, w1, w2, h0, h1, q0, q1;
     __device__ __forceinline__ void load(const u8* p, int sub) {
         int e = sub * 8, j = e >> 6, l = e & 31;
@@ -1000,7 +1015,7 @@ template <> struct QR<13> {
 // on an integrated GPU. Each row sums in the order gemv_row_q does, so the result is the same bit for bit.
 template <int T, int SBB, bool P, class Q, int NR>
 __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
-                                            float* y, int row, int cols) {
+                                            float* y, int row, int cols, float sc = 1.0f) {
     int lane = threadIdx.x & 31;
     float acc[NR] = {};
     auto sb = [&](int s) {
@@ -1027,7 +1042,7 @@ __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t row
 #pragma unroll
     for (int r = 0; r < NR; r++) {
         float a = warp_sum(acc[r]);
-        if (lane == 0) y[row + r * nw] = a * 1.0f;
+        if (lane == 0) y[row + r * nw] = a * sc;
     }
 }
 
@@ -1149,8 +1164,13 @@ FTYPES(DEF_FGEMV)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
-        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, sc); \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
+        size_t rb = ROWB(cols, SBB);                                                                            \
+        if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */                \
+            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc); \
+            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc); \
+        }                                                                                                       \
+        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc);       \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
@@ -1174,7 +1194,7 @@ FTYPES(DEF_FGEMV)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
-        if (STRATA_HIP) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */    \
+        if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */    \
             for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
         }                                                                                                       \
