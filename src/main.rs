@@ -4288,6 +4288,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             term::decoded(1);
             if out_text!() { stopped = true; break; }
         }
+        // Near the token limit, whitespace after text may end the reply, and the next history trims it: save the
+        // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
+        // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
+        if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
+            && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
+            && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
+            g.mark_reply(fed.len(), row)?;
+        }
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;

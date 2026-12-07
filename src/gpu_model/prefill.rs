@@ -475,6 +475,7 @@ impl GpuModel<'_> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         self.reply_base.clear();
+        self.reply_mark = 0;
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);

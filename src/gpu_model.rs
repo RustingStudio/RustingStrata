@@ -573,6 +573,9 @@ pub struct GpuModel<'a> {
     saved_ids: Vec<u32>,
     /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
     reply_base: Vec<u32>,
+    /// Position of the state `mark_reply` saved inside the reply (0: none), which `keep_reply` takes when the reply's
+    /// trailing whitespace starts there.
+    reply_mark: usize,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -1437,7 +1440,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1447,6 +1450,7 @@ impl<'a> GpuModel<'a> {
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
         self.reply_base.clear();
+        self.reply_mark = 0;
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -2230,7 +2234,8 @@ impl<'a> GpuModel<'a> {
     /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
     /// (decode's `row`, which the next `spec_step` would read). `drop`: trailing tokens of `fed` the next history
     /// leaves out (templates trim the reply's trailing whitespace); when the last `spec_step` verified them, the state
-    /// goes back to before them (`rollback`, as a rejected draft does), else the whole reply is kept.
+    /// goes back to before them (`rollback`, as a rejected draft does), or to the state `mark_reply` saved there;
+    /// else the whole reply is kept.
     pub fn keep_reply(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
         let n = self.reply_base.len() + fed.len();
         if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
@@ -2246,6 +2251,15 @@ impl<'a> GpuModel<'a> {
             self.tail_mut().mtp.as_mut().unwrap().pend.truncate(keep - 1);
             crate::detail!("reply cache: {drop} trailing tokens dropped");
             (&fed[..fed.len() - drop], keep - 1)
+        } else if drop > 0 && drop < fed.len() && std::mem::take(&mut self.reply_mark) == n - drop
+            && self.tail().mtp.as_ref().is_none_or(|h| h.pos + 1 >= n - drop) {
+            // The whitespace began before the last `spec_step`: the state `mark_reply` saved before it. The draft
+            // head's entries before it come from main rows (the step after the mark ran them).
+            let mut ids = std::mem::take(&mut self.reply_base);
+            ids.extend_from_slice(&fed[..fed.len() - drop]);
+            crate::detail!("reply cache: kept {} tokens ({} of reply, {drop} trailing dropped)", ids.len(), fed.len() - drop);
+            (self.saved_ids, self.saved_owner) = (ids, self.owner);
+            return Ok(());
         } else { (fed, row) };
         // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
         // the main rows, and the saved row is the last token's, as `spec_step` would do next. A head that fell
@@ -2260,6 +2274,28 @@ impl<'a> GpuModel<'a> {
                 return Ok(());
             }
         }
+        self.save_reply_state(row)?;
+        let mut ids = std::mem::take(&mut self.reply_base);
+        ids.extend_from_slice(fed);
+        crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
+        (self.saved_ids, self.saved_owner) = (ids, self.owner);
+        Ok(())
+    }
+
+    /// Inside a reply, before decode feeds a token that starts trailing whitespace (`fed` tokens of the reply fed,
+    /// `row` the hidden row of the last): save the state here, as `keep_reply` would. A reply that ends in this
+    /// whitespace keeps the state before it even when the last `spec_step` did not verify all of it.
+    pub fn mark_reply(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
+        if self.reply_base.is_empty() || fed == 0 || self.pos != self.reply_base.len() + fed || self.windowed(self.cur)
+            || self.ngram.is_some() || self.has_dflash() || self.has_ext_draft() { return Ok(()); }
+        self.save_reply_state(row)?;
+        self.reply_mark = self.pos;
+        Ok(())
+    }
+
+    /// `save_state` inside a reply (`row`: the hidden row of the last token fed). The state saved at the end of the
+    /// history moves to the host stash first.
+    fn save_reply_state(&mut self, row: usize) -> anyhow::Result<()> {
         if !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
             let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
             let mut p = Some(&mut *self);
@@ -2276,10 +2312,6 @@ impl<'a> GpuModel<'a> {
             let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
             t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x, 0, h.saved_x.len())?;
         }
-        let mut ids = std::mem::take(&mut self.reply_base);
-        ids.extend_from_slice(fed);
-        crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
-        (self.saved_ids, self.saved_owner) = (ids, self.owner);
         Ok(())
     }
 

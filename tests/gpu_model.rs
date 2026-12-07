@@ -729,6 +729,26 @@ fn reply_kept_for_next_turn() {
             gm.prefill(&h4[h1.len()..]).unwrap();
         }
         assert_eq!(l4, gm.prefill(&tail).unwrap(), "{bk}: turn 2 after the trimmed reply");
+
+        // The trailing whitespace began before the last step (decode fed it first, with no draft kept after it):
+        // the state `mark_reply` saved before it is kept, and turn 2 has the logits of the first case.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.mark_reply(fed.len(), row).unwrap();
+        let ws = enc("\n\n");
+        let k = std::mem::replace(&mut gm.k, 0);
+        let (mut fed5, mut row5) = (fed.clone(), row);
+        for &w in &ws {
+            let (toks, _, r) = gm.spec_step(w, row5, &mut ops::Sampler::greedy()).unwrap();
+            fed5.extend(toks);
+            row5 = r;
+        }
+        gm.k = k;
+        gm.keep_reply(&fed5, row5, ws.len()).unwrap();
+        let (l5, r5) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!(r5, p1.len() + fed.len(), "{bk}: the reply before its whitespace is reused");
+        assert_eq!(l5, l2, "{bk}: turn 2 after the reply before its whitespace");
     }
 }
 
