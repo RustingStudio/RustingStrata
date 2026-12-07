@@ -231,8 +231,8 @@ pub(crate) mod dev {
         // A reserve and margin larger than free VRAM: no weight budget, not a wrapped one.
         assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
     }
-    /// The per-architecture reserve is 0 until the measurements land (docs/VRAM.md item 5), so a run behaves as
-    /// before: the budget is `free - margin` alone, and no `--ctx` or chunk can change it.
+    /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
+    /// without one (docs/VRAM.md item 5) keep the budget `free - margin`, which no `--ctx` or chunk changes.
     #[test]
     fn measured_reserves_cover_the_measured_points() {
         let mib = 1usize << 20;
@@ -1654,8 +1654,7 @@ pub fn dev_free() { dev::free() }
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in
 /// `--device` order).
 pub fn dev_set_margin(margins: &[usize]) { dev::set_margin(margins) }
-/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for the models whose forward keeps its own
-/// VRAM state outside the budget (Inkling 2).
+/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for every model on the `deepseek::mat` path.
 pub fn dev_set_margin_mb(margins: &[usize]) { dev::set_margin(&margins.iter().map(|mb| mb << 20).collect::<Vec<_>>()) }
 /// The largest per-device `--vram-margin`, for the buffers a forward allocates after the weight budget (Inkling 2's
 /// expert pool leaves that much free on GPU 0).
@@ -1666,7 +1665,7 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
-/// Every architecture returns 0 for now: the constants wait for the measurements (docs/VRAM.md item 5).
+/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand (docs/VRAM.md item 5).
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
     // top (docs/VRAM.md, item 5). The other architectures have no model to measure on yet and keep 0, which is the

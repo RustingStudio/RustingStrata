@@ -10,7 +10,7 @@ rustingstrata serve --model Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --gpu --backend hip 
 ```
 
 This document describes the behaviour the flag is meant to have on every engine and backend, and how far each one is
-from it. It is the proposal for the change; "Status and the work, case by case" lists the work.
+from it. "Status and the work, case by case" lists what is done and what is open.
 
 ## Choose a margin
 
@@ -99,9 +99,9 @@ is their only reserve. Inkling 2 adds a pool sized after its state, with its own
 The reserve a `deepseek::mat` model needs depends on the chunk and the context, so a per-architecture estimate takes
 the form `fixed + per_chunk_token * chunk + per_context_token * ctx`, measured as the process's own VRAM less a full
 budget (`deepseek::mat::reserve_for`; "The measured reserves" gives the method and the numbers). GigaChat 4 also
-has a term per chunk token per context token for its indexer scores. Its numbers wait for
-#174: on `main` the HIP backend runs most of GigaChat 4's prefill on the CPU (23 tok/s at pp 4096), and #174 changes
-which scratch buffers its prefill allocates, so a reserve measured on `main` would not carry over.
+has a term per chunk token per context token for its indexer scores. Its numbers are not measured yet:
+#174 (GigaChat 4 prefill on the card) is merged, and it changed which scratch buffers the prefill allocates, so the
+reserve has to be measured on a build that has it.
 
 ## How each backend measures free VRAM
 
@@ -120,7 +120,7 @@ at once. Without a correction, a pool that frees a failed attempt and retries se
 expert pool shrank from 7.1 GB to 2.2 GB that way. The backend therefore adds back what it freed in the last second.
 
 Some allocations bypass `alloc` and so bypass the floor: on HIP two small buffers at start-up (32 KiB and at most
-2 KiB) and the device memory the runtime takes for each instantiated graph (up to `GRAPHS_MAX`, 32, kept at once); on
+2 KiB; the `q8` regrow takes `check_floor` itself) and the device memory the runtime takes for each instantiated graph (up to `GRAPHS_MAX`, 32, kept at once); on
 Vulkan the 4 MiB `XQ` buffer at start-up and the small mailbox buffers in BAR memory (its 64 MiB staging buffer is in
 host memory and takes no VRAM). `dev::open` sets the margin before it allocates its 56 MB
 of `deepseek::mat` scratch per device, so that scratch is checked. The vision encoder opens its own backend instance; it sets that
@@ -176,9 +176,9 @@ path. Each item below is one change that can be reviewed on its own:
 | # | case | today | change |
 |---|---|---|---|
 | 1 | HIP backend | no floor | floor in `alloc`, free figure corrected for sysfs lag (done on `vram-margin`) |
-| 2 | `--vram-margin` for `OWN_ARCHS` | reaches Inkling 2 only | set in `Engine::ds_env` for every architecture (done on `vram-margin`) |
+| 2 | `--vram-margin` for `OWN_ARCHS` | reaches Inkling 2 only | set in `Engine::own_margin` (called by `ds_env`) for every architecture (done on `vram-margin`) |
 | 3 | `deepseek::mat` budget | fraction of free | `min(fraction * free, free - margin - reserve)`, reserve from each architecture (done on `vram-margin`) |
-| 4 | GigaChat 4 reserve | none | the estimate above, from `--ctx` and the chunk, measured on top of #174 |
+| 4 | GigaChat 4 reserve | none | the estimate above, from `--ctx` and the chunk, measured on a build with #174 (merged) |
 | 5 | DeepSeek, GLM, Gemma 4, Hy4, Kolibri, Raon reserves | the fraction | measured for Gemma 4, Kolibri and Raon (done on `vram-margin`, see below); DeepSeek, GLM and Hy4 keep 0 until a model is at hand |
 | 6 | Inkling 2 | the pool floor and K/V growth overlap their room with the margin | the margin on top of the room in `pool_floor`, `room` and `prepare` (done on `vram-margin`) |
 | 6a | Inkling 2 prefill | one refused scratch buffer sends the rest of the run to the host chunk path | release pool entries and retry the chunk; not needed once 6 holds, and a retry has to undo the chunk's partial state first |

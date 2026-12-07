@@ -76,7 +76,7 @@ struct Engine {
     /// Prefill chunk in tokens (GPU; 0 = token by token) [default: calibrated, else 4096].
     #[arg(long)]
     chunk: Option<usize>,
-    /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
+    /// VRAM left free on each device, in MB: the expert slots and every later allocation keep it. One value applies to every device; `512,256` gives one
     /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, default_value = "512", value_delimiter = ',')]
     vram_margin: Vec<String>,
@@ -635,7 +635,8 @@ impl Engine {
         }
     }
 
-    /// Hand `--backend`, `--device`, and `--kv` to the DeepSeek, GLM, Gemma 4 and Inkling 2 paths.
+    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
+    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
     fn ds_env(&self) -> anyhow::Result<()> {
         if self.gpu {
             // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
@@ -678,7 +679,7 @@ impl Engine {
 
     /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
     /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
-    /// the prefill chunk into a size; 0 for every architecture until the measurements land (docs/VRAM.md item 5).
+    /// the prefill chunk into a size; 0 for the architectures without a measurement (docs/VRAM.md item 5).
     /// Called where the architecture is known, before its forward opens the GPUs.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
@@ -734,7 +735,6 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        if let Some(spec) = load_margin(&v["vram_margin"], &self.device)? { e.vram_margin = spec; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
@@ -749,6 +749,8 @@ impl Engine {
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
                 .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
         }
+        // After `device`: a per-device margin is checked against the devices this load will use.
+        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? { e.vram_margin = spec; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
             e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
@@ -6108,6 +6110,10 @@ mod flag_tests {
             assert_eq!(e.with(&serde_json::json!({"vram_margin": v})).unwrap().vram_margin, want, "{v}");
         }
         assert_eq!(e.with(&serde_json::json!({"vram_margin": null})).unwrap().vram_margin, e.vram_margin);
+        // A per-device margin is read against the `device` of the same body.
+        let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
+        assert_eq!((&two.device[..], two.vram_margin), (&[0, 1][..], vec!["0:512".to_string(), "1:256".to_string()]));
+        assert!(e.with(&serde_json::json!({"device": "0", "vram_margin": "512,256"})).is_err());
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);

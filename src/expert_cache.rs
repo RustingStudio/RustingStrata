@@ -295,6 +295,8 @@ impl ExpertCache {
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         self.pools.clear();
+        // Queued work may still read the old pools; the backend frees them for good at this sync.
+        gpu.sync_freed()?;
         self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
         self.fill(m, gpu)?;
         Ok(true)

@@ -185,8 +185,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
-- `--vram-margin 256` keeps more experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of
-  memory.
+- `--vram-margin` is a floor for every allocation on the device, on every backend and for every model, the vision
+  encoder included: an allocation that would leave less free fails as out of memory, and the caller's fallback (a CPU
+  path, a smaller expert pool) runs. `docs/VRAM.md` has the details. `--vram-margin 256` keeps more experts in VRAM on a
+  GPU that drives no display (+1-2% prefill). 128 runs out of memory.
 - `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.

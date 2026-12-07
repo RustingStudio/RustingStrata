@@ -194,6 +194,20 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
+    /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
+    /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
+    /// other processes hold. Allocations under 1 MiB are not checked: they are short-lived scratch, and a check costs
+    /// a `hipMemGetInfo` and a sysfs read. Shared by `Backend::alloc` and the lazily grown scratch buffers.
+    fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
+        if margin > 0 && bytes >= 1 << 20 {
+            let (free, _) = self.mem_info()?;
+            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
+                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+        }
+        Ok(())
+    }
+
 
     fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
         let mut b = cell.borrow_mut();
@@ -765,7 +779,10 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need { q8.0 = alloc_raw(&self.hip, None, need)?; }
+        if q8.0.len() < need {
+            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -913,11 +930,11 @@ impl RecentFrees {
     const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
     /// Only frees of this size or more are kept: small scratch cannot move the margin.
     const MIN: usize = 1 << 20;
-    fn note(&self, bytes: usize) {
+    pub(crate) fn note(&self, bytes: usize) {
         if bytes >= Self::MIN { self.0.lock().unwrap().push_back((std::time::Instant::now(), bytes)); }
     }
     /// Bytes freed within the window before `now`; older entries are dropped.
-    fn sum_at(&self, now: std::time::Instant) -> usize {
+    pub(crate) fn sum_at(&self, now: std::time::Instant) -> usize {
         let mut q = self.0.lock().unwrap();
         while q.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW) { q.pop_front(); }
         q.iter().map(|&(_, b)| b).sum()
@@ -1043,17 +1060,8 @@ impl Backend for Gpu {
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
 
-    /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
-    /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
-    /// other processes hold. Allocations under 1 MiB are not checked: they are short-lived scratch, and a check costs
-    /// a `hipMemGetInfo` and a sysfs read.
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
-        let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
-        if margin > 0 && bytes >= 1 << 20 {
-            let (free, _) = self.mem_info()?;
-            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
-                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
-        }
+        self.check_floor(bytes)?;
         let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
         self.memset(&b)?;
         Ok(b)

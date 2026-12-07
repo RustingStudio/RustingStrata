@@ -816,7 +816,10 @@ impl<'a> GpuModel<'a> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
-        gpu.set_vram_margin(vram_margin);
+        // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
+        // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
+        let floor_on = gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
+        if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
             && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
@@ -1321,7 +1324,7 @@ impl<'a> GpuModel<'a> {
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
         // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
-        let floor = vram_margin;
+        let floor = if floor_on { vram_margin } else { 0 };
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
