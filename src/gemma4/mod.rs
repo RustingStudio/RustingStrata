@@ -151,8 +151,8 @@ fn prompt_seq<'a>(
     let soft = tok.token_id("<|image|>").context("tokenizer has no <|image|>")?;
     let end = tok.token_id("<image|>").context("tokenizer has no <image|>")?;
 
-    let parts: Vec<&str> = prompt.split("<image>").collect();
-    let n_mark = parts.len() - 1;
+    let parts: Vec<&str> = prompt.split(crate::chat::image_mark(prompt)).collect();
+    let n_mark = if grids.is_empty() { 0 } else { parts.len() - 1 };
     anyhow::ensure!(n_mark == 0 || n_mark == grids.len(),
         "prompt has {n_mark} <image> placeholder(s) for {} image(s)", grids.len());
     let mut ids = vec![2u32];

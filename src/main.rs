@@ -1330,12 +1330,13 @@ fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], pr
         tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
     );
     let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
-    let n_mark = prompt.matches("<image>").count();
+    let mark = rusting_strata::chat::image_mark(prompt);
+    let n_mark = if images.is_empty() { 0 } else { prompt.matches(mark).count() };
     let text = if n_mark == 0 {
         format!("{}{}", tokens.repeat(images.len()), prompt)
     } else {
         anyhow::ensure!(n_mark == images.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", images.len());
-        prompt.replace("<image>", tokens)
+        prompt.replace(mark, tokens)
     };
     let ids = tok.encode(&text)?;
     vision::expand_images(&ids, start, end, pad, &input.grids)
