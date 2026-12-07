@@ -2828,3 +2828,39 @@ fn ink_prefill_and_batch_match_decode() {
         assert!(rel_l2(&down::<f32>(gpu, &dacc0), &want_sum_null) < 1e-6, "{bk} ink_ffn_sum_n null");
     }
 }
+
+/// `lora_rows` against the host sum: per row y[d] += mult * wts[r] * B_e (A_e x[r]), rows with gate < 0 skipped, from
+/// float x and from the `quant_xq` rows (the decode path).
+#[test]
+fn lora_rows_matches_host() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.has_lora_rows() { eprintln!("SKIP: {bk} has no lora_rows"); continue; }
+        let (rank, n, ne, nexp, group, outs) = (4, 512, 300, 5, 3, 2);
+        let rows = group * outs;
+        let (a, b, x) = (xs(nexp * rank * n), xs(nexp * ne * rank + 11)[11..].to_vec(), xs(rows * n + 5)[5..].to_vec());
+        let ids: Vec<i32> = vec![3, 0, 4, 1, 1, 2];
+        let gate: Vec<i32> = vec![0, -1, 2, 5, 0, 1];
+        let wts: Vec<f32> = vec![0.5, 0.2, 0.3, 0.7, 0.1, 0.2];
+        let y0 = xs(outs * ne + 9)[9..].to_vec();
+        let mult = 1.5;
+        for quant in [false, true] {
+            let xr: Vec<f32> = if quant { as_seen(GgmlType::Q4K, &x) } else { x.clone() };
+            let mut want = y0.clone();
+            for r in (0..rows).filter(|&r| gate[r] >= 0) {
+                let e = ids[r] as usize;
+                let t: Vec<f32> = (0..rank).map(|k| (0..n).map(|i| a[(e * rank + k) * n + i] * xr[r * n + i]).sum()).collect();
+                for o in 0..ne { want[(r / group) * ne + o] += mult * wts[r] * (0..rank).map(|k| b[(e * ne + o) * rank + k] * t[k]).sum::<f32>(); }
+            }
+            let (ab, bb, xb, ib, gb, wb, y) = (up(gpu, &a), up(gpu, &b), up(gpu, &x), up(gpu, &ids), up(gpu, &gate), up(gpu, &wts), up(gpu, &y0));
+            let (xq, tmp) = (gpu.zeros::<u8>(rows * n * 9 / 8).unwrap(), gpu.zeros::<f32>(rows * rank).unwrap());
+            if quant { gpu.quant_xq(xb.addr(), n, n, rows, xq.addr()).unwrap(); }
+            gpu.lora_rows(ab.addr(), bb.addr(), rank, n, ne, nexp, xb.addr(), if quant { xq.addr() } else { 0 }, rows, ib.addr(), gb.addr(),
+                          wb.addr(), mult, tmp.addr(), group, y.addr()).unwrap();
+            let got = down::<f32>(gpu, &y);
+            let e = rel_l2(&got.iter().zip(&y0).map(|(g, z)| g - z).collect::<Vec<_>>(), &want.iter().zip(&y0).map(|(w, z)| w - z).collect::<Vec<_>>());
+            eprintln!("{bk} quant {quant}: delta rel err {e:.2e}");
+            assert!(e < 1e-4, "{bk} quant {quant}: {e}");
+        }
+    }
+}

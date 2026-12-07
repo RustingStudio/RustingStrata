@@ -100,6 +100,10 @@ const QSA_ROWS: usize = 64;
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
+/// One adapter's `ffn_down_exps` factors of a layer for `lora_rows`: A (nexp x rank x n_ff_exp) and B (nexp x n_embd x
+/// rank) as f32, and m = scale * alpha / rank.
+struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
+
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
     Moe { router: GpuTensor, shared: Option<Shared> },
@@ -559,6 +563,15 @@ pub struct GpuModel<'a> {
     pub resumed: std::cell::Cell<usize>,
     /// LoRA overlays already added to the current forward's residual state (one entry per layer).
     lora_applied: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Routed-expert LoRA factors on the device per layer (`lora_rows`) and their scratch; empty with `lora_host`.
+    lora_down: HashMap<usize, Vec<LoraDown>>,
+    lora_tmp: Option<Buf>,
+    /// An adapter on the old path: routed-expert deltas added on the host (`apply_lora_gpu_down`), no graphs, no
+    /// chunked prefill.
+    lora_host: bool,
+    /// `lora_host`, or the test knob `STRATA_LORA_HOST` (deltas on the host, all else as on the device path; run it
+    /// with `STRATA_NO_GRAPH`).
+    lora_host_deltas: bool,
     /// MTP drafts (made, accepted).
     pub drafts: (usize, usize),
     /// Split model, all parts but the last: seconds from the start of this part's forward until its GPU is done, and
@@ -1164,7 +1177,29 @@ impl<'a> GpuModel<'a> {
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
-        let pf = if chunk > 0 && m.loras.is_empty() { Some(prefill::Scratch::new(m, &*gpu, chunk.min(ctx))?) } else { None };
+        // Routed-expert LoRA factors go to the device before the expert budget is taken. The old path (host deltas in
+        // `apply_lora_gpu_down`, no graphs, no chunked prefill) stays where the backend has no `lora_rows` (Vulkan) or
+        // the experts read rotated inputs.
+        let has_exp_lora = m.loras.iter().flat_map(|l| l.entries.keys()).any(|n| n.ends_with(".ffn_down_exps.weight"));
+        let lora_host = !m.loras.is_empty() && (!gpu.has_lora_rows() || c.hadamard.is_some());
+        let mut lora_down: HashMap<usize, Vec<LoraDown>> = HashMap::new();
+        let mut lora_tmp = None;
+        if has_exp_lora && !lora_host {
+            let up = |v: &[Vec<f32>]| -> anyhow::Result<Buf> { let f = v.concat(); let b = gpu.zeros::<f32>(f.len())?; gpu.put(&f, &b, 0)?; Ok(b) };
+            let mut rank = 0;
+            for l in &m.loras {
+                for (name, e) in &l.entries {
+                    let Some(il) = name.strip_prefix("blk.").and_then(|r| r.strip_suffix(".ffn_down_exps.weight")).and_then(|i| i.parse::<usize>().ok()) else { continue };
+                    // The part's layers and the MTP block after them.
+                    if il < range.start || il > range.end { continue; }
+                    let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
+                    lora_down.entry(il).or_default().push(LoraDown { mult, rank: e.rank, nexp: e.n_expert, a: up(&e.a)?, b: up(&e.b)? });
+                    rank = rank.max(e.rank);
+                }
+            }
+            if rank > 0 { lora_tmp = Some(gpu.zeros::<f32>(TMAX.max(chunk.min(ctx)) * ke * rank)?); }
+        }
+        let pf = if chunk > 0 && !lora_host { Some(prefill::Scratch::new(m, &*gpu, chunk.min(ctx))?) } else { None };
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
@@ -1297,7 +1332,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
@@ -1641,7 +1676,7 @@ impl<'a> GpuModel<'a> {
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let mut key = 1 << 63 | nt as u64;
         for (r, &(sl, p)) in self.rows.iter().enumerate() { key |= (sl as u64) << (8 + 8 * r) | ((gq_min(p, 1) == 0) as u64) << (48 + r); }
-        if self.m.loras.is_empty() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -2275,7 +2310,7 @@ impl<'a> GpuModel<'a> {
                 }
                 Ok(())
             };
-            if self.m.loras.is_empty() {
+            if !self.lora_host {
                 let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
                 g.graph(key, &mut do_rollback)?;
             } else {
@@ -2349,7 +2384,7 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if self.m.loras.is_empty() {
+        if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 };
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -2540,7 +2575,7 @@ impl<'a> GpuModel<'a> {
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(start_pos + t) as i32, 0]).collect();
         self.gpu.put(&steps, &df.ctx_step, 0)?;
         let key = 0xDFC0_0000_0000_0000u64 | nt as u64 | ((self.cur as u64) << 16);
-        if self.m.loras.is_empty() {
+        if !self.lora_host {
             self.gpu.graph(key, &mut || self.dflash_commit_forward(nt))?;
         } else {
             self.dflash_commit_forward(nt)?;
@@ -2807,7 +2842,7 @@ impl<'a> GpuModel<'a> {
                 | (u64::from(greedy)) << 10
                 | (u64::from(use_short)) << 11
                 | ((tail.cur as u64) << 16);
-            if tail.m.loras.is_empty() {
+            if !tail.lora_host {
                 tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
             } else {
                 tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -2838,7 +2873,7 @@ impl<'a> GpuModel<'a> {
                         }
                     }
                     tail.gpu.put(&x_host, &df.x, 0)?;
-                    if tail.m.loras.is_empty() {
+                    if !tail.lora_host {
                         tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
                     } else {
                         tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -3374,7 +3409,7 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if self.m.loras.is_empty() { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -3945,7 +3980,12 @@ impl<'a> GpuModel<'a> {
                     }
                     g.moe_down_combine(md.ty, md.rows, md.cols, base + md.off as u64, stride, slots, k, p("ge"), p("ye"), dq,
                                         fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
-                    if !self.m.loras.is_empty() {
+                    // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
+                    for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {
+                        let tmp = self.lora_tmp.as_ref().unwrap().addr();
+                        g.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_ff_exp, ne, d.nexp, p("ge"), dq, kt, ids, slots, p("wts"), d.mult, tmp, k, fx)?;
+                    }
+                    if self.lora_host_deltas {
                         let use_ge = md.ty.float_x();
                         self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, l.hc.is_some(), use_ge)?;
                     }

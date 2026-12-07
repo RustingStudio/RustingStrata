@@ -3233,11 +3233,11 @@ impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
 unsafe impl<T: Send> Send for SendPtr<T> {}
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
-/// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation, no LoRA).
+/// Whether the fused CPU experts support layer `il` (integer kernels for gate, up and down, no rotation).
 pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
-    m.cfg.hadamard.is_none() && m.loras.is_empty() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
+    m.cfg.hadamard.is_none() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
 }
 
@@ -3353,6 +3353,14 @@ impl DecodeExpertScratch {
                 for r in ch * down_rows..((ch + 1) * down_rows).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
             }
         });
+        if !m.loras.is_empty() {
+            let name = format!("blk.{il}.ffn_down_exps.weight");
+            for (j, &(e, _)) in sel.iter().enumerate() {
+                let g = &self.gate_up[2 * j * ff..2 * (j + 1) * ff];
+                let act: Vec<f32> = (0..ff).map(|i| ops::silu(g[i]) * g[ff + i]).collect();
+                m.lora_delta(&name, &act, &mut self.output[j * ne..(j + 1) * ne], Some(e));
+            }
+        }
         for (oj, &(_, w)) in self.output.chunks_exact(ne).zip(sel) {
             for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
         }
@@ -3483,6 +3491,13 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let mut loc = vec![(0, 0, 0); k];
     for (gi, g) in groups.iter().enumerate() { for (j, &p) in g.iter().enumerate() { loc[p] = (starts[gi], g.len(), j); } }
     o.par_chunks_mut(ne).zip(&loc).for_each(|(o, &(at, gl, j))| { for (r, v) in o.iter_mut().enumerate() { *v = dtmp[ne * at + r * gl + j]; } });
+    if !m.loras.is_empty() {
+        let name = format!("blk.{il}.ffn_down_exps.weight");
+        for (oj, (&(at, gl, j), &(_, e, _))) in o.chunks_exact_mut(ne).zip(loc.iter().zip(pairs)) {
+            let act: Vec<f32> = (0..ff).map(|i| ops::silu(tmp[2 * ff * at + i * gl + j]) * tmp[2 * ff * at + ff * gl + i * gl + j]).collect();
+            m.lora_delta(&name, &act, oj, Some(e));
+        }
+    }
     Some(o)
 }
 
