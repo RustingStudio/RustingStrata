@@ -529,11 +529,12 @@ fn render_minicpm5(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) ->
             "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
             "assistant" => {
                 let (reasoning, content) = split_think(m, &m.content);
+                let has_think_tags = content.contains("<think>") || content.contains("</think>");
                 let content = minicpm5_content(content, &m.calls);
                 s += "<|im_start|>assistant\n";
                 if !reasoning.is_empty() {
                     s += &format!("<think>\n{}\n</think>\n\n{}", reasoning.trim_matches('\n'), content.trim_start_matches('\n'));
-                } else if !content.contains("<think>") && !content.contains("</think>") {
+                } else if !has_think_tags {
                     s += "<think>\n\n</think>\n\n";
                     s += content.trim_start_matches('\n');
                 } else { s += &content; }
@@ -552,7 +553,12 @@ fn render_minicpm5(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) ->
 }
 
 fn minicpm5_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind("</think>").map_or(0, |i| i + "</think>".len());
+    let first = text.find("<function name=\"")?;
+    // Ignore a call inside a preceding think block, but do not mistake a literal `</think>` inside a tool argument
+    // for the end of the reasoning block.
+    let from = if let Some(open) = text[..first].find("<think>") {
+        open + text[open..].find("</think>")? + "</think>".len()
+    } else { 0 };
     let start = from + text[from..].find("<function name=\"")?;
     let mut rest = &text[start..];
     let mut calls = Vec::new();
@@ -1173,12 +1179,17 @@ mod minicpm5_tests {
     #[test]
     fn minicpm5_cdata_terminator_round_trips() {
         let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"}}}}}"#).unwrap();
-        let call = Call { name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b < c".into()))]) };
+        let call = Call { name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b <think>x</think>".into()))]) };
         let xml = minicpm5_call(&call);
         assert!(xml.contains("]]]]><![CDATA[>"));
-        let (_, calls) = Template::MiniCpm5.parse_calls(&xml, &[tool]).unwrap();
+        let mut msg = Msg::new("assistant", "");
+        msg.calls.push(call);
+        let prompt = Template::MiniCpm5.render(&[msg], &[], false, false, false);
+        assert!(prompt.starts_with("<s><|im_start|>assistant\n<think>\n\n</think>\n\n<function"));
+        let text = format!("<think>ignore <function name=\"fake\"></function></think>\n{xml}");
+        let (_, calls) = Template::MiniCpm5.parse_calls(&text, &[tool]).unwrap();
         let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
-        assert_eq!(args["code"], "a ]]> b < c");
+        assert_eq!(args["code"], "a ]]> b <think>x</think>");
     }
 
     #[test]
