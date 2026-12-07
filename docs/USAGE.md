@@ -177,7 +177,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | Flag | Default | What it does |
 |---|---|---|
 | `--ctx N` | 4096 | KV cache size in tokens. |
-| `--vram-margin MB` | 512 | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
+| `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
@@ -185,10 +185,13 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
-- `--vram-margin` is a floor for every allocation on the device, on every backend and for every model, the vision
-  encoder included: an allocation that would leave less free fails as out of memory, and the caller's fallback (a CPU
-  path, a smaller expert pool) runs. `docs/VRAM.md` has the details. `--vram-margin 256` keeps more experts in VRAM on a
-  GPU that drives no display (+1-2% prefill). 128 runs out of memory.
+- `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
+  also a floor for every later allocation on the device (CUDA, HIP and Vulkan, every model, the vision encoder): an
+  allocation of 1 MiB or more that would leave less free fails as out of memory, and the caller's fallback (a CPU path,
+  a smaller expert pool) runs. Gemma 4, Kolibri and Raon
+  then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
+  K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
+  experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
 - `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
@@ -225,15 +228,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA only: the other
-backends ignore the variable and keep the cache in VRAM.
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP: Vulkan
+ignores the variable and keeps the cache in VRAM.
 
 - The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
 - It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
-  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
+  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` (CUDA) or `hipHostRegister` (HIP) error.
 - A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
   whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
   turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.

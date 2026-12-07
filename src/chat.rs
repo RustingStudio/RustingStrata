@@ -112,8 +112,15 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
+/// Where an image part of a chat message goes in its text. Not `<image>`, which a message can hold as plain text (a
+/// client's history keeps it after dropping the image): only the image parts make this mark.
+pub const IMAGE_MARK: &str = "\u{FFFC}";
+
+/// The image mark of `prompt`: `IMAGE_MARK` when chat messages made it, else `<image>` (a prompt typed with `--image`).
+pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK) { IMAGE_MARK } else { "<image>" } }
+
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
-/// `<image>` placeholder per image in `images`.
+/// `IMAGE_MARK` per image in `images`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
 
@@ -144,7 +151,7 @@ impl Msg {
                             let url = u.get("url").as_str().or_else(|| u.as_str()).unwrap_or("");
                             if url.is_empty() { continue; }
                             images.push(url.to_string());
-                            "<image>".to_string()
+                            IMAGE_MARK.to_string()
                         }
                         "image" => {
                             let src = p.get("source");
@@ -155,7 +162,7 @@ impl Msg {
                             });
                             let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) else { continue };
                             images.push(url);
-                            "<image>".to_string()
+                            IMAGE_MARK.to_string()
                         }
                         _ => continue,
                     };
@@ -929,6 +936,19 @@ mod think_tests {
         let req = |url: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes());
         assert!(req("/etc/hostname").is_err());
         assert_eq!(req("data:image/png;base64,AA==").unwrap().messages[0].images.len(), 1);
+    }
+
+    #[test]
+    fn typed_image_text_is_not_an_image_mark() {
+        // A history that kept `<image>` as text after dropping the image, then one image part.
+        let q = crate::serve::chat_request(br#"{"messages":[
+            {"role":"user","content":"<image>\n<image> what is this?"},
+            {"role":"assistant","content":"a cat"},
+            {"role":"user","content":[{"type":"text","text":"and <image>?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#).unwrap();
+        let all: String = q.messages.iter().map(|m| m.content.as_str()).collect();
+        let n: usize = q.messages.iter().map(|m| m.images.len()).sum();
+        assert_eq!((n, all.matches(image_mark(&all)).count()), (1, 1));
+        assert_eq!(all.matches("<image>").count(), 3);
     }
     #[test]
     fn splits_across_tokens() {

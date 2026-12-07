@@ -12,7 +12,6 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [LORA.md](LORA.md): LoRA and abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
-- [VRAM.md](VRAM.md): what `--vram-margin` keeps free on each backend and engine, and how it is measured.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 

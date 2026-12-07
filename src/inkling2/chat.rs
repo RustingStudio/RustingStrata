@@ -151,11 +151,11 @@ pub fn render_with_effort(msgs: &[Msg], tools: &[Json], effort_level: &str) -> S
     s
 }
 
-/// Render a user or tool message, splitting any `<image>` markers or `m.images` into
+/// Render a user or tool message, splitting any image marks (`chat::IMAGE_MARK`) or `m.images` into
 /// `<|message_user|><|content_image|><|unused_200054|><|end_message|>` blocks per the GGUF Jinja template.
 fn render_user_or_tool(s: &mut String, rtok: &str, content: &str, n_images: usize) {
-    if content.contains("<image>") {
-        let parts: Vec<&str> = content.split("<image>").collect();
+    if content.contains(crate::chat::IMAGE_MARK) {
+        let parts: Vec<&str> = content.split(crate::chat::IMAGE_MARK).collect();
         for (i, part) in parts.iter().enumerate() {
             if i > 0 { *s += &format!("{rtok}{IMAGE}{IMAGE_PAD}{END}"); }
             if !part.is_empty() || (parts.len() == 1 && n_images == 0) {
@@ -466,7 +466,7 @@ pub fn chat_image_opts(
         if line.is_empty() { continue; }
         let first_turn = m.toks.is_empty();
         let text = if first_turn {
-            let mut u = Msg::new("user", line);
+            let mut u = Msg::new("user", &line.replace("<image>", crate::chat::IMAGE_MARK));
             if let Some((grids, _)) = images && !line.contains("<image>") {
                 u.images = vec![String::new(); grids.len()];
             }

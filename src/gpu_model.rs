@@ -68,6 +68,7 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+mod arena;
 mod host_share;
 mod prefill;
 pub mod pf_prof;
@@ -76,6 +77,27 @@ use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
+
+/// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
+/// token per expert used, `HostShare`'s hidden buffer, and the hyper-connection counts. Each takes an allocation of its
+/// own, which HIP rounds to 2 MiB and Vulkan gives its own block, so the reserve adds a granule per buffer. The prefill
+/// scratch is not in it (`small` covers it); the worker's mailbox is host memory on HIP and a BAR buffer on Vulkan.
+fn after_pools(gpu: &dyn Backend, m: &Model) -> usize {
+    let c = &m.cfg;
+    let mut buffers = 0usize;
+    let mut bytes = 0usize;
+    if c.is_moe() && gpu.moe_prefetch_supported()
+        && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0") {
+        buffers += 1;
+        bytes += 4 * (c.n_layer + 1) * c.n_expert_used;
+    }
+    if HostShare::will_build(m, gpu) {
+        buffers += 1;
+        bytes += HostShare::device_bytes(m);
+    }
+    if c.hc_n > 0 { buffers += 1 }
+    (buffers << 21) + bytes
+}
 
 /// A tensor `GpuModel::load_part` converts on upload (`Backend::upload`): F16 to F32. Expert tensors (`*_exps.`) are
 /// copied raw and keep their type.
@@ -552,6 +574,8 @@ pub struct GpuModel<'a> {
     saved_pos: usize,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
+    /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
+    reply_base: Vec<u32>,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -631,6 +655,8 @@ pub struct GpuModel<'a> {
     /// Standalone external causal LM draft model (e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`, loaded via `--draft-model`).
     ext_draft: Option<Box<GpuModel<'a>>>,
     ext_draft_pend: Vec<u32>,
+    /// The drafters an image prompt set aside (`prefill_image_with`); the next text prompt takes them back.
+    drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
     /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
     hada: Option<[Buf; 2]>,
@@ -821,14 +847,17 @@ impl<'a> GpuModel<'a> {
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
         // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
-        let floor_on = gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
+        let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
         if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
             && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
-        let up = |name: &str| -> anyhow::Result<GpuTensor> { gpu.upload(&m.w.get(name)?) };
+        // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
+        // the load: every view holds its chunk in the `Buf`'s keepalive.
+        let arena = arena::WeightArena::new(&*gpu);
+        let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
@@ -837,7 +866,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = gpu.upload(&m.w.layer(il, s)?)?;
+            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1327,7 +1356,8 @@ impl<'a> GpuModel<'a> {
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
         // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
-        let floor = if floor_on { vram_margin } else { 0 };
+        // Without a `--vram-margin` on the command line only the first 512 MB are checked, as before the floor.
+        let floor = if floor_on { vram_margin } else if crate::backend::margin_floor() { 0 } else { vram_margin.min(512 << 20) };
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
@@ -1342,10 +1372,13 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                // The backend grows some scratch lazily, after the slots (the int8 activation buffer of `q8_x`: 2.8 MB at the
-                // first prefill of Qwen4-35B-A3B, up to about 12 MB at a 4096-token chunk). Slots that take free minus
-                // margin to the byte leave no room for it, and the floor then refuses it (docs/VRAM.md item 13).
-                None => free1.saturating_sub(vram_margin + if floor_on { LAZY_SCRATCH } else { 0 }),
+                // The buffers that follow the slots have no budget: without their room the slots end at the margin
+                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
+                // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
+                // scratch lazily after the slots (the int8 activation buffer of `q8_x`: 2.8 MB at the first prefill of
+                // Qwen4-35B-A3B, up to about 12 MB at a 4096-token chunk), and the floor refuses it when the slots took
+                // free minus margin to the byte.
+                None => free1.saturating_sub(vram_margin + if floor_on { LAZY_SCRATCH } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
@@ -1388,6 +1421,9 @@ impl<'a> GpuModel<'a> {
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
+        if let Some((chunks, bytes)) = arena.summary() {
+            crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
+        }
         crate::say!(
             "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
@@ -1414,7 +1450,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1423,6 +1459,7 @@ impl<'a> GpuModel<'a> {
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
+        self.reply_base.clear();
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -1523,20 +1560,20 @@ impl<'a> GpuModel<'a> {
     pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
-        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
-        let t = self.tail_mut();
+        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
+        // aside until the next text prompt (`drafts_back`).
+        let t = self.tail();
         let head = t.mtp.is_some() || t.dflash.is_some();
-        t.mtp = None;
-        t.dflash = None;
-        t.ext_draft = None;
-        t.ext_draft_pend.clear();
-        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head {
-            self.saved_ids.clear();
-            self.parked.clear();
-            let mut p = Some(&mut *self);
-            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        if head || t.ext_draft.is_some() {
+            // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
+            // changes both). The prompt starts over anyway: the saved states go below.
+            if head { self.reset()?; }
+            let t = self.tail_mut();
+            t.drafts_off = Some((t.mtp.take(), t.dflash.take(), t.ext_draft.take()));
         }
+        self.tail_mut().ext_draft_pend.clear();
+        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
+        if head { self.forget_saved(); }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         let keys = p.cache_keys(hashes);
@@ -1549,6 +1586,27 @@ impl<'a> GpuModel<'a> {
         let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
         Ok((logits, reused))
+    }
+
+    /// Take back the drafters an image prompt set aside. The states saved without the head do not fit its buffers,
+    /// so they go: the prompt starts over (`cache_begin` resets the drafters with the rest). An external draft model
+    /// syncs itself (`ext_draft_sync_prompt`).
+    pub(super) fn drafts_back(&mut self) -> anyhow::Result<()> {
+        let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
+        let head = mtp.is_some() || dflash.is_some();
+        // Back to the start size first, which the head's KV cache kept.
+        if head { self.reset()?; self.forget_saved(); }
+        let t = self.tail_mut();
+        (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
+        Ok(())
+    }
+
+    /// Drop the saved, parked and stashed states.
+    fn forget_saved(&mut self) {
+        self.saved_ids.clear();
+        self.parked.clear();
+        let mut p = Some(&mut *self);
+        while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
     }
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
@@ -1650,7 +1708,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// The most rows `step_batch` takes (0: this model has no batched decode).
-    /// Most tokens of one `verify` forward on this backend (4 on CUDA, `TMAX` on Vulkan).
+    /// Most tokens of one `verify` forward on this backend (4 on HIP, `TMAX` on CUDA and Vulkan).
     pub fn tmax(&self) -> usize { self.gpu.verify_rows() }
 
     pub fn batch_cap(&self) -> usize { if self.parts().all(|p| p.bt.is_some()) { self.bt.as_ref().map_or(0, |b| b.cap) } else { 0 } }
@@ -2179,6 +2237,65 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// After a reply to a `prefill_cached` prompt: make the state after prompt + `fed` (the tokens decode fed) the
+    /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
+    /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
+    /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
+    /// (decode's `row`, which the next `spec_step` would read). `drop`: trailing tokens of `fed` the next history
+    /// leaves out (templates trim the reply's trailing whitespace); when the last `spec_step` verified them, the state
+    /// goes back to before them (`rollback`, as a rejected draft does), else the whole reply is kept.
+    pub fn keep_reply(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
+        let n = self.reply_base.len() + fed.len();
+        if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
+            crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
+            return Ok(());
+        }
+        // `row` > 0: the last `spec_step` verified `row` + 1 tokens and kept them, so its snapshots hold the states
+        // inside it. A plain step (row 0) or another drafter leaves the reply whole.
+        let (fed, row) = if drop > 0 && drop <= row && drop < fed.len() && self.ngram.is_none() && !self.has_dflash()
+            && !self.has_ext_draft() && self.tail().mtp.is_some() {
+            let keep = row + 1 - drop;
+            self.rollback(self.pos - row - 1, keep)?;
+            self.tail_mut().mtp.as_mut().unwrap().pend.truncate(keep - 1);
+            crate::detail!("reply cache: {drop} trailing tokens dropped");
+            (&fed[..fed.len() - drop], keep - 1)
+        } else { (fed, row) };
+        // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
+        // the main rows, and the saved row is the last token's, as `spec_step` would do next. A head that fell
+        // behind (plain steps near the context end) keeps no reply: `restore_state` takes it as filled.
+        let pos = self.pos;
+        let t = self.tail_mut();
+        if let Some(h) = t.mtp.as_mut() {
+            let pend = std::mem::take(&mut h.pend);
+            if !pend.is_empty() && pend.len() == row { let hid = t.row_ptr(0); t.mtp_run(&pend, hid, false)?; }
+            if t.mtp.as_ref().unwrap().pos + 1 != pos {
+                crate::detail!("reply cache: not kept (draft head behind)");
+                return Ok(());
+            }
+        }
+        if !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
+            let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
+            let mut p = Some(&mut *self);
+            while let Some(q) = p {
+                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
+                q.sys_owner = owner;
+                p = q.next.as_deref_mut();
+            }
+        }
+        self.save_state()?;
+        let t = self.tail();
+        if let Some(h) = t.mtp.as_ref().filter(|_| row > 0) {
+            let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
+            t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x, 0, h.saved_x.len())?;
+        }
+        let mut ids = std::mem::take(&mut self.reply_base);
+        ids.extend_from_slice(fed);
+        crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
+        (self.saved_ids, self.saved_owner) = (ids, self.owner);
+        Ok(())
+    }
+
     /// The buffers `save_state` fills.
     fn slot(&self) -> Vec<&Buf> {
         let mut v: Vec<&Buf> = self.saved.iter().flat_map(|(c, s)| [c, s]).collect();
@@ -2460,7 +2577,22 @@ impl<'a> GpuModel<'a> {
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
         let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
-        self.write_states(path, &[&pk])?;
+        // The stash the saved state continues (the history before a kept reply) goes too: its KV rows are the
+        // saved state's first ones, so a restored slot can also answer that history again (a regenerate).
+        // ponytail: written as a second state with its KV rows again; a stash-only record would be smaller.
+        let mut stash = None;
+        if let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3)) {
+            let n = s.3.len();
+            let (mut parts, mut p) = (vec![], Some(&*self));
+            while let Some(q) = p {
+                let s = q.sys.as_ref().context("stash missing in a part")?;
+                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+                parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
+                p = q.next.as_deref();
+            }
+            stash = Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false });
+        }
+        self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
     }
 
@@ -2468,12 +2600,25 @@ impl<'a> GpuModel<'a> {
     /// continues it starts from there. Returns its tokens.
     pub fn restore_slot(&mut self, s: usize, path: &std::path::Path, owner: u64) -> anyhow::Result<usize> {
         ensure!(s < self.slots().max(1), "no slot {s}");
-        let mut pk = self.read_states(path)?.into_iter().next().context("no saved state in the file")?;
+        let mut states = self.read_states(path)?.into_iter();
+        let mut pk = states.next().context("no saved state in the file")?;
         self.use_slot(s);
         pk.owner = owner;
         let n = pk.ids.len();
         self.parked.insert(0, pk);
         if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
+        // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
+        // older stash is gone with the KV rows it named.
+        let mut q = Some(&mut *self);
+        while let Some(m) = q { m.sys = None; q = m.next.as_deref_mut(); }
+        if let Some(st) = states.next().filter(|st| st.ids.len() < n && self.saved_ids.starts_with(&st.ids) && st.parts.len() == self.parts().count()) {
+            let mut q = Some(&mut *self);
+            for c in st.parts {
+                let Some(m) = q else { break };
+                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                q = m.next.as_deref_mut();
+            }
+        }
         Ok(n)
     }
 
@@ -3414,8 +3559,9 @@ impl<'a> GpuModel<'a> {
         let hp = h.pos + nf - 1;
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
-        if partial_moe && h.adapt_skip > 0 {
-            h.adapt_skip -= 1;
+        // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
+        if k == 0 || partial_moe && h.adapt_skip > 0 {
+            if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;

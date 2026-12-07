@@ -177,6 +177,30 @@ fn verify_matches_steps() {
     }
 }
 
+/// `verify` rows are bit for bit the same however the tokens are cut into forwards (one at a time, 4 at a time, all
+/// at once), so prefill and drafts may use any row count without changing greedy output.
+#[test]
+fn verify_rows_any_chunking() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris, the capital of Spain is Madrid, and the capital of Italy is Rome.").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        gm.adapt_every = 0;
+        let ids = &ids[..ids.len().min(2 * gm.tmax())];
+        let mut runs = vec![];
+        for n in [1, 4, gm.tmax()] {
+            gm.reset().unwrap();
+            runs.push(ids.chunks(n).flat_map(|ch| gm.verify(ch).unwrap()).collect::<Vec<_>>());
+        }
+        eprintln!("{bk}: {} tokens, tmax {}", ids.len(), gm.tmax());
+        assert!(runs[1] == runs[0] && runs[2] == runs[0], "{bk}: verify rows depend on the chunking");
+    }
+}
+
 /// Greedy decoding with MTP speculation (`spec_step`, k = 1 to 3) gives the same tokens as plain steps. Same instance and fixed
 /// expert placement, so both runs see the same numerics.
 #[test]
@@ -617,6 +641,94 @@ fn prefill_cached_reuses_history() {
         assert_eq!((r, &got), (c.len(), &want_c), "first system prompt again");
         let (got, r) = gm.prefill_cached(&qd2, d.len(), d2.len()).unwrap();
         assert_eq!((r, &got), (d.len(), &want_d), "second system prompt again");
+    }
+}
+
+/// `keep_reply` keeps the state after a reply: the next turn, whose history holds the reply, prefills only the new
+/// message, with the logits of feeding it right after the reply (the reply's rows come from decode, not from a
+/// prefill: as close to the CPU reference, measured, but a near-tie can go the other way). A history that renders
+/// the reply differently restarts from the end of the earlier history, with the logits of a fresh run split there.
+#[test]
+fn reply_kept_for_next_turn() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load(&m, gpu, 1024, 128, 512 << 20, 3).unwrap();
+        (gm.adapt_every, gm.cache_ram) = (0, 0);
+        let enc = |s: &str| tok.encode(s).unwrap();
+        let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+        let tail = enc("<|im_start|>assistant\n");
+        let next = enc("<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
+        let p1 = [&h1[..], &tail].concat();
+        // Greedy decode as `decode` runs it: the tokens fed and the hidden row of the last one.
+        // `n` < 0: at least -n tokens, then on to a step whose verify kept a draft (`row` > 0), if one comes soon.
+        let reply = |gm: &mut GpuModel, logits: &[f32], n: isize| {
+            let (mut t, mut row, mut fed) = (ops::argmax(logits) as u32, 0, vec![]);
+            while fed.len() < n.unsigned_abs() || n < 0 && row == 0 && fed.len() < 96 {
+                let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                (t, row) = (nx, r);
+                fed.extend(toks);
+            }
+            (fed, row)
+        };
+
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.keep_reply(&fed, row, 0).unwrap();
+        let h2 = [&p1[..], &fed, &next].concat();
+        let p2 = [&h2[..], &tail].concat();
+        let (l2, r2) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!(r2, p1.len() + fed.len(), "{bk}: the reply is reused");
+        let got = reply(&mut gm, &l2, 32).0;
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(reply(&mut gm, &l1, 24).0, fed);
+        gm.prefill(&next).unwrap();
+        let want = gm.prefill(&tail).unwrap();
+        assert_eq!(l2, want, "{bk}: turn 2 after the kept reply");
+        assert_eq!(got[..32], reply(&mut gm, &want, 32).0[..32], "{bk}: its reply");
+
+        // The next history drops the reply (as templates drop past reasoning): back to the end of h1.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.keep_reply(&fed, row, 0).unwrap();
+        let h3 = [&h1[..], &enc("<|im_start|>assistant\nRivers carve valleys."), &next].concat();
+        let (l3, r3) = gm.prefill_cached(&[&h3[..], &tail].concat(), 0, h3.len()).unwrap();
+        assert_eq!(r3, h1.len(), "{bk}: restart after the earlier history");
+        gm.reset().unwrap();
+        gm.prefill(&h1).unwrap();
+        gm.prefill(&h3[h1.len()..]).unwrap();
+        assert_eq!(l3, gm.prefill(&tail).unwrap(), "{bk}: restart logits");
+
+        // The next history trims the reply's last token (trailing whitespace): with MTP the state goes back before it
+        // (`rollback`), and turn 2 has the logits of a run that rolls back the same way and prefills the rest.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, -24);
+        gm.keep_reply(&fed, row, 1).unwrap();
+        let h4 = [&p1[..], &fed[..fed.len() - 1], &next].concat();
+        let (l4, r4) = gm.prefill_cached(&[&h4[..], &tail].concat(), 0, h4.len()).unwrap();
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(reply(&mut gm, &l1, -24), (fed.clone(), row));
+        eprintln!("{bk}: trimmed reply, row {row}, reused {r4}");
+        if row > 0 {
+            assert_eq!(r4, p1.len() + fed.len() - 1, "{bk}: the trimmed reply is reused");
+            gm.rollback(gm.pos - row - 1, row).unwrap();
+            gm.prefill(&next).unwrap();
+        } else {
+            // A last plain step (no MTP) leaves no snapshot: the whole reply was kept, so back to the end of h1.
+            assert_eq!(r4, h1.len(), "{bk}: restart after the earlier history");
+            gm.reset().unwrap();
+            gm.prefill(&h1).unwrap();
+            gm.prefill(&h4[h1.len()..]).unwrap();
+        }
+        assert_eq!(l4, gm.prefill(&tail).unwrap(), "{bk}: turn 2 after the trimmed reply");
     }
 }
 

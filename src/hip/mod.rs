@@ -27,6 +27,8 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 });
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
+/// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
+static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 
 mod ffi;
 
@@ -464,6 +466,19 @@ impl Gpu {
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
         let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
         anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        // The dense GEMV sizes its launch by the CU count; fall back to 64 (the RX 9070 XT's) if it cannot be read.
+        // RDNA (gfx10-12) runs in WGP mode and reports WGPs, two CUs each: the RX 9070 XT reports 32 for its 64 CUs.
+        let per_mp = if ["gfx10", "gfx11", "gfx12"].iter().any(|p| arch.starts_with(p)) { 2 } else { 1 };
+        let n_cu = match hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32) {
+            Ok(n) if n > 0 => per_mp * n as usize,
+            _ => { crate::say!("hip: warning: cannot read the device's CU count, using 64"); 64 }
+        };
+        // By device index, not one for the process: a second card with another CU count sizes its own launches.
+        {
+            let mut cus = N_CU.write().unwrap();
+            if cus.len() <= device { cus.resize(device + 1, 64) }
+            cus[device] = n_cu;
+        }
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -626,8 +641,27 @@ impl Gpu {
         Ok((cols as i32, kname(prefix, ty) + if cols % 256 != 0 { "_p" } else { "" }))
     }
 
-    fn rpw(rows: usize, cols: usize, k: usize) -> usize {
-        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 { 2 } else { 1 };
+    /// Rows per warp for a dense launch: about 2 blocks per CU. hc_attn_up 8192x256 Q8_0 measures 12.9/25.5/22.5/6.7/9.2
+    /// us at rpw 1/2/4/8/16 (Vulkan 8.3), and the best rpw of each measured shape is the one that gives ~2 blocks
+    /// per CU; the old row thresholds (`rows >= 65536` 8, `>= 8192` or 2048 2, else 1) missed that on small shapes.
+    fn rpw_dense(rows: usize, warps_per_block: usize, n_cu: usize) -> usize {
+        let per_block = (warps_per_block * 2 * n_cu.max(1)).max(1);
+        let q = rows / per_block;
+        if q == 0 { return 1 }
+        (1usize << (usize::BITS - 1 - q.leading_zeros())).min(16)
+    }
+
+    fn n_cu(&self) -> usize { N_CU.read().unwrap().get(self.device).copied().unwrap_or(64) }
+
+    /// MoE (k > 1): the k experts' rows count together for the blocks-per-CU rule. Qwen4 moe8 on gfx1201, µs at rpw
+    /// 2/4/16 (256 threads): gate/up 512x2048 Q4_K 22.5/10.8/28.4 (Vulkan 14), down 2048x512 Q6_K 14.9/30.1/15.7 and
+    /// Q5_K 15.9/15.7/17.2 (Vulkan 15, 17). The down shape (cols <= 512) is fastest at 2, not where the rule lands.
+    fn rpw(&self, rows: usize, cols: usize, k: usize) -> usize { Self::rpw_on(rows, cols, k, self.n_cu()) }
+
+    /// `rpw` for a card of `n_cu` CUs, so the rule can be tested without a device.
+    fn rpw_on(rows: usize, cols: usize, k: usize, n_cu: usize) -> usize {
+        let wpb = Self::gemv_block(k) as usize / 32;
+        let d = if k > 1 && cols <= 512 { 2 } else { Self::rpw_dense(rows * k, wpb, n_cu) };
         let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
         let family = std::env::var(fam).ok();
         rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
@@ -643,12 +677,12 @@ impl Gpu {
         if Self::float_ty(ty) { 0 } else { (cols + cols / 8) as u32 }
     }
 
-    fn gemv_cfg(ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
+    fn gemv_cfg(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
         if Self::float_ty(ty) {
             let wpb = if rows >= 4096 { 8 } else { 1 };
             return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
         }
-        let (rpw, wpb) = (Self::rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
+        let (rpw, wpb) = (self.rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
         (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
     }
 
@@ -707,7 +741,7 @@ impl Gpu {
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
@@ -1069,6 +1103,36 @@ impl Backend for Gpu {
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
+    /// `STRATA_KV_HOST` on HIP: the K/V cache in anonymous host memory, pinned and mapped into the device address
+    /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
+    /// `alloc_host`; the mapping outlives every use as the `Buf` owner, which unregisters it before it is unmapped.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
+        // TLB misses), then pinned and mapped into the device with hipHostRegister.
+        struct Reg { #[allow(dead_code)] m: memmap2::MmapMut, h: usize, hip: Arc<ffi::Hip> }
+        unsafe impl Send for Reg {}
+        unsafe impl Sync for Reg {}
+        impl Drop for Reg {
+            fn drop(&mut self) { unsafe { let _ = (self.hip.host_unregister)(self.h as *mut c_void); } }
+        }
+        const HP: usize = 2 << 20;
+        let len = bytes.max(1).next_multiple_of(HP);
+        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
+        #[cfg(target_os = "linux")]
+        let _ = m.advise(memmap2::Advice::HugePage);
+        let base = m.as_mut_ptr() as usize;
+        let h = base.next_multiple_of(HP);
+        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
+        let r = unsafe { (self.hip.host_register)(h as *mut c_void, len, ffi::HOST_REGISTER_MAPPED | ffi::HOST_REGISTER_PORTABLE) };
+        self.hip.check(r, "hipHostRegister")?;
+        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
+        let reg = Reg { m, h, hip: self.hip.clone() };
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
+        anyhow::ensure!(dev as usize == h, "mapped host memory has a device address other than its host one");
+        Ok(Buf::new(dev as u64, bytes, reg))
+    }
+
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
@@ -1290,7 +1354,7 @@ impl Backend for Gpu {
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
@@ -1315,7 +1379,7 @@ impl Backend for Gpu {
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
                 xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
-        let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
         if rpw == 1 && !Self::float_ty(ty) {
             rpw = 2;
             c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
@@ -1822,6 +1886,20 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
+    /// (64 CUs, 8 warps per 256-thread block).
+    #[test]
+    fn rpw_dense_targets_two_blocks_per_cu() {
+        let f = |rows| Gpu::rpw_dense(rows, 8, 64);
+        assert_eq!((f(8192), f(12288), f(2048), f(512), f(260), f(248320)), (8, 8, 2, 1, 1, 16));
+        // The cap and the floor hold on a wider card too.
+        assert_eq!((Gpu::rpw_dense(1 << 20, 8, 256), Gpu::rpw_dense(0, 8, 64)), (16, 1));
+        // MoE on the same 64-CU card: gate/up 512 rows x 2048 cols with 8 experts takes 4 (the k * rows rule), and the
+        // down projection's cols <= 512 keeps 2 whatever the card.
+        assert_eq!(Gpu::rpw_on(512, 2048, 8, 64), 4);
+        assert_eq!(Gpu::rpw_on(2048, 512, 8, 64), 2);
+    }
 
     /// The whole plumbing on the device: allocate, upload, launch a real kernel, read it back. `add` is the
     /// simplest kernel in the file, so a failure here is the backend, not the math.

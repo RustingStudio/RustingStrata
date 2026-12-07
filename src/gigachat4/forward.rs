@@ -205,7 +205,11 @@ impl<'a> GigaChat4Model<'a> {
         let mla = cfg.recurrent[..cfg.n_layer].iter().filter(|r| !**r).count() + 1;
         let kv = mla * cfg.n_ctx * (2 * (cfg.kv_lora + cfg.n_rot) + 4 * cfg.idx_head_dim);
         let scratch = 4 * 1024 * cfg.n_ctx + (256 << 20);
-        crate::deepseek::mat::dev_set_margin(&[crate::deepseek::mat::dev_margin().max(kv * 5 / 4 + scratch)]);
+        // A `--vram-margin` that was given is held free by the backend, so these buffers come on top of it; without one
+        // it only sized the budget, and the larger of the two stands.
+        let own = kv * 5 / 4 + scratch;
+        let margin = crate::deepseek::mat::dev_margin();
+        crate::deepseek::mat::dev_set_margin(&[if crate::backend::margin_floor() { margin + own } else { margin.max(own) }]);
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
         let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();
         let with_mtp = super::MTP.load(std::sync::atomic::Ordering::Relaxed) && !dump && g.tensors.contains_key(&nextn("eh_proj.weight"));

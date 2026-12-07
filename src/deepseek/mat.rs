@@ -232,7 +232,7 @@ pub(crate) mod dev {
         assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
     }
     /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
-    /// without one (docs/VRAM.md item 5) keep the budget `free - margin`, which no `--ctx` or chunk changes.
+    /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
     #[test]
     fn measured_reserves_cover_the_measured_points() {
         let mib = 1usize << 20;
@@ -338,7 +338,7 @@ pub(crate) mod dev {
         let parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
-            be.set_vram_margin(margin_of(i));
+            if crate::backend::margin_floor() { be.set_vram_margin(margin_of(i)); }
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
             let budget = match gb {
@@ -1665,10 +1665,10 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
-/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand (docs/VRAM.md item 5).
+/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.
 pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
     // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
-    // top (docs/VRAM.md, item 5). The other architectures have no model to measure on yet and keep 0, which is the
+    // top. The other architectures have no model to measure on yet and keep 0, which is the
     // fraction's room alone.
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;

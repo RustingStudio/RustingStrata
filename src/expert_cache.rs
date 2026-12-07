@@ -839,7 +839,7 @@ mod tests {
         assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");
     }
 
-    /// 7a: a refused slot set gives up 2% per retry, and uses the free figure only when it is clearly lower. The run
+    /// A refused slot set gives up 2% per retry, and uses the free figure only when it is clearly lower. The run
     /// that measured the first version: after the drop HIP reports the old free again, so the figure says the failed
     /// size still fits and a rule that must shrink would stop after one 10% step, 0.7 GiB unused at margin 1024.
     #[test]
