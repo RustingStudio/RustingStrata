@@ -750,7 +750,7 @@ impl GpuModel<'_> {
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
+                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
                             g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
                             (sk.addr(), sv.addr())
@@ -1352,7 +1352,7 @@ mod tests {
             let addr = self.next_addr.fetch_add(((words.max(1) * 4) as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok((Buf::new(addr, words.max(1) * 4, v), ptr))
         }
-        fn kv_words(&self, n: usize) -> usize { n }
+        fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }

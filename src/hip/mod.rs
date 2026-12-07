@@ -817,8 +817,8 @@ impl Backend for Gpu {
         Ok((Buf::new(dev as u64, 4 * n, owner), host.cast()))
     }
 
-    fn kv_words(&self, n: usize) -> usize { crate::cuda::kv_mode_words(self.kv_k_mode, n) }
-    fn kv_words_v(&self, n: usize) -> usize { crate::cuda::kv_mode_words(self.kv_v_mode, n) }
+    fn kv_words(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_k_mode, n, hd) }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_v_mode, n, hd) }
 
     // ---- kernels -------------------------------------------------------------------------------------------------
 

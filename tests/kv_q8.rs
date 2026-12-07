@@ -52,7 +52,7 @@ fn q8_kv_attention_matches_f16() {
         Err(e) => panic!("{e:#}"),
     };
     let gf = mk(false).unwrap();
-    assert_eq!((g8.kv_words(64), gf.kv_words(64)), (34, 64));
+    assert_eq!((g8.kv_words(64, 64), gf.kv_words(64, 64)), (34, 64));
     let (pos0, t) = (5, 100);
     for (nh, nkv, hd) in [(4, 2, 64), (4, 2, 128), (16, 2, 256), (8, 8, 128)] {
         let n = (pos0 + t) * nkv * hd;
@@ -62,7 +62,7 @@ fn q8_kv_attention_matches_f16() {
         let scale = 1.0 / (hd as f32).sqrt();
         // (prefill, decode) outputs of all t query tokens, and the K cache.
         let run = |g: &dyn Backend| {
-            let cache = g.kv_words(n);
+            let cache = g.kv_words(n, hd);
             let (dk, dv) = (up(g, &k), up(g, &v));
             let (kc, vc) = (g.zeros::<u16>(cache).unwrap(), g.zeros::<u16>(cache).unwrap());
             let zero = up(g, &[0i32]);
@@ -139,7 +139,7 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
     if pairs.is_empty() { eprintln!("SKIP: no Vulkan or CUDA backend"); return; }
     let (pos0, t) = (5, 100);
     for (gq, gf, label) in &pairs {
-        assert_eq!((gq.kv_words(64), gf.kv_words(64)), (want_words_64, 64), "{label}: {kv} kv_words");
+        assert_eq!((gq.kv_words(64, 64), gf.kv_words(64, 64)), (want_words_64, 64), "{label}: {kv} kv_words");
         for (nh, nkv, hd) in [(4, 2, 64), (4, 2, 128), (16, 2, 256), (8, 8, 128)] {
             let n = (pos0 + t) * nkv * hd;
             let (k, v) = (xs(n), xs(n + 5)[5..].iter().map(|x| 3.0 * x).collect::<Vec<_>>());
@@ -147,7 +147,7 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
             let qg = xs(t * nh * 2 * hd);
             let scale = 1.0 / (hd as f32).sqrt();
             let run = |g: &dyn Backend| {
-                let cache = g.kv_words(n);
+                let cache = g.kv_words(n, hd);
                 let (dk, dv) = (up(g, &k), up(g, &v));
                 let (kc, vc) = (g.zeros::<u16>(cache).unwrap(), g.zeros::<u16>(cache).unwrap());
                 let zero = up(g, &[0i32]);
@@ -214,7 +214,7 @@ fn q8_multi_slot_matches_single() {
         Err(e) => { set_kv_mode(None); panic!("{e:#}"); }
     };
     set_kv_mode(None);
-    assert_eq!(gpu.kv_words(64), 34);
+    assert_eq!(gpu.kv_words(64, 64), 34);
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
