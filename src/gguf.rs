@@ -52,6 +52,23 @@ pub struct Gguf {
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
     files: Vec<(Map, usize)>,
+    /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled and joined on drop.
+    ple_preload: Option<PlePreload>,
+}
+
+/// Cancellable background sequential page-cache reader for a separate PLE shard (`STRATA_PRELOAD_PLE=1`).
+struct PlePreload {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PlePreload {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(th) = self.th.take() {
+            let _ = th.join();
+        }
+    }
 }
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
@@ -169,6 +186,12 @@ impl Gguf {
             }
         }
         g.add_ple(path, ple)?;
+        if let Some(t) = g.tensors.get(PLE_TENSOR) {
+            let (m, _) = &g.files[t.file];
+            if !m.2 && matches!(m.0, Bytes::File(_)) {
+                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
+            }
+        }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
         // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
         // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
@@ -365,7 +388,7 @@ impl Gguf {
         if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)] })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -904,6 +927,56 @@ fn arena_wanted(len: usize) -> bool {
     true
 }
 
+/// Free RAM headroom kept when `STRATA_PRELOAD_PLE=1` warms a separate PLE shard into the evictable page cache.
+const PLE_PRELOAD_MARGIN: usize = 4 << 30;
+
+/// Whether `len` bytes of a separate PLE shard fit in `free` bytes of available RAM with `PLE_PRELOAD_MARGIN` headroom.
+fn preload_ple_fits(len: usize, free: usize) -> bool {
+    len.checked_add(PLE_PRELOAD_MARGIN).is_some_and(|need| free >= need)
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_PLE_PRELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
+/// (zero anonymous lock; active on Linux and Windows where `crate::memory::available_ram` is implemented) when free
+/// RAM holds it with 4 GiB to spare. Cancelled and joined cleanly when `Gguf` is dropped.
+fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
+    if !std::env::var_os("STRATA_PRELOAD_PLE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("the PLE shard");
+    if crate::weights::net_fs(path) {
+        crate::say!("STRATA_PRELOAD_PLE: {name} is on a network file system, skipped");
+        return None;
+    }
+    let free = crate::memory::available_ram().unwrap_or(0) as usize;
+    if !preload_ple_fits(len, free) {
+        crate::say!("STRATA_PRELOAD_PLE: {} MB of {name} do not fit in the {} MB of free RAM with 4 GB to spare, skipped", len >> 20, free >> 20);
+        return None;
+    }
+    crate::say!("reading {} MB of {name} into the page cache in the background (STRATA_PRELOAD_PLE)", len >> 20);
+    #[cfg(test)]
+    THREAD_PLE_PRELOADS.with(|c| c.set(c.get() + 1));
+    let owned = path.to_path_buf();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = std::sync::Arc::clone(&cancel);
+    let th = std::thread::Builder::new().name("strata-ple-preload".into()).spawn(move || {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(&owned) else { return };
+        let mut buf = vec![0u8; (4 << 20).min(len.max(4096))];
+        while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            match f.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }).ok()?;
+    Some(PlePreload { cancel, th: Some(th) })
+}
+
 fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1073,6 +1146,8 @@ mod tests {
     /// A PLE-only n-gram table GGUF (and truncated files) must never trigger page-cache preloading or count toward mapped RAM.
     #[test]
     fn ple_only_file_is_not_preloaded() {
+        let _guard = PLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") };
         let d = std::env::temp_dir().join(format!("strata-{}-ple-preload", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let ple = d.join("engram.gguf");
@@ -1109,6 +1184,8 @@ mod tests {
     /// weight shard is preloaded/counted toward mapped RAM.
     #[test]
     fn ple_sibling_override_does_not_map_or_preload_sibling() {
+        let _guard = PLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") };
         fn write_split(path: &Path, tensor: &str, split_no: u16) {
             let mut b = Vec::new();
             b.extend(b"GGUF");
@@ -1153,6 +1230,85 @@ mod tests {
             assert_eq!(s1, s0 + 1);
         }
         drop(g);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `STRATA_PRELOAD_PLE=1` warms a separate PLE shard once into the evictable OS page cache in the background
+    /// without counting it toward mapped RAM or anonymous CUDA spans, ignores `"0"` / `""`, never double-starts on
+    /// `--ple` split overrides, and joins cleanly on drop.
+    #[test]
+    fn ple_only_file_preloads_when_opted_in() {
+        assert!(preload_ple_fits(15 << 30, 19 << 30));
+        assert!(!preload_ple_fits(15 << 30, 18 << 30));
+        assert!(!preload_ple_fits(usize::MAX, usize::MAX));
+
+        let _guard = PLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-optin", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ple = d.join("engram.gguf");
+        write_gguf(&ple, &[(PLE_TENSOR, 64)]);
+
+        // "0" and empty string must remain disabled.
+        for off in ["0", ""] {
+            unsafe { std::env::set_var("STRATA_PRELOAD_PLE", off) };
+            let p0 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+            let g = Gguf::open(&ple).unwrap();
+            let p1 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+            assert_eq!(p1, p0, "STRATA_PRELOAD_PLE={off:?} must not start PLE preload");
+            assert!(g.ple_preload.is_none());
+            drop(g);
+        }
+
+        // Enabled on standalone PLE-only file.
+        unsafe { std::env::set_var("STRATA_PRELOAD_PLE", "1") };
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let p0 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        let g = Gguf::open(&ple).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        let p1 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+
+        assert!(!g.files[0].0.2, "opt-in PLE preload must still not count toward mapped RAM");
+        assert_eq!((t1, r1, s1), (t0, r0, s0), "opt-in PLE preload must not call weights::preload");
+        assert!(g.anon_spans().is_empty(), "opt-in PLE preload must stay file-backed (evictable page cache)");
+        let fits = preload_ple_fits(g.files[0].0.0.len(), crate::memory::available_ram().unwrap_or(0) as usize);
+        if fits {
+            assert_eq!(p1, p0 + 1, "opt-in PLE preload should spawn a background sequential reader");
+            assert!(g.ple_preload.is_some());
+        }
+        drop(g);
+
+        // Enabled with missing shard + `--ple` override (non-matching split.no): must start at most ONCE.
+        let p1_path = d.join("m-00001-of-00002.gguf");
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        push_gguf_str(&mut b, "split.count");
+        b.extend(2u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        push_gguf_str(&mut b, "split.no");
+        b.extend(2u32.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        push_gguf_str(&mut b, "blk.0.attn_norm.weight");
+        b.extend(1u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(GGML_TYPE_F32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + 16, 0);
+        std::fs::write(&p1_path, &b).unwrap();
+
+        let p2_before = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        let g_split = Gguf::open_with_ple(&p1_path, MoeOptions::default(), Some(ple.clone())).unwrap();
+        let p2_after = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") };
+        if fits {
+            assert_eq!(p2_after, p2_before + 1, "missing-shard --ple override must not double-preload");
+        }
+        drop(g_split);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
