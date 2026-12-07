@@ -75,6 +75,15 @@ use host_share::{HOST_BLOCKS, HostShare};
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
 
+/// What is allocated after the expert slots and has no budget of its own: the prefetch's i32 per hidden token per
+/// expert used (only where the backend supports prefetch), and HIP's rounding of every later `HIP_MALLOC` to 2 MiB.
+/// The prefill scratch and the worker's mailbox are host memory on HIP (pinned and mapped), so they are not in it.
+fn after_pools(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
+    let prefetch = c.is_moe() && gpu.moe_prefetch_supported()
+        && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
+    (if prefetch { 4 * (c.n_layer + 1) * c.n_expert_used } else { 0 }) + (2 << 20)
+}
+
 /// A tensor `GpuModel::load_part` converts on upload (`Backend::upload`): F16 to F32. Expert tensors (`*_exps.`) are
 /// copied raw and keep their type.
 fn f32_up(name: &str, ty: GgmlType) -> bool { ty == GgmlType::F16 && !name.contains("_exps.") && !name.starts_with("dflash.") }
@@ -1339,11 +1348,10 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                // AFTER_POOLS covers what `free1` does not: the cache's own tables, the worker's mailbox, and HIP
-                // rounding each of these buffers up to 2 MiB. Without it the pools ended exactly at the margin and the
-                // check that follows failed by 3 MB (Qwen3.6 on HIP at a 512 MB margin, once the dense weights
-                // stopped leaving rounding slack).
-                None => free1.saturating_sub(vram_margin).saturating_sub(16 << 20),
+                // The buffers that follow the slots have no budget: without their room the slots end at the margin
+                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
+                // leaving rounding slack).
+                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, c)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };

@@ -27,8 +27,8 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 });
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
-/// The card's CU count, read once when the first `Gpu` is created: the dense GEMV sizes its launch by it.
-static N_CU: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
+static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 
 mod ffi;
 
@@ -455,7 +455,12 @@ impl Gpu {
             Ok(n) if n > 0 => per_mp * n as usize,
             _ => { crate::say!("hip: warning: cannot read the device's CU count, using 64"); 64 }
         };
-        let _ = N_CU.set(n_cu);
+        // By device index, not one for the process: a second card with another CU count sizes its own launches.
+        {
+            let mut cus = N_CU.write().unwrap();
+            if cus.len() <= device { cus.resize(device + 1, 64) }
+            cus[device] = n_cu;
+        }
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -628,14 +633,17 @@ impl Gpu {
         (1usize << (usize::BITS - 1 - q.leading_zeros())).min(16)
     }
 
-    fn n_cu() -> usize { *N_CU.get().unwrap_or(&64) }
+    fn n_cu(&self) -> usize { N_CU.read().unwrap().get(self.device).copied().unwrap_or(64) }
 
     /// MoE (k > 1): the k experts' rows count together for the blocks-per-CU rule. Qwen4 moe8 on gfx1201, µs at rpw
     /// 2/4/16 (256 threads): gate/up 512x2048 Q4_K 22.5/10.8/28.4 (Vulkan 14), down 2048x512 Q6_K 14.9/30.1/15.7 and
     /// Q5_K 15.9/15.7/17.2 (Vulkan 15, 17). The down shape (cols <= 512) is fastest at 2, not where the rule lands.
-    fn rpw(rows: usize, cols: usize, k: usize) -> usize {
+    fn rpw(&self, rows: usize, cols: usize, k: usize) -> usize { Self::rpw_on(rows, cols, k, self.n_cu()) }
+
+    /// `rpw` for a card of `n_cu` CUs, so the rule can be tested without a device.
+    fn rpw_on(rows: usize, cols: usize, k: usize, n_cu: usize) -> usize {
         let wpb = Self::gemv_block(k) as usize / 32;
-        let d = if k > 1 && cols <= 512 { 2 } else { Self::rpw_dense(rows * k, wpb, Self::n_cu()) };
+        let d = if k > 1 && cols <= 512 { 2 } else { Self::rpw_dense(rows * k, wpb, n_cu) };
         let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
         let family = std::env::var(fam).ok();
         rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
@@ -651,12 +659,12 @@ impl Gpu {
         if Self::float_ty(ty) { 0 } else { (cols + cols / 8) as u32 }
     }
 
-    fn gemv_cfg(ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
+    fn gemv_cfg(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
         if Self::float_ty(ty) {
             let wpb = if rows >= 4096 { 8 } else { 1 };
             return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
         }
-        let (rpw, wpb) = (Self::rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
+        let (rpw, wpb) = (self.rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
         (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
     }
 
@@ -715,7 +723,7 @@ impl Gpu {
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
@@ -1295,7 +1303,7 @@ impl Backend for Gpu {
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
@@ -1320,7 +1328,7 @@ impl Backend for Gpu {
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize,
                 xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
-        let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
         if rpw == 1 && !Self::float_ty(ty) {
             rpw = 2;
             c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
@@ -1836,9 +1844,10 @@ mod tests {
         assert_eq!((f(8192), f(12288), f(2048), f(512), f(260), f(248320)), (8, 8, 2, 1, 1, 16));
         // The cap and the floor hold on a wider card too.
         assert_eq!((Gpu::rpw_dense(1 << 20, 8, 256), Gpu::rpw_dense(0, 8, 64)), (16, 1));
-        // MoE, 8 experts: gate/up 512 rows x 2048 cols takes 4 (n_cu from the card, 64 when no Gpu was made).
-        if Gpu::n_cu() == 64 { assert_eq!(Gpu::rpw(512, 2048, 8), 4); }
-        assert_eq!(Gpu::rpw(2048, 512, 8), 2);
+        // MoE on the same 64-CU card: gate/up 512 rows x 2048 cols with 8 experts takes 4 (the k * rows rule), and the
+        // down projection's cols <= 512 keeps 2 whatever the card.
+        assert_eq!(Gpu::rpw_on(512, 2048, 8, 64), 4);
+        assert_eq!(Gpu::rpw_on(2048, 512, 8, 64), 2);
     }
 
     /// The whole plumbing on the device: allocate, upload, launch a real kernel, read it back. `add` is the
