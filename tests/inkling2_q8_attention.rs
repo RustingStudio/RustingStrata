@@ -389,8 +389,8 @@ fn q8_attention_cases() {
         let gate = up(gpu, &gate_cpu);
         let k = up(gpu, &values(rows * nkv * hd, 15));
         let v = up(gpu, &values(rows * nkv * hd, 16));
-        let kc = gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd)).unwrap();
-        let vc = gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd)).unwrap();
+        let kc = gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd, hd)).unwrap();
+        let vc = gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd, hd)).unwrap();
         let step = up(gpu, &[0i32]);
         gpu.kv_store(k.addr(), v.addr(), kc.addr(), vc.addr(), nkv * hd, rows, step.addr(), hd).unwrap();
         let bias = up(gpu, &bias_cpu);
