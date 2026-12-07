@@ -223,15 +223,15 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 `STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
 holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA only: the other
-backends ignore the variable and keep the cache in VRAM.
+Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP: Vulkan
+ignores the variable and keeps the cache in VRAM.
 
 - The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
 - It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
-  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` error.
+  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` (CUDA) or `hipHostRegister` (HIP) error.
 - A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
   whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
   turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.
