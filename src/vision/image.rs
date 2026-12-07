@@ -3,6 +3,7 @@
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use image::{DynamicImage, RgbImage};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -53,6 +54,105 @@ fn to_rgb(img: DynamicImage) -> Rgb {
     img.to_rgb8()
 }
 
+/// Read raw encoded image bytes once from a file path, `data:` URL, or `http(s)` URL.
+pub fn load_bytes(src: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        return decode_data_url(rest);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return fetch_url(src);
+    }
+    let path = Path::new(src);
+    std::fs::read(path).with_context(|| format!("read image {}", path.display()))
+}
+
+/// Read an image's `(width, height)` from encoded bytes without decoding its pixels.
+pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().context("guess image format")?
+        .into_dimensions().context("read image dimensions")?;
+    Ok((w as usize, h as usize))
+}
+
+/// Read just the size-bearing header of the supported PNG, JPEG and WebP formats.
+fn stream_dimensions(reader: impl Read) -> anyhow::Result<(usize, usize)> {
+    fn read<const N: usize>(r: &mut impl Read) -> std::io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        r.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    let mut r = BufReader::new(reader);
+    let be16 = |b| u16::from_be_bytes(b) as usize;
+    let dims = match &read::<2>(&mut r)? {
+        b"\x89P" => {
+            anyhow::ensure!(&read::<14>(&mut r)? == b"NG\r\n\x1a\n\0\0\0\rIHDR", "invalid PNG header");
+            (u32::from_be_bytes(read(&mut r)?) as usize, u32::from_be_bytes(read(&mut r)?) as usize)
+        }
+        b"\xff\xd8" => loop {
+            anyhow::ensure!(read::<1>(&mut r)? == [0xff], "invalid JPEG marker");
+            let mut marker = read::<1>(&mut r)?[0];
+            while marker == 0xff { marker = read::<1>(&mut r)?[0]; }
+            match marker {
+                0xda | 0xd9 => bail!("JPEG frame header missing"),
+                0x01 | 0xd0..=0xd7 => continue,
+                _ => {}
+            }
+            let len = be16(read(&mut r)?);
+            anyhow::ensure!(len >= 2, "invalid JPEG segment length");
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                anyhow::ensure!(len >= 8, "invalid JPEG frame length");
+                let _precision = read::<1>(&mut r)?;
+                let height = be16(read(&mut r)?);
+                break (be16(read(&mut r)?), height);
+            }
+            let skip = (len - 2) as u64;
+            anyhow::ensure!(std::io::copy(&mut r.by_ref().take(skip), &mut std::io::sink())? == skip, "truncated JPEG segment");
+        },
+        b"RI" => {
+            let header = read::<18>(&mut r)?;
+            anyhow::ensure!(&header[..2] == b"FF" && &header[6..10] == b"WEBP", "invalid WebP header");
+            match &header[10..14] {
+                b"VP8 " => {
+                    let frame = read::<10>(&mut r)?;
+                    anyhow::ensure!(frame[3..6] == [0x9d, 1, 0x2a], "invalid VP8 frame");
+                    let size = |a, b| (u16::from_le_bytes([a, b]) & 0x3fff) as usize;
+                    (size(frame[6], frame[7]), size(frame[8], frame[9]))
+                }
+                b"VP8L" => {
+                    anyhow::ensure!(read::<1>(&mut r)? == [0x2f], "invalid VP8L signature");
+                    let bits = u32::from_le_bytes(read(&mut r)?);
+                    ((bits as usize & 0x3fff) + 1, ((bits >> 14) as usize & 0x3fff) + 1)
+                }
+                b"VP8X" => {
+                    let canvas = read::<10>(&mut r)?;
+                    let size = |i: usize| u32::from_le_bytes([canvas[i], canvas[i + 1], canvas[i + 2], 0]) as usize + 1;
+                    (size(4), size(7))
+                }
+                _ => bail!("unsupported WebP header"),
+            }
+        }
+        _ => bail!("unrecognized image format"),
+    };
+    anyhow::ensure!(dims.0 > 0 && dims.1 > 0, "empty image dimensions");
+    Ok(dims)
+}
+
+/// Read an image's `(width, height)` from a file path, `data:` URL, or `http(s)` URL without decoding its pixels.
+pub fn image_dimensions(src: &str) -> anyhow::Result<(usize, usize)> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        let payload = data_payload(rest)?.as_bytes();
+        return stream_dimensions(base64::read::DecoderReader::new(payload, &base64::engine::general_purpose::STANDARD));
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return stream_dimensions(fetch_body(src)?.into_reader().take(10 * 1024 * 1024));
+    }
+    let path = Path::new(src);
+    let (w, h) = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?
+        .with_guessed_format().with_context(|| format!("guess image format {}", path.display()))?
+        .into_dimensions().with_context(|| format!("read image dimensions {}", path.display()))?;
+    Ok((w as usize, h as usize))
+}
+
 /// Load an image from a file path, a `data:` URL, or an `http(s)` URL.
 pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
     if let Some(rest) = src.strip_prefix("data:") {
@@ -64,20 +164,27 @@ pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
     decode_path(Path::new(src))
 }
 
-fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
+fn data_payload(rest: &str) -> anyhow::Result<&str> {
     let (meta, payload) = rest.split_once(',').context("data URL without a comma")?;
     anyhow::ensure!(meta.contains(";base64"), "only base64 data URLs are supported");
-    base64::engine::general_purpose::STANDARD.decode(payload).context("decode data URL base64")
+    Ok(payload)
+}
+
+fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(data_payload(rest)?).context("decode data URL base64")
 }
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
+    fetch_body(url)?.read_to_vec().context("read image body")
+}
+
+fn fetch_body(url: &str) -> anyhow::Result<ureq::Body> {
     check_public_url(url)?;
     // Without a proxy, the agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
-    let mut r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    let r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
     // A 3xx comes back only through a proxy (see `agent_with`): say so, rather than fail to decode its body.
     anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); redirects are not followed through a proxy, give the address it redirects to", r.status());
-    let body = r.body_mut().read_to_vec().context("read image body")?;
-    Ok(body)
+    Ok(r.into_body())
 }
 
 /// A new agent per image download, as before: downloads are rare next to inference, and the proxy variables are read
@@ -355,5 +462,30 @@ mod tests {
         assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
         assert_eq!(r.status(), 302);
         assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn dimensions_stop_before_the_pixel_payload() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(37, 19));
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut encoded, format).unwrap();
+            let mut bytes = encoded.into_inner();
+            bytes.resize(bytes.len() + 65536, 0);
+            let mut reader = std::io::Cursor::new(bytes);
+            assert_eq!(stream_dimensions(&mut reader).unwrap(), (37, 19));
+            assert!(reader.position() <= 8192, "consumed the trailing body for {format:?}");
+        }
+    }
+
+    #[test]
+    fn image_dimensions_reads_data_url_header() {
+        let img = RgbImage::new(37, 19);
+        let mut png = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png.resize(64 * 1024, 0);
+        // An invalid suffix catches eager decoding of the complete base64 payload.
+        let url = format!("data:image/png;base64,{}!", base64::engine::general_purpose::STANDARD.encode(&png));
+        assert_eq!(image_dimensions(&url).unwrap(), (37, 19));
     }
 }

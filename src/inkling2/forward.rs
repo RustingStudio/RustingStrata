@@ -1688,4 +1688,14 @@ mod tests {
             assert!(device::Scratch::aligned(1 << 20, &c, 64, vocab), "n_used {n_used}, vocab {vocab}, other base");
         }
     }
+
+    /// `--tail-skip` can drop every CPU expert of a token. The worker writes what `run_experts` returns, so it has to be zeros.
+    #[test]
+    fn a_token_with_every_cpu_expert_dropped_gets_zeros() {
+        // A mailbox of one token with four picks: ids, weights, slots. The two lightest are on the CPU (slot -1).
+        let v: Vec<u32> = [10, 11, 12, 13].into_iter().chain([0.4f32, 0.3, 0.2, 0.1].map(f32::to_bits)).chain([0, 1, u32::MAX, u32::MAX]).collect();
+        let on_cpu = |rank| { let keep = crate::cpu_worker::tail_keep(&v, 4, 4, rank); (0..4).filter(|&j| (v[8 + j] as i32) < 0 && keep[j]).count() };
+        assert_eq!((on_cpu(0), on_cpu(3), on_cpu(2)), (2, 1, 0), "off, then --tail-skip 3 and 2");
+        assert_eq!(run_experts(&[], &[1.0; 64], &scratch_cfg(64, 4, 8)), vec![0.0; 64]);
+    }
 }

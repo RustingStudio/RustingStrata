@@ -147,7 +147,8 @@ fn moe_gemv_selects_experts() {
 }
 
 /// Achieved GEMV bandwidth per type (one dense matrix per type, plus 8-expert MoE GEMVs). Run with --ignored.
-/// gemvn over 1 to 4 inputs equals gemv per input, bit for bit, for every type.
+/// gemvn over 1 to 6 inputs (more than 4 run 4 at a time) equals gemv per input, bit for bit, for every type.
+/// gemvq reads only xq for an integer type, so it gets a zero x there.
 #[test]
 fn gemvn_matches_gemv() {
     let Some(p) = common::model_path() else { return };
@@ -162,32 +163,34 @@ fn gemvn_matches_gemv() {
             if info.dims.len() != 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
             let t = w.get(name).unwrap();
             let dt = gpu.upload(&t).unwrap();
-            let x: Vec<f32> = (0..4).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
+            let x: Vec<f32> = (0..6).flat_map(|i| xs(t.cols + i).into_iter().skip(i)).collect();
             let dx = up(gpu, &x);
+            let zx = up(gpu, &vec![0f32; x.len()]);
+            let xin = if ty.float_x() { dx.addr() } else { zx.addr() };
             let mut want = vec![];
-            for i in 0..4u64 {
+            for i in 0..6u64 {
                 let dy = gpu.zeros::<f32>(t.rows).unwrap();
                 gpu.gemv(&dt, dx.addr() + 4 * i * t.cols as u64, dy.addr()).unwrap();
                 want.extend(down::<f32>(gpu, &dy));
             }
-            for nt in 1..=4 {
+            for nt in 1..=6 {
                 let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
                 gpu.gemvn(&dt, dx.addr(), t.cols, dy.addr(), t.rows, nt).unwrap();
                 assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} nt {nt}", ty.name());
                 let xq = gpu.zeros::<u8>(nt * t.cols * 9 / 8).unwrap();
                 gpu.quant_xq(dx.addr(), t.cols, t.cols, nt, xq.addr()).unwrap();
                 let dy = gpu.zeros::<f32>(nt * t.rows).unwrap();
-                gpu.gemvq(&dt, dx.addr(), t.cols, xq.addr(), dy.addr(), t.rows, nt).unwrap();
+                gpu.gemvq(&dt, xin, t.cols, xq.addr(), dy.addr(), t.rows, nt).unwrap();
                 assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} quant_xq nt {nt}", ty.name());
                 let dz = gpu.zeros::<f32>(nt * t.rows).unwrap();
-                gpu.gemvq2(&dt, &dt, dx.addr(), t.cols, xq.addr(), dy.addr(), dz.addr(), nt).unwrap();
+                gpu.gemvq2(&dt, &dt, xin, t.cols, xq.addr(), dy.addr(), dz.addr(), nt).unwrap();
                 assert_eq!(down::<f32>(gpu, &dy), want[..nt * t.rows], "{} {name} gemvq2 a nt {nt}", ty.name());
                 assert_eq!(down::<f32>(gpu, &dz), want[..nt * t.rows], "{} {name} gemvq2 b nt {nt}", ty.name());
                 // A shorter first matrix (its first r2 rows): the pair still covers both.
                 let r2 = t.rows.div_ceil(2);
                 let dh = gpu.upload(&Tensor { rows: r2, data: &t.data[..t.data.len() / t.rows * r2], ..t }).unwrap();
                 let (dy, dz) = (gpu.zeros::<f32>(nt * r2).unwrap(), gpu.zeros::<f32>(nt * t.rows).unwrap());
-                gpu.gemvq2(&dh, &dt, dx.addr(), t.cols, xq.addr(), dy.addr(), dz.addr(), nt).unwrap();
+                gpu.gemvq2(&dh, &dt, xin, t.cols, xq.addr(), dy.addr(), dz.addr(), nt).unwrap();
                 let short: Vec<f32> = want.chunks(t.rows).take(nt).flat_map(|r| r[..r2].to_vec()).collect();
                 assert_eq!(down::<f32>(gpu, &dy), short, "{} {name} gemvq2 short nt {nt}", ty.name());
                 assert_eq!(down::<f32>(gpu, &dz), want[..nt * t.rows], "{} {name} gemvq2 long nt {nt}", ty.name());
@@ -623,7 +626,7 @@ fn attn_prefill_matches_decode() {
         eprintln!("backend {bk}");
         // Long contexts give each split several 32-position chunks.
         for (pos0, t, nh, nkv, hd) in [(5, 100, 4, 2, 64), (5, 100, 4, 2, 128), (5, 100, 4, 2, 256), (5, 100, 16, 2, 256),
-                                       (5, 100, 8, 8, 128), (5, 100, 32, 8, 128), (2100, 3, 32, 8, 128), (1000, 3, 16, 2, 256), (0, 40, 24, 2, 256),
+                                       (5, 100, 8, 8, 128), (5, 100, 32, 8, 128), (2100, 3, 32, 8, 128), (2100, 3, 16, 2, 256), (1000, 3, 16, 2, 256), (0, 40, 24, 2, 256),
                                        (65536, 20, 2, 2, 64)] {
             let n = (pos0 + t) * nkv * hd;
             let (kf, vf) = (xs(n), xs(n + 5)[5..].to_vec());
@@ -1446,7 +1449,7 @@ fn moe_mailbox_round_trip() {
             unsafe { at(DONE).write_volatile(seq) };
         };
         let ops = |step: &rusting_strata::backend::Buf| {
-            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false)?;
+            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
             gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
@@ -1488,7 +1491,7 @@ fn moe_mailbox_round_trip() {
         {
             let before = unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) };
             gpu.put(&[0i32, 6], &step, 0).unwrap();
-            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), 0, n, lay.h, step.addr(), t, 0, false).unwrap();
+            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), 0, n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
             gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
             gpu.sync().unwrap();
             let (gi, gs) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots));
@@ -1502,7 +1505,7 @@ fn moe_mailbox_round_trip() {
             gpu.put(&[0i32, 5], &step, 0).unwrap();
             let t0 = std::time::Instant::now();
             let r = (|| {
-                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false)?;
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
                 gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
                 gpu.add(dx.addr(), dx.addr(), n)?;
                 gpu.sync()
@@ -1746,6 +1749,45 @@ fn gemv_partial_superblocks_and_q2_0() {
         gpu.swiglu(dg2.addr(), du.addr(), rows * n).unwrap();
         gpu.quant_xq(dg2.addr(), n, n, rows, q2.addr()).unwrap();
         assert_eq!(down::<u8>(gpu, &q1), down::<u8>(gpu, &q2), "{bk}: swiglu_q of 640");
+    }
+}
+
+/// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
+/// per-row dot products of `as_seen` x and the dequantized weights. CUDA sums on the int8 tensor-core mma and RDNA
+/// on the 8-bit WMMA; both scale the same per-16 sums and a scale32 type chains its two 16-column steps exactly, so
+/// the reference is the same value on both.
+#[test]
+fn int8_gemm_dense_matches_reference() {
+    for (bk, gpu) in common::backends_except(&[]) {
+        let gpu = &*gpu;
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0] {
+            if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
+            for cols in [640, 2560] {
+                if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
+                // 42 rows take the sm-sized tile (gemmis_*), 3600 the dense one (gemmi_*: 57 x 2 blocks >= 112);
+                // 130 positions are a full 128-position tile and a partial one.
+                for (rows, m) in [(42, 130), (3600, 130)] {
+                    let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32 + 7);
+                    let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+                    let b = gpu.alloc(t.data.len()).unwrap();
+                    gpu.htod(t.data, &b, 0).unwrap();
+                    let dt = GpuTensor::new(t.ty, t.rows, t.cols, b);
+                    let xm = xs(m * cols);
+                    let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
+                    gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                    let mut wr = vec![0f32; cols];
+                    let mut want = vec![0f32; m * rows];
+                    for r in 0..rows {
+                        t.row(r, &mut wr);
+                        for (i, xv) in xm.chunks(cols).enumerate() {
+                            want[i * rows + r] = wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum();
+                        }
+                    }
+                    let e = rel_l2(&down::<f32>(gpu, &dym), &want);
+                    assert!(e <= 1e-4, "{bk} {} cols {cols} rows {rows}: int8 gemm rel err {e}", ty.name());
+                }
+            }
+        }
     }
 }
 
@@ -2046,7 +2088,7 @@ fn qsa_selection_orders_tied_blocks() {
         let scores = g.zeros::<f32>(nbs).unwrap();
         let selected = g.zeros::<i32>(sst).unwrap();
         let step = up(g, &[(4 * nbs - 1) as i32, 0]);
-        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0).unwrap();
+        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0, 0).unwrap();
         let mut blocks: Vec<usize> = (0..nbs).collect();
         blocks.sort_by_key(|b| (std::cmp::Reverse(b % 50), *b));
         blocks.truncate(top);
@@ -2787,5 +2829,41 @@ fn ink_prefill_and_batch_match_decode() {
         gpu.ink_ffn_sum_n(dacc0.addr(), dfd.addr(), dfw.addr(), fne, fn_dim, fnt, 0).unwrap();
         assert!(rel_l2(&down::<f32>(gpu, &dacc1), &want_sum) < 1e-6, "{bk} ink_ffn_sum_n cpu");
         assert!(rel_l2(&down::<f32>(gpu, &dacc0), &want_sum_null) < 1e-6, "{bk} ink_ffn_sum_n null");
+    }
+}
+
+/// `lora_rows` against the host sum: per row y[d] += mult * wts[r] * B_e (A_e x[r]), rows with gate < 0 skipped, from
+/// float x and from the `quant_xq` rows (the decode path).
+#[test]
+fn lora_rows_matches_host() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.has_lora_rows() { eprintln!("SKIP: {bk} has no lora_rows"); continue; }
+        let (rank, n, ne, nexp, group, outs) = (4, 512, 300, 5, 3, 2);
+        let rows = group * outs;
+        let (a, b, x) = (xs(nexp * rank * n), xs(nexp * ne * rank + 11)[11..].to_vec(), xs(rows * n + 5)[5..].to_vec());
+        let ids: Vec<i32> = vec![3, 0, 4, 1, 1, 2];
+        let gate: Vec<i32> = vec![0, -1, 2, 5, 0, 1];
+        let wts: Vec<f32> = vec![0.5, 0.2, 0.3, 0.7, 0.1, 0.2];
+        let y0 = xs(outs * ne + 9)[9..].to_vec();
+        let mult = 1.5;
+        for quant in [false, true] {
+            let xr: Vec<f32> = if quant { as_seen(GgmlType::Q4K, &x) } else { x.clone() };
+            let mut want = y0.clone();
+            for r in (0..rows).filter(|&r| gate[r] >= 0) {
+                let e = ids[r] as usize;
+                let t: Vec<f32> = (0..rank).map(|k| (0..n).map(|i| a[(e * rank + k) * n + i] * xr[r * n + i]).sum()).collect();
+                for o in 0..ne { want[(r / group) * ne + o] += mult * wts[r] * (0..rank).map(|k| b[(e * ne + o) * rank + k] * t[k]).sum::<f32>(); }
+            }
+            let (ab, bb, xb, ib, gb, wb, y) = (up(gpu, &a), up(gpu, &b), up(gpu, &x), up(gpu, &ids), up(gpu, &gate), up(gpu, &wts), up(gpu, &y0));
+            let (xq, tmp) = (gpu.zeros::<u8>(rows * n * 9 / 8).unwrap(), gpu.zeros::<f32>(rows * rank).unwrap());
+            if quant { gpu.quant_xq(xb.addr(), n, n, rows, xq.addr()).unwrap(); }
+            gpu.lora_rows(ab.addr(), bb.addr(), rank, n, ne, nexp, xb.addr(), if quant { xq.addr() } else { 0 }, rows, ib.addr(), gb.addr(),
+                          wb.addr(), mult, tmp.addr(), group, y.addr()).unwrap();
+            let got = down::<f32>(gpu, &y);
+            let e = rel_l2(&got.iter().zip(&y0).map(|(g, z)| g - z).collect::<Vec<_>>(), &want.iter().zip(&y0).map(|(w, z)| w - z).collect::<Vec<_>>());
+            eprintln!("{bk} quant {quant}: delta rel err {e:.2e}");
+            assert!(e < 1e-4, "{bk} quant {quant}: {e}");
+        }
     }
 }

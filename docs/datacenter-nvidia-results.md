@@ -1,21 +1,23 @@
 # A100, A30, L40S and H100 results
 
-Four data-center NVIDIA cards on one Slurm cluster, one GPU per job. Rocky Linux 8.10, driver 615.71.09 (Vulkan
-1.4.351), NVRTC 13.0 from the CUDA 13.0.1 toolkit, Rust 1.99.1, `target-cpu=native`. A job runs on whichever node with
-the requested GPU type is free, so the host CPU can differ between jobs, and the `h100` type is either an H100 NVL or an
-H100 80GB HBM3. Each section lists the hosts it ran on. Numbers are comparable within one job only.
+Four data-center NVIDIA cards on one Slurm cluster, one GPU per job. Software: Rocky Linux 8.10, driver 615.71.09
+(Vulkan 1.4.351), NVRTC 13.0 from the CUDA 13.0.1 toolkit, Rust 1.99.1, `target-cpu=native`.
 
-- [Calibrated runs: Q2_K_XL, Q8_0 and BF16](#2026-11-10--calibrated-runs-q2_k_xl-q8_0-and-bf16)
-- [DeepSeek-V4.1-Flash-1017 IQ2_XXS](#2026-11-10--deepseek-v41-flash-1017-iq2_xxs)
-- [First round: benchmarks without calibration](#2026-11-10--first-round-benchmarks-without-calibration)
-- [Test suite](#2026-11-10--test-suite)
-- [Vulkan hang in parallel tests](#2026-11-10--parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)
+A job runs on whichever node with the requested GPU type is free, so the host CPU can differ between jobs. The `h100`
+type is either an H100 NVL or an H100 80GB HBM3. Each section lists its hosts. Numbers are comparable within one job
+only.
 
-## 2026-11-10 — calibrated runs: Q2_K_XL, Q8_0 and BF16
+- [Calibrated runs of Q2_K_XL, Q8_0 and BF16](#2026-11-10-calibrated-runs-of-q2_k_xl-q8_0-and-bf16)
+- [DeepSeek-V4.1-Flash-1017 IQ2_XXS](#2026-11-10-deepseek-v41-flash-1017-iq2_xxs)
+- [First round, benchmarks without calibration](#2026-11-10-first-round-benchmarks-without-calibration)
+- [Test suite](#2026-11-10-test-suite)
+- [Vulkan hang in parallel tests](#2026-11-10-parallel-tests-can-hang-in-vkdestroydevice-on-this-driver)
+
+## 2026-11-10: calibrated runs of Q2_K_XL, Q8_0 and BF16
 
 Commit `e1c2d6e`. Each job builds, then runs on one card:
 
-```sh
+```bash
 rustingstrata bench --model $M --gpu --backend cuda --pp 512,4096 --tg 128 --reps 3      # uncalibrated
 rustingstrata calibrate --model $M --backend cuda
 rustingstrata bench --model $M --gpu --backend cuda --pp 512,4096 --tg 128 --reps 3      # calibrated
@@ -24,8 +26,8 @@ rustingstrata check --model $M --backend vulkan
 # then the same four steps with --backend vulkan
 ```
 
-`XDG_CACHE_HOME` is a new directory per job, so the first bench has no calibration file, and the calibrated runs read
-the file `calibrate` wrote. Mean (min-max) of 3 repetitions, tok/s.
+`XDG_CACHE_HOME` is a new directory per job. So the first bench has no calibration file, and the calibrated runs read
+the file that `calibrate` wrote. Speeds are mean (min-max) of 3 repetitions, tok/s.
 
 | File | Size | sha256 | Job size |
 | --- | --- | --- | --- |
@@ -50,41 +52,27 @@ What `calibrate` chose (chunk / MTP drafts / short threshold):
 | BF16 | CUDA | 4096 / 1 / 8 | 4096 / 0 / 8 | 4096 / 0 / 8 | 4096 / 1 / 8 |
 | BF16 | Vulkan | 4096 / 1 / 8 | 4096 / 0 / 8 | 4096 / 0 / 8 | 4096 / 1 / 8 |
 
-What the numbers show:
+What the numbers mean:
 
-- **MTP is what calibration adds to decode.** Calibrated with MTP on, decode after 512 is 1.47-1.93x the same run
-  with `--mtp 0` for Q2_K_XL, 1.40-1.88x for Q8_0 and 1.18-1.41x for BF16. Calibrated with `--mtp 0` decodes at the
-  uncalibrated CUDA speed (within 0.4% wherever all experts are resident and the first repetition was not slower).
-  The resident-experts column reads 10496 instead of 10240 when MTP is on: the MTP layer's experts are loaded too.
-- **MTP costs prefill.** pp 4096 prefill with MTP on is 4-13% lower than with `--mtp 0` (H100 HBM3 Q2_K_XL CUDA 8304
-  against 9530 tok/s), and 23% lower for Q2_K_XL Vulkan on the A30.
-- **Calibrated Vulkan decode with MTP varies more.** After 4096 tokens, every MTP-on Vulkan row has a minimum
-  17-41% below its maximum (A100 Q2_K_XL 180.3-260.7, H100 HBM3 Q2_K_XL 258.4-415.8), against 0.5-4% for the CUDA
-  rows with MTP.
-- **Uncalibrated rows include one-time startup work.** In the uncalibrated Vulkan rows, one `pp 512` repetition
-  (presumably the first; the JSON keeps only mean, min and max) is far slower: minima of 85-205 tok/s where all
-  experts are resident. As in the first round, this is pipeline compilation, and it pulls the means down. The runs
-  after `calibrate` do not show it, probably because the driver's shader cache in `$XDG_CACHE_HOME/nvidia/GLCache`
-  holds the pipelines by then. Uncalibrated CUDA `pp 512` has a slow repetition on some cards too (minima 707 on the
-  L40S and 871 on the H100 HBM3 for Q2_K_XL, 447 on the L40S for Q8_0, 747 on the A100 for BF16), likely the first
-  use of kernels the per-job cache does not yet hold. So most of the `pp 512` prefill gain is not calibration: L40S
-  Q2_K_XL CUDA is 4607 tok/s uncalibrated and 6518 calibrated with `--mtp 0`, chunk 4096 in both. Compare with the
-  `--mtp 0` row or with the uncalibrated maximum, not with the uncalibrated mean.
-- **Q8_0 decodes faster than Q2_K_XL** (separate jobs: the A100 and H100 ran on different nodes with the same CPU
-  model, the L40S on the same node) with CUDA on the A100 (200 against 179 tok/s with MTP off, 305 against 295
-  calibrated) and on the H100 HBM3 (298 against 272, and 532 against 524), and slower on the L40S (169 against 221).
-- **BF16 fits on the A100 and H100 NVL** (all 10240 experts resident). There it decodes at 176 / 237 tok/s with CUDA
-  (calibrated, `--mtp 0`) and 248 / 330 with MTP 1. Vulkan BF16 decode is 56-60% of CUDA (A100 98 against 176, H100
-  NVL 142 against 237, both with `--mtp 0`).
-- **Where experts do not fit, the first run is a cold start.** Q8_0 on the A30 (6479 of 10240 experts resident, 98.6%
-  hit rate), BF16 on the L40S (6657, 98.8%) and BF16 on the A30 (3133, 83.2%) read the missing experts from the GGUF
-  through the page cache. The uncalibrated bench is the first command in the job to touch the file, so some of its
-  repetitions read from the cluster file system (pp 512 minima of 17.6, 3.6 and 2.3 tok/s). It also starts without
-  a routing profile, so the resident experts are chosen in layer order; later runs load the profile it saved (BF16
-  L40S CUDA misses 2995 uncalibrated, 2253 calibrated). On these cards the step from uncalibrated to `--mtp 0`
-  (decode after 512: Q8_0 A30 CUDA 126 to 137 tok/s, BF16 L40S 60 to 85) is the warm page cache and the profile, not
-  calibration. Past that, Q8_0 on the A30 gains from MTP like the other cards (209 tok/s), and `calibrate` chose MTP 0
-  for BF16 on both cards.
+- MTP is what calibration adds to decode. With MTP on, decode after 512 is 1.47-1.93x the `--mtp 0` run for Q2_K_XL,
+  1.40-1.88x for Q8_0 and 1.18-1.41x for BF16. Calibrated with `--mtp 0` decodes at the uncalibrated CUDA speed.
+- MTP costs prefill. pp 4096 prefill with MTP on is 4-13% lower than with `--mtp 0`, and 23% lower for Q2_K_XL Vulkan
+  on the A30.
+- Calibrated Vulkan decode with MTP varies more. After 4096 tokens every such row has a minimum 17-41% below its
+  maximum, against 0.5-4% for the CUDA rows with MTP.
+
+What is not comparable:
+
+- An uncalibrated mean with a calibrated mean. One uncalibrated `pp 512` repetition includes one-time startup work:
+  Vulkan pipeline compilation, and on some cards probably the first use of CUDA kernels. Compare with the `--mtp 0`
+  row or with the uncalibrated maximum.
+- Rows where the experts do not fit: Q8_0 on the A30, BF16 on the L40S and on the A30. The uncalibrated run there is
+  a cold start. It reads the missing experts from the cluster file system and has no routing profile yet. The step
+  from uncalibrated to `--mtp 0` is the warm page cache and the profile, not calibration.
+- Q8_0 with Q2_K_XL. They ran in separate jobs. The A100 and H100 jobs ran on different nodes with the same CPU model,
+  the L40S jobs on the same node.
+
+The resident experts column reads 10496 instead of 10240 when MTP is on: the MTP layer's experts are loaded too.
 
 ### Qwen3.6-35B-A3B UD-Q2_K_XL
 
@@ -173,37 +161,44 @@ What the numbers show:
 | H100 NVL | Vulkan | calibrated | 1 | 10496/10496 | 3640.9 (2502.5-4212.2) | 170.9 (170.4-171.4) | 6593.0 (6574.9-6615.4) | 158.5 (138.9-168.3) |
 | H100 NVL | Vulkan | calibrated, `--mtp 0` | 0 | 10240/10240 | 3694.6 (2281.7-4423.6) | 141.6 (141.4-141.8) | 7297.2 (7271.2-7317.4) | 138.3 (138.1-138.4) |
 
-## 2026-11-10 — DeepSeek-V4.1-Flash-1017 IQ2_XXS
+## 2026-11-10: DeepSeek-V4.1-Flash-1017 IQ2_XXS
 
-`ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`: the five `IQ2_XXS` shards (138.2 GB) and
-`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (110.6 GB), linked as `...-IQ2_XXS-00006-of-00006.gguf`, 248.8 GB in all,
-sha256 checked for each file. Commit `e1c2d6e`. One job per card, 32 cores and 240 GB RAM:
+Commit `e1c2d6e`. One job per card, 32 cores and 240 GB RAM.
+
+Model: `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`. The five `IQ2_XXS` shards (138.2 GB) and
+`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (110.6 GB), linked as `...-IQ2_XXS-00006-of-00006.gguf`. 248.8 GB in all,
+sha256 checked for each file.
 
 | Job | Card | Host CPU | Node |
 | --- | --- | --- | --- |
 | A100 | A100-SXM4-80GB | EPYC 7413 | not the node of the earlier DeepSeek attempt on this card type |
 | H100 | H100 NVL | EPYC 9224 | same node as an earlier DeepSeek job that ended 4 minutes before, so part of the file was already in its page cache |
 
-```sh
+```bash
 rustingstrata check --model $M
 STRATA_DS_PROF=1 rustingstrata generate --model $M --prompt "The capital of France is" -n 16
 # twice for each VRAM expert budget B in 9 and 60 (GB):
 STRATA_DS_PROF=1 STRATA_DS_GPU_EXPERTS=$B rustingstrata generate --model $M --prompt "$P" -n 128
 ```
 
-`check`: `check: deepseek41 ok: 40 layers, 384 experts (6 used), 1043 tensors, tensor table valid (CPU reference
-only; no GPU path yet)`; `generate` did use the card (`cuda device 0: ...` in every run's log). The first `generate`
-printed ` Paris.  The quick brown fox jumps over the lazy dog.  The quick` on both cards. `$P` is "The history of the
-printing press begins in East Asia, where woodblock printing was used centuries before movable type appeared in
-Europe. The technology spread west along", 30 tokens. Every run on both cards printed the same 33 tokens and then
-stopped at the end-of-sequence token: " trade routes, and by the 15th century, Gutenberg's press revolutionized
-communication. This timeline traces the evolution from early woodblock methods to modern printing techniques."
+`$P` is a prompt of 30 tokens: "The history of the printing press begins in East Asia, where woodblock printing was
+used centuries before movable type appeared in Europe. The technology spread west along". Every run on both cards
+printed the same 33 tokens and then stopped at the end-of-sequence token.
 
-`STRATA_DS_PROF` prints one line per forward pass; prefill is one token at a time, so the first 30 lines are the prompt
-and the other 33 are decode. The `total` on each line covers the 40 layers only: the output norm, the vocabulary
-projection, argmax and detokenizing come after it. So the rates in this table are layer time, an upper bound; the
-end-to-end rates are in the next table. Hit rate is the VRAM expert cache over the decode lines, and storage read is
-`read_bytes` of `/proc/self/io` at the last line.
+`check` printed the line below. `generate` did use the card: every run's log has a `cuda device 0: ...` line.
+
+```
+check: deepseek41 ok: 40 layers, 384 experts (6 used), 1043 tensors, tensor table valid (CPU reference only; no GPU path yet)
+```
+
+How to read the table:
+
+- `STRATA_DS_PROF` prints one line per forward pass. At this commit prefill runs one token at a time, so the first 30
+  lines are the prompt and the other 33 are decode.
+- The rates are layer time: the 40 layers only, without the output norm, the vocabulary projection, argmax and
+  detokenizing. They are an upper bound. The end-to-end rates are in the next table.
+- Hit rate is the VRAM expert cache over the decode lines. Storage read is `read_bytes` of `/proc/self/io` at the
+  last line.
 
 | Card | Run | Wall time | Prefill, 30 tokens (layers) | Decode layer time, ms per token: mean (min-max) | Decode tok/s (layers) | VRAM hit rate | Storage read |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -220,12 +215,15 @@ end-to-end rates are in the next table. Hit rate is the VRAM expert cache over t
 
 ### End to end
 
-Two more jobs, built from a docs-only revision of this change (same code as `e1c2d6e`), same files, on other
-nodes: A100-SXM4-80GB with an EPYC 7413 (24 CPUs, 200 GB RAM) and H100 NVL with a Xeon Gold 5418Y (16 CPUs, 120 GB
-RAM). Each ran the same `generate` once with a 60 GB budget to fill
-the page cache, then three pairs of `generate -n 1` and `generate -n 128` per budget, timed with `date +%s.%N`
-around each process. `-n 1` stops after the prompt, `-n 128` runs the same prompt plus the 33 decode steps, so model
-load and prefill cancel and (mean wall of `-n 128` - mean wall of `-n 1`) / 33 is the end-to-end decode time per token.
+Two more jobs on other nodes, with the same files, built from a docs-only revision (same code as `e1c2d6e`):
+A100-SXM4-80GB with an EPYC 7413 (24 CPUs, 200 GB RAM) and H100 NVL with a Xeon Gold 5418Y (16 CPUs, 120 GB RAM).
+
+- Each job ran the same `generate` once with a 60 GB budget to fill the page cache.
+- Then it ran three pairs of `generate -n 1` and `generate -n 128` per budget, timed with `date +%s.%N` around each
+  process.
+- `-n 1` stops after the prompt. `-n 128` runs the same prompt plus the 33 decode steps. So model load and prefill
+  cancel.
+- End-to-end decode time per token is (mean wall of `-n 128` - mean wall of `-n 1`) / 33.
 
 | Card (host) | Budget | Wall, `-n 1` (s) | Wall, `-n 128` (s) | End-to-end decode | Per pair | Layer time in the `-n 128` runs |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -234,32 +232,38 @@ load and prefill cancel and (mean wall of `-n 128` - mean wall of `-n 1`) / 33 i
 | H100 NVL (Xeon Gold 5418Y) | 9 GB | 9.81, 8.38, 9.24 | 15.93, 17.14, 16.31 | 222 ms, 4.5 tok/s | 3.8-5.4 tok/s | 228 ms, 4.4 tok/s |
 | H100 NVL (Xeon Gold 5418Y) | 60 GB | 6.40, 6.42, 6.31 | 9.96, 9.75, 10.53 | 112 ms, 8.9 tok/s | 7.8-9.9 tok/s | 104 ms, 9.7 tok/s |
 
-The A100's first 9 GB pair is left out: its `-n 1` read 5.1 GB from storage (109 s). Every other timed run read
-14-16 MB. Each process's wall time moves by up to 1.4 s between runs, about 40 ms per decode token, so the difference
-between end-to-end and layer time (-6 to 18 ms here) is within that noise: the part after the layers is small next to
-the layers. All runs printed the same text as above.
+- The A100's first 9 GB pair is left out: its `-n 1` read 5.1 GB from storage (109 s). Every other timed run read
+  14-16 MB.
+- Each process's wall time moves by up to 1.4 s between runs, about 40 ms per decode token. The difference between
+  end-to-end and layer time (-6 to 18 ms here) is within that noise.
 
-- Until the experts this prompt uses are in the page cache, reading them from the cluster file system decides the
-  speed (seconds to a minute per token; the warm-up runs took 44 minutes on the A100 node and 32 on the H100 node).
-  After that, end-to-end decode is 4.5-4.6 tok/s with the default 9 GB budget on both cards, and 6.6 (A100) and
-  8.9 (H100 NVL) tok/s with 60 GB.
-- The host matters at 9 GB: the H100 NVL's layer time was 152 ms per token with 32 CPUs on an EPYC 9224 node and
-  228 ms with 16 CPUs on a Xeon Gold 5418Y node (different node, CPU model and core
-  count); at 60 GB it was 97 and 104 ms.
-- In the warm H100 NVL runs on the EPYC 9224, the expert part of a decode token is 104 ms at 9 GB and 50 ms at
-  60 GB; attention is 28-29 ms in both. On the A100 at 60 GB it is 70-78 ms for experts and 36-38 ms for attention.
-- Maximum resident set size was 34-36 GiB in the 128-token runs of the first two jobs. Over the 33 decode tokens, the
-  60 GB budget raises the VRAM hit rate from 23% to 84%; the misses are read from the page cache.
-- These numbers rest on one raw prompt and 33 decode tokens (the model ended there), so they say nothing about long
-  prompts or long replies.
+What the numbers mean:
+
+- Until the experts this prompt uses are in the page cache, the cluster file system decides the speed: seconds to a
+  minute per token. The warm-up runs took 44 minutes on the A100 node and 32 on the H100 node.
+- Warm, end-to-end decode is 4.5-4.6 tok/s with the 9 GB budget on both cards. With 60 GB it is 6.6 (A100) and 8.9
+  (H100 NVL) tok/s, and the VRAM hit rate rises from 23% to 84%.
+- The host matters at 9 GB. The H100 NVL's layer time was 152 ms per token with 32 CPUs on an EPYC 9224 node and
+  228 ms with 16 CPUs on a Xeon Gold 5418Y node. At 60 GB it was 97 and 104 ms.
+
+What is not comparable:
+
+- These numbers rest on one raw prompt and 33 decode tokens. They say nothing about long prompts or long replies.
 - The README's numbers (RTX 3060 12 GB, 30 GB RAM, 2-3.6 tok/s decode) are from another machine and were not re-run
-  here, so the two are not a side-by-side comparison.
+  here. The two are not a side-by-side comparison.
 
-## 2026-11-10 — first round: benchmarks without calibration
+Maximum resident set size was 34-36 GiB in the 128-token runs of the first two jobs.
 
-Commit `7264e57` (v1.2.1), one GPU per job with 8 CPU cores and 48 GB RAM. Model: `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`
-(sha256 `ed7cda7e...f37fb0c`); it fits in VRAM on every card here, so all 10240 experts are resident and the expert
-hit rate is 100%.
+## 2026-11-10: first round, benchmarks without calibration
+
+Commit `7264e57` (v1.2.1). One GPU per job with 8 CPU cores and 48 GB RAM, no `calibrate` run, MTP off.
+
+```bash
+rustingstrata bench --model $M --gpu --backend {cuda,vulkan} --pp 512,4096 --tg 128 --reps 3
+```
+
+Model: `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (sha256 `ed7cda7e...f37fb0c`). It fits in VRAM on every card here, so all
+10240 experts are resident and the expert hit rate is 100%.
 
 | GPU | VRAM | Arch | Host CPU |
 | --- | --- | --- | --- |
@@ -269,8 +273,7 @@ hit rate is 100%.
 | H100 NVL | 95830 MiB | sm_90 | EPYC 9224 |
 | H100 80GB HBM3 (tests only) | 81559 MiB | sm_90 | Xeon Platinum 8470 |
 
-`rustingstrata bench --model $M --gpu --backend {cuda,vulkan} --pp 512,4096 --tg 128 --reps 3`, no `calibrate` run, MTP
-off. Mean (min-max) of 3 repetitions, tok/s.
+Mean (min-max) of 3 repetitions, tok/s:
 
 | GPU | Backend | pp 512 prefill | decode after 512 | pp 4096 prefill | decode after 4096 |
 | --- | --- | --- | --- | --- | --- |
@@ -283,8 +286,8 @@ off. Mean (min-max) of 3 repetitions, tok/s.
 | H100 NVL | CUDA | 5718.3 (5505.3-5868.2) | 253.1 (251.6-253.8) | 9130.8 (9115.2-9153.7) | 245.8 (245.1-246.1) |
 | H100 NVL | Vulkan | 2967.8 (118.2-4396.9) | 174.0 (95.5-213.3) | 6428.2 (5569.7-6857.7) | 191.5 (164.5-205.1) |
 
-The first Vulkan repetition of `pp 512` includes pipeline compilation (the 118-143 tok/s minima), as on the V100.
-The numbers are comparable within a row only: the four cards sit in hosts with different CPUs.
+- The numbers are comparable within a row only: the four cards sit in hosts with different CPUs.
+- The first Vulkan repetition of `pp 512` includes pipeline compilation. That gives the 118-143 tok/s minima.
 
 Startup lines:
 
@@ -305,26 +308,37 @@ vulkan: NVIDIA H100 NVL (NVIDIA 615.71.09), cooperative matrix f16 yes int8 yes,
 plan: weights+state+scratch 1984 MB (KV 82 MB for 4224 tokens, prefill 512 MB), expert slots 10002 MB, resident experts 10240/10240
 ```
 
-`rustingstrata check --backend vulkan --model $M` on each card: 96 (kernel, specialization) pairs checked, largest 49152
-bytes (`gemmi`) of 49152 allowed.
+`rustingstrata check --backend vulkan --model $M` on each card: 96 (kernel, specialization) pairs checked, largest
+49152 bytes (`gemmi`) of 49152 allowed.
 
-## 2026-11-10 — test suite
+## 2026-11-10: test suite
 
-`STRATA_MODEL=$M cargo test --release --no-fail-fast -- --nocapture` on A100, A30, L40S and H100 80GB HBM3: 185 passed,
-0 failed, 5 ignored on each. H100 NVL ran the same suite without `--nocapture` at `7264e57`: 185 passed, 0 failed,
-5 ignored. A30 also passed with `--test-threads=1`.
+```bash
+STRATA_MODEL=$M cargo test --release --no-fail-fast -- --nocapture
+```
 
-- Both backends were open in every run: each log has 48 `cuda device 0:` lines and 47 `vulkan:` device lines. The only
-  skips are `no glslc` (`spirv_is_fresh`) and `STRATA_TEST_BACKENDS does not select cuda`.
-- The runs with `--nocapture` include the `tests/common` change that recognises the default model by file name, so the
-  default-model checks (the 0.05 logit tolerance of `gpu_forward_matches_cpu_reference`, the type-coverage counts in
-  `tests/kernels.rs`, the shapes in `tests/quant.rs` and `tests/gguf.rs`) ran and passed. Before it they were skipped
-  on any machine where the file is not at the path in `DEFAULT_MODEL`.
+Result on A100, A30, L40S and H100 80GB HBM3: 185 passed, 0 failed, 5 ignored on each.
 
-## 2026-11-10 — parallel tests can hang in `vkDestroyDevice` on this driver
+- H100 NVL ran the same suite without `--nocapture` at `7264e57`: 185 passed, 0 failed, 5 ignored.
+- A30 also passed with `--test-threads=1`.
+- Both backends were open in every run: each log has 48 `cuda device 0:` lines and 47 `vulkan:` device lines.
+- The only skips are `no glslc` (`spirv_is_fresh`) and `STRATA_TEST_BACKENDS does not select cuda`.
+- The `--nocapture` runs also ran the default-model checks, and they passed: the 0.05 logit tolerance of
+  `gpu_forward_matches_cpu_reference`, the type-coverage counts in `tests/kernels.rs`, and the shapes in
+  `tests/quant.rs` and `tests/gguf.rs`.
 
-One full `cargo test --release` on the A30 stopped in `tests/kernels.rs`: no output for five minutes, GPU utilisation
-0%, one thread at 100% CPU. `gdb` on the test process:
+## 2026-11-10: parallel tests can hang in `vkDestroyDevice` on this driver
+
+Workaround: run the suite with one test thread. It did not hang in 30 runs.
+
+```bash
+cargo test --release -- --test-threads=1
+```
+
+The results are not affected: every run that finished passed.
+
+What the hang looks like: one full `cargo test --release` on the A30 stopped in `tests/kernels.rs`. No output for
+five minutes, GPU utilisation 0%, one thread at 100% CPU. `gdb` on the test process:
 
 ```
 Thread 6:  pthread_join <- libnvidia-eglcore.so.615.71.09 <- vkDestroyDevice <- <vulkan::Inner as Drop>::drop (src/vulkan/mod.rs:279)
@@ -334,16 +348,14 @@ Thread 40: pthread_mutex_lock <- vkCreateInstance <- Vk::new <- elementwise_ops_
 4 threads: __pthread_mutex_lock_full <- Inner::submit / Inner::buffer (other tests' devices)
 ```
 
-A test thread destroying its device waits for a driver thread that spins in its thread-local destructor and never
-exits; the tests that start next wait on a loader mutex in `vkCreateInstance`.
+A test thread that destroys its device waits for a driver thread. That thread spins in its thread-local destructor
+and never exits. The tests that start next wait on a loader mutex in `vkCreateInstance`.
 
-How often, with the `kernels` test binary run 15 times per card and killed after 240 s (600 s for the serial runs):
+How often: the `kernels` test binary, run 15 times per card and killed after 240 s (600 s for the serial runs).
 
 | Run | A30 | A100 |
 | --- | --- | --- |
 | parallel (default test threads) | 2 of 15 hung, the others took 34-40 s | 3 of 15 hung, the others took 31-41 s |
 | `--test-threads=1` | 0 of 15 hung (51-85 s) | 0 of 15 hung (53-94 s) |
 
-A hung run stopped after a different number of tests each time (0 to 12 finished). L40S and H100 were not looped. The
-results are not affected: every run that finished passed. Until this is solved, `cargo test --release --
---test-threads=1` is the way to run the suite on this driver: it did not hang in these 30 runs.
+A hung run stopped after a different number of tests each time (0 to 12 finished). L40S and H100 were not looped.

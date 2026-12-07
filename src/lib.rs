@@ -33,6 +33,8 @@ pub mod vision;
 pub mod hf;
 pub mod update;
 pub mod mcp;
+pub mod sandbox;
+pub mod chats;
 pub mod deepseek;
 pub mod gemma4;
 pub mod glm;
@@ -43,3 +45,7 @@ pub mod inkling2;
 pub mod ngram;
 pub mod raon;
 pub mod kv_turbo;
+
+/// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
+#[cfg(test)]
+mod testutil;

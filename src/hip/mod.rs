@@ -40,8 +40,13 @@ pub struct Gpu {
     side: ffi::Stream,
     marks: Vec<Event>,
     next_mark: std::sync::atomic::AtomicUsize,
-    /// Host ranges `pin_host` registered (start, end, the address registered): `htod` copies from them directly.
-    pinned: std::sync::RwLock<Vec<(usize, usize, usize)>>,
+    /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
+    /// directly, and `host_ptr` hands kernels the device address.
+    pinned: std::sync::RwLock<Vec<(usize, usize, u64)>>,
+    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
+    beside: std::sync::atomic::AtomicBool,
+    /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
+    beside_lag: Mutex<Option<usize>>,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -60,6 +65,12 @@ pub struct Gpu {
     margin: std::sync::atomic::AtomicUsize,
     /// What `alloc`'s buffers gave back lately, which the driver's counter still shows as used (`mem_info`).
     freed: Arc<RecentFrees>,
+    /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
+    sms: usize,
+    /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
+    /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
+    mla_wmma: bool,
+    idx_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
@@ -73,6 +84,19 @@ pub struct Gpu {
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// region while the card reads the previous one (expert streaming in prefill).
     staging: Mutex<Staging>,
+    blas: Option<ffi::Blas>,
+    att_kv: std::cell::RefCell<Option<Buf>>,
+    att_q: std::cell::RefCell<Option<Buf>>,
+    att_s: std::cell::RefCell<Option<Buf>>,
+    att_inv: std::cell::RefCell<Option<Buf>>,
+    blas_w: std::cell::RefCell<Option<Buf>>,
+    blas_x: std::cell::RefCell<Option<Buf>>,
+    blas_y: std::cell::RefCell<Option<Buf>>,
+    blas_idx: std::cell::RefCell<Option<(Buf, *mut u64, usize)>>,
+    moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
+    /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
+    /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
+    q8: Mutex<(Buf, Option<[u64; 4]>)>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -117,7 +141,7 @@ macro_rules! launch {
 }
 
 /// `kernels.cu` assembled for hiprtc: the compatibility layer, the quant tables, the compile-time switches, the file.
-fn source(k_mode: u32, v_mode: u32) -> String {
+fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     use crate::quant::tables::*;
     let join = |v: Vec<String>| v.join(",");
     format!(
@@ -132,7 +156,7 @@ fn source(k_mode: u32, v_mode: u32) -> String {
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
          #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
-         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n\
+         #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n#define MMA_AMD {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         include_str!("compat.h"),
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -150,12 +174,11 @@ fn source(k_mode: u32, v_mode: u32) -> String {
         v_mode as u8,
         crate::cuda::tq_bits(k_mode),
         crate::cuda::tq_bits(v_mode),
-        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
-        // card's matrix cores misbehave).
-        (std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)) as u8,
+        hip_wmma as u8,
         GEMM_BM,
         crate::cuda::GEMM_BK,
         tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1),
+        tuned(std::env::var("STRATA_MMA_AMD").ok().as_deref(), 1, |v| v <= 1),
         crate::cuda::FA_BQ,
         crate::cuda::FA_BK,
         include_str!("../cuda/kernels.cu"),
@@ -171,6 +194,245 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
+
+    fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
+        let mut b = cell.borrow_mut();
+        if b.as_ref().map(|buf| buf.len() < bytes).unwrap_or(true) {
+            *b = None;
+            *b = Some(self.alloc(bytes)?);
+        }
+        Ok(b.as_ref().unwrap().addr())
+    }
+
+    fn gemm_grouped_blas(&self, ty: GgmlType, rows: usize, cols: usize, tiles_host: &[u64],
+                         x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let mut ex: Vec<(u64, usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i * 2 < tiles_host.len() {
+            let (w, m0) = (tiles_host[2 * i], (tiles_host[2 * i + 1] as u32) as usize);
+            let mut cnt = (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+            i += 1;
+            while i * 2 < tiles_host.len() && tiles_host[2 * i] == w && (tiles_host[2 * i + 1] as u32) as usize == m0 + cnt {
+                cnt += (tiles_host[2 * i + 1] >> 32) as u32 as usize;
+                i += 1;
+            }
+            if cnt > 0 { ex.push((w, m0, cnt)); }
+        }
+        let worst = ex.iter().map(|e| (e.2 + 15) / 16).sum::<usize>();
+        if ex.len() >= 2 && worst <= MOE_ITEMS_MAX && *MOE_BATCH_ON && blas.gemm_batched.is_some() {
+            return self.moe_rounds(blas, ty, rows, cols, &ex, x, x_stride, xrow, y, y_stride, act);
+        }
+        let slot = rows * cols;
+        let most = ex.iter().map(|e| e.2).max().unwrap_or(1);
+        let w_buf = self.blas_buf(&self.blas_w, slot * 2)?;
+        let xp = self.blas_buf(&self.blas_x, most * cols * 2)?;
+        let yp = self.blas_buf(&self.blas_y, most * rows * 4)?;
+        for (i, &(w, m0, cnt)) in ex.iter().enumerate() {
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_h", ty), cfg((rows as u32, 1), 256, 0), w, w_buf, cols as i32, 1.0f32);
+                launch!(g, "x_gather_h", cfg((((cnt * cols + 255) / 256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0 as i32, cnt as i32, cols as i32, xp);
+                if act == 0 {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols,
+                                         0.0, y + (m0 as u64) * (y_stride as u64) * 4, y_stride)?;
+                } else {
+                    blas.gemm_ex_f16_f32(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, cnt, cols, 1.0, w_buf, cols, xp, cols, 0.0, yp, rows)?;
+                    launch!(g, "gemm_splitk_sum", cfg((((cnt * rows + 255) / 256) as u32, 1), 256, 0),
+                            yp, 1i32, cnt as i32, rows as i32, y + (m0 as u64) * (y_stride as u64) * 4, y_stride as i32, act);
+                }
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn moe_idx(&self, items: &[(u64, usize, usize, usize)]) -> anyhow::Result<u64> {
+        const WORDS: usize = 3 * MOE_ITEMS_MAX;
+        const SLOTS: usize = 128;
+        if self.blas_idx.borrow().is_none() {
+            let (buf, host) = self.host_mailbox(WORDS * SLOTS * 2)?;
+            *self.blas_idx.borrow_mut() = Some((buf, host as *mut u64, 0));
+        }
+        let mut b = self.blas_idx.borrow_mut();
+        let (buf, host, next) = b.as_mut().unwrap();
+        if *next == SLOTS { self.sync()?; *next = 0; }
+        let n = items.len();
+        let p = unsafe { host.add(*next * WORDS) };
+        for (i, &(w, m0, cnt, _)) in items.iter().enumerate() {
+            unsafe { *p.add(i) = w; *p.add(n + i) = m0 as u64; *p.add(2 * n + i) = cnt as u64; }
+        }
+        *next += 1;
+        Ok(buf.addr() + ((*next - 1) * WORDS * 8) as u64)
+    }
+
+    fn moe_sizes(rows: usize, cols: usize) -> &'static [(usize, f32)] {
+        if rows < cols {
+            &[(16, 9.8), (32, 15.9), (48, 27.1), (64, 29.1), (96, 40.6), (384, 47.7), (448, 48.0), (512, 47.0), (768, 70.2), (1536, 123.4)]
+        } else {
+            &[(16, 14.3), (32, 16.1), (48, 18.8), (64, 21.8), (192, 20.5), (256, 22.1), (384, 31.5), (640, 47.4), (1024, 71.4)]
+        }
+    }
+
+    fn moe_plan(&self, rows: usize, cols: usize, cnt: usize) -> Vec<u32> {
+        let sizes = Self::moe_sizes(rows, cols);
+        let mut cell = self.moe_plan.borrow_mut();
+        let entry = match cell.as_mut() {
+            Some(e) if e.0 == rows && e.1 == cols => e,
+            _ => { *cell = Some((rows, cols, vec![0], vec![0.0])); cell.as_mut().unwrap() }
+        };
+        let (_, _, plan, cost) = entry;
+        for c in cost.len()..=cnt {
+            let (mut best, mut take) = (f32::INFINITY, sizes[0].0 as u32);
+            for &(s, k) in sizes {
+                let total = k + MOE_ITEM_US + if s < c { cost[c - s] } else { 0.0 };
+                if total < best { (best, take) = (total, s as u32); }
+            }
+            cost.push(best);
+            plan.push(take);
+        }
+        plan.clone()
+    }
+
+    fn moe_rounds(&self, blas: &ffi::Blas, ty: GgmlType, rows: usize, cols: usize, ex: &[(u64, usize, usize)],
+                  x: u64, x_stride: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let plan = self.moe_plan(rows, cols, ex.iter().map(|e| e.2).max().unwrap_or(1));
+        let mut items: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ex.len() * 2);
+        for &(w, m0, cnt) in ex {
+            let (mut m0, mut c) = (m0, cnt);
+            while c > 0 {
+                let s = (plan[c] as usize).min(c);
+                items.push((w, m0, s, plan[c] as usize));
+                m0 += s;
+                c -= s;
+            }
+        }
+        items.sort_by_key(|it| it.3);
+        let n = items.len();
+        anyhow::ensure!(n <= MOE_ITEMS_MAX, "moe_rounds: {n} items");
+        if *MOE_STATS && MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 < 6 {
+            let mut counts: Vec<usize> = ex.iter().map(|e| e.2).collect();
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            let slots: usize = ex.iter().map(|e| e.2).sum();
+            let us: f32 = items.iter().map(|it| Self::moe_sizes(rows, cols).iter().find(|s| s.0 == it.3).unwrap().1 + MOE_ITEM_US).sum();
+            crate::say!("moe stats: {rows}x{cols} experts={} slots={} items={} padded={} about {us:.0} us; top {:?}",
+                        ex.len(), slots, n, items.iter().map(|it| it.3).sum::<usize>(), &counts[..counts.len().min(16)]);
+        }
+        let idx = self.moe_idx(&items)?;
+        let (wp, m0p, cntp) = (idx, idx + (8 * n) as u64, idx + (16 * n) as u64);
+        let w_items = (BLAS_W_BYTES / (rows * cols * 2)).max(1);
+        let b_max = MOE_BATCH.min(n).min(w_items);
+        let row_cap = (MOE_C_BYTES / (rows * 2)).max(64);
+        let round = |i: usize| {
+            let p = items[i].3;
+            let mut b = 1;
+            while i + b < n && b < b_max && items[i + b].3 == p && b < row_cap / p { b += 1; }
+            (b, p)
+        };
+        let (mut x_cap, mut c_cap) = (0usize, 0usize);
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            x_cap = x_cap.max(b * p * cols * 2);
+            c_cap = c_cap.max(b * p * rows * 2);
+            i += b;
+        }
+        let w_buf = self.blas_buf(&self.blas_w, b_max * rows * cols * 2)?;
+        let xp = self.blas_buf(&self.blas_x, x_cap)?;
+        let c = self.blas_buf(&self.blas_y, c_cap)?;
+        let mut i = 0;
+        while i < n {
+            let (b, p) = round(i);
+            let (m0, cnt) = (m0p + (8 * i) as u64, cntp + (8 * i) as u64);
+            let one = |g: &Gpu| -> anyhow::Result<()> {
+                launch!(g, &kname("dequant_hg", ty), cfg(((b * rows) as u32, 1), 256, 0),
+                        wp + (8 * i) as u64, w_buf, rows as i32, cols as i32, 1.0f32);
+                launch!(g, "x_gather_hg", cfg(((b * p * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                        x, x_stride as i32, xrow, m0, cnt, p as i32, cols as i32, (b * p * cols) as i32, xp);
+                blas.gemm_batched_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, p, cols, w_buf, cols, (rows * cols) as i64,
+                                          xp, cols, (p * cols) as i64, c, rows, (p * rows) as i64, b)?;
+                launch!(g, "blas_scatter", cfg(((b * p * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                        c, m0, cnt, p as i32, rows as i32, y, y_stride as i32, act, (b * p * rows) as i32);
+                Ok(())
+            };
+            if let Err(e) = one(self) {
+                if i > 0 { MOE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+            i += b;
+        }
+        Ok(())
+    }
+    fn gemm_dense_blas(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, cols) = (w.rows, w.cols);
+        let w16 = self.blas_buf(&self.blas_w, rows * cols * 2)?;
+        launch!(self, &kname("dequant_h", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, w16, cols as i32, w.scale);
+        let step_cap = (BLAS_W_BYTES / (2 * rows.max(cols).max(1))).max(1);
+        let step = (if rows >= 4096 && n > 4096 { 4096 } else { n }).min(step_cap);
+        let x16 = self.blas_buf(&self.blas_x, step * cols * 2)?;
+        let c16 = self.blas_buf(&self.blas_y, step * rows * 2)?;
+        for n0 in (0..n).step_by(step) {
+            let b = step.min(n - n0);
+            let done = (|| -> anyhow::Result<()> {
+                launch!(self, "x_to_h", cfg(((b * cols / 4).div_ceil(256) as u32, 1), 256, 0),
+                        x + (4 * n0 * x_stride) as u64, x_stride as i32, cols as i32, (b * cols) as i32, x16);
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, rows, b, cols, 1.0, w16, cols, x16, cols, 0.0, c16, rows)?;
+                launch!(self, "blas_scatter_d", cfg(((b * rows / 4).div_ceil(256) as u32, 1), 256, 0),
+                        c16, y + (4 * n0 * y_stride) as u64, y_stride as i32, rows as i32, act, (b * rows) as i32);
+                Ok(())
+            })();
+            if let Err(e) = done {
+                if n0 > 0 { DENSE_PARTIAL.store(true, std::sync::atomic::Ordering::Relaxed); }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn attn_prefill_blas(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, t: usize, pos: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize) -> anyhow::Result<()> {
+        let blas = self.blas.as_ref().unwrap();
+        let (rows, n) = (pos + t, nkv * hd);
+        let kv_bytes = rows * n * 2;
+        let k16 = self.blas_buf(&self.att_kv, 2 * kv_bytes)?;
+        let v16 = k16 + kv_bytes as u64;
+        launch!(self, "kv_to_h", cfg(((rows * n / 8).div_ceil(256) as u32, 1), 256, 0),
+                kc, vc, k16, v16, rows as i32, n as i32, hd as i32);
+        let q16 = self.blas_buf(&self.att_q, t * nh * hd * 2)?;
+        launch!(self, "q_to_h", cfg(((t * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0), q, q16, (t * nh * hd) as i32, scale);
+        let qb = (ATT_S_BYTES / (nh * ((pos + t + 7) & !7) * 2)).clamp(1, ATT_QB).min(t).max(1);
+        let s = self.blas_buf(&self.att_s, nh * qb * ((pos + t + 7) & !7) * 2)?;
+        let inv = self.blas_buf(&self.att_inv, t * nh * 4)?;
+        for q0 in (0..t).step_by(qb) {
+            let (b, l) = (qb.min(t - q0), pos + q0 + qb.min(t - q0));
+            let lp = (l + 7) & !7;
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f16(ffi::BLAS_OP_T, ffi::BLAS_OP_N, l, b, hd, 1.0,
+                                     k16 + ((h / (nh / nkv)) * hd * 2) as u64, n, q16 + ((q0 * nh + h) * hd * 2) as u64, nh * hd,
+                                     0.0, sh, lp)?;
+            }
+            launch!(self, "att_softmax", cfg(((b * nh).div_ceil(8) as u32, 1), 256, 0),
+                    s, inv + (q0 * nh * 4) as u64, qb as i32, lp as i32, pos as i32, q0 as i32, nh as i32, (b * nh) as i32,
+                    qm, mw as i32);
+            for h in 0..nh {
+                let sh = s + (h * qb * lp * 2) as u64;
+                blas.gemm_ex_f16_f32(ffi::BLAS_OP_N, ffi::BLAS_OP_N, hd, b, l, 1.0,
+                                     v16 + ((h / (nh / nkv)) * hd * 2) as u64, n, sh, lp, 0.0,
+                                     out + ((q0 * nh + h) * hd * 4) as u64, nh * hd)?;
+            }
+            launch!(self, "att_scale", cfg(((b * nh * hd / 4).div_ceil(256) as u32, 1), 256, 0),
+                    out + (q0 * nh * hd * 4) as u64, inv + (q0 * nh * 4) as u64,
+                    if qg == 0 { 0 } else { qg + (q0 * nh * 2 * hd * 4) as u64 },
+                    nh as i32, hd as i32, (b * nh * hd) as i32);
+        }
+        Ok(())
+    }
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
@@ -186,7 +448,8 @@ impl Gpu {
         hip.check(unsafe { (hip.set_device)(device as i32) }, "hipSetDevice")?;
         let arch = hip.arch(device as i32)?;
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
-        anyhow::ensure!(warp == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
+        let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
+        anyhow::ensure!(wave == 32, "H100 HIP backend needs wave32; {arch} reports warp size {warp}");
         // Opt-in (75) is what a kernel may ask for; fall back to the plain per-block limit (74) if a runtime does not
         // know the attribute, and never trust a figure below the smallest tile the prefill attention needs.
         let mut max_smem = hip.attribute(ffi::ATTR_SHARED_PER_BLOCK_OPTIN, device as i32).unwrap_or(0) as usize;
@@ -197,9 +460,12 @@ impl Gpu {
         let rtc = ffi::Rtc::get().map_err(|e| anyhow::anyhow!("{e}")).context("HIP init").context("hiprtc is required to compile the kernels")?;
         let (maj, min) = rtc.version();
         let tag = format!("{maj}.{min}");
-        crate::say!("hip: {} ({arch}, wave{warp}, {} B shared memory a block)",
+        crate::say!("hip: {} ({arch}, wave{wave}, {} B shared memory a block)",
                   hip.device_name(device as i32), max_smem);
-        let src = source(kv_k_mode, kv_v_mode);
+        // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a card's
+        // matrix cores misbehave). Read once: the same value compiles the kernels and picks the WMMA-only launches.
+        let hip_wmma = std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true);
+        let src = source(kv_k_mode, kv_v_mode, hip_wmma);
         let obj = compile_cached(rtc, &src, &arch, &tag)?;
         let mut stream: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
@@ -238,8 +504,18 @@ impl Gpu {
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), am: am_buf,
-                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
+        let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
+        let wm = hip_wmma && wmma_arch(&arch);
+        let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        let q8 = alloc_raw(&hip, None, 1)?;
+        let rdna2 = arch.starts_with("gfx103");
+        let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
+            .then(|| ffi::Blas::open().ok()).flatten()
+            .filter(|b| b.set_stream(stream).is_ok());
+        if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
+                 graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
+                 q8: Mutex::new((q8, None)) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -283,6 +559,8 @@ impl Gpu {
     /// host (expert streaming during prefill).
     fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
         if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _)| a <= s0 && s1 <= b) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
@@ -293,7 +571,8 @@ impl Gpu {
         for (i, c) in src.chunks(RING).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
             let (a, b) = (g.head, g.head + c.len());
-            // Regions still being read by an earlier copy have to complete before the host overwrites them.
+            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
+            // event is recorded on the stream its copy went to, so this waits on the right queue.
             while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
@@ -360,6 +639,12 @@ impl Gpu {
     }
 
     /// Whether the stream is capturing a graph: no allocation and no synchronous copy may be issued inside one.
+    /// Whether `kernels.cu` compiles its int8 WMMA branch for this build: `GEMMI_WMMA` is `STRATA_HIP && STRATA_WMMA &&
+    /// GEMM_WMMA`, i.e. a gfx11/gfx12 card with `STRATA_HIP_WMMA` (the same switch as the f16 WMMA GEMM).
+    fn wmma_gemm(&self) -> bool {
+        wmma_arch(&self.arch) && std::env::var("STRATA_HIP_WMMA").map(|v| v != "0").unwrap_or(true)
+    }
+
     fn capturing(&self) -> bool {
         let mut status = 0;
         unsafe { (self.hip.stream_is_capturing)(self.stream, &mut status) };
@@ -389,16 +674,23 @@ impl Gpu {
     /// `pair.1` (token stride `pair.2`).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
                   pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
-        // gemvn takes 4 inputs at most; a larger batch (Inkling 2's draft verify, up to 16 rows) runs 4 at a time and
-        // quantizes x itself, since xq holds the scales of all nt rows after all the rows (as on CUDA).
+        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
+        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
             for t0 in (0..nt).step_by(4) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
+                // The second matrix writes at y + pair.1 with a token stride of its own row count.
                 let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
-                self.gemvq_pair(w, xt, x_stride, 0, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
+                let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
             }
             return Ok(());
         }
+        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
+    }
+
+    /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
+    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
@@ -414,35 +706,70 @@ impl Gpu {
             }
             return Ok(());
         }
-        if nt == 1 {
+        if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
         let kn = k1.replacen("gemv", "gemvn", 1);
-        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
         Ok(())
     }
 
-    /// Prefill GEMM over a tile list (or one dense matrix when `tiles` is 0). Without int8 tensor cores the f16
-    /// `gemm_*`/`gemms_*` kernels run; `gemm_tc` is compiled out of this build (`GEMM_TC 0`).
+    /// Prefill GEMM over a tile list (or one dense matrix when `tiles` is 0). A dense GEMM of an integer type with
+    /// `cols % 128 == 0` on an int8-WMMA target takes the int8 path (`quant_q8` + `gemmi_*`/`gemmis_*`); everything
+    /// else runs the f16 `gemm_*`/`gemms_*` kernels (`gemm_tc` is compiled out of this build, `GEMM_TC 0`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize,
-                x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+                x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()) }
         // Only the activation reaches the kernel: SAME_X and BATCHED (the same kernels here) are flags for the host.
         let (same, act) = (act & SAME_X != 0, act & 3);
-        let _ = same;
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
-        launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
-                tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
-        // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
-        if tiles != 0 {
-            launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+        // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
+        // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
+        let mut q8 = self.q8.lock().unwrap();
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        let reuse = same && q8.1 == key;
+        let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
+        let int8 = self.wmma_gemm() && self.int8_gemm(ty) && cols.is_multiple_of(128) && !(grow && self.capturing());
+        if !int8 {
+            if !same { q8.1 = None; }
+            launch!(self, &kname(if sm { "gemms" } else { "gemm" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
                     tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
+            if tiles != 0 {
+                launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                        tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+            }
+            return Ok(());
+        }
+        // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
+        if !same { q8.1 = None; }
+        let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
+        // Tile lists: gemmi_* skips the tiles of at most 32 positions, which gemmis_* takes.
+        if tiles != 0 {
+            launch!(self, &kname("gemmis", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                    tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         }
         Ok(())
+    }
+
+    /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
+    /// selects the f16 path. Mirrors CUDA's `Gpu::q8_x`.
+    fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
+        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
+        if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
+        let need = n_x * (cols + cols / 8 + cols / 4);
+        if q8.0.len() < need { q8.0 = alloc_raw(&self.hip, None, need)?; }
+        let xq = self.ptr(&q8.0);
+        launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
+        q8.1 = key;
+        Ok(Some(xq))
     }
 
     /// Decode attention: `attn_decode_gq` plus `attn_merge`, which also writes `out` quantized into xq.
@@ -525,7 +852,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
-        for &(_, _, p) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(p as *mut c_void) }; }
+        for &(s, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
     }
 }
 
@@ -553,6 +880,26 @@ const GRAPHS_MAX: usize = 32;
 const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
+
+const ATT_QB: usize = 1024;
+const ATT_S_BYTES: usize = 768 << 20;
+static ATT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const ATT_DENSE_MAX: usize = 1 << 40;
+const BLAS_W_BYTES: usize = 384 << 20;
+const MOE_BATCH: usize = 32;
+const MOE_C_BYTES: usize = 64 << 20;
+const MOE_ITEMS_MAX: usize = 2048;
+const MOE_ITEM_US: f32 = 10.0;
+const DENSE_MIN: usize = 512;
+static DENSE_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_HIP_DENSE").map(|v| v != "0").unwrap_or(true));
+static DENSE_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DENSE_PARTIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static MOE_BATCH_ON: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_BATCH").map(|v| v != "0").unwrap_or(true));
+static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_STATS").is_ok());
+static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RING_MIN: usize = 256 << 10;
 
 /// VRAM this device's allocations gave back in the last `RecentFrees::WINDOW`. The driver's `mem_info_vram_used`
@@ -597,10 +944,23 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
     let dir = crate::expert_cache::cache_dir();
     let path = dir.join(format!("{:016x}.amdgcn", cache_key(src, arch, tag)));
-    if let Ok(b) = std::fs::read(&path) { return Ok(b) }
+    // A read that fails the ELF check is a partial write from a process that died, or two runs racing the same file:
+    // compile again instead of handing the loader a truncated object (which fails as "no kernel image is available"
+    // and silently leaves the model on the CPU).
+    if let Ok(b) = std::fs::read(&path) {
+        if b.starts_with(b"\x7fELF") { return Ok(b) }
+        crate::say!("HIP kernel cache {:016x} is not an ELF object; compiling again", cache_key(src, arch, tag));
+        let _ = std::fs::remove_file(&path);
+    }
     crate::say!("compiling HIP kernels for {arch} with hiprtc {tag} (first run only)");
     let b = rtc.compile(src, "kernels.cu", arch, &[])?;
-    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
+    // Written beside the target and renamed: a concurrent reader (or a kill) then sees either no file or the whole
+    // object, never a truncated one. The counter keeps two devices of one process off the same temporary file.
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{:016x}.{}.{seq}.tmp", cache_key(src, arch, tag), std::process::id()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &b)).and_then(|_| std::fs::rename(&tmp, &path));
+    let _ = std::fs::remove_file(&tmp);
     Ok(b)
 }
 
@@ -610,11 +970,26 @@ fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::R
 /// free to it and a budget taken from it squeezes them out (the compositor then fails to pin its framebuffer).
 /// Vulkan's memory budget already counts them.
 fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
+    static SHOWN_IGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<usize>().ok();
     let free_where = |ours: &dyn Fn(&std::path::Path, usize) -> bool| std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
         let dev = e.path().join("device");
         let t = read(dev.join("mem_info_vram_total"))?;
         if !ours(&dev, t) { return None }
+        // Integrated GPU (unified memory): the VRAM figure is only the BIOS carve-out, and compute allocations come
+        // from the GTT pool, which is system RAM. Free is then what GTT has left, capped by what the host can give.
+        // MemAvailable counts the pages of the model this process maps, so a pool sized from it over-allocates by
+        // that much; HIP.md says so where it explains the pool's placement.
+        if total > t + (1 << 30) && let (Some(gt), Some(gu)) = (read(dev.join("mem_info_gtt_total")), read(dev.join("mem_info_gtt_used"))) {
+            let avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())).map_or(usize::MAX, |k| k << 10);
+            // Once per process: this runs on every mem_info, and the numbers are the load's, not each query's.
+            if std::env::var_os("STRATA_VERBOSE").is_some() && !SHOWN_IGPU.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("hip: integrated GPU, runtime total {} MiB, carve-out {} MiB, GTT {} of {} MiB used, host available {} MiB",
+                            total >> 20, t >> 20, gu >> 20, gt >> 20, avail >> 20);
+            }
+            return Some(gt.saturating_sub(gu).min(avail));
+        }
         Some(t.saturating_sub(read(dev.join("mem_info_vram_used"))?))
     });
     let at_bus = |dev: &std::path::Path, _| bus.is_some_and(|b| std::fs::canonicalize(dev).ok()
@@ -622,10 +997,48 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
     free_where(&at_bus).or_else(|| free_where(&|_, t: usize| t.abs_diff(total) <= 256 << 20))
 }
 
-/// The kernel names to load: `cuda::kernel_names(false)` has no int8-mma GEMM, which needs no separate list here.
-fn kernel_names() -> Vec<String> { crate::cuda::kernel_names(false) }
+/// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
+/// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
+fn kernel_names() -> Vec<String> {
+    let mut v = crate::cuda::kernel_names_with(false, true);
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack"].map(String::from));
+    v
+}
+
+/// Whether `compat.h` defines `STRATA_WMMA` for `arch`, so `kernels.cu` compiles its WMMA paths when
+/// `STRATA_HIP_WMMA` is not 0 (`GEMM_WMMA`).
+fn wmma_arch(arch: &str) -> bool {
+    const ARCHS: [&str; 9] = ["gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201"];
+    ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
+}
 
 impl Backend for Gpu {
+    fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
+                    x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let full_act = act;
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let _ = (same, n_x);
+        let dot2 = |g: &Gpu| g.gemm(ty, rows, cols, tiles_dev, tiles_host.len() / 2, x, x_stride, n_x, xrow, y, y_stride, full_act);
+        let Some(slot_bytes) = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)) else { return dot2(self) };
+        if tiles_host.len() < 2 || cols % 8 != 0 || act > 2 || ty.float_x() || self.blas.is_none() || self.int8_gemm(ty)
+            || slot_bytes > BLAS_W_BYTES || rows % 4 != 0 || MOE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            || x_stride % 4 != 0 || y_stride % 4 != 0 || x_stride < cols || y_stride < rows {
+            return dot2(self);
+        }
+        MOE_PARTIAL.store(false, std::sync::atomic::Ordering::Relaxed);
+        match self.gemm_grouped_blas(ty, rows, cols, tiles_host, x, x_stride, xrow, y, y_stride, act) {
+            Ok(()) => Ok(()),
+            Err(e) if MOE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => Err(e),
+            Err(e) => {
+                if !MOE_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::say!("hipblas experts: {e:#}; the dot2 kernel takes over");
+                }
+                dot2(self)
+            }
+        }
+    }
+
     fn name(&self) -> &'static str { "hip" }
 
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
@@ -648,8 +1061,11 @@ impl Backend for Gpu {
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
-    /// `htod_on` the kernels' stream.
-    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.stream, src, dst, off) }
+    /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
+    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        self.htod_on(st, src, dst, off)
+    }
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
@@ -664,11 +1080,36 @@ impl Backend for Gpu {
         for flags in [ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE, ffi::HOST_REGISTER_PORTABLE] {
             last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, flags) };
             if last == ffi::HIP_SUCCESS {
-                self.pinned.write().unwrap().push((pa, pb, pa));
+                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                // Without a device address the range is not counted as registered: unregister it, the ring stages it.
+                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
+                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
+                    return Ok(false);
+                }
+                self.pinned.write().unwrap().push((pa, pb, dev as u64));
                 return Ok(true);
             }
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+    /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
+    /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
+    fn unpin_host(&self, data: &[u8]) {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.write().unwrap().retain(|&(s, e, _)| {
+            if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
+            true
+        });
+    }
+    /// `htod` from a range this registered reads `src` directly, without the ring.
+    fn host_is_pinned(&self, data: &[u8]) -> bool {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().any(|&(s, e, _)| s <= a && b <= e)
+    }
+    fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().find(|&&(s, e, d)| s <= a && b <= e && d != 0).map(|&(s, _, d)| d + (a - s) as u64)
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(self.side) }
     fn main_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.stream, m) }
@@ -705,6 +1146,31 @@ impl Backend for Gpu {
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+
+    fn beside_overlaps(&self) -> bool { true }
+
+    /// CUDA's shape on the copy queue `htod_side` already has: the side queue waits for the main one as it stands
+    /// now, `f`'s copies queue there beside its launches, and the main queue waits on the PREVIOUS `beside`'s mark
+    /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
+    /// waited on at the next `beside`, one mark later, and a wait on a wrapped slot over-synchronises, which is safe.
+    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let start = self.mark(self.stream)?;
+        self.wait_mark(self.side, start)?;
+        self.beside.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = f();
+        self.beside.store(false, std::sync::atomic::Ordering::Relaxed);
+        let m = self.mark(self.side)?;
+        // Only the previous beside's copies: waiting on this one would put the kernels behind them.
+        if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
+        r
+    }
+
+    /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
+    fn beside_join(&self) -> anyhow::Result<()> {
+        self.beside_lag.lock().unwrap().take();
+        let m = self.mark(self.side)?;
+        self.wait_mark(self.stream, m)
+    }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
@@ -784,10 +1250,35 @@ impl Backend for Gpu {
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        let (rows, cols) = (w.rows, w.cols);
+        let weight_ok = rows.checked_mul(cols).and_then(|v| v.checked_mul(2)).is_some_and(|b| b <= BLAS_W_BYTES);
+        let act_ok = (act & 3) <= 2 && act & !(3 | SAME_X) == 0;
+        let take = *DENSE_ON && !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) && !DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed)
+            && self.blas.is_some() && n >= DENSE_MIN && act_ok && weight_ok && !self.int8_gemm(w.ty)
+            && w.ty.block_elems() >= 32 && cols % 8 == 0 && rows % 4 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0
+            && x_stride >= cols && y_stride >= rows;
+        if take {
+            match self.gemm_dense_blas(w, n, x, x_stride, y, y_stride, act & 3) {
+                Ok(()) => return Ok(()),
+                Err(e) if DENSE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
+                Err(e) => {
+                    if !DENSE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) { crate::say!("hipblas dense GEMM ({} {rows} x {cols}, {n} tokens): {e:#}; the dot2 kernel takes over", w.ty.name()); }
+                    DENSE_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.gemm_raw(w.ty, rows, cols, 0, n.div_ceil(GEMM_BM), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
 
-    fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+    /// Whether the dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*) runs for `ty`: the type policy, and only on a
+    /// target where `kernels.cu` compiles the int8 WMMA branch (`GEMMI_WMMA`: gfx11/gfx12 with `STRATA_HIP_WMMA` on).
+    /// The column gate (cols % 128) is per call, in `gemm_raw`.
+    fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::cuda::Gpu::mmq(ty) }
+
+    /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
+    /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait
+    /// default is CUDA's type policy alone, with no device in it.
+    fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
@@ -919,6 +1410,11 @@ impl Backend for Gpu {
 
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "swiglu", Self::grid(n), g, u, n as i32);
+        Ok(())
+    }
+
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
 
@@ -1130,19 +1626,98 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps);
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                         scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
+        if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+            && self.kv_k_mode < 4 && self.kv_v_mode < 4
+            && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
+            match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
+                Ok(()) => return Ok(()),
+                Err(e) if !ATT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) => {
+                    crate::say!("hipblas attention: {e:#}; the flash kernel takes over");
+                }
+                Err(_) => {}
+            }
+        }
+        self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win)
+    }
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+    /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
+    fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) }
+
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps, off as i32);
         Ok(())
     }
 
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
     }
 
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         launch!(self, "moe_combine_seq", Self::grid(n * t), x, ye, wts, inv, k as i32, sh, sg, n as i32, t as i32);
+        Ok(())
+    }
+
+    /// Lightning-indexer scores: a few queries take `idx_score_dec`, a prompt `idx_score`, as on CUDA.
+    /// `STRATA_IDX_WMMA=1` runs a prompt's scores on the matrix cores (`idx_score_wmma`, f16 products), which changes
+    /// which keys a query selects where scores are close (docs/HIP.md).
+    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 128, "idx_score: head dim {hd} not supported");
+        // A few queries (decode): the 64-query tile would compute 60 or more rows for nothing.
+        if nt <= 4 && nh % 8 == 0 && nh <= 64 {
+            launch!(self, "idx_score_dec", cfg((nk.div_ceil(32) as u32, nt as u32), 256, 0), q, w, k, out, nk as i32, nh as i32);
+        } else {
+            // A block takes 64 keys and 64 queries (`t0 = blockIdx.y * 64` in both kernels).
+            let name = if self.idx_wmma && nh <= 64 { "idx_score_wmma" } else { "idx_score" };
+            launch!(self, name, cfg((nk.div_ceil(64) as u32, nt.div_ceil(64) as u32), 256, 0), q, w, k, out, nt as i32, nk as i32, nh as i32);
+        }
+        Ok(())
+    }
+
+    /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16, which Wave32 cards (gfx11/12) do
+    /// not have; a prompt or split queries take `mla_attn_wmma` instead, the same kernel on the WMMA matrix cores.
+    /// Without WMMA (`STRATA_HIP_WMMA=0`, `STRATA_MLA_SIMT`, an unsupported shape) the one-wave-a-head kernel runs
+    /// every query count, its split or scaled queries packed into whole scaled rows by `mla_qpack` first. Key
+    /// splitting is like CUDA's.
+    fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
+        // A prompt or split queries: 32 heads a block on the matrix cores (`mla_attn_wmma`), else 4 (one wave a head).
+        let wm = (nt > 1 || qp != 0) && self.mla_wmma && nh % 32 == 0 && hd % 32 == 0 && hd <= 576 && vd % 64 == 0 && vd <= 512
+            && vd <= hd;
+        let packed = if !wm && (qp != 0 || qsc != 1.0) {
+            let b = self.alloc(4 * nt * nh * hd)?;
+            launch!(self, "mla_qpack", Self::grid(nt * nh * hd), q, qp, qps as i32, qsc, b.addr(), (nt * nh) as i32, hd as i32, vd as i32);
+            Some(b)
+        } else { None };
+        let (q, qp, qsc) = match &packed { Some(b) => (b.addr(), 0u64, 1.0f32), None => (q, qp, qsc) };
+        let hb = if wm { 32 } else { 4 };
+        let smem = if wm { 2 * 32 * (hd + 8) + 4 * 2 * 32 * 33 + 2 * 32 * 40 + 4 * 64 } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
+        anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
+        let blocks = nt * nh / hb;
+        let nsp = (8 * self.sms).div_ceil(blocks).min(nmax.div_ceil(128)).max(1);
+        let part = if nsp > 1 { Some(self.alloc(nt * nh * nsp * (vd + 2) * 4)?) } else { None };
+        let pa = part.as_ref().map_or(0, |b| b.addr());
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if wm { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        if wm {
+            launch!(self, "mla_attn_wmma", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
+        } else {
+            launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
+        }
+        if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
         Ok(())
     }
 
@@ -1217,10 +1792,11 @@ impl Backend for Gpu {
     }
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64,
-                 mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+                 mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb,
-                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32);
+                nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, 0u64, 0i32);
         Ok(())
     }
 
@@ -1477,6 +2053,383 @@ mod tests {
         }
     }
 
+    /// MLA prompt attention (`mla_attn` with several queries: `mla_attn_wmma` on WMMA cards) against an f64 reference
+    /// at GigaChat 4's shape (32 heads, rows of 576 = 512 latent + 64 rope, V the first 512): all positions up to the
+    /// query, a selected key list, split queries with a scale (`mla_prompt`'s form), and few queries, which split the
+    /// keys and go through `mla_combine`.
+    #[test]
+    fn mla_attn_prompt_matches_cpu() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd, vd) = (32usize, 576usize, 512usize);
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let nk = 700;
+        let kc: Vec<u16> = (0..nk * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+        let half = |h: u16| f16::from_bits(h).to_f32() as f64;
+        // (queries, selected keys a query or 0 for all up to it, split queries)
+        for (nt, sel, split) in [(40usize, 0usize, false), (40, 300, false), (37, 0, true), (3, 0, true), (2, 500, false)] {
+            let base = nk - nt;
+            let qsc = if split { 0.07f32 } else { 1.0 };
+            let qf: Vec<f32> = (0..nt * nh * hd).map(|_| rnd() * if split { 1.0 } else { 0.07 }).collect();
+            let (idx, cnt): (Vec<u32>, Vec<i32>) = if sel > 0 {
+                let mut idx = vec![0u32; nt * sel];
+                for t in 0..nt { for j in 0..sel { idx[t * sel + j] = ((j * 7 + t * 13) % (base + t + 1)) as u32; } }
+                (idx, vec![sel as i32; nt])
+            } else { (vec![], (0..nt).map(|t| (base + t + 1) as i32).collect()) };
+            let mut want = vec![0f64; nt * nh * vd];
+            for t in 0..nt {
+                let keys: Vec<usize> = (0..cnt[t] as usize).map(|j| if sel > 0 { idx[t * sel + j] as usize } else { j }).collect();
+                for h in 0..nh {
+                    let qr = &qf[(t * nh + h) * hd..][..hd];
+                    let qh: Vec<f64> = qr.iter().map(|&v| f16::from_f32(v * qsc).to_f32() as f64).collect();
+                    let s: Vec<f64> = keys.iter().map(|&k| (0..hd).map(|d| qh[d] * half(kc[k * hd + d])).sum()).collect();
+                    let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
+                    let den: f64 = e.iter().sum();
+                    for d in 0..vd {
+                        want[(t * nh + h) * vd + d] = keys.iter().zip(&e).map(|(&k, w)| w * half(kc[k * hd + d])).sum::<f64>() / den;
+                    }
+                }
+            }
+            // Split form: the first vd dims a (query, head) in q, rows vd apart; the rest from the start of a qp row, rows
+            // qps = hd apart (`mla_prompt` points qp at the rope part of its query rows).
+            let (qbuf, qpbuf): (Vec<f32>, Vec<f32>) = if split {
+                (qf.chunks_exact(hd).flat_map(|r| r[..vd].to_vec()).collect(), qf.chunks_exact(hd).flat_map(|r| { let mut v = r[vd..].to_vec(); v.resize(hd, 0.0); v }).collect())
+            } else { (qf.clone(), vec![]) };
+            let gq = g.alloc(4 * qbuf.len()).unwrap();
+            let gqp = g.alloc(4 * qpbuf.len().max(1)).unwrap();
+            let gk = g.alloc(2 * kc.len()).unwrap();
+            let gi = g.alloc(4 * idx.len().max(1)).unwrap();
+            let gc = g.alloc(4 * nt).unwrap();
+            let go = g.alloc(4 * want.len()).unwrap();
+            g.put(&qbuf, &gq, 0).unwrap();
+            if split { g.put(&qpbuf, &gqp, 0).unwrap(); }
+            g.put(&kc, &gk, 0).unwrap();
+            if sel > 0 { g.put(&idx, &gi, 0).unwrap(); }
+            g.put(&cnt, &gc, 0).unwrap();
+            let (qp, qps) = if split { (gqp.addr(), hd) } else { (0, 0) };
+            g.mla_attn(gq.addr(), gk.addr(), if sel > 0 { gi.addr() } else { 0 }, gc.addr(), go.addr(), nt, nh, hd, vd, sel,
+                       *cnt.iter().max().unwrap() as usize, qp, qps, qsc).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, want.len()).unwrap();
+            let scale = want.iter().fold(0f64, |a, &v| a.max(v.abs()));
+            let worst = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0f64, f64::max);
+            eprintln!("nt {nt} sel {sel} split {split}: max |diff| {worst:e} of max |want| {scale:e}");
+            assert!(worst < 1e-3, "nt {nt} sel {sel} split {split}: max |diff| {worst} (max |want| {scale})");
+        }
+    }
+
+    /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`, or `idx_score_wmma`
+    /// with f16 products under `STRATA_IDX_WMMA=1`) with partial query and key tiles, and two decode queries
+    /// (`idx_score_dec`). Only the scores
+    /// a query reads are compared: keys up to its own position.
+    #[test]
+    fn idx_score_matches_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, hd) = (64usize, 128usize);
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for (nt, nk, tol) in [(70usize, 300usize, if gpu.idx_wmma { 3e-3f64 } else { 1e-5 }), (2, 333, 1e-5)] {
+            let q: Vec<f32> = (0..nt * nh * hd).map(|_| 2.0 * rnd()).collect();
+            let w: Vec<f32> = (0..nt * nh).map(|_| rnd() / 8.0).collect();
+            let k: Vec<f32> = (0..nk * hd).map(|_| 2.0 * rnd()).collect();
+            let (gq, gw, gk, go) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * w.len()).unwrap(), g.alloc(4 * k.len()).unwrap(), g.alloc(4 * nt * nk).unwrap());
+            g.put(&q, &gq, 0).unwrap();
+            g.put(&w, &gw, 0).unwrap();
+            g.put(&k, &gk, 0).unwrap();
+            g.idx_score(gq.addr(), gw.addr(), gk.addr(), go.addr(), nt, nk, nh, hd).unwrap();
+            g.sync().unwrap();
+            let got: Vec<f32> = g.get(&go, 0, nt * nk).unwrap();
+            let (mut worst, mut scale) = (0f64, 0f64);
+            for t in 0..nt {
+                for j in 0..=(nk - nt + t) {
+                    let want: f64 = (0..nh).map(|h| {
+                        let d: f64 = (0..hd).map(|i| q[(t * nh + h) * hd + i] as f64 * k[j * hd + i] as f64).sum();
+                        d.max(0.0) * w[t * nh + h] as f64
+                    }).sum();
+                    scale = scale.max(want.abs());
+                    worst = worst.max((got[t * nk + j] as f64 - want).abs());
+                }
+            }
+            eprintln!("nt {nt} nk {nk}: max |diff| {worst:e} of max |score| {scale:e}");
+            assert!(worst <= tol * scale, "nt {nt} nk {nk}: max |diff| {worst} of {scale}");
+        }
+    }
+
+    /// `attn_prefill_t` with a QSA block mask, against the dense kernel run on the keys the mask keeps. The mask drops
+    /// the same 4-key blocks for every row, so taking those keys (and the query rows at their positions) out of Q, K
+    /// and V gives a dense problem whose causal rows see exactly what the masked rows see. Rows below the first
+    /// dropped block see an unchanged set; rows past it see the kept keys only. The dropped blocks sit in odd 16-key
+    /// tiles at head_dim 256 (the HIP build's tile depth), where the mask byte must be read relative to the tile.
+    #[test]
+    fn attn_prefill_mask_matches_dense_on_kept_keys() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, nkv, t) = (4usize, 2usize, 200usize);
+        // Blocks 8 (keys 32..35, an even 16-key tile), 13 (keys 52..55, odd tile k0 48) and 37 (keys 148..151, odd
+        // tile k0 144, mask word 1).
+        let drop = [8usize, 13, 37];
+        let kept: Vec<usize> = (0..t).filter(|p| !drop.contains(&(p >> 2))).collect();
+        let tc = kept.len();
+        let mw = t.div_ceil(128) + 1;  // one spare word, so a wrong row stride shows
+        let rows = t.div_ceil(64) * 64;  // the kernel reads mask rows for the query tile padding too
+        let mut mask = vec![!0u32; rows * mw];
+        for r in 0..rows {
+            for &b in &drop { mask[r * mw + (b >> 5)] &= !(1u32 << (b & 31)); }
+        }
+        let mut fails = Vec::new();
+        for hd in [128usize, 256] {
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut st = 7u32;
+            let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+            let kh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let vh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let pick = |src: &[u16], w: usize| -> Vec<u16> { kept.iter().flat_map(|&p| src[p * w..(p + 1) * w].iter().copied()).collect() };
+            let qc: Vec<f32> = kept.iter().flat_map(|&p| q[p * nh * hd..(p + 1) * nh * hd].iter().copied()).collect();
+            let (kc, vc) = (pick(&kh, nkv * hd), pick(&vh, nkv * hd));
+            let run = |q: &[f32], k: &[u16], v: &[u16], n: usize, qm: &[u32]| -> Vec<f32> {
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * k.len()).unwrap();
+                let gv = g.alloc(2 * v.len()).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(4).unwrap();
+                let gm = g.alloc(4 * qm.len().max(1)).unwrap();
+                g.put(q, &gq, 0).unwrap();
+                g.put(k, &gk, 0).unwrap();
+                g.put(v, &gv, 0).unwrap();
+                g.put(&[0i32], &gs, 0).unwrap();
+                let (qma, mwa) = if qm.is_empty() { (0, 0) } else { g.put(qm, &gm, 0).unwrap(); (gm.addr(), mw) };
+                g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gs.addr(), n, nh, nkv, hd, scale, qma, mwa, 0, 0).unwrap();
+                g.sync().unwrap();
+                g.get(&go, 0, q.len()).unwrap()
+            };
+            let dense = run(&q, &kh, &vh, t, &[]);
+            let all = run(&q, &kh, &vh, t, &vec![!0u32; rows * mw]);
+            let masked = run(&q, &kh, &vh, t, &mask);
+            let want = run(&qc, &kc, &vc, tc, &[]);
+            // An all-kept mask takes the same path as no mask: bitwise.
+            let same = dense.iter().zip(&all).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            if same > 0 { fails.push(format!("hd {hd}: all-kept mask differs from qm = 0 in {same} values")); }
+            let mut worst = 0f32;
+            for (ci, &p) in kept.iter().enumerate() {
+                let w = nh * hd;
+                let d = masked[p * w..(p + 1) * w].iter().zip(&want[ci * w..(ci + 1) * w]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                worst = worst.max(d);
+                if d > 5e-3 {
+                    eprintln!("hd {hd} row {p} (16-key tile {}, sees {} dropped blocks): max |diff| = {d:e}", p / 16,
+                              drop.iter().filter(|&&b| 4 * b <= p).count());
+                }
+            }
+            eprintln!("hd {hd}: masked vs dense-on-kept-keys max |diff| = {worst:e}");
+            if worst >= 5e-3 { fails.push(format!("hd {hd}: masked rows differ from the dense reference by {worst}")); }
+        }
+        assert!(fails.is_empty(), "{fails:?}");
+    }
+
+    /// The decode attention's two regimes on one set of inputs. `attn_decode_gqa` (from `ATT_GQA_MIN` on) reads each
+    /// K/V row once for G query heads; `attn_decode` serves one head a block. Both are the same fp32 dots over the same
+    /// rows, so the GQA output must match the one-head output to f32 noise at any depth; this test exists because the
+    /// DFlash2 drafter (nh 32, nkv 8, G 4, hd 128) produced garbage above 2048 positions through the GQA path.
+    #[test]
+    fn attn_decode_gqa_matches_one_head_above_the_switch() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let q8 = crate::cuda::kv_q8();
+        let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for &depth in &[1500usize, 2100, 5000] {
+            let rows = depth + 8;
+            let row_w = if q8 { hd * 17 / 32 } else { hd };
+            let mk = |rnd: &mut dyn FnMut() -> f32| -> Vec<u16> {
+                let mut v = vec![0u16; rows * nkv * row_w];
+                for r in 0..rows * nkv {
+                    if q8 {
+                        for b in 0..hd / 32 {
+                            v[r * row_w + hd / 2 + b] = half::f16::from_f32((rnd().abs() + 0.05) * 0.01).to_bits();
+                            for i in 0..16 {
+                                // Two signed bytes a word, the even element low: both halves of the layout.
+                                let (lo, hi) = ((rnd() * 25.0) as i8 as u8, (rnd() * 25.0) as i8 as u8);
+                                v[r * row_w + b * 16 + i] = lo as u16 | (hi as u16) << 8;
+                            }
+                        }
+                    } else {
+                        for d in 0..hd { v[r * row_w + d] = half::f16::from_f32(rnd() * 0.1).to_bits(); }
+                    }
+                }
+                v
+            };
+            let kc = mk(&mut rnd);
+            let vc = mk(&mut rnd);
+            let pos = depth - 1;
+            let mut outs = Vec::new();
+            // One query for both regimes, so they differ only in the kernel.
+            let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
+            for gq_min in [i32::MAX, 0] {
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * kc.len()).unwrap();
+                let gv = g.alloc(2 * vc.len()).unwrap();
+                // One split covers every case: ATT_SPLITS_1 (16) below the switch and ATT_SPLITS (32) above it, so the
+                // merge reads whatever the kernel wrote (a 16-split buffer under a 32-split merge reads as zeros).
+                let ns = 32;
+                let gp = g.alloc(4 * nh * ns * (hd + 2)).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(8).unwrap();
+                g.put(&q, &gq, 0).unwrap();
+                g.put(&kc, &gk, 0).unwrap();
+                g.put(&vc, &gv, 0).unwrap();
+                g.put(&[pos as i32, 0], &gs, 0).unwrap();
+                let zero = vec![0f32; nh * ns * (hd + 2)];
+                g.put(&zero, &gp, 0).unwrap();
+                g.attn_decode_gq(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gp.addr(), gs.addr(), nh, nkv, hd, scale, gq_min, 1, 0, 0).unwrap();
+                g.sync().unwrap();
+                outs.push(g.get::<f32>(&go, 0, q.len()).unwrap());
+            }
+            let d = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let mag = outs[0].iter().map(|v| v.abs()).fold(0f32, f32::max);
+            eprintln!("depth {depth}: one-head vs gqa max |diff| = {d:e}, max |out| = {mag:e}");
+            assert!(d < 1e-4 * mag.max(1.0), "depth {depth}: the two decode-attention regimes disagree: {d:e} against |out| {mag:e}");
+        }
+    }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference computed from the same q8 cache words: the
+    /// q8 dequant (`ldkv`'s M == 1: q * d rounded once to f16), fp32 dots over ascending dims and ascending cells, and
+    /// the softmax's rescale. The gather's claim is exactly that order, so the gate is tight (1e-4, f32 noise). The
+    /// masked tile path is run on the same inputs only to print the gap: it rounds q and the softmax weights to f16
+    /// (its own masked and unmasked branches differ by the same amount), so bit-exact parity with it is not a
+    /// property a plain-fp32 gather can have; see the line below.
+    #[test]
+    fn attn_prefill_gather_matches() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        // (heads, KV heads, positions before the chunk, output gate): the first chunk at G 12, the kernel's smallest
+        // and largest query groups, and a later chunk (step 40, so dense rows count step + qi + 1) with the q gate.
+        for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true)] {
+            gather_case(&gpu, nh, nkv, step0, gated);
+        }
+    }
+
+    fn gather_case(gpu: &Gpu, nh: usize, nkv: usize, step0: usize, gated: bool) {
+        let g: &dyn Backend = gpu;
+        // The cache layout is the build's (f16 unless STRATA_KV_Q8 is set): the gather and the reference both read
+        // it back through ldkv's matching branch.
+        let q8 = crate::cuda::kv_q8();
+        let (hd, t) = (256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32 + (nh * 131 + step0) as u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        // The gate rows as prefill lays them out: per head hd query values, then hd gate values.
+        let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
+        let rows = (step0 + t) * nkv;
+        let row_w = if q8 { hd * 17 / 32 } else { hd };
+        let mut kc = vec![0u16; rows * row_w];
+        let mut vc = vec![0u16; rows * row_w];
+        for dst in [&mut kc, &mut vc] {
+            for r in 0..rows {
+                if q8 {
+                    for b in 0..hd / 32 {
+                        dst[r * row_w + hd / 2 + b] = half_q8((rnd().abs() + 0.05) * 0.01);
+                        for i in 0..16 {
+                            // Two signed bytes a word, the even element low: both halves of the layout.
+                            let (lo, hi) = ((rnd() * 25.0) as i8 as u8, (rnd() * 25.0) as i8 as u8);
+                            dst[r * row_w + b * 16 + i] = lo as u16 | (hi as u16) << 8;
+                        }
+                    }
+                } else {
+                    for d in 0..hd { dst[r * row_w + d] = half_q8(rnd() * 0.1); }
+                }
+            }
+        }
+        let h2 = |buf: &[u16], r: usize, kh: usize, d: usize| -> f32 {
+            let row = (r * nkv + kh) * row_w;
+            if q8 {
+                let sc = half::f16::from_bits(buf[row + hd / 2 + d / 32]).to_f32();
+                let w = buf[row + (d / 32) * 16 + ((d % 32) / 2)];
+                let qv = if d & 1 == 0 { (w & 0xff) as i8 } else { (w >> 8) as i8 };
+                half::f16::from_f32(qv as f32 * sc).to_f32()
+            } else { half::f16::from_bits(buf[row + d]).to_f32() }
+        };
+        // Cell lists of row r (position step0 + r): whole 4-cell blocks (the mask's granularity), ascending, up to
+        // sst's 2052 cells; block 0 stays so no row has an empty list (qsa_select never writes one).
+        let sst = 1 + 2052 + 4;
+        let nbs = ((step0 + t) / 4 + 1).div_ceil(32);
+        let mw = (nbs + 1).div_ceil(32);
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            let p = (step0 + r) as i32;
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }  // a dense row (qsa_select's count -1)
+            let cells: Vec<i32> = (0..=p / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        // CPU reference: fp32 dots in the gather's order, then the online softmax's final normalization and the gate.
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { step0 + r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=(step0 + r) as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let mut sc = vec![0f32; n];
+                for (j, &c) in cells.iter().enumerate() {
+                    let mut a = 0f32;
+                    for d in 0..hd { a += qrow[d] * h2(&kc, c as usize, kh, d); }
+                    sc[j] = a * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let mut a = 0f32;
+                    for (j, &c) in cells.iter().enumerate() { a += e[j] * h2(&vc, c as usize, kh, d); }
+                    let gate = if gated { 1.0 / (1.0 + (-qg[r * nh * 2 * hd + h * 2 * hd + hd + d]).exp()) } else { 1.0 };
+                    cpu[r * nh * hd + h * hd + d] = a / den * gate;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap());
+        let gs = g.alloc(4).unwrap();
+        let gg = g.alloc(4 * qg.len().max(1)).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[step0 as i32], &gs, 0).unwrap();
+        if gated { g.put(&qg, &gg, 0).unwrap(); }
+        let qga = if gated { gg.addr() } else { 0 };
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let rel = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        // The masked tile path on the same cells (mask bits for their 4-cell blocks), for the printed comparison.
+        let mut mask = vec![0u32; t.next_multiple_of(64) * mw];
+        for r in 0..t {
+            if sel[r * sst] < 0 { for c in 0..=step0 + r { mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); } continue; }
+            for j in 0..sel[r * sst] as usize { let c = sel[r * sst + 1 + j] as usize; mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); }
+        }
+        let (gm, gt) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&mask, &gm, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), qga, gt.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
+        let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
+        eprintln!("G {} step {step0} gate {gated}: gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e}",
+                  nh / nkv, wg, wt, rel(&gather, &tile));
+        assert!(wg < 1e-4, "G {} step {step0} gate {gated}: gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})", nh / nkv);
+    }
+
+    fn half_q8(f: f32) -> u16 { half::f16::from_f32(f).to_bits() }
+
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
     #[test]
@@ -1521,7 +2474,7 @@ mod tests {
             return;
         };
         let arch = hip.arch(0).unwrap();
-        rtc.compile(&source(0, 0), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
+        rtc.compile(&source(0, 0, true), "kernels.cu", &arch, &[]).expect("hiprtc compiles kernels.cu for the device");
     }
 
     /// The gfx11 (RDNA3) WMMA branch compiles, whatever card is present: its intrinsics, operand width and
@@ -1532,6 +2485,6 @@ mod tests {
             eprintln!("skipping: no hiprtc");
             return;
         };
-        rtc.compile(&source(0, 0), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
+        rtc.compile(&source(0, 0, true), "kernels.cu", "gfx1100", &[]).expect("hiprtc compiles kernels.cu for gfx1100");
     }
 }

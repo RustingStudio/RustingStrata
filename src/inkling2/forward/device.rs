@@ -234,6 +234,9 @@ fn f(floats: usize) -> u64 { 4 * floats as u64 }
 
 /// Rows of a K/V buffer that grows to hold `need`: a quarter more, so that a reply does not grow it at every token
 /// and a long prompt does not take twice its rows from the experts.
+/// K/V rows the expert pool leaves room for at load; a longer context rebuilds the pool in `prepare`.
+const KV_RESERVE: usize = 16384;
+
 fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple_of(1024).min(max_ctx) }
 
 /// Free expert slots until `need` bytes of VRAM are free.
@@ -415,12 +418,10 @@ impl Device {
                     let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
-                    // Two cards reserve the K/V and prefill scratch on GPU 0. One card reserves what the pool would
-                    // (`state_bytes`, at least the old 384 MiB). Both on top of `--vram-margin`, which the backend does
-                    // not allocate into.
-                    let res0 = crate::deepseek::mat::dev_margin() + if n_parts > 1 { f_res + pf0 + kv } else {
-                        state_bytes(be0, c, kw, m.max_ctx, pf_cap, vocab, rank).max(f_res)
-                    };
+                    // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
+                    // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
+                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
+                    let res0 = if n_parts > 1 { crate::deepseek::mat::dev_margin() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -490,24 +491,21 @@ impl Device {
                 let state = {
                     let g = dev::get().unwrap();
                     let d = g.lock().unwrap();
-                    // The K/V rows to the configured context (`m.max_ctx`), the rows it holds at load (`full`) and the
-                    // full prefill chunk: the pool must leave room for what a later 16k prompt allocates while the old
-                    // buffers are still live, or the growth drops it (see `state_bytes`).
-                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx, pf_tokens(), m.output.rows, rank)
+                    // The K/V rows to `KV_RESERVE` (or the rows it holds at load, `full`) and the full prefill chunk:
+                    // a 16k prompt's growth finds its room. Past that `prepare` rebuilds the pool smaller, so a large
+                    // `--ctx` does not take its whole K/V from the experts up front (#173).
+                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank)
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
             }).flatten();
-            // Without a pool (a backend without its kernels, `--fixed-experts`, a CPU share), the layers without a slab
-            // run through the expert cache, which grows to the weight budget. That budget leaves only `--vram-margin`
-            // free, which the backend does not allocate into: cap it so the cache also leaves what the pool would.
-            if pool.is_none() && one_gpu {
-                let g = dev::get().unwrap();
-                let mut d = g.lock().unwrap();
-                let state = state_bytes(&*d.parts[0].be, c, kw, m.max_ctx, pf_tokens(), m.output.rows, rank);
-                let free = d.parts[0].be.mem_info().map_or(0, |m| m.0);
-                let room = free.saturating_sub(crate::deepseek::mat::dev_margin() + state);
-                let left = d.budget_left();
-                if left > room { d.parts[0].budget -= left - room; }
+            // The expert cache takes what is left of the budget as experts miss: on one card it must leave the same
+            // floor, or after a few tokens the next CUDA graph (or the K/V growth) finds no room.
+            if one_gpu {
+                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank);
+                let mut d = dev::get().unwrap().lock().unwrap();
+                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::deepseek::mat::dev_margin(), state));
+                let over = d.budget_left().saturating_sub(room);
+                d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
             let core = c.loop_end - c.loop_start;
@@ -575,6 +573,8 @@ impl Device {
         let need = need_pos + 1;
         ensure!(need <= m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         let mut d = dev::get().unwrap().lock().unwrap();
+        // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
+        let mut rebuild: Option<Vec<usize>> = None;
         let (kwk, kwv) = (d.parts[0].be.kv_words(kw), d.parts[0].be.kv_words_v(kw));
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
         if let Some(cap) = full_cap && need > cap {
@@ -590,6 +590,7 @@ impl Device {
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
             if free(&d) < bytes {
                 d.parts[0].be.sync()?;
+                rebuild = self.pool.as_ref().map(|p| p.layers.iter().enumerate().filter_map(|(ip, l)| l.as_ref().map(|_| ip)).collect());
                 // Counted here: the driver may report the freed bytes late.
                 let mut short = bytes - free(&d);
                 // The expert pool goes first: its layers then run like the other layers without a slab. The budget
@@ -637,6 +638,18 @@ impl Device {
                 *b = new;
             }
             s.cap = new_cap;
+        }
+        if let Some(need) = rebuild.filter(|n| !n.is_empty()) {
+            // The rows are in: the pool leaves room for the scratch only, and the next growth rebuilds it again.
+            // ponytail: a rebuild re-uploads the pool (a second or two); a pool that gives back part of its slots
+            // would skip that.
+            let cap = grown(need_pos + 1, m.max_ctx);
+            let state = state_bytes(&*d.parts[0].be, c, kw, 0, pf_tokens(), m.output.rows, self.rank);
+            let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
+            self.pool = super::pool::Pool::new(m, &mut d, &need, runs, state);
+            self.all_full = self.rem.is_none() && (0..c.n_layer).all(|ip| self.layers[ip].full_exps.is_some()
+                || self.pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
+            crate::say!("inkling2: the expert pool was rebuilt for {cap} K/V rows ({})", if self.pool.is_some() { "ok" } else { "no room" });
         }
         Ok(())
     }
@@ -1740,8 +1753,13 @@ impl Device {
         // Staging copies go on the copy queue (`Backend::htod_side`) into `st0 + first..`, and return its mark. The
         // copy queue first waits for the kernels queued so far, which may still read those slots (an earlier round or
         // layer run).
-        let stage = |round: &[usize], first: usize, slot: &mut [i32]| -> Result<usize> {
-            be.side_waits(be.main_mark()?)?;
+        // `early`: the copy queue waits for the point the kernel queue had reached when the routing came back, not for
+        // the kernels queued since (the resident experts' GEMMs, which do not read the staging slots): the first two
+        // rounds then copy while those run instead of after them.
+        // Only the gemm path with misses stages anything, so only then is the mark taken.
+        let early_mark = if use_gemm && !missing.is_empty() { be.main_mark()? } else { 0 };
+        let stage = |round: &[usize], first: usize, slot: &mut [i32], early: bool| -> Result<usize> {
+            be.side_waits(if early { early_mark } else { be.main_mark()? })?;
             for (j, &e) in round.iter().enumerate() {
                 pool.upload_on(be, ip, e, st0 + first + j, true)?;
                 slot[e] = (st0 + first + j) as i32;
@@ -1750,7 +1768,7 @@ impl Device {
         };
         if !use_gemm {
             if missing.len() > STAGE { return Ok(false); }
-            if !missing.is_empty() { let m = stage(&missing, 0, &mut slot)?; be.main_waits(m)?; }
+            if !missing.is_empty() { let m = stage(&missing, 0, &mut slot, false)?; be.main_waits(m)?; }
             let sids: Vec<i32> = ids.iter().map(|&e| slot[e as usize]).collect();
             be.put(&sids, &pf.buf, ((p.ids - buf_o) / 4) as usize)?;
             let xh_tok_floats = (n + n.div_ceil(32) * 4).div_ceil(16) * 4;
@@ -1803,7 +1821,7 @@ impl Device {
         for (gi, g) in groups.iter().enumerate() {
             // The first two rounds are staged once the residents' kernels are queued: the host's part of a copy (into
             // the pinned ring) then runs while the card works.
-            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * HALF, &mut slot)?; } }
+            if gi == 1 { for i in 0..rounds.min(2) { ready[i] = stage(&groups[1 + i], (i % 2) * HALF, &mut slot, true)?; } }
             if gi > 0 { be.main_waits(ready[gi - 1])?; }
             let (mut tg, mut td) = (vec![], vec![]);
             for &e in g {
@@ -1823,7 +1841,7 @@ impl Device {
             be.situ(p.y + f(r0 * 2 * nf), nf, r1 - r0, if gsc_a != 0 { gsc_a + f(r0) } else { 0 }, c.situ_beta, c.situ_linear_beta)?;
             be.gemm(dt, dr, dc, ma + dn_off as u64, td.len() / 2, p.y, 2 * nf, np, 0, p.d, n, 0)?;
             // Round r + 2 takes this round's half once the kernels above are done with it (`stage` waits for them).
-            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * HALF, &mut slot)?; }
+            if gi > 0 && gi + 1 < rounds { ready[gi + 1] = stage(&groups[gi + 2], ((gi - 1) % 2) * HALF, &mut slot, false)?; }
         }
         be.memset(&pf.acc_buf)?;
         be.moe_combine_seq(pf.acc_buf.addr(), p.d, p.wts, ma + inv_off as u64, k, 0, 0, n, nt)?;

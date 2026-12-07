@@ -57,6 +57,29 @@ q2 16 2 256 36a62ff1eb5ea0bb 2035cf12e1db2f42 e6f84b45cd7effa1 7520251b958cdb93
 q2 8 8 128 f1030ecd713b642f 6e9a5fca2f6bd630 88fed7b50798c9ee 8be7f5e03672026e
 ";
 
+/// The prefill hashes of `MAIN_REFERENCE` on sm_75, whose prefill attention takes other paths than sm_80+'s. Each
+/// line is `mode nh nkv hd`, the hash with tensor cores (`=`: main's; only head_dim 256 differs, with its 16-key
+/// tiles, `FA_BK_FOR`) and the hash on a GTX 16 card (CUDA-core FMA). Recorded on a T4 and a GTX 1660 SUPER, from
+/// main @ e145a23.
+const SM75_PREFILL: &str = "
+f16 4 2 64 = ab7e9e1abe93a454
+f16 4 2 128 = b7d136c5a8aaf0b7
+f16 16 2 256 fc1ba1cbf4aa9032 50537c5a0aa498a4
+f16 8 8 128 = e67acb4281e31fa1
+q8 4 2 64 = b1187f0564da5537
+q8 4 2 128 = a5f2afcdf9307e15
+q8 16 2 256 2922dae22731dc20 9db3f964a37d2f3b
+q8 8 8 128 = 13d02629ba5f8b26
+q4 4 2 64 = d7332f3923d3a583
+q4 4 2 128 = 6ef54f070793b744
+q4 16 2 256 e28c67ba36c4744f 4e0187ce2e7a4968
+q4 8 8 128 = 776172e6666a0737
+q2 4 2 64 = bbe761eccf0613e9
+q2 4 2 128 = a6c8d15411e7744f
+q2 16 2 256 8a052ca0a074ea4a 7a68ca51c425a133
+q2 8 8 128 = 78591526ce7bba42
+";
+
 fn open(k: &str, v: &str) -> Option<Gpu> {
     set_kv(k, v);
     match Gpu::new(0) {
@@ -97,17 +120,32 @@ fn turboquant_kv_modes() {
     let _gpu = common::gpu_lock();
     let shapes = [(4, 2, 64), (4, 2, 128), (16, 2, 256), (8, 8, 128)];
     let (t, pos0) = (32, 5);
+    let mut card = vec![0, 1];  // the columns of `SM75_PREFILL` this card can be; one has to explain every row
     // 1. Legacy modes: byte-for-byte the same as main. A change to any shared prefill/decode/store path fails here.
     for kv in ["f16", "q8", "q4", "q2"] {
         let Some(g) = open(kv, kv) else { continue };
+        let cc = g.ctx.compute_capability().unwrap();
+        let sm75: Vec<_> = SM75_PREFILL.lines().filter(|l| l.starts_with(kv)).collect();
         let rows: Vec<_> = MAIN_REFERENCE.lines().filter(|l| l.starts_with(kv)).collect();
-        for (line, (nh, nkv, hd)) in rows.iter().zip(shapes) {
+        assert_eq!((rows.len(), sm75.len()), (shapes.len(), shapes.len()), "{kv}: a reference row is missing");
+        for ((line, alt), (nh, nkv, hd)) in rows.iter().zip(&sm75).zip(shapes) {
             let f: Vec<_> = line.split_whitespace().collect();
             assert_eq!((f[1].parse::<usize>().unwrap(), f[2].parse::<usize>().unwrap(), f[3].parse::<usize>().unwrap()), (nh, nkv, hd));
             let (kc, vc, pf, dec) = run(&g, nh, nkv, hd, t, pos0);
-            let got = [hash16(&kc), hash16(&vc), hash32(&pf), hash32(&dec)];
+            let got = [hash16(&kc), hash16(&vc), hash32(&pf), hash32(&dec)].map(|h| format!("{h:016x}"));
             for (j, want) in f[4..].iter().enumerate() {
-                assert_eq!(format!("{:016x}", got[j]), *want, "{kv} nh {nh} nkv {nkv} hd {hd} field {j} differs from main");
+                if j == 2 && cc < (8, 0) {
+                    if cc < (7, 5) {
+                        // Volta's prefill (m8n8k4) is not recorded: it has to be close to decode, which reads the same rows.
+                        assert!(rel_l2(&pf, &dec) < 5e-4, "{kv} nh {nh} nkv {nkv} hd {hd}: prefill vs decode");
+                    } else {
+                        let cols: Vec<_> = alt.split_whitespace().skip(4).map(|h| if h == "=" { *want } else { h }).collect();
+                        card.retain(|&c: &usize| cols[c] == got[j]);
+                        assert!(!card.is_empty(), "{kv} nh {nh} nkv {nkv} hd {hd}: prefill {} is not this card's ({cols:?})", got[j]);
+                    }
+                    continue;
+                }
+                assert_eq!(got[j], *want, "{kv} nh {nh} nkv {nkv} hd {hd} field {j} differs from main");
             }
         }
     }

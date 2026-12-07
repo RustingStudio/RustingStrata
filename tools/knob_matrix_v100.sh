@@ -151,7 +151,7 @@ cell() { # escape a markdown table cell
 plan_kv() { sed -n 's/.*KV \([0-9][0-9]*\) MB.*/\1/p' <<<"${1:-}" | head -n1; }
 plan_prefill() { sed -n 's/.*prefill \([0-9][0-9]*\) MB.*/\1/p' <<<"${1:-}" | head -n1; }
 plan_slots() {
-    sed -n 's/.*expert slots \([0-9][0-9]*\) MB, resident experts \([0-9][0-9]*\)\/\([0-9][0-9]*\).*/\1 MB (\2\/\3)/p' \
+    sed -n 's/.* \([0-9][0-9]*\) of \([0-9][0-9]*\) experts on the GPU in \([0-9][0-9]*\) MB.*/\3 MB (\1\/\2)/p' \
         <<<"${1:-}" | head -n1
 }
 
@@ -218,7 +218,7 @@ bench_row() {
     set -e
 
     JSONPATH[$row]=$json
-    plan=$(grep -m1 '^plan: ' "$log" || true)
+    plan=$(grep -m1 '^GPU memory: ' "$log" || true)
     msg=""
     [[ -n $expect_re ]] && msg=$(grep -m1 -E -- "$expect_re" "$log" || true)
     status=""
@@ -360,7 +360,7 @@ serve_row() {
     done
 
     local plan="" msg="" status numbers="" message stoprc=0
-    plan=$(grep -m1 '^plan: ' "$log" || true)
+    plan=$(grep -m1 '^GPU memory: ' "$log" || true)
     msg=""
     [[ -n $expect_re ]] && msg=$(grep -m1 -E -- "$expect_re" "$log" || true)
 

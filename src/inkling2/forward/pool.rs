@@ -26,7 +26,7 @@ pub(super) const STAGE: usize = 32;
 /// the LUT and gate/bias slabs plus 64 MB, and at least what the K/V growth to the context and the decode and prefill
 /// buffers still need (`state`). The pool fills first and those buffers come after it, so without the room on top of
 /// the margin the first prompt scratch is refused.
-fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
+pub(super) fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
     margin + (512usize << 20).max(f_res + (64 << 20)).max(state)
 }
 

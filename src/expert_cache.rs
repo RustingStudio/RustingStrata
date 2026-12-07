@@ -21,12 +21,50 @@ pub struct LayerExperts {
     pub mats: [Mat; 3],
     table: Vec<i32>,
     pub table_dev: Buf,
+    /// Mapped mode: the device address of each matrix's tensor in the registered model file.
+    host: Option<[u64; 3]>,
 }
 
 struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
 
+/// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
+fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
+
+/// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
+/// estimate, which can be more than it will allocate (AMD's Windows driver), and the backend refuses a pool that would
+/// cut into `margin`, the `--vram-margin`. A failed attempt drops its pools (each `Pool` owns its buffer), which frees
+/// the room it took before the next attempt. The refusal came before hipMalloc, so one retry costs no VRAM work, and a
+/// flat tenth off the old size left up to a tenth of the room unused (0.7 GiB at --vram-margin 1024): each retry now
+/// shrinks by 2%. Using the free figure alone does not work here: after the drop HIP reports roughly the old free
+/// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
+/// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
+/// something to say.
+fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+    let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    loop {
+        let r = specs.iter().map(|&(slot_bytes, k)| {
+            let slots = pool_slots(frac, k, min);
+            Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
+        }).collect::<anyhow::Result<Vec<_>>>();
+        match r {
+            Ok(p) => return Ok(p),
+            Err(e) if frac > 0.01 => {
+                frac = retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total);
+                crate::say!("expert slots: {e:#}; trying {:.0} MB", frac * total as f64 / 1048576.0);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct ExpertCache {
     pools: Vec<Pool>,
+    /// (slot bytes, experts) of each pool, to allocate it again in `resize`.
+    specs: Vec<(usize, usize)>,
+    /// The `--vram-margin` of the device, which `resize` keeps free as the load did.
+    margin: usize,
+    /// Bytes and slots of the pools at the load: `resize` never grows past them.
+    full: (usize, usize),
     layers: Vec<Option<LayerExperts>>,
     n_expert: usize,
     /// Decayed routing counts, [layer * n_expert + expert]: they forget in a few hundred tokens, for `adapt`.
@@ -46,6 +84,8 @@ pub struct ExpertCache {
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
     pub swaps: usize,
+    /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
+    mapped: bool,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -61,6 +101,83 @@ pub fn cache_dir() -> PathBuf {
 fn profile_path(m: &Model) -> PathBuf {
     let (c, n) = (&m.cfg, m.w.g.tensors.len());
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+}
+
+/// `STRATA_MAP_EXPERTS=1`, for an integrated GPU (unified memory): register the expert tensors' pages of the mapped
+/// model file with the device and return, per layer, the device address of each of its three tensors. The kernels
+/// then read every expert in place: no copy into device memory, and the CPU and the GPU share the page cache.
+/// None (the pools are used) when the model does not fit RAM (registered pages cannot be reclaimed, so nothing else
+/// can use the room), the backend registers no host memory, or a tensor is not readable in place. A registration
+/// that fails partway, or a tensor lookup after all of them, releases what it took.
+fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>], fits_ram: bool) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
+    if !fits_ram {
+        crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory (STRATA_MAP_EXPERTS)");
+        return Ok(None);
+    }
+    // CUDA registers a read-only mapping by copying its pages into RAM, and reads nothing in place.
+    if gpu.pin_cold_only() {
+        crate::say!("expert pages: this backend cannot read the mapped file in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+        return Ok(None);
+    }
+    let t0 = std::time::Instant::now();
+    // Whole merged ranges: the page-rounded ranges of two neighbouring tensors share a page, and the runtime refuses
+    // a range that overlaps a registered one. A `--device` split registers the whole expert region on each part.
+    let ranges = m.w.g.expert_ranges();
+    let unregistered = std::cell::Cell::new(0usize);
+    let give_back = || for &(_, start, len) in &ranges[..unregistered.get()] { gpu.unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) }) };
+    let mut bytes = 0;
+    for (i, &(_, start, len)) in ranges.iter().enumerate() {
+        let slice = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        match gpu.pin_host(slice) {
+            Ok(true) => { bytes += len; unregistered.set(i + 1); }
+            Ok(false) => {
+                give_back();
+                crate::say!("expert pages: this backend maps no host memory, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                return Ok(None);
+            }
+            Err(e) => {
+                give_back();
+                crate::say!("expert pages: registering the mapped file failed ({e:#}); the experts go to device memory (STRATA_MAP_EXPERTS)");
+                return Ok(None);
+            }
+        }
+    }
+    let mut out = vec![[0u64; 3]; layers.len()];
+    for (il, l) in layers.iter().enumerate() {
+        let Some((_, mats)) = l else { continue };
+        for (i, name) in MATS.iter().enumerate() {
+            let Ok(w) = m.w.layer(il, name) else {
+                give_back();
+                crate::say!("expert pages: layer {il} has no {name} tensor to read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                return Ok(None);
+            };
+            // A slot starts on an 8-byte word and is a whole number of them; F32 and BF16 rows are read as 16-byte
+            // vectors, so the GEMV of such a tensor needs 16. Q4_K checks its own 16-byte load.
+            let align = if matches!(w.ty, GgmlType::F32 | GgmlType::BF16) { 16 } else { 8 };
+            let ok = w.data.len() == mats[i].bytes * m.cfg.n_expert && mats[i].bytes % align == 0;
+            match gpu.host_ptr(w.data).filter(|a| ok && a % align as u64 == 0) {
+                Some(a) => out[il][i] = a,
+                None => {
+                    give_back();
+                    crate::say!("expert pages: layer {il} {name} cannot be read in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    crate::say!("expert pages: {} MB of the model file mapped for the GPU in {:.1} s, every expert is read in place (STRATA_MAP_EXPERTS)", bytes >> 20, t0.elapsed().as_secs_f64());
+    Ok(Some(out))
+}
+
+/// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
+/// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
+fn map_wanted(m: &Model) -> bool {
+    if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
+    if std::env::var_os("STRATA_EXPERT_MB").is_some() {
+        crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
+        return false;
+    }
+    true
 }
 
 impl ExpertCache {
@@ -95,7 +212,7 @@ impl ExpertCache {
             layers.push(Some((pid, mats)));
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
-        let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
+        let frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
@@ -111,46 +228,40 @@ impl ExpertCache {
         let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
 
-        // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
-        // Windows driver), and the backend refuses a pool that would cut into the margin. A failed attempt drops its
-        // pools (each `Pool` owns its buffer), which frees the room it took before the next attempt. The refusal came
-        // before hipMalloc, so one retry costs no VRAM work, and a flat tenth off the old size left up to a tenth of
-        // the room unused (0.7 GiB at --vram-margin 1024): each retry now shrinks by 2%. Using the free figure alone
-        // does not work here: after the drop HIP reports roughly the old free again, so free minus margin came back at
-        // the failed size and a rule that must shrink steps twice would still stop after one. The figure is used only
-        // when it is more than 2% below the failed size, which is the case where it has something to say.
-        let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = (frac * k as f64) as usize;
-                Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
-            }).collect::<anyhow::Result<Vec<_>>>();
-            match r {
-                Ok(p) => break p,
-                Err(e) if frac > 0.01 => {
-                    frac = retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total);
-                    crate::say!("expert slots: {e:#}; trying {:.0} MB", frac * total as f64 / 1048576.0);
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
+        let mapped = host.is_some();
+        if mapped { pool_specs.clear(); }
+        let pools = alloc_pools(gpu, &pool_specs, frac, 0, margin)?;
         let mut out: Vec<Option<LayerExperts>> = Vec::new();
-        for l in &layers {
+        for (il, l) in layers.iter().enumerate() {
             out.push(match l {
                 None => None,
-                Some((pid, mats)) => Some(LayerExperts {
-                    pool: *pid, mats: *mats, table: vec![-1; n],
-                    table_dev: { let b = gpu.zeros::<i32>(n)?; gpu.put(&vec![-1i32; n], &b, 0)?; b },
-                }),
+                Some((pid, mats)) => {
+                    // Mapped: slot = expert id, in the file's own layout.
+                    let table: Vec<i32> = if mapped { (0..n as i32).collect() } else { vec![-1; n] };
+                    let table_dev = { let b = gpu.zeros::<i32>(n)?; gpu.put(&table, &b, 0)?; b };
+                    Some(LayerExperts { pool: *pid, mats: *mats, table, table_dev, host: host.as_ref().map(|h| h[il]) })
+                }
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
-        // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
-        let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped };
+        if mapped { return Ok(cache); }
+        cache.fill(m, gpu)?;
+        cache.full = (cache.slot_bytes_total(), cache.slots());
+        Ok(cache)
+    }
+
+    /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
+    /// layer order.
+    fn fill(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
+        debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
+        let n = self.n_expert;
+        let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
+        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
-        let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
-        let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
+        let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
+        let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
         let pre = crate::weights::Prefetch::start();
         let mut rs = Vec::new();
         for &i in &order {
@@ -163,17 +274,39 @@ impl ExpertCache {
         // Gyro-S 54.5 GB, 30 GB RAM, second process after a cold one: first pp512 5.5 s -> 1.6 s, decode unchanged.
         let hot = order.len() * 2 / 3;
         for (k, i) in order.into_iter().enumerate() {
-            let p = cache.layers[i / n].as_ref().unwrap().pool;
-            let slot = cache.pools[p].owner.len();
-            cache.pools[p].owner.push((i / n, i % n));
-            cache.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
+            let p = self.layers[i / n].as_ref().unwrap().pool;
+            let slot = self.pools[p].owner.len();
+            self.pools[p].owner.push((i / n, i % n));
+            self.place(m, gpu, i / n, i % n, slot, false, k < hot)?;
         }
-        for il in 0..cache.layers.len() { cache.sync_table(gpu, il)?; }
-        Ok(cache)
+        for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        Ok(())
     }
+
+    /// Give the pools `budget` bytes, between one slot a pool and their size at the load, and fill them again with
+    /// the hottest experts by the routing counts; the others run on the CPU. The old pools are freed before the new
+    /// ones are allocated, so another program can have their VRAM. Graphs captured before hold the old addresses: the
+    /// caller clears them. Returns whether the slots changed.
+    pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
+        if self.mapped { return Ok(false); }
+        let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
+        let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
+        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
+        if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
+        for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
+        self.pools.clear();
+        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+        self.fill(m, gpu)?;
+        Ok(true)
+    }
+
+    /// Slots in the pools now, and their bytes and slots at the load.
+    pub fn slots(&self) -> usize { self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).sum() }
+    pub fn full(&self) -> (usize, usize) { self.full }
 
     /// Copy expert `e` of layer `il` into `slot` of its pool and point the table at it.
     fn place(&mut self, m: &Model, gpu: &dyn Backend, il: usize, e: usize, slot: usize, sync: bool, drop: bool) -> anyhow::Result<()> {
+        debug_assert!(!self.mapped, "a mapped cache has no pools; its table is the expert id");
         let lx = self.layers[il].as_mut().unwrap();
         let pool = &mut self.pools[lx.pool];
         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -195,14 +328,25 @@ impl ExpertCache {
 
     // A part of a --device split holds layers up to the end of its range only; later layers have no experts here.
     pub fn layer(&self, il: usize) -> Option<&LayerExperts> { self.layers.get(il)?.as_ref() }
-    pub fn base(&self, lx: &LayerExperts) -> (u64, usize) {
-        let p = &self.pools[lx.pool];
-        (p.buf.addr(), p.slot_bytes)
+    /// (address of slot 0, bytes from one slot to the next) of the gate, up and down matrices of a layer. In a pool
+    /// the three share the slot stride. Mapped, each is its tensor in the model file with that tensor's own stride.
+    pub fn mat_addrs(&self, lx: &LayerExperts) -> [(u64, usize); 3] {
+        match lx.host {
+            Some(h) => [0, 1, 2].map(|i| (h[i], lx.mats[i].bytes)),
+            None => { let p = &self.pools[lx.pool]; lx.mats.map(|m| (p.buf.addr() + m.off as u64, p.slot_bytes)) }
+        }
+    }
+    pub fn mapped(&self) -> bool { self.mapped }
+    /// Bytes the mapped experts hold in the model file: every expert's three tensors, in place. 0 with pools.
+    pub fn mapped_bytes(&self) -> usize {
+        if self.mapped { self.layers.iter().flatten().map(|l| l.mats.iter().map(|m| m.bytes).sum::<usize>()).sum::<usize>() * self.n_expert } else { 0 }
     }
     /// Cache slot of expert `e` in layer `il`, or -1.
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
-    pub fn resident_count(&self) -> usize { self.pools.iter().map(|p| p.owner.len()).sum() }
+    pub fn resident_count(&self) -> usize {
+        if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.owner.len()).sum() }
+    }
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
@@ -216,7 +360,7 @@ impl ExpertCache {
     /// Bytes the active experts of layer `il` read per token (`k` slots of the layer's pool): the layer's working
     /// set, logged at load and against `L2` in the prefetch decision.
     pub fn active_set_bytes(&self, il: usize, k: usize) -> usize {
-        self.layers.get(il).and_then(|l| l.as_ref()).map_or(0, |l| k * self.pools[l.pool].slot_bytes)
+        self.layers.get(il).and_then(|l| l.as_ref()).map_or(0, |l| k * if self.mapped { l.mats.iter().map(|m| m.bytes).sum() } else { self.pools[l.pool].slot_bytes })
     }
 
     /// Bytes one token reads from its routed experts: `active_set_bytes` over the layers of this cache.
@@ -224,9 +368,9 @@ impl ExpertCache {
 
     /// (expert table, slot base, slot stride, slot bytes) of layer `il`, for the prefetch kernel.
     pub fn prefetch_geom(&self, il: usize) -> Option<(u64, u64, usize, usize)> {
-        let lx = self.layer(il)?;
-        let (base, stride) = self.base(lx);
-        Some((lx.table_dev.addr(), base, stride, self.pools[lx.pool].slot_bytes))
+        let lx = self.layer(il).filter(|_| !self.mapped)?;
+        let p = &self.pools[lx.pool];
+        Some((lx.table_dev.addr(), p.buf.addr(), p.slot_bytes, p.slot_bytes))
     }
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
@@ -251,6 +395,7 @@ impl ExpertCache {
     /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
     /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
+        if self.mapped { self.prompt.fill(0.0); return Ok(()); }
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
@@ -284,6 +429,15 @@ impl ExpertCache {
         }
     }
 
+    pub fn cold_experts(&self, il: usize) -> Vec<usize> {
+        let Some(lx) = self.layer(il) else { return Vec::new(); };
+        let base = il * self.n_expert;
+        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        let mut ids: Vec<_> = (0..self.n_expert).filter(|&e| lx.table[e] < 0).collect();
+        ids.sort_unstable_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+        ids
+    }
+
     /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
     /// returned as `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer
     /// `il` computes on the GPU.
@@ -307,6 +461,7 @@ impl ExpertCache {
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        if self.mapped { return Ok(()); }
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
@@ -396,6 +551,180 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 mod tests {
     use super::*;
 
+    /// A backend that only records what `map_experts` asks of it: `pin` says how each `pin_host` call answers, and
+    /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
+    struct StubPin {
+        pin: Box<dyn Fn(usize) -> anyhow::Result<bool> + Send + Sync>,
+        under: Vec<(usize, usize, u64)>,
+        pinned: std::sync::Mutex<Vec<(usize, usize)>>,
+        unpinned: std::sync::Mutex<usize>,
+    }
+    impl StubPin {
+        fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
+            StubPin { pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+        }
+        fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
+    }
+    impl Backend for StubPin {
+        fn name(&self) -> &'static str { "stub-pin" }
+        fn device(&self) -> String { "stub pin".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
+        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+        fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
+        fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+            let v = vec![0u32; words.max(1)].into_boxed_slice();
+            Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
+        }
+        fn kv_words(&self, n: usize) -> usize { n }
+        fn kv_rows(&self) -> bool { true }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+            let ok = (self.pin)(data.as_ptr() as usize)?;
+            if ok { self.pinned.lock().unwrap().push((data.as_ptr() as usize, data.len())); }
+            Ok(ok)
+        }
+        fn unpin_host(&self, data: &[u8]) {
+            let mut u = self.unpinned.lock().unwrap();
+            *u += self.pinned.lock().unwrap().iter().filter(|&&(s, n)| s == data.as_ptr() as usize && n == data.len()).count();
+        }
+        fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+            let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+            self.under.iter().find(|&&(s, e, _)| s <= a && b <= e).map(|&(s, _, d)| d + (a - s) as u64)
+        }
+        // The kernels this stub never runs.
+        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _o: u64) -> anyhow::Result<()> { Ok(()) }
+        fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn deltanet(&self, y: u64, s: u64, b: u64, g: u64, d: u64, a: u64, o: u64, nk: usize, nv: usize, i: bool, dk: usize, dv: usize, sc: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+            let _ = (y, s, b, g, d, a, o, nk, nv, i, dk, dv, sc, t, ych, snap, nsnap);
+            Ok(())
+        }
+        fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+        fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    /// Every way `map_experts` gives up ends in the pools and not in a half-registered file: no host mapping, a
+    /// register error, a register that fails partway, and a model that does not fit in RAM. A success returns the
+    /// tensors' device addresses. The switch and the fit answer are parameters, so no process-wide state moves here.
+    #[test]
+    fn map_experts_falls_back_cleanly() {
+        let p = std::env::temp_dir().join(format!("strata-{}-map-experts.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&p);
+        let g = crate::gguf::Gguf::open(&p).unwrap();
+        let m = Model::load(&g).unwrap();
+        let mut layers = vec![None; m.cfg.n_layer];
+        for (il, slot) in layers.iter_mut().enumerate() {
+            if !m.cfg.is_moe_layer(il) { continue }
+            let mut off = 0;
+            let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
+            for (i, name) in MATS.iter().enumerate() {
+                let t = m.w.layer(il, name).unwrap().expert(0, m.cfg.n_expert);
+                mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
+                off = (off + t.data.len()).next_multiple_of(16);
+            }
+            *slot = Some((0, mats));
+        }
+        let under: Vec<(usize, usize, u64)> = g.expert_ranges().iter().map(|&(_, s, l)| (s, s + l, 0x1_0000_0000 + s as u64)).collect();
+
+        let no_map = StubPin::new(|_| Ok(false), under.clone());
+        assert!(map_experts(&m, &no_map, &layers, true).unwrap().is_none(), "a backend without mapped host memory falls back");
+        assert_eq!(no_map.left_pinned(), 0);
+
+        let err = StubPin::new(|_| Err(anyhow::anyhow!("hipHostRegister: out of resources")), under.clone());
+        assert!(map_experts(&m, &err, &layers, true).unwrap().is_none(), "a register error falls back instead of ending the load");
+
+        let big = StubPin::new(|_| Ok(true), under.clone());
+        assert!(map_experts(&m, &big, &layers, false).unwrap().is_none(), "a model that does not fit RAM is not pinned");
+        assert_eq!(big.left_pinned(), 0, "nothing is registered when the fit check fails");
+
+        let ok = StubPin::new(|_| Ok(true), under.clone());
+        let addr = map_experts(&m, &ok, &layers, true).unwrap().expect("every tensor is readable in place");
+        let lx = layers.iter().position(Option::is_some).unwrap();
+        let w = m.w.layer(lx, MATS[0]).unwrap();
+        assert_eq!(addr[lx][0], ok.host_ptr(w.data).unwrap());
+        assert_eq!(ok.left_pinned(), ok.pinned.lock().unwrap().len(), "a mapped file stays registered");
+
+        // A register that fails partway releases what it took: the second range fails here.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let half = StubPin::new(move |_| Ok(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0), under.clone());
+        assert!(map_experts(&m, &half, &layers, true).unwrap().is_none());
+        assert_eq!(half.left_pinned(), 0, "the range the failed attempt registered is released again");
+
+        // A layer past the model's tensors: the lookup fails, and the fallback releases what it registered.
+        let mut gone = layers.clone();
+        gone.push(gone.iter().find(|l| l.is_some()).unwrap().clone());
+        let no_tensor = StubPin::new(|_| Ok(true), under.clone());
+        assert!(map_experts(&m, &no_tensor, &gone, true).unwrap().is_none(), "a missing tensor cannot be read in place");
+        assert_eq!(no_tensor.left_pinned(), 0, "the layers registered before the lookup are released");
+
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// `STRATA_EXPERT_MB` is an explicit choice of the pools, so it wins over the switch; a LoRA rewrites the
+    /// weights after the load, so mapping them would read the file instead of the adapter.
+    #[test]
+    fn the_switch_yields_to_an_explicit_budget_and_to_lora() {
+        let p = std::env::temp_dir().join(format!("strata-{}-map-wanted.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&p);
+        let g = crate::gguf::Gguf::open(&p).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        let had = (std::env::var_os("STRATA_MAP_EXPERTS"), std::env::var_os("STRATA_EXPERT_MB"));
+        unsafe {
+            std::env::set_var("STRATA_MAP_EXPERTS", "1");
+            std::env::remove_var("STRATA_EXPERT_MB");
+        }
+        assert!(map_wanted(&m));
+        unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
+        assert!(!map_wanted(&m), "STRATA_EXPERT_MB=0 asks for every expert on the CPU");
+        unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+        m.loras.push(crate::model::Lora { scale: 1.0, alpha: 1.0, entries: Default::default() });
+        assert!(!map_wanted(&m), "a LoRA's weights are not in the file");
+        unsafe {
+            match had.0 { Some(v) => std::env::set_var("STRATA_MAP_EXPERTS", v), None => std::env::remove_var("STRATA_MAP_EXPERTS") }
+            if let Some(v) = had.1 { std::env::set_var("STRATA_EXPERT_MB", v) }
+        }
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// `resize` keeps one slot a pool however small the budget (`min` 1), and the load never goes past a pool's
+    /// experts; `new` (`min` 0) rounds down as before.
+    #[test]
+    fn pool_slots_keep_the_floor_and_the_ceiling() {
+        assert_eq!(pool_slots(0.0, 256, 1), 1);
+        assert_eq!(pool_slots(0.0, 256, 0), 0);
+        assert_eq!(pool_slots(0.5, 255, 1), 127);
+        assert_eq!(pool_slots(1.0, 256, 1), 256);
+        assert_eq!(pool_slots(2.0, 256, 1), 256);
+    }
+
     /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
     /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
     /// the fast path and `save_profile` read.
@@ -406,9 +735,10 @@ mod tests {
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
+            host: None,
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, counts: vec![0.0; layers * n],
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -426,6 +756,39 @@ mod tests {
         let empty = fake(0, 4, 0, None);
         assert_eq!(empty.total_experts(), 0);
         assert!(!empty.fully_resident(), "a cache without layers has nothing to be resident");
+    }
+
+    /// `STRATA_MAP_EXPERTS`: every expert resident, the table is the expert id, the matrices' addresses are the
+    /// file's own tensors with their own strides, there is no prefetch geometry, and nothing can be resized.
+    #[test]
+    fn mapped_cache_has_no_pools_and_reads_each_tensor_where_it_lies() {
+        let hosts = [[0x10000u64, 0x20000, 0x30000], [0x40000, 0x50000, 0x60000]];
+        let layers = hosts.iter().map(|h| Some(LayerExperts {
+            pool: 0,
+            mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
+            table: (0..4).collect(),
+            table_dev: Buf::new(0, 16, ()),
+            host: Some(*h),
+        })).collect();
+        let mut c = ExpertCache {
+            pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true,
+        };
+        assert!(c.mapped());
+        assert!(c.fully_resident());
+        assert_eq!(c.resident_count(), 8);
+        assert_eq!(c.slot_bytes_total(), 0);
+        assert_eq!(c.mapped_bytes(), 2 * 3 * 4 * 128);
+        // Each matrix keeps its tensor's stride: 4 experts of 128 bytes.
+        let lx = c.layer(1).unwrap();
+        assert_eq!(c.mat_addrs(lx), [(0x40000, 128), (0x50000, 128), (0x60000, 128)]);
+        assert_eq!(c.slot(1, 3), 3);
+        assert_eq!(c.prefetch_geom(0), None, "nothing to prefetch into L2");
+        assert_eq!(c.active_set_bytes(0, 2), 2 * 3 * 128);
+        assert_eq!(c.token_bytes(2), 2 * 2 * 3 * 128);
+        // No expert is ever cold, so nothing is prefetched or swapped.
+        c.record_prompt(0, &[1, 1]);
+        assert_eq!(c.cold_experts(0), Vec::<usize>::new(), "every expert is already read in place");
     }
 
     /// R1/R3: the working set logged at load is `k` slots per layer, summed per token.

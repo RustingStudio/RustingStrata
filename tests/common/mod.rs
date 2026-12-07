@@ -8,6 +8,13 @@ pub fn model_path() -> Option<std::path::PathBuf> {
     if p.exists() { Some(p) } else { eprintln!("SKIP: model file missing"); None }
 }
 
+/// The released Qwen4-35B-A3B (arch `qwen4exp`, MTP block in the file), or `STRATA_QWEN4`; `None` when missing.
+pub fn qwen4_path() -> Option<std::path::PathBuf> {
+    let p: std::path::PathBuf = std::env::var_os("STRATA_QWEN4").map(Into::into).unwrap_or_else(||
+        "/home/vasylt/Code/rusting/models-qwen4/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf".into());
+    if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 file missing"); None }
+}
+
 /// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
 /// counts); tests of its exact shapes and type mix skip those checks on any other.
 pub fn is_default_model(p: &std::path::Path) -> bool {

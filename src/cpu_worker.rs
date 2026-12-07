@@ -6,7 +6,7 @@
 
 use crate::model::Model;
 use crate::backend::{Backend, Buf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,6 +24,63 @@ pub const IDS: usize = 32;
 
 /// Most tokens one request may carry (1 current + up to 16 speculative draft tokens).
 pub const TMAX: usize = 17;
+
+/// `--tail-skip R`, 0 = off: a CPU expert that every token of a request ranks at R or lower is neither read nor
+/// computed, and its weight is dropped (the other weights are not rescaled), as PolyStrata's route tail skip. Experts
+/// in VRAM always run. Process-wide, like `crate::ctx_limit`: set before the model loads.
+static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
+/// CPU expert picks the workers saw while `--tail-skip` was on, and how many of them they dropped.
+static TAIL_PICKS: AtomicU64 = AtomicU64::new(0);
+static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
+
+/// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
+/// picks (token t at t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from host memory). A CPU pick is
+/// dropped when its expert's best rank over the request's tokens is `rank` or lower (0-based within the token, by
+/// weight, ties by position): in a verify window an expert one token needs runs for all of them. GPU picks, and every
+/// pick at `rank` 0, are kept.
+pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
+    let mut keep = vec![true; kt];
+    if rank == 0 { return keep; }
+    let w = |j: usize| f32::from_bits(v[kt + j]);
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    let rank_of = |j: usize| { let t0 = j / k * k; (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count() };
+    let mut best = std::collections::HashMap::<u32, usize>::new();
+    for j in (0..kt).filter(|&j| cpu(j)) {
+        let r = rank_of(j);
+        best.entry(v[j]).and_modify(|b| *b = (*b).min(r)).or_insert(r);
+    }
+    for j in (0..kt).filter(|&j| cpu(j)) { keep[j] = best[&v[j]] < rank; }
+    keep
+}
+
+/// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
+pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+    let rank = TAIL_SKIP.load(Ordering::Relaxed);
+    let keep = tail_keep(v, kt, k, rank);
+    if rank > 0 {
+        let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
+        let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
+        TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
+        TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+    }
+    keep
+}
+
+/// Token `t`'s CPU picks that run, as (expert, weight), and whether it had any CPU pick at all. A token whose CPU
+/// picks were all dropped still needs its result written, as zeros: the combine adds it whenever a slot missed.
+fn cpu_picks(v: &[u32], kt: usize, k: usize, t: usize, keep: &[bool]) -> (Vec<(usize, f32)>, bool) {
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    let sel = (t * k..(t + 1) * k).filter(|&j| cpu(j) && keep[j]).map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
+    (sel, (t * k..(t + 1) * k).any(cpu))
+}
+
+/// The end-of-run line for `--tail-skip`, when it was on and the CPU had experts to run.
+pub fn tail_skip_report() -> Option<String> {
+    let (picks, dropped) = (TAIL_PICKS.load(Ordering::Relaxed), TAIL_DROPPED.load(Ordering::Relaxed));
+    (picks > 0).then(|| format!("tail skip: {dropped} of {picks} CPU expert picks dropped ({:.1}%)", 100.0 * dropped as f64 / picks as f64))
+}
 
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
 /// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
@@ -70,13 +127,29 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads())
-            .thread_name(|i| format!("strata-experts-{i}")).build()?;
+        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
+        let mut threads = rayon::current_num_threads();
+        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
+            .thread_name(|i| format!("strata-experts-{i}"))
+            .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
+            .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
             // the reads in flight together instead of one page fault at a time per compute thread.
-            let pre = crate::weights::Prefetch::start();
+            // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
+            // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
+            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            let fused_enabled = !m.w.g.moe.no_fused;
+            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
+                .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+            let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
+            let mut route_words = Vec::new();
+            let mut selected = Vec::new();
+            let mut hidden_words = vec![0; m.cfg.n_embd];
+            let mut hidden = vec![0.0; m.cfg.n_embd];
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
@@ -97,23 +170,26 @@ impl CpuWorker {
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
                     // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
                     // uncached read (~130 us for one activation).
-                    let mut v = vec![0u32; (3 * kt).next_multiple_of(4)];
-                    unsafe { read_wc(at(IDS), &mut v) };
-                    let missed: Vec<usize> = (0..kt).filter(|&j| (v[2 * kt + j] as i32) < 0).map(|j| v[j] as usize).collect();
-                    if !missed.is_empty() {
+                    route_words.resize((3 * kt).next_multiple_of(4), 0);
+                    unsafe { read_wc(at(IDS), &mut route_words) };
+                    let v = &route_words;
+                    let keep = tail_select(v, kt, k);
+                    // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
+                    if let Some(pre) = &pre {
+                        let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
                         // Gate and up first: they are read first.
-                        pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                        if !missed.is_empty() { pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
                             .filter_map(|s| m.w.layer(il, s).ok())
                             .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect());
+                            .collect()); }
                     }
+                    let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
                         // A verify batch: one pass over each missed expert's weights for all of its tokens.
                         let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
                         for t in 0..nt {
-                            let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
-                                .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                            if sel.is_empty() { continue; }
+                            let (sel, any) = cpu_picks(v, kt, k, t, &keep);
+                            if sel.is_empty() { if any { zero(t) } continue; }
                             let mut h = vec![0u32; n];
                             unsafe { read_wc(at(lay.h + t * n), &mut h) };
                             hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
@@ -127,15 +203,23 @@ impl CpuWorker {
                             }
                         }
                     } else {
-                        for t in 0..nt {
-                            let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
-                                .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                            if sel.is_empty() { continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            let h: Vec<f32> = h.into_iter().map(f32::from_bits).collect();
-                            let y = crate::cpu_moe::experts(m, il, &h, &sel);
-                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                        selected.clear();
+                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j])
+                            .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))));
+                        if selected.is_empty() {
+                            // Every CPU pick dropped: the combine still adds the result.
+                            if (0..k).any(|j| v[2 * kt + j] as i32 == -1) { zero(0) }
+                        } else {
+                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            let owned;
+                            let y = if fused[il] {
+                                decode_scratch.run(m, il, &hidden, &selected)
+                            } else {
+                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
+                                &owned
+                            };
+                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
@@ -145,6 +229,7 @@ impl CpuWorker {
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
                 }
             }
         }))?;
@@ -194,6 +279,42 @@ impl CpuWorker {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
+fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+
+fn first_sibling(cpu: usize) -> Option<usize> {
+    std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
+        .trim().split([',', '-']).next()?.parse().ok()
+}
+
+/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
+fn pin_cores(n: usize) -> Option<Vec<usize>> {
+    if !cfg!(target_os = "linux") { return None; }
+    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+        .filter(|&c| first_sibling(c) == Some(c)).collect();
+    (cores.len() > n).then(|| cores[1..=n].to_vec())
+}
+
+fn set_affinity(cpus: &[usize]) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
+        let mut set = [0u64; 16];
+        for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
+        sched_setaffinity(0, 128, set.as_ptr());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpus;
+}
+
+fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
+
+/// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
+fn pin_host() {
+    let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
+    let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
+    if !cpus.is_empty() { set_affinity(&cpus); }
+}
+
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
@@ -296,5 +417,46 @@ mod tests {
             s.spawn(|| { std::thread::sleep(Duration::from_millis(10)); req.store(5, Ordering::Relaxed); });
             assert_eq!(wait_req(5, || req.load(Ordering::Relaxed), || 0, &stop), Some(5), "a request after the spin is still seen");
         });
+    }
+
+    /// Mailbox words for a request's (expert, weight, slot) picks.
+    fn words(picks: &[(u32, f32, i32)]) -> Vec<u32> {
+        let kt = picks.len();
+        let mut v = vec![0u32; 3 * kt];
+        for (j, &(e, w, s)) in picks.iter().enumerate() { (v[j], v[kt + j], v[2 * kt + j]) = (e, w.to_bits(), s as u32); }
+        v
+    }
+
+    #[test]
+    fn tail_keep_drops_low_ranked_cpu_picks_only() {
+        // One token of 4 picks, out of weight order: ranks 2, 0, 3, 1; expert 11 is in VRAM.
+        let v = words(&[(10, 0.2, -1), (11, 0.4, 3), (12, 0.1, -1), (13, 0.3, -1)]);
+        assert_eq!(tail_keep(&v, 4, 4, 0), [true; 4]);
+        assert_eq!(tail_keep(&v, 4, 4, 2), [false, true, false, true]);
+        assert_eq!(tail_keep(&v, 4, 4, 1), [false, true, false, false]);
+        assert_eq!(tail_keep(&v, 4, 4, 4), [true; 4]);
+    }
+
+    #[test]
+    fn tail_keep_runs_an_expert_any_token_of_a_window_ranks_high() {
+        // Expert 7 is rank 2 in token 0 and rank 0 in token 1; expert 8 is rank 2 in token 1 only.
+        let v = words(&[(5, 0.5, 0), (6, 0.3, -1), (7, 0.2, -1), (7, 0.6, -1), (9, 0.3, 2), (8, 0.1, -1)]);
+        assert_eq!(tail_keep(&v, 6, 3, 2), [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn tail_keep_breaks_weight_ties_by_position() {
+        let v = words(&[(1, 0.25, -1), (2, 0.25, -1), (3, 0.25, -1), (4, 0.25, -1)]);
+        assert_eq!(tail_keep(&v, 4, 4, 2), [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_token_whose_cpu_picks_were_all_dropped_is_still_answered() {
+        // Token 0: its one CPU pick is dropped; token 1: GPU picks only; token 2: its CPU pick runs.
+        let v = words(&[(1, 0.9, 0), (2, 0.1, -1), (3, 0.6, 1), (4, 0.4, 2), (5, 0.7, -1), (6, 0.3, 4)]);
+        let keep = tail_keep(&v, 6, 2, 1);
+        assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
+        assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
+        assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
     }
 }

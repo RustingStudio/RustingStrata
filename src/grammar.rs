@@ -52,10 +52,10 @@ array  ::=
 string ::=
   "\"" (
     [^"\\\x7F\x00-\x1F] |
-    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
+    "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
   )* "\"" ws
 
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 
 # Optional space: by convention, applied in this grammar after literal chars when allowed
 ws ::= | " " | "\n" [ \t]{0,20}
@@ -66,8 +66,8 @@ const JSON_RULES: &str = r#"
 value  ::= object | array | string | number | ("true" | "false" | "null") ws
 object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
 array  ::= "[" ws ( value ("," ws value)* )? "]" ws
-string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 integer ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ws
 boolean ::= ("true" | "false") ws
 null ::= "null" ws
@@ -109,9 +109,10 @@ impl<'de> serde::Deserialize<'de> for Json {
 static NULL: Json = Json::Leaf(Value::Null);
 
 impl Json {
-    pub fn get(&self, k: &str) -> &Json {
-        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map_or(&NULL, |(_, v)| v), _ => &NULL }
+    fn get_opt(&self, k: &str) -> Option<&Json> {
+        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v), _ => None }
     }
+    pub fn get(&self, k: &str) -> &Json { self.get_opt(k).unwrap_or(&NULL) }
     fn str(&self) -> Option<&str> { if let Json::Leaf(Value::String(s)) = self { Some(s) } else { None } }
     fn null(&self) -> bool { matches!(self, Json::Leaf(Value::Null)) }
     fn opt(&self) -> Option<&Json> { (!self.null()).then_some(self) }
@@ -129,8 +130,8 @@ impl Json {
         p.strip_prefix('/')?.split('/').try_fold(self, |j, t| {
             let t = t.replace("~1", "/").replace("~0", "~");
             match j {
-                Json::Map(_) => j.opt().map(|j| j.get(&t)).and_then(Json::opt),
-                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)),
+                Json::Map(_) => j.get_opt(&t).and_then(Json::opt),
+                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)).and_then(Json::opt),
                 Json::Leaf(_) => None,
             }
         })
@@ -215,7 +216,7 @@ impl<'a> Schema<'a> {
             self.rules[i] = self.rule(target)?;
             return Ok(format!("s{i}"));
         }
-        if let Some(c) = s.get("const").opt() { return Ok(Self::lit(c)); }
+        if let Some(c) = s.get_opt("const") { return Ok(Self::lit(c)); }
         if let Some(e) = s.get("enum").opt() {
             let Json::List(e) = e else { bail!("response_format: enum must be a non-empty array") };
             ensure!(!e.is_empty(), "response_format: enum must be a non-empty array");
@@ -602,6 +603,9 @@ pub struct Constraint {
     gram: Option<Matcher>,
     /// The tokens that end the reply, which the grammar allows once it is complete.
     pub eos: Vec<u32>,
+    /// `</think>` while the reply is still reasoning: the grammar holds for the answer after it (as llama.cpp's), so
+    /// a thinking model can think before a constrained answer and the answer is not read as reasoning.
+    wait: Option<u32>,
 }
 
 impl std::fmt::Debug for Constraint {
@@ -630,8 +634,16 @@ impl Constraint {
             let stacks = g.start();
             Matcher { g, stacks, part: vec![], bytes: tok.grammar_bytes() }
         });
-        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids() }))
+        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None }))
     }
+
+    /// The reply starts inside a think block that `close` ends: the grammar waits for it.
+    pub fn after_think(&mut self, close: u32) {
+        if self.gram.is_some() { self.wait = Some(close); }
+    }
+
+    /// Whether the grammar still waits for the end of the think block.
+    pub fn waiting(&self) -> bool { self.wait.is_some() }
 
     pub fn add_bias(&self, l: &mut [f32]) {
         for &(t, b) in &self.bias { if let Some(x) = l.get_mut(t as usize) { *x += b; } }
@@ -643,6 +655,7 @@ impl Constraint {
 
     fn allows_in(&self, t: u32, steps: &mut usize) -> bool {
         let Some(m) = &self.gram else { return true };
+        if self.wait.is_some() { return true; }
         if self.eos.contains(&t) { return m.part.is_empty() && m.stacks.iter().any(Vec::is_empty); }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
         !b.is_empty() && m.g.feed(&m.stacks, &m.part, b, steps).is_some()
@@ -651,7 +664,7 @@ impl Constraint {
     /// Sets the logits of the tokens the grammar does not allow to -inf.
     /// ponytail: one walk of the whole vocabulary (about 10 ms for 150K tokens); a token trie if that matters.
     pub fn mask(&self, l: &mut [f32]) {
-        if self.gram.is_none() { return; }
+        if self.gram.is_none() || self.wait.is_some() { return; }
         let mut steps = MASK_STEPS;
         for (t, x) in l.iter_mut().enumerate() {
             // Each token gets at most its own budget, taken from what the mask has left.
@@ -670,6 +683,10 @@ impl Constraint {
 
     /// The reply got token `t`.
     pub fn accept(&mut self, t: u32) {
+        if let Some(close) = self.wait {
+            if t == close { self.wait = None; }
+            return;
+        }
         let Some(m) = &mut self.gram else { return };
         if self.eos.contains(&t) { return; }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
@@ -692,6 +709,26 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `after_think`: inside the think block every token goes; from `</think>` on the grammar holds.
+    #[test]
+    fn grammar_waits_for_think_close() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (special: no bytes), 4 end of turn
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]]);
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None };
+        c.after_think(3);
+        assert!(c.allows(2) && c.allows(3));
+        c.accept(2);
+        c.accept(3);
+        assert!(!c.allows(2) && c.allows(0) && !c.allows(4));
+        let mut l = vec![0.0; 5];
+        c.mask(&mut l);
+        assert!(l[2] == f32::NEG_INFINITY && l[0] == 0.0);
+        c.accept(0);
+        c.accept(1);
+        assert!(c.allows(4));
+    }
 
     /// Whether the grammar takes `s` whole.
     fn full(g: &Grammar, s: &str) -> bool {
@@ -751,6 +788,28 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": {
             "type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/n"}, {"type": "null"}]}}, "required": ["next"]}}}}}"##);
         assert!(full(&g, r#"{"next": {"next": null}}"#) && !full(&g, "{}"));
+        // Explicit `"const": null` must match only `null`, not any JSON value.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"err": {"const": null}, "val": {"anyOf": [{"type": "string"}, {"const": null}]}},
+            "required": ["err", "val"]}}}"##);
+        assert!(full(&g, r#"{"err": null, "val": null}"#));
+        assert!(full(&g, r#"{"err": null, "val": "ok"}"#));
+        assert!(!full(&g, r#"{"err": 1, "val": null}"#), "const: null must reject non-null");
+        assert!(!full(&g, r#"{"err": "x", "val": null}"#), "const: null must reject strings");
+        assert!(!full(&g, r#"{"err": null, "val": 123}"#), "anyOf string|const:null must reject numbers");
+        // RFC 8259 escaped slashes and exponents containing zero digits in schema-derived JSON rules.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "scale": {"type": "number"}},
+            "required": ["url", "scale"]}}}"##);
+        assert!(full(&g, r#"{"url": "https:\/\/example.com\/a", "scale": 1e10}"#));
+        assert!(full(&g, r#"{"url": "<\/script>", "scale": 2.5e-10}"#));
+        // A $ref pointing to a null definition (in a map or list) must be rejected as unresolved.
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": null}}}}"##).is_err());
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [null]}}}}"##).is_err());
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [{"type": "string"}]}}}}"##);
+        assert!(full(&g, r#""ok""#) && !full(&g, "123"));
         // A large const repeated through $refs, and a $ref chain past the depth bound, are refused.
         let big = "x".repeat(4000);
         let refs = vec![r##"{"$ref": "#/$defs/a"}"##; 100].join(",");
@@ -764,7 +823,7 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
     #[test]
     fn json_grammar() {
         let g = Grammar::parse(JSON_GBNF).unwrap();
-        assert!(full(&g, r#"{"a": [1, -2.5e3, true, null], "b": {"c": "x\"é ✓"}}"#));
+        assert!(full(&g, r#"{"a": [1, -2.5e3, 1e10, 1e-10, 3e100, true, null], "b": {"c": "x\"\/é ✓"}}"#));
         assert!(full(&g, "{}"));
         assert!(!full(&g, r#"{"a": 1,}"#));
         assert!(!full(&g, "[1]"));

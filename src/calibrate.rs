@@ -237,6 +237,7 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
     let mut n = 0usize;
 
     let mut evaluate = |knobs: &Knobs, subset: &[Workload]| -> Result<Trial> {
+        crate::term::calibration_sample_start(&format!("sample {}/{}", n + 1, cfg.samples));
         let t0 = Instant::now();
         let (measurements, error) = match measure(knobs, subset) {
             Ok(ms) if ms.iter().any(|m| m.valid()) => (ms, None),
@@ -245,8 +246,21 @@ where F: FnMut(&Knobs, &[Workload]) -> Result<Vec<Measurement>>
         };
         let score = if error.is_some() { 0.0 } else { aggregate_score(&measurements, &baselines, obj) };
         n += 1;
+        let valid: Vec<_> = measurements.iter().filter(|m| m.valid()).collect();
+        let (prefill_rate, decode_rate, draft_rates) = if valid.is_empty() { (None, None, None) } else {
+            let count = valid.len() as f64;
+            let (prefill, decode, offered, accepted) = valid.iter().fold((0.0, 0.0, 0usize, 0usize), |a, m| {
+                (a.0 + m.prefill_tok_s, a.1 + m.decode_tok_s, a.2 + m.drafts_offered, a.3 + m.drafts_accepted)
+            });
+            (Some(prefill / count), Some(decode / count), (offered > 0).then_some((offered, accepted)))
+        };
+        let detail = prefill_rate.zip(decode_rate).map_or_else(String::new, |(p, d)| {
+            let draft = draft_rates.map_or_else(String::new, |(offered, accepted)| format!(" · draft {:.1}%", accepted as f64 * 100.0 / offered as f64));
+            format!(" · prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}")
+        });
+        crate::term::calibration_sample_done(&format!("sample {n}/{}", cfg.samples), prefill_rate, decode_rate, draft_rates);
         let what = error.as_deref().map_or_else(|| format!("score {score:.3}"), |e| format!("failed: {}", e.lines().next().unwrap_or("")));
-        crate::say!("sample {n}/{}: {} on {} workload(s), {what} ({:.0} s)", cfg.samples, knobs.label(), subset.len(), t0.elapsed().as_secs_f64());
+        crate::say!("sample {n}/{}: {} on {} workload(s), {what}{detail} ({:.0} s)", cfg.samples, knobs.label(), subset.len(), t0.elapsed().as_secs_f64());
         Ok(Trial { knobs: knobs.clone(), measurements, score, error, elapsed_ms: t0.elapsed().as_millis(), workloads: subset.len() })
     };
 

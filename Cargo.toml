@@ -1,7 +1,9 @@
 [package]
 name = "rusting_strata"
-version = "1.4.6"
+version = "1.6.1"
 edition = "2024"
+# `if let` match guards are stable from 1.95.
+rust-version = "1.95"
 license-file = "LICENSE.md"
 description = "Pure-Rust GGUF inference engine for MoE models that do not fit in VRAM (CUDA via NVRTC, Vulkan, HIP)"
 repository = "https://github.com/RustingStudio/RustingStrata"
@@ -35,6 +37,8 @@ ash = "0.38"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 base64 = "0.22"
+indicatif = { version = "0.18.6", default-features = false }
+console = { version = "0.16.6", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

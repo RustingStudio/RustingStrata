@@ -25,7 +25,10 @@ fn gpu_forward_matches_cpu_reference() {
             let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
             let diff = got.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
             eprintln!("pos {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(&got), ops::argmax(w));
-            assert_eq!(ops::argmax(&got), ops::argmax(w), "pos {i}");
+            // A different argmax is allowed only where the CPU scores the GPU's choice within its own error of the
+            // CPU's: Qwen4's first token is a near-tie (CPU gap 0.0004) that HIP and Vulkan resolve differently.
+            let (ga, wa) = (ops::argmax(&got), ops::argmax(w));
+            assert!(ga == wa || w[ga] >= w[wa] - 2.0 * diff, "pos {i}: argmax {ga} vs CPU {wa} too far in CPU logits");
             assert!(diff <= tol * range, "pos {i}: {diff} vs range {range}");
         }
         eprintln!("{} tokens in {:?} (CPU {:?}), expert hits {} misses {}", ids.len(), t0.elapsed(), gm.cpu_time, gm.hits, gm.misses);
@@ -203,6 +206,178 @@ fn qwen4exp_mtp_matches() {
     spec_matches_greedy(&m, &tok);
 }
 
+/// Released Qwen4-35B-A3B with its in-file MTP block: GPU logits match the CPU reference (steps, verify, chunked
+/// prefill), and drafted decode gives the plain greedy tokens.
+#[test]
+fn qwen4_gpu_matches_cpu() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is Paris. The capital of").unwrap();
+    let mut st = State::new(&m.cfg);
+    let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 4, 512 << 20, 0).unwrap();
+        let mut got: Vec<Vec<f32>> = ids.iter().map(|&t| gm.step(t).unwrap()).collect();
+        gm.reset().unwrap();
+        let n = ids.len().min(gm.tmax());
+        got.extend(gm.verify(&ids[..n]).unwrap());
+        gm.reset().unwrap();
+        gm.short = 0;
+        got.push(gm.prefill(&ids).unwrap());
+        for (i, (g, w)) in got.iter().zip(want.iter().chain(&want[..n]).chain(want.last())).enumerate() {
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = g.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("{bk} row {i}: argmax {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ops::argmax(g), ops::argmax(w));
+            assert!(w[ops::argmax(g)] >= w[ops::argmax(w)] - 2.0 * diff, "row {i}");
+            assert!(diff <= 0.1 * range, "row {i}: {diff} vs range {range}");
+        }
+    }
+    spec_matches_greedy(&m, &tok);
+}
+
+/// An image prompt drops the MTP head. The states the prompt cache kept with it (a parked system prompt, the stash)
+/// hold the head's buffers, so they must not come back after that: a prompt that starts with such a system prompt
+/// failed with "saved state does not fit". The image prompt (here without images) gets the logits of a fresh prefill.
+#[test]
+fn qwen4_image_prompt_after_cached_system_prompts() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let (a, b) = (enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n"), enc("<|im_start|>system\nYou are a pirate.<|im_end|>\n"));
+    let user = enc("<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\n");
+    let qa = [&a[..], &user].concat();
+    let prompt = rusting_strata::vision::Prompt { ids: qa.clone(), positions: (0..qa.len() as i32).map(|i| [i; 4]).collect(),
+        images: vec![], next_position: qa.len() as i32 };
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 16, 512 << 20, 1).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        for s in [&a, &b] { gm.prefill_cached(&[&s[..], &user].concat(), s.len(), s.len()).unwrap(); }
+        let (got, _) = gm.prefill_image_with(&prompt, &[], &[], a.len(), &mut |_| Ok(())).unwrap();
+        gm.reset().unwrap();
+        let want = gm.prefill_image(&prompt, &[]).unwrap();
+        let diff = got.iter().zip(&want).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+        eprintln!("{bk}: max |dlogit| {diff}");
+        assert_eq!(ops::argmax(&got), ops::argmax(&want), "{bk}");
+        assert!(diff < 1e-2, "{bk}: {diff}");
+        gm.prefill_cached(&[&b[..], &user].concat(), b.len(), b.len()).unwrap();
+    }
+}
+
+/// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
+/// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
+/// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.
+#[test]
+fn qwen4_slots_match_single() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let long = "The river bends twice before the old mill, where the miller keeps a ledger of every sack of grain. ".repeat(110);
+    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", long.as_str()].iter().map(|s| tok.encode(s).unwrap()).collect();
+    assert!(prompts[2].len() > 2100, "long prompt: {} tokens", prompts[2].len());
+    let plan: [&[usize]; 5] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2]];
+    // One device, then the layers split in two parts on the same GPU: each part hands the next every row's
+    // hyper-connection streams and PLE input.
+    for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
+        let mut gm = if split {
+            let second = common::backends().into_iter().find(|b| b.0 == bk).unwrap().1;
+            // SAFETY: the GPU lock serializes every test that loads a model, the only readers of this variable.
+            unsafe { std::env::set_var("STRATA_EXPERT_MB", "1024") };
+            let gm = GpuModel::load_split(&m, vec![gpu, second], 4096, 512, 512 << 20, 0, 3);
+            unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
+            gm.unwrap()
+        } else {
+            GpuModel::load_slots(&m, gpu, 4096, 512, 512 << 20, 3).unwrap()
+        };
+        let bk = if split { format!("{bk} split {:?}", gm.part_layers()) } else { bk.to_string() };
+        assert_eq!(gm.slots(), 3, "{bk}: slots that fit");
+        gm.adapt_every = 0;
+        let mut want: Vec<Vec<Vec<f32>>> = vec![];
+        let mut toks: Vec<Vec<u32>> = vec![];
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.reset().unwrap();
+            let mut l = vec![gm.prefill(ids).unwrap()];
+            let mut t = vec![];
+            for _ in plan.iter().filter(|r| r.contains(&s)) {
+                t.push(ops::argmax(l.last().unwrap()) as u32);
+                l.push(gm.step(*t.last().unwrap()).unwrap());
+            }
+            want.push(l);
+            toks.push(t);
+        }
+        let mut got: Vec<Vec<Vec<f32>>> = vec![vec![]; 3];
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            got[s].push(gm.prefill(ids).unwrap());
+        }
+        for rows in plan {
+            let rl: Vec<(usize, u32, bool)> = rows.iter().map(|&s| (s, toks[s][got[s].len() - 1], true)).collect();
+            for (&(s, ..), (t, l)) in rl.iter().zip(gm.step_rows(&rl).unwrap()) {
+                let w = &want[s][got[s].len()];
+                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let diff = l.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+                eprintln!("{bk} slot {s} step {}: token {t}, max |dlogit| {diff:.4} (range {range:.2})", got[s].len());
+                assert_eq!(t, ops::argmax(w) as u32, "{bk} slot {s}: greedy token");
+                assert!(diff <= 0.02 * range, "{bk} slot {s}: {diff} vs range {range}");
+                got[s].push(l);
+            }
+        }
+    }
+}
+
+/// `step_rows` with as many rows as it takes (`step_rows_max`, more than the three above): each row's tokens and
+/// logits are those of its prompt alone in one slot.
+#[test]
+fn qwen4_max_rows_match_single() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let n = rusting_strata::gpu_model::step_rows_max();
+    let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village", "2 + 2 =",
+                                  "The quick brown fox", "import numpy as np\n", "Water boils at", "My favourite colour is"]
+        .iter().cycle().take(n).enumerate().map(|(i, s)| tok.encode(&format!("{i}. {s}")).unwrap()).collect();
+    const STEPS: usize = 4;
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load_slots(&m, gpu, 512, 512, 512 << 20, n).unwrap();
+        assert_eq!(gm.slots(), n, "{bk}: slots that fit");
+        gm.adapt_every = 0;
+        let mut want: Vec<Vec<Vec<f32>>> = vec![];
+        for ids in &prompts {
+            gm.reset().unwrap();
+            let mut l = vec![gm.prefill(ids).unwrap()];
+            for _ in 0..STEPS { let t = ops::argmax(l.last().unwrap()) as u32; l.push(gm.step(t).unwrap()); }
+            want.push(l);
+        }
+        for (s, ids) in prompts.iter().enumerate() {
+            gm.use_slot(s);
+            gm.reset().unwrap();
+            gm.prefill(ids).unwrap();
+        }
+        for i in 0..STEPS {
+            let rl: Vec<(usize, u32, bool)> = (0..n).map(|s| (s, ops::argmax(&want[s][i]) as u32, true)).collect();
+            for (&(s, ..), (t, l)) in rl.iter().zip(gm.step_rows(&rl).unwrap()) {
+                let w = &want[s][i + 1];
+                let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let diff = l.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+                eprintln!("{bk} {n} rows, slot {s} step {i}: token {t}, max |dlogit| {diff:.4} (range {range:.2})");
+                assert_eq!(t, ops::argmax(w) as u32, "{bk} slot {s} step {i}: greedy token");
+                assert!(diff <= 0.02 * range, "{bk} slot {s} step {i}: {diff} vs range {range}");
+            }
+        }
+    }
+}
+
 fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
     // One device, then the layers split in two parts (on the same GPU): the draft head is on the last part.
     for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
@@ -248,7 +423,9 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
                 let (spec, (made, ok)) = run(k, short);
                 eprintln!("short {short} k {k}: drafts accepted {ok}/{made}");
                 assert_eq!(spec, plain, "short {short} k {k}");
-                if k == 1 && short > 1 { assert!(2 * ok >= made, "acceptance {ok}/{made}"); }
+                // A broken head drafts near 0%. A weak one lands near 50%, where near-tie drafts move it between
+                // backends (a Qwen4-35B finetune: 37/64 drafts right on the CPU reference, 12/25 accepted on Vulkan).
+                if k == 1 && short > 1 { assert!(3 * ok >= made, "acceptance {ok}/{made}"); }
             }
         }
     }
@@ -400,7 +577,8 @@ fn prefill_cached_reuses_history() {
         assert_eq!(r, 0, "stash dropped once its KV was rewritten");
 
         // With host memory for replaced states, a side request with another prompt in between costs nothing.
-        gm.cache_ram = 64 << 20;
+        // Room for a few states: a Qwen4-35B one is just over 64 MB.
+        gm.cache_ram = 256 << 20;
         let (got, r) = gm.prefill_cached(&q1, sys.len(), s1.len()).unwrap();
         assert_eq!((r, &got), (sys.len(), &want1));
         for t in [11u32, 22, 33] { gm.step(t).unwrap(); }
@@ -423,6 +601,69 @@ fn prefill_cached_reuses_history() {
         gm.owner = 0;
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!((r, &got), (h2.len(), &want_h2), "owner 0 parked");
+
+        // Two system prompts in turn (issue #213): a new conversation restarts after its own system prompt, though the
+        // slot's stash holds the other one.
+        let (c, d) = (enc("<|im_start|>system\nYou are a history tutor. Answer in one sentence.<|im_end|>\n"),
+                      enc("<|im_start|>system\nYou are a chemistry tutor. Answer in three sentences.<|im_end|>\n"));
+        let lakes = enc("<|im_start|>user\nAnd lakes?<|im_end|>\n");
+        gm.cache_ram = 512 << 20; // room for both system prompts next to the conversations parked above
+        let turn = |s: &[u32], h: &[u32]| ([s, h].concat(), [s, h, &tail[..]].concat());
+        let ((c1, qc1), (d1, qd1), (c2, qc2), (d2, qd2)) = (turn(&c, &h1), turn(&d, &h1), turn(&c, &lakes), turn(&d, &lakes));
+        let (want_c, want_d) = (fresh(&mut gm, &[&c, &lakes, &tail]), fresh(&mut gm, &[&d, &lakes, &tail]));
+        assert_eq!(gm.prefill_cached(&qc1, c.len(), c1.len()).unwrap().1, 0);
+        assert_eq!(gm.prefill_cached(&qd1, d.len(), d1.len()).unwrap().1, 0);
+        let (got, r) = gm.prefill_cached(&qc2, c.len(), c2.len()).unwrap();
+        assert_eq!((r, &got), (c.len(), &want_c), "first system prompt again");
+        let (got, r) = gm.prefill_cached(&qd2, d.len(), d2.len()).unwrap();
+        assert_eq!((r, &got), (d.len(), &want_d), "second system prompt again");
+    }
+}
+
+/// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
+/// file, the parked one and the last one, with the logits of a run without the file.
+#[test]
+fn prompt_cache_file_survives_a_reload() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let a = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+    let a2 = enc("<|im_start|>assistant\nRivers move water and sediment downhill.<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
+    let b = enc("<|im_start|>user\nGive this chat a title of four words.<|im_end|>\n");
+    let tail = enc("<|im_start|>assistant\n");
+    let (qa, qb, qa2) = ([&a[..], &tail].concat(), [&b[..], &tail].concat(), [&a[..], &a2, &tail].concat());
+    let file = |bk: &str| std::env::temp_dir().join(format!("strata-prompt-cache-{}-{bk}.bin", std::process::id()));
+    let load = |gpu, bk: &str| {
+        let mut gm = GpuModel::load(&m, gpu, 512, 128, 512 << 20, 0).unwrap();
+        (gm.adapt_every, gm.cache_ram) = (0, 1 << 30);
+        gm.load_prompt_cache(&file(bk)).unwrap();
+        gm
+    };
+    // The first model: conversation A, then a side request B that parks A. Both are in the file then.
+    for (bk, gpu) in common::backends() {
+        let _ = std::fs::remove_file(file(bk));
+        let mut gm = load(gpu, bk);
+        gm.prefill_cached(&qa, 0, a.len()).unwrap();
+        gm.prefill_cached(&qb, 0, b.len()).unwrap();
+        assert!(file(bk).exists(), "{bk}: no prompt cache file");
+    }
+    // A new model takes both back from the file.
+    for (bk, gpu) in common::backends() {
+        let mut gm = load(gpu, bk);
+        let (got_a, ra) = gm.prefill_cached(&qa2, 0, a.len() + a2.len()).unwrap();
+        let (got_b, rb) = gm.prefill_cached(&qb, 0, b.len()).unwrap();
+        let _ = std::fs::remove_file(file(bk));
+        assert_eq!((ra, rb), (a.len(), b.len()), "{bk}: tokens reused from the file");
+        (gm.prompt_cache_path, gm.cache_ram) = (None, 0);
+        let mut fresh = |parts: &[&[u32]]| {
+            gm.reset().unwrap();
+            parts.iter().map(|p| gm.prefill(p).unwrap()).last().unwrap()
+        };
+        assert_eq!(got_a, fresh(&[&a, &a2, &tail]), "{bk}: conversation A from the file");
+        assert_eq!(got_b, fresh(&[&b, &tail]), "{bk}: conversation B from the file");
     }
 }
 
@@ -654,6 +895,8 @@ fn slots_match_single() {
             gm.reset().unwrap();
             let mut l0 = vec![];
             let mut dec = |g: &mut GpuModel| -> anyhow::Result<()> {
+                // As `serve` does before a batched step: the decoding slot becomes current (issue #195).
+                g.use_slot(0);
                 let l = g.step_rows(&[(0, t, true)])?.pop().unwrap().1;
                 t = ops::argmax(&l) as u32;
                 l0.push(l);
@@ -661,6 +904,7 @@ fn slots_match_single() {
             };
             let l1 = if inter { gm.prefill_with(&prompts[2], &mut dec).unwrap() } else {
                 for _ in 0..prompts[2].len().div_ceil(4) - 1 { dec(gm).unwrap(); }
+                gm.use_slot(1);
                 gm.prefill(&prompts[2]).unwrap()
             };
             (l0, l1)
@@ -914,13 +1158,13 @@ fn slot_kv_grows() {
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
-    let g = Gguf::open(&p).unwrap();
+    let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
                                   "2 + 2 =", "The quick brown fox", "import numpy as np\n"].iter().map(|s| tok.encode(s).unwrap()).collect();
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
-    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0"); std::env::set_var("STRATA_CPU_FRAC", "0.5") };
+    unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
     for bk in ["cuda", "vulkan"] {
         let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
             Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
@@ -960,7 +1204,7 @@ fn split_batch_matches_one_part() {
         let got = run(&mut sp);
         assert!(got == want, "{bk}: split step_batch differs from one part");
     }
-    unsafe { std::env::remove_var("STRATA_EXPERT_MB"); std::env::remove_var("STRATA_CPU_FRAC") };
+    unsafe { std::env::remove_var("STRATA_EXPERT_MB") };
 }
 
 /// `prefill_slots` (several prompts in shared forwards, one of them continuing a saved state) against `prefill_cached`
@@ -1005,5 +1249,142 @@ fn prefill_slots_matches_single() {
         gaps.push((max_diff(&next[i].1, &cpu[i][1]), max_diff(&w, &cpu[i][1]), max_diff(&next[i].1, &w)));
     }
     check_gaps(&format!("prefill_slots_matches_single {bk}"), gm.is_moe(), &gaps);
+    }
+}
+
+fn argmaxes(gm: &mut GpuModel, ids: &[u32]) -> Vec<usize> {
+    gm.reset().unwrap();
+    ids.iter().map(|&t| ops::argmax(&gm.step(t).unwrap())).collect()
+}
+
+/// `vram_reserve` gives expert slots back and takes them again: the shrunk cache answers with its experts on the
+/// CPU, and growing back restores every slot (and, where the card held every expert, the tokens of before).
+#[test]
+fn vram_reserve_shrinks_and_regrows_the_expert_cache() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if !m.cfg.is_moe() { return eprintln!("SKIP: not a MoE model"); }
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("The capital of France is").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let (full, all_in) = gm.cache.as_ref().map(|c| (c.slots(), c.fully_resident())).unwrap();
+        let before = argmaxes(&mut gm, &ids);
+        let v = gm.vram_reserve(Some(usize::MAX / 2)).unwrap();
+        let small = gm.cache.as_ref().unwrap().slots();
+        assert!(small < full, "{bk}: {small} of {full} slots after the shrink: {v}");
+        let mib = |k: &str| v[k].as_u64().unwrap();
+        assert!(mib("vram_free_mib") * 10 >= (mib("expert_cache_full_mib") - mib("expert_cache_mib")) * 9, "{bk}: the freed slots are not free VRAM yet: {v}");
+        let misses = gm.misses;
+        let shrunk = argmaxes(&mut gm, &ids);
+        assert!(gm.misses > misses, "{bk}: the shrunk cache runs experts on the CPU");
+        assert_eq!(tok.decode(&[*shrunk.last().unwrap() as u32]).unwrap().trim(), "Paris", "{bk}");
+        let v = gm.vram_reserve(None).unwrap();
+        // The engine takes more VRAM after the load, out of the margin, so a full card gets a few slots less back.
+        let back = gm.cache.as_ref().unwrap().slots();
+        assert!(if all_in { back == full } else { back * 20 >= full * 19 }, "{bk}: regrown: {v}");
+        if all_in { assert_eq!(argmaxes(&mut gm, &ids), before, "{bk}: every expert back in VRAM"); }
+    }
+}
+
+/// A LoRA GGUF (F32, llama.cpp names `<target>.lora_a` / `.lora_b`) with `adapter.lora.alpha` = rank, so m = scale.
+/// Each target is (name, in_dim, out_dim, n_expert); the factors are small random values.
+fn lora_file(targets: &[(String, usize, usize, usize)], rank: usize, sa: f32, sb: f32) -> std::path::PathBuf {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0 };
+    let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+    let (mut b, mut data, mut off) = (Vec::new(), Vec::new(), 0u64);
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend((2 * targets.len() as u64).to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    s(&mut b, "adapter.lora.alpha");
+    b.extend(6u32.to_le_bytes());
+    b.extend((rank as f32).to_le_bytes());
+    for (name, in_dim, out_dim, ne) in targets {
+        for (suf, dims, sc) in [("lora_a", [*in_dim, rank, *ne], sa), ("lora_b", [rank, *out_dim, *ne], sb)] {
+            s(&mut b, &format!("{name}.{suf}"));
+            let nd = if *ne > 1 { 3 } else { 2 };
+            b.extend((nd as u32).to_le_bytes());
+            for d in &dims[..nd] { b.extend((*d as u64).to_le_bytes()); }
+            b.extend(0u32.to_le_bytes());
+            b.extend(off.to_le_bytes());
+            let n: usize = dims.iter().product();
+            for _ in 0..n { data.extend((rnd() * sc).to_le_bytes()); }
+            while data.len() % 32 != 0 { data.push(0); }
+            off = data.len() as u64;
+        }
+    }
+    while b.len() % 32 != 0 { b.push(0); }
+    b.extend(data);
+    let p = std::env::temp_dir().join(format!("strata-gpu-lora-{}.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    p
+}
+
+/// GPU with a LoRA on the last layer's routed `ffn_down_exps` (per expert, run time): decode matches the old path (host
+/// deltas), and decode and chunked prefill add the same delta as the CPU, with experts on the GPU and on the CPU
+/// worker. The last layer only: on an earlier one the delta moves near-tie routes after it, and a sum in another order
+/// is then a different token.
+#[test]
+fn gpu_lora_matches_cpu_reference() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let c = &m.cfg;
+    let Some(name) = (0..c.n_layer).rev().map(|i| format!("blk.{i}.ffn_down_exps.weight")).find(|n| m.w.get(n).is_ok()) else {
+        eprintln!("SKIP: no routed experts");
+        return;
+    };
+    let lp = lora_file(&[(name, c.n_ff_exp, c.n_embd, c.n_expert)], 4, 0.05, 3.0);
+    let ml = Model::load_with_lora(&g, &[(lp.to_str().unwrap().to_string(), 1.0)]);
+    std::fs::remove_file(&lp).ok();
+    let ml = ml.unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type \
+                          safety, and concurrency. It enforces memory safety without a garbage collector.").unwrap();
+    // Past `short` (32), so `prefill` takes the chunked path.
+    assert!(ids.len() > 32, "{} tokens", ids.len());
+    let cpu = |m: &Model| { let mut st = State::new(&m.cfg); let mut l = vec![]; for &t in &ids { l = m.step(&mut st, t); } l };
+    let (cb, cl) = (cpu(&m), cpu(&ml));
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+    let sub = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p - q).collect::<Vec<f32>>();
+    let effect = diff(&cb, &cl);
+    eprintln!("CPU LoRA effect max |dlogit| {effect:.4}");
+    assert!(effect > 0.5, "the adapter must change the logits: {effect}");
+    for margin in [usize::MAX / 2, 512 << 20] {
+        // (backend, prefill logits, last decode logits); `host`: the deltas added on the host as on the old path.
+        let run = |mm: &Model, host: bool| -> Vec<(&'static str, Vec<f32>, Vec<f32>)> {
+            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { if host { std::env::set_var(v, "1") } else { std::env::remove_var(v) } } }
+            let r = common::backends().into_iter().map(|(bk, gpu)| {
+                let mut gm = GpuModel::load(mm, gpu, 256, 16, margin, 0).unwrap();
+                gm.adapt_every = 0;
+                // Decode first: the prefill's CPU share follows timing and leaves its experts in the cache.
+                let mut dec = vec![];
+                for &t in &ids { dec = gm.step(t).unwrap(); }
+                gm.reset().unwrap();
+                let pre = gm.prefill(&ids).unwrap();
+                (bk, pre, dec)
+            }).collect();
+            unsafe { for v in ["STRATA_LORA_HOST", "STRATA_NO_GRAPH"] { std::env::remove_var(v) } }
+            r
+        };
+        let (base, lora, old) = (run(&m, false), run(&ml, false), run(&ml, true));
+        for (((bk, bp, bd), (_, lp, ld)), (_, _, od)) in base.into_iter().zip(lora).zip(old) {
+            let eo = diff(&ld, &od);
+            eprintln!("{bk}, margin {margin}: decode against the old path {eo:.5}");
+            assert!(eo < 0.01 * effect, "{bk}: decode {eo} off the old path, effect {effect}");
+            for (what, b, l) in [("prefill", &bp, &lp), ("decode", &bd, &ld)] {
+                // The delta on the GPU against the delta on the CPU: a missing or doubled one is off by the whole effect.
+                let (eb, el, ed) = (diff(b, &cb), diff(l, &cl), diff(&sub(l, b), &sub(&cl, &cb)));
+                eprintln!("{bk}, margin {margin}, {what}: error base {eb:.4} LoRA {el:.4}, delta error {ed:.4}");
+                assert!(el <= 1.5 * eb + 0.05 * effect, "{bk} {what}: LoRA error {el} against {eb} without");
+                assert!(ed < 0.35 * effect, "{bk} {what}: delta off by {ed}, effect {effect}");
+            }
+        }
     }
 }

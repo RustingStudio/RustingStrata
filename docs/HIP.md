@@ -1,25 +1,76 @@
 # HIP (ROCm) backend
 
-`--backend hip` runs the same `src/cuda/kernels.cu` on an AMD card through HIP, without `hipcc`, ROCm headers or a C++
-build step: the kernels are compiled at run time by hiprtc and launched through the HIP runtime, both loaded by name
-(`libamdhip64.so`, `libhiprtc.so`), the way `src/cuda` loads NVRTC. `cargo build --release` is the whole build.
+`--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
+an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
 
-**Status: experimental.** Brought up on an RX 9070 XT (gfx1201, ROCm 7.2.3). With `--fixed-experts --mtp 0`
-(deterministic placement, no speculative verify) the greedy output is **bit-identical to the Vulkan backend** on the
-four local models tried (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B dense, Qwen3.8-27B dense) for the decode
-path, and on the batched prefill path 4 of 5 long prose prompts (64-79 tokens) agree token for token on the 35B
-(head_dim 128), 2 of 2 on the dense 9B and 1 of 2 on the dense 27B: the fifth 35B prompt flips at a near-tie after
-ten tokens, because the matrix cores sum a 16-deep dot product in a different order than Vulkan does (all 5 agree
-with the P·V product left on the CUDA cores), and the 27B flips on its first token with either attention path — at
-head_dim 256 it takes 16-key tiles where Vulkan goes deeper, so its softmax and P·V sum over more steps. With the
-calibrated MTP drafts on (3 on this machine, 1 on Vulkan) the two backends verify different batch shapes, so 1 of
-those 7 probes flips too. HIP's prefill attention is pinned to a CPU f32 reference to 2e-4 by
-`hip::tests::attn_prefill_matches_cpu`. Not yet ported: the host-side pipeline details of the CUDA backend (pinned
-ring staging for `htod`, side stream for `beside`).
+The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
-## What runs
+## Requirements
 
-Everything the Vulkan backend runs, through the same kernels:
+- A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so`.
+- An RDNA card (wave32, gfx10+).
+- For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
+
+You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
+the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
+
+RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
+and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
+
+| Variable | What it does |
+|---|---|
+| `STRATA_HIP` | Path or name of `libamdhip64.so`. Replaces the search. |
+| `STRATA_HIPRTC` | Path or name of `libhiprtc.so`. Replaces the search. |
+| `STRATA_HIP_ARCH` | The card's `gfx` target, for example `gfx1201`. Default: read from the driver. |
+
+## Run
+
+```bash
+rustingstrata serve --model model.gguf --gpu --backend hip
+rustingstrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
+# measure chunk, MTP drafts and the short-prompt threshold once; later runs read strata-<model>-hip.json
+rustingstrata calibrate --model model.gguf --backend hip
+```
+
+HIP is never picked on its own. Without `--backend hip`, CUDA opens when it loads, else Vulkan. The first line of
+output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)`. Every other flag is in
+[USAGE.md](USAGE.md).
+
+## What works and what does not
+
+HIP runs everything the Vulkan backend runs.
+
+- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), GigaChat 4 37B-A4B and
+  Inkling 2 Mini.
+- `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
+  cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
+
+Not supported:
+
+- A model split over two cards. `--device 0,1` is refused. Use CUDA or Vulkan for a split.
+- A card that reports a 64-wide wave. It is refused. Use `--backend vulkan`.
+- GigaChat 4 with the default expert budget on a 16 GB card. See
+  [Run GigaChat 4 on a 16 GB card](#run-gigachat-4-on-a-16-gb-card).
+
+## Output compared with Vulkan
+
+For a repeatable run use `--fixed-experts --mtp 0`. With these two flags:
+
+- Decode: greedy output is bit-identical to Vulkan on the first four models above.
+- Batched prefill: output can differ at a near-tie. Of long prose prompts (64-79 tokens), 4 of 5 agree token for
+  token on the 35B, 2 of 2 on the dense 9B and 1 of 2 on the dense 27B.
+
+With the calibrated MTP drafts on, the two backends verify different batch shapes, and 1 of 7 such probes flips too.
+
+Inkling 2 output under `--fixed-experts` must stay bit-identical to Vulkan. For that reason the flag keeps the older
+kernels and the expert slabs. Without it, greedy text can differ at a near tie. See [Inkling 2](#inkling-2).
+
+## Speed
+
+One process each. Other backends and cards are in [BENCHMARKS.md](BENCHMARKS.md).
+
+Short prompts: Qwen3.6-35B-A3B UD-Q4_K_XL (first two rows) and Qwen3.8-27B UD-IQ3_S, `--ctx 4096 --vram-margin 256`.
+`calibrate` was run for each backend (chunk 4096; HIP picks `--mtp 3`, Vulkan `--mtp 1`).
 
 | | HIP | Vulkan (same machine, same model) |
 |---|---|---|
@@ -27,25 +78,11 @@ Everything the Vulkan backend runs, through the same kernels:
 | Decode, tg 48, calibrated | 209 / 219 tok/s | 199 / 163 tok/s |
 | Qwen3.8-27B dense, pp 1024, prefill / decode | 784 / 39.1 tok/s | 508 / 35.3 tok/s |
 
-Qwen3.6-35B-A3B UD-Q4_K_XL (first rows) and Qwen3.8-27B UD-IQ3_S, `--ctx 4096 --vram-margin 256`, one process each,
-`calibrate` run for each backend (chunk 4096; HIP picks `--mtp 3`, Vulkan `--mtp 1`). Each cell is pp / the decode that
-follows it, so the second value is throughput at that depth. The pp 1024 row runs first in the process, before expert
-placement has settled, so it understates both backends (1577-2072 tok/s was measured for HIP there when it was not the
-first row); pp 4096 is the honest short-prompt number and is 1.29x Vulkan's. Decode is within a few percent in either
-direction — the spread over repeated runs is larger than the difference, because each backend finds its own expert
-placement and that moves the MTP draft acceptance. A dense model's prefill is 1.5x ahead and its decode 11% ahead.
+The decode row is the decode that follows each prompt. The pp 1024 run is the first in the process, before expert
+placement settles, so it understates both backends. HIP measured 1577-2072 tok/s there when it was not the first run.
 
-`serve` works too, checked on Qwen3.5-9B: `GET /v1/models`, non-streaming and streaming (`stream: true`) chat
-completions, and the prompt cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
-
-## Long prompts
-
-Prefill degrades with prompt depth on both backends (attention is the only depth-dependent term), and the prefill
-attention now runs both of its products on the card's matrix cores (below). Its per-position cost is now below
-Vulkan's, which is where the depth-dependent deficit used to be.
-
-Qwen3.6-35B-A3B UD-Q4_K_XL, `--mtp 0 --reps 1 --vram-margin 256`, KV `f16`, `--fixed-experts` (two runs where a
-range is given, one process each):
+Long prompts: Qwen3.6-35B-A3B UD-Q4_K_XL, `--mtp 0 --reps 1 --vram-margin 256`, KV `f16`, `--fixed-experts`. A range
+is two runs.
 
 | pp | HIP | Vulkan | HIP, everything on the CUDA cores (`STRATA_HIP_WMMA=0`) |
 |---|---|---|---|
@@ -54,197 +91,125 @@ range is given, one process each):
 | 131072 | 872 tok/s | 731 tok/s | (not run) |
 | decode at 8k / 32k / 128k | 68-73 / 64 / 48 tok/s | 71-72 / 68 / 44 tok/s | 74 / 64-65 / - |
 
-Fitting the per-token cost against depth gives a slope of 4.7 ns per position over 8k -> 32k (6.3 over 8k -> 128k)
-for HIP against 5.6 (7.3) for Vulkan and 20-21 for HIP with the attention on the CUDA cores: **3.4x on prefill at
-depth** (pp 32k 794 -> 2029 tok/s, pp 8k 1308 -> 2647, same placement in the same build), the score product worth 2x
-of it (pp 32k 794 -> 1677) and the P·V product the rest (1677 -> 2029). HIP is now ahead of Vulkan at every depth
-tried — 1.23x at 8k, 1.22x at 32k, 1.19x at 128k — and at parity or ahead on decode; the earlier numbers in this file
-(pp 32k 720 tok/s, pp 128k 173, gen 80.8, slope 33 ns) were taken on the CUDA cores and are the ones to compare
-against. `--chunk 0`-style token-by-token prefill is still not the answer, but a shorter `--ctx` and `--kv q8` both
-buy expert slots back.
+A 128k prompt costs more VRAM in the KV cache than a 16 GB card has left for experts, so most experts stream from
+host memory. A shorter `--ctx` or `--kv q8` gives expert slots back. Token-by-token prefill (`--chunk 0`) does not
+help.
 
-Two caveats on the numbers: `--fixed-experts` only means "same residents, no re-placement during the run", so the
-spread between two runs of the same build was up to 10% before the P·V port (1502 vs 1677 at 32k) — expert placement
-and host page-cache state, not the kernel — and has been under 1% since (2029 vs 2026), which is itself a sign of how
-much of the prefill used to wait on the CPU-side copies; and a prompt's depth cost is the fit over the two depths,
-not either point. A 128k prompt costs more VRAM in
-the KV cache than a 16 GB card has left over for experts, so the run above streams most of them from host memory.
+Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
+activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
+It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
 
-## How it works
+| | pp 512 | pp 4096 |
+|---|---|---|
+| int8 WMMA | 3295 tok/s | 3196 tok/s |
+| f16 GEMM (`STRATA_MMQ=`) | 2589 tok/s | 2338 tok/s |
 
-- `src/hip/compat.h` is prepended to `kernels.cu`: it supplies the CUDA intrinsics the source uses (`__shfl_*_sync`,
-  `__ballot_sync`, `__dp4a`, `__byte_perm`, `__vsub4`, `__vadd4`, `__nanosleep`, `__trap`, the f16 conversions) with
-  their AMD equivalents, and sets `__CUDA_ARCH__` to the pre-Volta level so the source takes its portable paths:
-  per-lane shared loads instead of `ldmatrix`, plain copies instead of `cp.async`, and the CUDA-core multiplicands
-  instead of `mma.sync`.
-- The kernels compile as **wave32** (lane = `threadIdx.x & 31`), which is the default wavefront size on RDNA and the
-  assumption the CUDA source already makes about a warp. The backend refuses a device that reports a 64-wide wave.
-- **Matrix cores**: the prefill GEMM (`gemm_q` in `kernels.cu`) takes an AMD branch under `GEMM_WMMA`: `D[16x16] +=
-  A * B^T` through `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12` (the gfx11 form on RDNA3). Both operands are rows
-  of 16 halves, which is exactly how the kernel stages X (positions) and W (output rows) in shared memory — no
-  transpose, and the same tile loop and epilogue shape as the CUDA path. A warp owns 32x32 outputs (2x2 tiles) in the
-  big-tile kernel and 16x16 in the small-tile one; a lane supplies 8 halves of its own row of each operand (gfx12
-  splits the k dimension across the two half-waves) and holds 8 results, column `lane & 15`, rows `8*(lane>>4) + i`.
-  `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications: 737 -> 1684 tok/s prefill at pp 1024 on the RX 9070
-  XT, and 5 of 6 prompts bit-identical between the two.
-- **Matrix-core prefill attention** (`attn_prefill_t`): the same WMMA computes both products. Q·Kᵀ is one 16-query
-  x 16-key instruction against the 16-half `qs`/`ks` rows; P·V takes A = P from a half staging tile (the `ps` tile the
-  Volta path already had, unused on HIP until now, written from the softmax registers as half pairs) and B = Vᵀ read
-  down a column of the `vs` tile (`strata_ld_wmma_t`, one half a key apart, since that operand's rows are head
-  dimensions).
-  Both results land in AMD's layout — 8 a lane, rows `8*(lane>>4) + i`, column `lane & 15` — rather than the m16n8k16
-  layout the softmax, the causal mask and the epilogue are written for, so each 16x16 result tile is staged in f32
-  and read back as `s[ng][2h + e] == S[warp*16 + g + 8h][ng*8 + 2t + e]` (scores) or `o[d][2r + e]` (P·V). One warp
-  staging tile serves both stages (`FA_BQ` x (`FA_BKL` + 8) floats, 6-10 KiB added to the block's dynamic shared
-  memory), and it is why head_dim 256 prefill takes 16 keys a step (`FA_BK_FOR`, as on Turing's 64 KB blocks): 32
-  keys would need 78 KiB of a block's 64. `STRATA_HIP_WMMA=0` runs the same numerics on the CUDA cores; the
-  CPU-reference test covers both.
-- The CUDA-core P·V path (`ldsm4t` + `mma16816`) is still there for `STRATA_HIP_WMMA=0` and for CUDA, and it is
-  worth knowing how it is shaped: on HIP it reads the two halves of a transposed register as *adjacent* keys, which is
-  what the `ldmatrix.trans` fragments mean. An emulation that read them two rows apart (every even key counted twice,
-  every odd one never) shipped with the first HIP commit: it moved no token on the short prompts the parity checks
-  used, and on the batched prefill it made every long prompt disagree with Vulkan. `hip::tests::
-  attn_prefill_matches_cpu` pins it now.
-- `src/cuda/kernels.cu` keeps one source for both backends: the few places that cannot be shared are behind
-  `#if STRATA_HIP` (f16 conversions, the per-lane fragment loads, `mma884`, the KV f16x2 math, the L2 prefetch hint),
-  so the CUDA build's preprocessed source is unchanged.
-- The code object is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`, keyed by the source, the `gfx` target
-  and the hiprtc version.
-- `calibrate --backend hip` measures chunk, MTP drafts and the short-prompt threshold on this machine and writes
-  `strata-<model>-hip.json`; later runs read it, as they do for the other backends.
-- Large `htod`s go through a 64 MB pinned ring (the DMA reads it while the host fills the next region), so expert
-  streaming does not stop the CPU side; small copies are queued asynchronously on the same stream, and `memset` is
-  stream-ordered (the null-stream `hipMemset` could land after a copy queued for the same buffer).
+Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
+unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
 
-## Requirements
+`STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
+int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
 
-- A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so` on the loader path, in `/opt/rocm/lib`, or named by
-  `STRATA_HIP` and `STRATA_HIPRTC`. The card must be RDNA (wave32, gfx10+); head_dim 256 prefill attention uses a
-  16-key tile because a 32-key tile needs 72 KiB of shared memory and a block may use 64 KiB.
-- The device's `gfx` target is read from the driver's device properties; `STRATA_HIP_ARCH=gfx1201` overrides it.
+## Run GigaChat 4 on a 16 GB card
 
-## Switches
+```bash
+STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
+```
 
-- `STRATA_HIP_SYNC=1` waits after every launch, so a hardware exception names the kernel that raised it.
-- `STRATA_HIP_TRACE=1` names every launch before it goes out (grid, block, shared memory).
-- `STRATA_HIP_GRAPH=0` runs the forward every time instead of capturing it (capture is on by default, +5% decode).
-- `STRATA_NO_GRAPH=1` turns capture off for both GPU backends.
-- `STRATA_HIP_WMMA=0` uses the CUDA-core multiplications in the prefill GEMM and in both products of the prefill
-  attention instead of the matrix cores.
-- `STRATA_DS_FAST_KERNELS=0` runs Inkling 2 on the older attention and controller kernels (see "Faster Inkling 2
-  kernels" below); `1` forces the faster ones under `--fixed-experts` too.
+GigaChat 4 37B-A4B Q4_K_M (23 GB) does not fit in VRAM. The plain weights and part of the experts sit on the card.
+The rest of the experts are streamed to it or run on the CPU. The model is described in [MODELS.md](MODELS.md).
 
-## Why the prefill GEMM does not use int8 matrix cores
+On HIP, cap the expert cache by hand with `STRATA_DS_GPU_EXPERTS`. The default budget (95% of free VRAM) fills the
+card: the cache takes about 1.6x the bytes it counts, and about 1.6 GiB of scratch and state is outside the budget.
 
-The CUDA backend runs integer weight types as int8 `mma.sync` because NVIDIA's int8 tensor cores are 2-4x its f16 ones
-and its layout puts each lane's 4 results over 2 rows and 2 columns, so the per-16-weight scale and min the K-quants
-carry cost 2 multiplications a result. On RDNA4 both premises fail:
+| `STRATA_DS_GPU_EXPERTS` | Result |
+|---|---|
+| unset | A 512-token prompt ran at 29.6 tok/s and decode at 15.5 (with the host-side fallback of the next table). |
+| `8` | Reached 14.5 GiB of the 16 GiB within the first prompt chunk. |
+| `4` | Peaks at 7.9 GiB including 1.1 GiB held by the desktop. |
 
-- `v_wmma_i32_16x16x16_iu8` is only **2x** `v_wmma_f32_16x16x16_f16` (137 vs 57 TMAC/s on gfx1201,
-  `tools/hip/wmma_rate.cpp`).
-- AMD's WMMA layout gives a lane 8 results in 8 *different rows*, so the scale of each result is different and the
-  rescale costs ~8 scalar operations per result — per 16-key group, not once per GEMM.
+`bench --backend hip --ctx 8192 --mtp 0 --pp 4096 --tg 4 --reps 1`, `STRATA_DS_GPU_EXPERTS=4` unless noted, one run
+each. The last row is the default. `STRATA_MLA_SIMT=1` selects the one-wave-a-head kernel, with the same greedy output.
 
-Measured in the kernel's own inner-loop shape (`tools/hip/wmma_rescale.cpp`): int8 without its epilogue runs in 0.35x
-the time of f16, with a vector-friendly rescale 6.6x *slower*, with the layout the source uses 13-16x slower. The
-integer path cannot pay for itself here, so `GEMM_TC` stays 0 on HIP and the prefill GEMM dequantizes to f16 in shared
-memory and runs on the f16 matrix cores, which is what puts it ahead of the Vulkan backend.
+| | pp 4096 (tok/s) | decode after it (tok/s) |
+|---|---|---|
+| MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
+| fused MLA, one-wave-a-head kernel (`mla_qpack`) | 198.4, 200.5 | 18.9 |
+| fused MLA on the matrix cores (`mla_attn_wmma`) | 338.7 | 19.9 |
 
-That verdict is about GGUF K-quants dequantized on the fly, and there is a known way out of it: **repack the weights**.
-Strata runs int8 matrix cores for prompt experts on gfx12 (its `STRATA_PF_FUSED`, on by default for its own IQ3_S,
-IQ3_XXS and Q2_0 packs) and measures a 4K prompt 1,612 -> 1,353 ms (+19.1%, 8-8.5% at 16K/32K), because a pack can be
-laid out for the fragment (A = 16 weight rows, so a lane's eight results share one token's activation scale) instead
-of the per-16-weight K-quant rescale that kills it here. Doing that in this engine would mean a repack pass and our own
-pack format — a project, not a kernel — but it is the shape of the evidence that would reopen `GEMM_TC`.
+Long prompts, same settings with `--ctx` set to fit. The rows "indexer grid fixed" and "`idx_score_dec`" are the
+default.
 
-## What is left, measured
+| | pp 32768 | pp 65536 |
+|---|---|---|
+| prefill, one-wave-a-head kernel | 162.3 tok/s | - |
+| prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
+| decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
+| prefill, indexer grid fixed | 319.4 tok/s | 274.8 tok/s |
+| decode, `idx_score_dec` | 17.4 tok/s | 16.1 tok/s |
+| prefill, `STRATA_IDX_WMMA=1` | 372.1 tok/s | - |
+| peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
 
-Profiled on the same 35B prefill (`rocprofv3 --kernel-trace`, pp 4096): 54% of the kernel time is the quantized
-prefill GEMM (already on the matrix cores), 12% the gated delta-rule scan `deltanet_seq`, 10% the prefill attention
-(ported), and nothing else above 3%. Of a decode step's wall time, ~90% is not GPU at all — `moe_combine` spends most
-of its time waiting on the CPU expert worker, which is an expert-tier question, not a kernel one.
+`STRATA_IDX_WMMA=1` computes the indexer scores of a prompt on the matrix cores, with f16 products. Where scores are
+close, it changes which keys a query selects. On a 3k-token prompt, 24% of the top-2048 key sets are identical to the
+default f32 kernel's. The mean overlap is 99.7% and the lowest 77%. Greedy output flips at the first near-tie, so the
+switch is off by default.
 
-`deltanet_seq` is the one kernel left worth a look, and it has now been measured properly rather than guessed at
-(`tools/hip/deltanet.cpp`, which times the scan alone at the 35B's shape):
+Fix `STRATA_DS_CPU_SHARE` for a repeatable run. By default the CPU's share of the missed experts adapts to timing,
+and the CPU computes them at a different precision. Two default runs can differ after a near-tie.
 
-- its per-token latency (~1750 cycles) is **not** memory: a variant that re-reads token 0's q/k/v every step, so the
-  reads stay in L1, runs just as fast (1.00x), even though the scan as written re-reads them from 128 blocks.
-- no rearrangement of the scan wins: 32 floats a lane instead of 16 (half the blocks, one wave on 60 CUs) is 0.81x,
-  hoisting the loop's `tok * stride` address math into pointer increments is 0.93x, splitting the dot-product
-  accumulators is 0.96x, combinations worse.
-- the parts with headroom are the two dependent warp-reduction rounds (1.33x if both are removed, wrong results) and
-  the per-token `expf(g)` for the decay (1.12x). Both are properties of the *sequential* recurrence: they only go
-  away with the chunked WY/UT-transform form (a small triangular inverse plus a few matmuls over a chunk), which
-  wants f32 for the state and therefore does not get tensor cores.
+### Faster prefill
 
-Since the whole kernel is 12% of prefill, that rewrite's ceiling is ~4% of prefill. Left alone deliberately — and
-Strata, which did write it (chunked scans on the gfx11 matrix cores in `gdn_tc.cuh` and the gfx12 ones in
-`gdn_wmma12.inc`, both MIT), measures exactly that: their recurrence is 1.6x faster on an RDNA3 iGPU for a **1.4-2.1%**
-gain in whole-prompt time (docs/DETAILS.md), it is off by default because the rounding differs from the token-by-token
-FP32 scan, and on CUDA it is 0.73-0.87x, i.e. slower.
+- `STRATA_DS_PIN=1` page-locks the experts in the mapped model file at load (93 tensors, 21.2 GB, 2.0 s). The pages
+  stay locked in RAM for the life of the process, so it is off by default. Greedy output does not change.
+- `STRATA_DS_CHUNK` sets the prompt chunk in tokens (default 1024). With `STRATA_DS_PIN=1` and budget 4, more than
+  1536 does not help: 447.2 tok/s at 2048, 448.1 at 3072 and 411.8 at 4096.
 
-## Next
+At pp 4096, `--ctx 5120`, one run each:
 
-1. A side stream for `beside`, so expert uploads overlap with compute in prefill (the run-to-run spread collapsing
-   from 10% to 1% with the faster attention says the copies now wait on the CPU less than they used to).
-2. Decode on an MoE model: the expert residency policy, not a kernel. That is where the multi-x is (see the reference
-   numbers from Strata in the handoff).
+| | prefill (tok/s) | decode (tok/s) | peak VRAM |
+|---|---|---|---|
+| `STRATA_DS_GPU_EXPERTS=4`, chunk 1024 | 335.9 | 19.3 | 7.9 GiB |
+| budget 4, `STRATA_DS_CHUNK=1536` | 365.8, 368.9 | 19.6, 19.4 | 8.1 GiB |
+| budget 6, chunk 1024 | 338.0 | 20.7 | 11.3 GiB |
+| budget 6, chunk 1536 | 383.5 | 20.8 | 11.5 GiB |
+| budget 4, chunk 1536, `STRATA_DS_PIN=1` | 452.0 | 24.7 | 8.1 GiB |
 
-## Inkling 2 decode
+## Inkling 2
 
-Inkling 2 Mini UD-Q4_K_XL, 9070 XT, X470 (PCIe 3.0) with dual-channel DDR4 (36 GB/s read), `bench --pp 512 --tg 64`.
-The core layers (6..18, run three times) and the prelude keep all 128 experts in VRAM as slabs. What does not fit runs
-as hybrid layers: the host routes, the GPU runs the cached experts and the CPU the rest. These are the coda, layers
-20-23 of which are Q8_0 at 8.5 MB an expert.
+Inkling 2 Mini UD-Q4_K_XL, 9070 XT, X470 (PCIe 3.0) with dual-channel DDR4 (36 GB/s read). The model and its command
+are in [MODELS.md](MODELS.md).
+
+### Expert pool
+
+By default every layer keeps its most used experts in VRAM, and the CPU computes the rest. The routing counts are
+saved as `~/.cache/rusting_strata/inkling2-profile-*.f32` when the model unloads. They place the experts of the next
+load, so the first run of a model is slower.
+
+| 12 GB weight budget, desktop holds 3 GB | pp 512 | pp 4096 | decode |
+|---|---|---|---|
+| slabs and hybrid layers | 443 tok/s | 438 tok/s | 39.8 / 38.9 tok/s |
+| pool, no profile yet | 329 | 378 | 49.7 / 55.7 |
+| pool, profile of one earlier run | 436 | 426 | 60.5 / 58.9 |
+
+Decode is the decode after the prompt of each column. With the pool, greedy text is not bit-identical to Vulkan.
+`--fixed-experts` keeps the slabs, and its text is. `STRATA_INK_SLABS=1` keeps the slabs and pools only the layers
+they leave out.
+
+A slab is a layer with all 128 experts in VRAM. The first row above is this older layout. Its decode, with
+`bench --pp 512 --tg 64`, before and after changes to the expert split and the VRAM cache:
 
 | | 18 slabs (desktop holds 3.3 GB) | 22 slabs (desktop idle) |
 |---|---|---|
 | before | 34.5 tok/s | 48.2 tok/s |
 | after | 39.5 tok/s | 51.8 tok/s |
 
-A token at 18 slabs: 13.5 ms of kernels, then ~9 ms of CPU experts (32 of the coda's 48, 260 MB at 29 GB/s, near the
-DRAM limit). What changed, largest first:
+### Prompt chunk size
 
-- Copying a missed expert up for one use cost 2.5 ms and the CPU 0.25 ms. The share controller balanced the two sides'
-  times, but a layer has about six misses, so it settled on one copy in most layers and a sync in every one. `plan`
-  now picks the split from the measured cost of one expert on each side (`stage_count`): here, no copies.
-- The VRAM cache froze with what prefill touched first. `Dev::admit` gives a slot to an expert used more often than
-  the coldest resident one. The coda routes are skewed (100 experts out of 768 take 60-67% of the uses), and layers
-  18-19 went from about 9 to 15 of their 16 uses on the GPU. Q8_0 layers cannot take NVFP4 slots, and no VRAM is left.
-- The core passes run as one graph in the hybrid step (`core_graph`): 0.8 ms.
+`STRATA_DS_PF_TOKENS` sets the rows of a prompt chunk (default 2048 on one card). The scratch costs about 0.55 GB of
+VRAM per 1024 rows. The chunk halves when it does not fit.
 
-### The expert pool
-
-Since then, every layer keeps only its most used experts in VRAM (`inkling2/forward/pool.rs`), and a decode token
-never comes back to the host:
-
-- `ink_route` routes on the device, and `ink_slots` looks each expert up in the layer's slot table. An expert that
-  is not in VRAM goes to the CPU worker (`worker.rs`) through the mailbox of `cpu_worker`, with the routing and
-  the activation. `ink_ffn_sum_mb` waits for the worker's sum only in a layer run that missed. The token is one
-  graph.
-- After each token the routing counts (decayed per token) decide the placement. Up to 4 missed experts go into free
-  slots and 2 into the slots of less used ones. The long counts are saved as
-  `~/.cache/rusting_strata/inkling2-profile-*.f32` when the model goes, and they place the next load.
-- A prompt chunk runs from the same slots. The chunk's other experts are copied into 32 staging slots a pool, in
-  rounds, before the GEMMs run.
-
-| 12 GB weight budget, desktop holds 3 GB | pp 512 | pp 4096 | decode |
-|---|---|---|---|
-| slabs and hybrid layers (above) | 443 tok/s | 438 tok/s | 39.8 / 38.9 tok/s |
-| pool, no profile yet | 329 | 378 | 49.7 / 55.7 |
-| pool, profile of one earlier run | 436 | 426 | 60.5 / 58.9 |
-
-Decode after the prompt of each column. At this budget the pool holds 68% of each layout's experts and keeps 98% of
-a token's expert uses in VRAM; the CPU worker takes 1.8 ms a token. Greedy text is no longer bit-identical to
-Vulkan: the placement decides which experts round on the CPU. `--fixed-experts` keeps the slabs and is.
-`STRATA_INK_SLABS=1` keeps the slabs and pools only the layers they leave out.
-
-### Prompt chunks of 2048 rows
-
-A prompt chunk copies each layer run's missing experts into the staging slots, and a chunk of 256 rows already
-touches most of a layer's 128 experts, so the copies repeated every 256 tokens. Prompt chunks now have 2048 rows
-(`STRATA_DS_PF_TOKENS`); the scratch costs about 0.55 GB of VRAM per 1024 rows, and the chunk halves when it does
-not fit. 9.5 GB weight budget, desktop at 2.2 GB, `bench --pp 512,4096 --tg 32`:
+9.5 GB weight budget, desktop at 2.2 GB, `bench --pp 512,4096 --tg 32`:
 
 | rows | pp 512 | pp 4096 | decode | peak VRAM, card |
 |---|---|---|---|---|
@@ -252,53 +217,113 @@ not fit. 9.5 GB weight budget, desktop at 2.2 GB, `bench --pp 512,4096 --tg 32`:
 | 2048 | 387 | 767 | 48.9 | 14.61 GB |
 | 4096 | 393 | 891 | 48.8 | 15.48 GB |
 
-At 2048 rows a core layer run still misses 40-45 of the ~125 experts it uses (6-7% of the uses); most of those
-serve 9 or more rows.
+The code clamps `STRATA_DS_PF_TOKENS` to 2048, so this build cannot repeat the 4096 row.
 
-The missed experts are copied on a second stream (`Backend::htod_side`) into two halves of the staging slots: the
-residents run while the first two rounds copy in, then each round runs while the next one fills the other half.
-pp 4096 went from 775 to 834 tok/s (same routing profile, greedy text unchanged); with the copies left out it would
-be 1105. What is left is the host's copy into the pinned ring (one thread, about 10 GB/s; more threads did not help)
-and the routing read at each layer, before which no copy can start.
+`STRATA_INK_PIN=1` page-locks the pooled experts in the mapped file (15.8 GB in 1.8 s): pp 4096 855 tok/s, decode
+51-53. That much RAM stays locked while the model is loaded, so it is off by default.
 
-`STRATA_INK_PIN=1` page-locks the pooled experts in the mapped file (`hipHostRegister`, read-only; 15.8 GB in
-1.8 s), so the staging copies and the pool's swaps between tokens are DMAs from the file's pages: pp 4096 855 tok/s,
-decode 51-53. It keeps that much RAM locked while the model is loaded, so it is not the default. 64 or 96 staging
-slots instead of 32 were slower (838, 823): each one is a pool slot less.
+### Faster kernels
 
-Left: `ink_mix` runs 120 times a token at 12 µs in one workgroup (about 1 ms, but a faster reduction order breaks the
-bit parity with Vulkan), and a first run without a profile.
+By default HIP runs Inkling 2 on the faster attention and controller kernels. They sum in another order, so greedy
+text can differ from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels.
+`STRATA_DS_FAST_KERNELS=0` selects the older kernels, and `1` the faster ones under `--fixed-experts` too.
 
-### Faster Inkling 2 kernels
-
-By default HIP runs Inkling 2 on the kernels that the CUDA backend uses only with two cards (`InkFlags`): the
-key-parallel prompt attention `ink_attn_prefill_128_kp16`, the tiled loop controllers for prompt chunks and the
-128-key decode attention `ink_attn_128`. They sum in another order than the older kernels, so greedy text can differ
-from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels, and its output stays
-bit-identical to Vulkan. `STRATA_DS_FAST_KERNELS` switches them as on CUDA.
-
-The prompt attention was 54% of the kernel time of a 4096-token prompt. With the faster set, `bench --pp 512,4096
---tg 64`, alternating runs with a browser open on the desktop:
+`bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
 
 | | pp 4096 | decode |
 |---|---|---|
 | older kernels | 701, 908, 1001 tok/s | 51-62 tok/s |
 | faster kernels | 1531, 1648, 1686 tok/s | 52-66 tok/s |
 
+## Integrated GPUs
+
+An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is system RAM from the GTT pool.
+
+- Free memory is read from the GTT pool, capped by the host's available RAM. amdgpu's VRAM figure is only the BIOS
+  carve-out (512 MB by default). `MemAvailable` still counts the pages of the model file this process reads, so a
+  pool sized from it can over-allocate by the model's size and reclaim those pages back; leave a margin for them.
+- `STRATA_MAP_EXPERTS=1` registers the expert tensors' pages of the mapped model file with the device, and the
+  kernels read every expert there. The experts take no device memory and are not copied at load. The CPU and the GPU
+  share the page cache. The registered pages do not count against the GTT pool.
+- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check). Registered pages cannot be reclaimed, so a
+  model larger than RAM would leave nothing for the rest of the machine; the switch then falls back to the expert
+  pool with a message. A registration that fails does the same, and releases the ranges it had registered already.
+- Not measured: what happens when the host runs short of memory while the pages are registered.
+
+Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
+set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it: that variable asks for the expert
+pool, and the log line says the switch is ignored.
+
+```bash
+STRATA_MAP_EXPERTS=1 rustingstrata serve --model model.gguf --gpu --backend hip
+```
+
+Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP runtime 7.17, not calibrated,
+`bench --pp 4096 --tg 32 --mtp 0 --ctx 8192 --reps 3`:
+
+| | prefill (tok/s) | decode (tok/s) | device memory |
+|---|---|---|---|
+| 12 GB weight budget (`--vram-margin 8192`), 3851 of 10240 experts in the pool | 1014 | 34.6 | 12.0 GB |
+| `STRATA_MAP_EXPERTS=1`, every expert in place | 1031 | 34.9 | 4.3 GB |
+
+Perplexity of 6 chunks of 256 tokens: 4.3020 mapped (the same on two runs), 4.3314 with the pool, 4.3236 with every
+expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 with the pool.
+
+## Errors
+
+| Message or symptom | Fix |
+|---|---|
+| `no HIP runtime: ...` | Install the ROCm runtime, or point `STRATA_HIP` at `libamdhip64.so`. |
+| `hiprtc is required to compile the kernels` | Install hiprtc, or point `STRATA_HIPRTC` at `libhiprtc.so`. |
+| `hipInit: ...` | Check that `rocminfo` lists the card and that your user can open `/dev/kfd`. |
+| `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Set `STRATA_HIP_ARCH`. |
+| `HIP backend needs wave32; <gfx> reports warp size 64` | Use `--backend vulkan`. |
+| `HIP device N: M device(s) present` | Pass a `--device` index that exists. |
+| `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Pass one index, or use CUDA or Vulkan. |
+| `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Drop one of the two flags. |
+| `hiprtc (<gfx>): ...` and a compiler log | Open an issue with the full output. |
+| A fault that names no kernel | Rerun with `STRATA_HIP_SYNC=1`, or `STRATA_HIP_TRACE=1` if the process dies. |
+| Output you suspect the matrix cores of | Compare with `STRATA_HIP_WMMA=0`. |
+| VRAM fills with GigaChat 4 | Set `STRATA_DS_GPU_EXPERTS=4`. |
+
+## Switches
+
+Environment variables for tests and tuning.
+
+| Variable | What it does |
+|---|---|
+| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
+| `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
+| `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
+| `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
+| `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
+| `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
+| `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
+| `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
+| `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
+| `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
+| `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
+| `STRATA_DS_PROF=1` | Prints timers of the forward (route, experts, attention). |
+| `STRATA_DS_CHUNK=N` | GigaChat 4: prompt chunk in tokens. |
+| `STRATA_DS_PIN=1` | GigaChat 4: page-locks the routed experts (about 21 GB of RAM). |
+| `STRATA_MLA_SIMT=1` | GigaChat 4: MLA prompt attention on the one-wave-a-head kernel. |
+| `STRATA_IDX_WMMA=1` | GigaChat 4: prompt indexer scores on the matrix cores. |
+| `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: MLA attention on the CPU. Output matches the GPU until the first near-tie. |
+| `STRATA_DS_FAST_KERNELS` | Inkling 2: `0` older kernels, `1` faster kernels. |
+| `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: per-kernel overrides. See [USAGE.md](USAGE.md). |
+| `STRATA_INK_SLABS=1` | Inkling 2: slabs, and a pool only for the layers they leave out. |
+| `STRATA_INK_PIN=1` | Inkling 2: page-locks the pooled experts. |
+| `STRATA_DS_PF_TOKENS=N` | Inkling 2: rows of a prompt chunk. |
+| `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. |
+| `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |
+| `STRATA_GEMV_LOADW` | Load width of the GEMV kernels, `0` or `1`. |
+
 ## Credits
 
-The compatibility shim follows the structure and several implementations of Strata's
-`include/strata/hip_compat/intrinsics.hpp` (MIT, (c) 2025 Niko1221, https://github.com/Niko1221/Strata), which runs
-CUDA-shaped kernels on the same wave32 targets. See `THANKS.md`.
+The compatibility shim `src/hip/compat.h` follows the structure and several implementations of
+`include/strata/hip_compat/intrinsics.hpp` from the Strata project (MIT, (c) 2025 Niko1221,
+https://github.com/Niko1221/Strata). See [THANKS.md](../THANKS.md).
 
-The two matrix-core ports in this backend were written independently and turned out to match work already in Strata, in
-a different design:
-
-- **Prompt attention on the matrix cores**: their `src/kernels/cuda/qsa_prompt_attn.cu` has the same instruction for
-  gfx11 and gfx12 with the fragment layout noted here (`A` lane l holds `A[l % 16][(l / 16) * 8 + i]`, gfx11
-  `D[2i + l / 16][l % 16]`), default on gfx12 Linux but tied to an int8 KV cache and to keeping q and p as FP16
-  hi+lo parts; it is 7.2-7.5x their portable kernel and +31% prompt throughput at 8.8K tokens. This backend's version
-  works on an f16 KV cache and reuses the CUDA-era m16n8k16 softmax by staging the scores, at ~2x the prefill
-  attention and +22-35% prefill at depth.
-- **A chunked gated delta-rule scan** (`gdn_chunk.cu`, `gdn_tc.cuh`, `gdn_wmma12.inc`): the rewrite this backend
-  measured and declined, with their own numbers agreeing with the estimate (see "What is left, measured").
+Strata also has prompt attention on the matrix cores (`src/kernels/cuda/qsa_prompt_attn.cu`) and a chunked gated
+delta-rule scan (`gdn_chunk.cu`, `gdn_tc.cuh`, `gdn_wmma12.inc`). The matrix-core attention in this backend was
+written independently and matches that work in a different design. The chunked scan was measured and not ported.
