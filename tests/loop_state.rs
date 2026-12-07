@@ -115,26 +115,110 @@ fn check_replay(depth: usize) -> anyhow::Result<()> {
         let stage = format!("1K replay decode step {}", i + 1);
         same_logits(&engine.step(token)?, &expected, depth, &stage);
     }
+    check_reply_cache(&mut engine, &ids, depth)?;
+    check_reference_token(&mut engine, &ids, depth)
+}
+
+fn check_reply_cache(
+    engine: &mut GpuModel<'_>,
+    prompt: &[u32],
+    depth: usize,
+) -> anyhow::Result<()> {
+    let history = 32;
+    let reply = [314, 279, 1025, 1200];
+    let next_turn = [173, 319, 611, 840, 1234];
+    let tail = [980, 1024];
+    let keep = prompt.len() + reply.len() + next_turn.len();
+    let next: Vec<_> = [prompt, &reply, &next_turn, &tail].concat();
+    engine.cache_ram = 0;
     engine.reset()?;
-    engine.prefill(&ids)?;
-    // Compare incremental decoding with a full prefix at the second BF16 trace position.
-    let next_logits = engine.step(314)?;
-    let greedy = next_logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .unwrap()
-        .0;
-    eprintln!("T={depth} incremental next token after 314: {greedy}");
+    engine.prefill_cached(prompt, 0, history)?;
+    for token in reply {
+        engine.step(token)?;
+    }
+    engine.keep_reply(&reply, 0)?;
+    let (warm, reused) = engine.prefill_cached(&next, 0, keep)?;
+    assert_eq!(reused, prompt.len() + reply.len(), "T={depth} reply reuse");
+
     engine.reset()?;
-    let mut extended = ids.clone();
-    extended.push(314);
-    same_logits(
-        &engine.prefill(&extended)?,
-        &next_logits,
-        depth,
-        "40-token prefix",
+    engine.prefill_cached(prompt, 0, history)?;
+    for token in reply {
+        engine.step(token)?;
+    }
+    engine.prefill(&next_turn)?;
+    let expected = engine.prefill(&tail)?;
+    same_logits(&warm, &expected, depth, "next turn after kept reply");
+
+    // A chat template may remove the previous reasoning. Restore the shorter history.
+    engine.reset()?;
+    engine.prefill_cached(prompt, 0, history)?;
+    for token in reply {
+        engine.step(token)?;
+    }
+    engine.keep_reply(&reply, 0)?;
+    let rewritten: Vec<_> = [&prompt[..history], &next_turn[..], &tail].concat();
+    let (warm, reused) = engine.prefill_cached(&rewritten, 0, history + next_turn.len())?;
+    assert_eq!(reused, history, "T={depth} rewritten history");
+    engine.reset()?;
+    engine.prefill(&prompt[..history])?;
+    engine.prefill(&next_turn)?;
+    let expected = engine.prefill(&tail)?;
+    same_logits(&warm, &expected, depth, "next turn after rewritten reply");
+    Ok(())
+}
+
+fn check_reference_token(
+    engine: &mut GpuModel<'_>,
+    ids: &[u32],
+    depth: usize,
+) -> anyhow::Result<()> {
+    engine.reset()?;
+    let prompt = engine.prefill(ids)?;
+    assert_eq!(
+        rusting_strata::ops::argmax(&prompt),
+        314,
+        "T={depth} first reference position"
     );
+    engine.save_state()?;
+    let decode = engine.step(314)?;
+    engine.restore_state()?;
+    let batched_row = engine.prefill(&[314])?;
+    engine.restore_state()?;
+    engine.short = 1 + ids.len();
+    same_logits(
+        &engine.prefill(&[314])?,
+        &decode,
+        depth,
+        "scalar prefill dispatch",
+    );
+    engine.short = 0;
+
+    engine.reset()?;
+    let full = engine.prefill(&[ids, &[314]].concat())?;
+    for (label, logits) in [
+        ("decode", &decode),
+        ("single batched row", &batched_row),
+        ("full prefill", &full),
+    ] {
+        assert!(
+            logits.iter().all(|x| x.is_finite()),
+            "T={depth} {label} non-finite"
+        );
+        let expected = rusting_strata::ops::argmax(logits);
+        let (max_abs, square_sum) =
+            logits
+                .iter()
+                .zip(&decode)
+                .fold((0.0f32, 0.0f64), |(max, sum), (&a, &b)| {
+                    let delta = (a - b).abs();
+                    (max.max(delta), sum + f64::from(delta).powi(2))
+                });
+        let rmse = (square_sum / logits.len() as f64).sqrt();
+        eprintln!(
+            "T={depth} {label} argmax {expected}, max_abs {max_abs:.6}, RMSE {rmse:.6} vs decode"
+        );
+        assert_eq!(expected, 279, "T={depth} {label} second reference position");
+    }
     Ok(())
 }
 
