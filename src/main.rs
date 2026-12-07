@@ -2457,8 +2457,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.kv = kv;
             settings.extra = setup.args();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
-            // A `--threads` the user passes through to every measurement pins the value; there is nothing to search.
-            if !settings.extra.iter().any(|a| a == "--threads") { settings.threads_values = thread_candidates(physical_cores()); }
+            settings.threads_values = threads_to_search(setup.threads, physical_cores());
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3861,6 +3860,22 @@ fn thread_candidates(cores: Option<usize>) -> Vec<usize> {
     v
 }
 
+/// The thread counts `calibrate` searches: none when the user pinned `--threads` (however it was spelled), else
+/// [`thread_candidates`]. A pinned value goes to every measurement through `CalibSetup::args`; there is nothing to search.
+fn threads_to_search(pinned: Option<usize>, cores: Option<usize>) -> Vec<usize> {
+    if pinned.is_some() { vec![] } else { thread_candidates(cores) }
+}
+
+/// The `threads` of a calibration file: this run's winner, or none. A value an earlier run wrote must not outlive a
+/// run that did not search it (pinned `--threads`, fewer than 3 cores, another engine): later runs would read it as
+/// measured.
+fn set_calibrated_threads(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.i("threads") {
+        Some(t) => v["threads"] = json!(t),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("threads"); } }
+    }
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -4008,7 +4023,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["chunk"] = json!(best.knobs.i("chunk").unwrap_or(4096));
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
-    if let Some(t) = best.knobs.i("threads") { v["threads"] = json!(t); }  // read back by `serve`/`bench` as the default for --threads
+    set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -6750,6 +6765,31 @@ mod calibrate_cli_tests {
         assert_eq!(thread_candidates(Some(6)), vec![3, 4, 5, 6]);
         assert_eq!(thread_candidates(Some(8)), vec![4, 6, 7, 8]);
         assert_eq!(thread_candidates(Some(16)), vec![8, 12, 14, 15, 16]);
+    }
+
+    #[test]
+    fn a_pinned_threads_flag_is_not_searched_in_either_spelling() {
+        for flags in [vec!["--threads", "4"], vec!["--threads=4"]] {
+            let argv = ["rustingstrata", "calibrate", "--model", "m.gguf"].into_iter().chain(flags);
+            let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(argv).unwrap().cmd else { panic!("wrong command") };
+            assert_eq!(setup.args(), ["--threads", "4"]);
+            assert!(threads_to_search(setup.threads, Some(6)).is_empty());
+        }
+        let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap().cmd
+            else { panic!("wrong command") };
+        assert_eq!(threads_to_search(setup.threads, Some(6)), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_calibration_file_keeps_threads_only_when_this_run_searched_it() {
+        let mut v = json!({"chunk": 2048, "threads": 4});
+        let mut k = Knobs::default();
+        set_calibrated_threads(&mut v, &k);
+        assert!(v.get("threads").is_none(), "an earlier run's threads must not survive a run that did not search it");
+        assert_eq!(v["chunk"], 2048);
+        k.set("threads", 5.0);
+        set_calibrated_threads(&mut v, &k);
+        assert_eq!(v["threads"], 5);
     }
 
     #[test]
