@@ -631,15 +631,25 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
                 // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
                 // the head part, outside its GPU work, and set the whole pipeline's pace.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
+                let pe: Vec<f32> = match self.ple_ring.is_some() {
+                    false => Vec::new(),
+                    true => {
+                        let (d, heads) = (self.m.cfg.n_embd_ple, self.m.cfg.n_embd / self.m.cfg.n_embd_ple);
+                        let rows: Vec<Vec<u64>> = toks.iter().map(|&tk| self.m.ple_rows(&mut self.ple_prev, tk)).collect();
+                        let mut pe = vec![0f32; toks.len() * d * heads];
+                        pe.par_chunks_mut(d * heads).zip(rows.par_iter()).for_each(|(o, rs)| self.m.ple_read(rs, o));
+                        pe
+                    }
+                };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
-                    let x = m.embed(tk);
-                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                    let (first, rest) = o.split_at_mut(ne);
+                    m.embed_into(tk, first);
+                    for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                 });
                 owned = (e, pe);
                 (&owned.0, &owned.1)
