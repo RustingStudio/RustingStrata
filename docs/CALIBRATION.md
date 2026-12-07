@@ -51,9 +51,10 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 | `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, Inkling 2 (capped at 256). DeepSeek has none. |
 | `mtp` | `0,1,2,4` | Main-engine models with a draft head, otherwise `0` only. |
 | `short` | 32 and one value just above each `--pp` depth (default `32,129,513,2049`) | Main engine only. |
-| `threads` | Half the physical cores up to all of them (6 cores: `3,4,5,6`); none below 3 cores | Main engine only; not searched when the runs pass `--threads`. |
 
 A prompt shorter than `short` prefills one token at a time. Context length and KV format are never searched.
+
+The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run. The built-in `prose` task routes few experts, so it often shows no difference; `--task user:PATH` with a real prompt does.
 
 Each candidate is scored against the baseline, a run without a calibration file:
 
@@ -61,7 +62,7 @@ Each candidate is scored against the baseline, a run without a calibration file:
 score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 ```
 
-- The baseline uses the default chunk, short-prompt threshold 32, the physical core count (`threads` at its largest value) and no drafts.
+- The baseline uses the default chunk, short-prompt threshold 32, the physical core count and no drafts.
 - That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri. For Inkling 2
   `calibrate` starts from 256.
 - Another chunk is searched only when it splits some `--pp` prompt differently from the default chunk: below the default, the longest `--pp` must reach the default; above it, the longest must be longer. Values dropped for this, for `--ctx` or for the Inkling 2 cap are printed with the reason, and so is the default chunk when it is added.
@@ -99,12 +100,12 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 |---|---|
 | `schema` | 2 |
 | `arch` | Architecture of the model. |
-| `chunk`, `mtp`, `short`, `threads` | The values later runs read (`threads` only when it was searched). A DeepSeek file has none. |
+| `chunk`, `mtp`, `short`, `threads` | The values later runs read (`threads` only when the thread pass found a gain). A DeepSeek file has none. |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
 | `gpu`, `bytes` | GPU and model file size of the measurement. |
 | `aux` | Draft file of the measurement. |
 | `measured` | `prefill_tok_s` and `decode_tok_s` of the winner. |
-| `best` | The winner's `chunk`, `mtp`, `short` and `threads`. |
+| `best` | The winner's `chunk`, `mtp` and `short`, and `threads` when the thread pass found a gain. |
 | `search` | `samples_used`, `score`, `stop_reason`, `elapsed_ms`, `seed`. |
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
