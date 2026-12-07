@@ -49,3 +49,4 @@ pub mod kv_turbo;
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]
 mod testutil;
+pub mod loop_adapter;

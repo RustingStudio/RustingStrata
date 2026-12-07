@@ -867,6 +867,7 @@ dependencies = [
  "libloading 0.9.0",
  "memmap2",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "tokenizers",

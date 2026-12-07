@@ -110,9 +110,14 @@ pub struct CpuWorker {
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        Self::scheduled(m, gpu, moe_layers.into_iter().map(|il| (il, il)).collect())
+    }
+
+    /// A visit has its own request/completion words even when it reuses another visit's experts.
+    pub(crate) fn scheduled(m: &Model, gpu: &dyn Backend, visits: Vec<(usize, usize)>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
         let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let len = layout.stride * visits.iter().map(|(mailbox, _)| *mailbox + 1).max().unwrap_or(0);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
 
@@ -121,7 +126,7 @@ impl CpuWorker {
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
-        let layers = moe_layers.clone();
+        let layers = visits.iter().map(|&(mailbox, _)| mailbox).collect();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
@@ -143,7 +148,7 @@ impl CpuWorker {
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
             let fused_enabled = !m.w.g.moe.no_fused;
-            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
+            let fused: Vec<bool> = (0..=visits.iter().map(|&(_, il)| il).max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
             let mut route_words = Vec::new();
@@ -152,8 +157,8 @@ impl CpuWorker {
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
-                    let b = il * lay.stride;
+                for &(mailbox, il) in &visits {
+                    let b = mailbox * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.

@@ -84,6 +84,12 @@ struct Engine {
     /// [default: calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
     mtp: Option<usize>,
+    /// Local Looped-Qwen4-35B-A3B default_t2 or default_t3 bundle (single-slot CUDA, MTP off).
+    #[arg(long, requires = "gpu")]
+    loop_adapter: Option<PathBuf>,
+    /// Recurrent core executions, 2 or 3. Defaults to the selected bundle's trained depth.
+    #[arg(long, requires = "loop_adapter", value_parser = clap::value_parser!(u8).range(2..=3))]
+    loop_depth: Option<u8>,
     /// Standalone MTP draft head GGUF (e.g. ~/models-local/mtp-Q8_0.gguf).
     #[arg(long)]
     mtp_model: Option<PathBuf>,
@@ -537,7 +543,7 @@ impl Runner<'_> {
             let busy: f64 = g.parts().map(|p| p.cpu_time.as_secs_f64()).sum();
             let stalls = sum(&|p| p.resumed.get());
             // Stalls are a problem the user can act on (see docs/AMD.md), so a run that had some says so.
-            if stalls > 0 || term::verbose() { say!("worker busy {:.1} µs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
+            if stalls > 0 || term::verbose() { say!("worker busy {:.1} Вµs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
             let mode = if !st.cached { "no expert cache".to_string() }
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
@@ -601,8 +607,13 @@ impl Engine {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
         })?;
+        if self.loop_adapter.is_some() {
+            anyhow::ensure!(g.get("general.architecture")?.as_str() == Some("qwen4exp")
+                && g.get("general.name")?.as_str() == Some("Qwen4-35B-A3B"), "--loop-adapter requires a Qwen4-35B-A3B GGUF");
+            self.validate_loop_options()?;
+        }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        if self.loop_adapter.is_none() && self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -617,6 +628,17 @@ impl Engine {
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
         }
         Ok(g)
+    }
+
+    fn validate_loop_options(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((4..=1_048_576).contains(&self.ctx) && self.ctx.is_multiple_of(4),
+            "--loop-adapter requires --ctx to be a multiple of four between 4 and 1048576");
+        anyhow::ensure!(self.gpu && !self.cpu_fallback && self.backend.as_deref().is_none_or(|b| b == "cuda")
+            && self.device.len() == 1, "--loop-adapter requires one CUDA device with CPU fallback disabled");
+        anyhow::ensure!(self.parallel <= 1 && self.mtp.unwrap_or(0) == 0 && self.aux_model_path().is_none()
+            && self.spec_type == "none", "--loop-adapter requires --parallel 1 and --mtp 0, with no draft model");
+        anyhow::ensure!(self.prompt_cache.is_none(), "on-disk --prompt-cache is unsupported in loop mode");
+        Ok(())
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
@@ -749,6 +771,10 @@ impl Engine {
             // Accept the old key in API load bodies for existing clients.
             e.graph = v["status_graph"].as_bool().context("status_graph must be true or false")?;
         }
+        if e.loop_adapter.is_some() {
+            anyhow::ensure!(v["calibrate"] != true, "calibration of a loop adapter is unsupported");
+            e.validate_loop_options()?;
+        }
         Ok(e)
     }
 
@@ -770,6 +796,9 @@ impl Engine {
     }
 
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
+        let adapter = self.loop_adapter.as_ref().map(|dir| rusting_strata::loop_adapter::Adapter::load(dir, self.loop_depth.map(usize::from))).transpose()?;
+        if adapter.is_some() { self.mtp = Some(0); }
+        else if m.cfg.arch == "qwen4exp" { say!("inference mode: stock Qwen4 (T=1)"); }
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -794,7 +823,7 @@ impl Engine {
             v = serde_json::Value::Null;
         }
         if !v.is_null() { say!("calibration: {}", path.display()); }
-        else if bk.is_some() { say!("note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model {}` once to tune them.", model.display()); }
+        else if bk.is_some() && adapter.is_none() { say!("note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model {}` once to tune them.", model.display()); }
         let get = |k: &str| v[k].as_u64().map(|x| x as usize);
         if let Some(dp) = &self.draft_model {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
@@ -887,7 +916,14 @@ impl Engine {
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
+            let mut devices = bk.take().unwrap();
+            let result = if let Some(adapter) = &adapter {
+                anyhow::ensure!(devices.len() == 1 && k == 0 && ns == 1, "loop inference requires one CUDA device and one sequence");
+                GpuModel::load_looped(m, devices.remove(0), self.ctx, self.chunk(), margins[0], adapter)
+            } else {
+                GpuModel::load_split_margins(m, devices, self.ctx, self.chunk(), &margins, split.as_deref(), k, ns)
+            };
+            match result {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && self.chunk() > 512 && vram_short(&e) => {
@@ -1518,7 +1554,7 @@ impl Stat {
         let (lo, hi) = v.iter().fold((f64::INFINITY, 0f64), |(a, b), &x| (a.min(x), b.max(x)));
         Self { mean: round1(v.iter().sum::<f64>() / v.len() as f64), min: round1(lo), max: round1(hi) }
     }
-    /// The `MEAN (MIN-MAX)` field of the `pp …` line.
+    /// The `MEAN (MIN-MAX)` field of the `pp вЂ¦` line.
     fn text(&self) -> String { format!("{:.1} ({:.1}-{:.1})", self.mean, self.min, self.max) }
 }
 
@@ -1852,7 +1888,7 @@ enum Cmd {
     },
 }
 
-/// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
+/// `rustingstrata calibrate spec вЂ¦`: sweep speculative-decoding settings per task.
 #[derive(Subcommand, Clone, Debug)]
 enum CalibrateSub {
     /// Measure every combination of spec type, draft count and n-gram size on each task corpus, and store the best
@@ -2419,6 +2455,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
+                if let Runner::Gpu(g) = &r && let Some(memory) = g.loop_memory() {
+                    record["loop"] = memory;
+                }
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
@@ -4082,8 +4121,8 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
-        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
-        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" В· draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s В· decode {d:.1} tok/s{draft}");
     }
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
@@ -4174,8 +4213,8 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
-        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
-        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" В· draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s В· decode {d:.1} tok/s{draft}");
     }
     if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
     say!("baseline (current defaults): {}", base.label());
@@ -4970,8 +5009,8 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         (p.to_path_buf(), None)
     };
     if p.is_dir() && !gguf.exists() && !p.join("model.safetensors").exists() {
-        // A directory with shards picks the first shard, not `…-00001-of-00004`'s neighbours: `found.sort()` puts
-        // `…-00002-…` first once there are ten or more shards.
+        // A directory with shards picks the first shard, not `вЂ¦-00001-of-00004`'s neighbours: `found.sort()` puts
+        // `вЂ¦-00002-вЂ¦` first once there are ten or more shards.
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut found: Vec<PathBuf> = rd
                 .flatten()
@@ -5365,14 +5404,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "threads": e.threads.unwrap_or(0),
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
-                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
+                "calibrated": l.as_ref().filter(|l| e.gpu && e.loop_adapter.is_none() && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
         // Answered once the model has loaded (or failed to).
         ("POST", "/api/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
-            if let Err(err) = e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            let mut o = v["options"].clone();
+            if v["calibrate"] == true { if !o.is_object() { o = json!({}); } o["calibrate"] = true.into(); }
+            if let Err(err) = e.with(&o).and_then(|mut e| e.set_aux(&o, Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
             let idle = &v["options"]["auto_unload"];
             if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
@@ -5381,9 +5422,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if let Some(p) = &path && let Err(err) = s.add(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             match s.models().into_iter().find(|m| path.as_ref().map_or(m.0 == id, |p| &m.1 == p)) {
                 Some((_, p, _)) => {
-                    // `calibrate: true` measures the model first; it travels with the options to the load loop.
-                    let mut o = v["options"].clone();
-                    if v["calibrate"] == true { if !o.is_object() { o = json!({}); } o["calibrate"] = true.into(); }
                     if let Some(n) = idle.as_u64() { *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n)); }
                     *s.opts.lock().unwrap() = o; *next = Some(Action::Load(p, w)); Ok(())
                 }
@@ -5984,6 +6022,33 @@ mod flag_tests {
     use super::{calibrated_split, pick_mtp_head, resolve_flags, vram_margins};
     use std::path::{Path, PathBuf};
     use clap::Parser;
+
+    #[test]
+    fn loop_depth_requires_an_explicit_cuda_adapter() {
+        for args in [
+            vec!["serve", "--loop-depth", "2"],
+            vec!["serve", "--loop-adapter", "bundle"],
+            vec!["serve", "--gpu", "--loop-adapter", "bundle", "--loop-depth", "1"],
+            vec!["serve", "--gpu", "--loop-adapter", "bundle", "--loop-depth", "4"],
+        ] {
+            assert!(super::Cli::try_parse_from(["rustingstrata"].into_iter().chain(args)).is_err());
+        }
+        for depth in ["2", "3"] {
+            assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--gpu", "--loop-adapter", "bundle", "--loop-depth", depth]).is_ok());
+        }
+    }
+
+    #[test]
+    fn loop_load_options_reject_incompatible_requests() {
+        use serde_json::json;
+        let cli = super::Cli::parse_from(["rustingstrata", "serve", "--gpu", "--loop-adapter", "bundle"]);
+        let Some(super::Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        for options in [json!({"calibrate": true}), json!({"mtp": 1}), json!({"ctx": 257}),
+                        json!({"parallel": 2}), json!({"device": "0,1"})] {
+            assert!(engine.with(&options).is_err(), "{options}");
+        }
+        assert!(engine.with(&json!({"calibrate": false, "mtp": 0, "parallel": 1, "kv": "q8"})).is_ok());
+    }
 
     #[test]
     fn reasoning_effort_flag_takes_levels_and_inkling_numbers() {
