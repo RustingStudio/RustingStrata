@@ -187,8 +187,8 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
-    /// Long-context decode attention keeps one query head per workgroup (G = 1): the AMD proprietary driver gives NaN
-    /// from the grouped attn_decode (G = 8) on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
+    /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
+    /// NaN from it on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
     gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
@@ -926,7 +926,9 @@ impl Vk {
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
-        let g = if self.0.gqa1 { 1 } else { [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap() };
+        // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
+        let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
+        let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
         let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
         let wide = (nt >= 2) as u32;
