@@ -5893,8 +5893,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if req.stream {
                 match &calls {
                     Some(c) => {
+                        if !unsent_text.is_empty() { send_split(&mut w, &chunk, think.feed(unsent_text))?; }
                         if tpl == Template::MiniCpm5 {
-                            send_split(&mut w, &chunk, think.feed(unsent_text))?;
                             send_split(&mut w, &chunk, think.finish())?;
                         }
                         for d in call_deltas(&c.1, &mut streamed, i) {
