@@ -682,9 +682,9 @@ impl Engine {
     /// --ctx look implicit to the main engine's runner.
     fn own_calib(&self, model: &Path) {
         restore_calib_env();
-        let Ok(g) = Gguf::open(model) else { return };
-        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
+        let Some(arch) = Gguf::arch(model) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
