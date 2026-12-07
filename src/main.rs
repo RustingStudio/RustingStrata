@@ -5891,21 +5891,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
-                match &calls {
-                    Some(c) => {
-                        if !unsent_text.is_empty() { send_split(&mut w, &chunk, think.feed(unsent_text))?; }
-                        if tpl == Template::MiniCpm5 {
-                            send_split(&mut w, &chunk, think.finish())?;
-                        }
-                        for d in call_deltas(&c.1, &mut streamed, i) {
-                            write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
-                        }
-                    }
-                    // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
-                    None => {
-                        let (r, a) = think.feed(unsent_text);
-                        send_split(&mut w, &chunk, (r, a))?;
-                        send_split(&mut w, &chunk, think.finish())?;
+                send_split(&mut w, &chunk, think.feed(unsent_text))?;
+                send_split(&mut w, &chunk, think.finish())?;
+                if let Some(c) = &calls {
+                    for d in call_deltas(&c.1, &mut streamed, i) {
+                        write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
