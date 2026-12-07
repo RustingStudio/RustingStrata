@@ -573,10 +573,11 @@ mod tests {
         assert_eq!(workspace(&root, "proj0002").unwrap(), rc);
         assert_eq!(list(&rc).iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
         // Refused: the disk root, home, the store, inside it, around it, a file, a relative path; checked again on use.
-        let home = std::env::var("HOME").unwrap();
-        for f in ["/".to_string(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        let disk_root = rc.ancestors().last().unwrap().display().to_string();
+        for f in [disk_root.clone(), home, root.display().to_string(), root.join("projects").display().to_string(), t.display().to_string(),
             real.join("a.txt").display().to_string(), "real".into()] { assert!(real_folder(&root, &f).is_err(), "{f}"); }
-        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": "/"}).to_string()).unwrap();
+        std::fs::write(root.join("projects/proj0003.json"), json!({"folder": disk_root}).to_string()).unwrap();
         assert!(workspace(&root, "proj0003").is_err());
         // The whole folder is never deleted through the route; one file is.
         let no = || false;
