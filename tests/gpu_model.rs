@@ -641,9 +641,10 @@ fn reply_kept_for_next_turn() {
         let next = enc("<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
         let p1 = [&h1[..], &tail].concat();
         // Greedy decode as `decode` runs it: the tokens fed and the hidden row of the last one.
-        let reply = |gm: &mut GpuModel, logits: &[f32], n: usize| {
+        // `n` < 0: at least -n tokens, then on to a step whose verify kept a draft (`row` > 0), if one comes soon.
+        let reply = |gm: &mut GpuModel, logits: &[f32], n: isize| {
             let (mut t, mut row, mut fed) = (ops::argmax(logits) as u32, 0, vec![]);
-            while fed.len() < n {
+            while fed.len() < n.unsigned_abs() || n < 0 && row == 0 && fed.len() < 96 {
                 let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
                 (t, row) = (nx, r);
                 fed.extend(toks);
@@ -653,7 +654,7 @@ fn reply_kept_for_next_turn() {
 
         let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         let (fed, row) = reply(&mut gm, &l1, 24);
-        gm.keep_reply(&fed, row).unwrap();
+        gm.keep_reply(&fed, row, 0).unwrap();
         let h2 = [&p1[..], &fed, &next].concat();
         let p2 = [&h2[..], &tail].concat();
         let (l2, r2) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
@@ -671,7 +672,7 @@ fn reply_kept_for_next_turn() {
         gm.reset().unwrap();
         let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
         let (fed, row) = reply(&mut gm, &l1, 24);
-        gm.keep_reply(&fed, row).unwrap();
+        gm.keep_reply(&fed, row, 0).unwrap();
         let h3 = [&h1[..], &enc("<|im_start|>assistant\nRivers carve valleys."), &next].concat();
         let (l3, r3) = gm.prefill_cached(&[&h3[..], &tail].concat(), 0, h3.len()).unwrap();
         assert_eq!(r3, h1.len(), "{bk}: restart after the earlier history");
@@ -679,6 +680,31 @@ fn reply_kept_for_next_turn() {
         gm.prefill(&h1).unwrap();
         gm.prefill(&h3[h1.len()..]).unwrap();
         assert_eq!(l3, gm.prefill(&tail).unwrap(), "{bk}: restart logits");
+
+        // The next history trims the reply's last token (trailing whitespace): with MTP the state goes back before it
+        // (`rollback`), and turn 2 has the logits of a run that rolls back the same way and prefills the rest.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, -24);
+        gm.keep_reply(&fed, row, 1).unwrap();
+        let h4 = [&p1[..], &fed[..fed.len() - 1], &next].concat();
+        let (l4, r4) = gm.prefill_cached(&[&h4[..], &tail].concat(), 0, h4.len()).unwrap();
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(reply(&mut gm, &l1, -24), (fed.clone(), row));
+        eprintln!("{bk}: trimmed reply, row {row}, reused {r4}");
+        if row > 0 {
+            assert_eq!(r4, p1.len() + fed.len() - 1, "{bk}: the trimmed reply is reused");
+            gm.rollback(gm.pos - row - 1, row).unwrap();
+            gm.prefill(&next).unwrap();
+        } else {
+            // A last plain step (no MTP) leaves no snapshot: the whole reply was kept, so back to the end of h1.
+            assert_eq!(r4, h1.len(), "{bk}: restart after the earlier history");
+            gm.reset().unwrap();
+            gm.prefill(&h1).unwrap();
+            gm.prefill(&h4[h1.len()..]).unwrap();
+        }
+        assert_eq!(l4, gm.prefill(&tail).unwrap(), "{bk}: turn 2 after the trimmed reply");
     }
 }
 

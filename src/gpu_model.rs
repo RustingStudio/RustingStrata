@@ -2174,13 +2174,25 @@ impl<'a> GpuModel<'a> {
     /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
     /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
     /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
-    /// (decode's `row`, which the next `spec_step` would read).
-    pub fn keep_reply(&mut self, fed: &[u32], row: usize) -> anyhow::Result<()> {
+    /// (decode's `row`, which the next `spec_step` would read). `drop`: trailing tokens of `fed` the next history
+    /// leaves out (templates trim the reply's trailing whitespace); when the last `spec_step` verified them, the state
+    /// goes back to before them (`rollback`, as a rejected draft does), else the whole reply is kept.
+    pub fn keep_reply(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
         let n = self.reply_base.len() + fed.len();
         if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
             crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
             return Ok(());
         }
+        // `row` > 0: the last `spec_step` verified `row` + 1 tokens and kept them, so its snapshots hold the states
+        // inside it. A plain step (row 0) or another drafter leaves the reply whole.
+        let (fed, row) = if drop > 0 && drop <= row && drop < fed.len() && self.ngram.is_none() && !self.has_dflash()
+            && !self.has_ext_draft() && self.tail().mtp.is_some() {
+            let keep = row + 1 - drop;
+            self.rollback(self.pos - row - 1, keep)?;
+            self.tail_mut().mtp.as_mut().unwrap().pend.truncate(keep - 1);
+            crate::detail!("reply cache: {drop} trailing tokens dropped");
+            (&fed[..fed.len() - drop], keep - 1)
+        } else { (fed, row) };
         // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
         // the main rows, and the saved row is the last token's, as `spec_step` would do next. A head that fell
         // behind (plain steps near the context end) keeps no reply: `restore_state` takes it as filled.

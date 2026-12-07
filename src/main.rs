@@ -4271,6 +4271,13 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Gpu(g) if free && mtp => {
                 // No drafts past the token limit: the state kept for the next turn ends where the reply does.
                 let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
+                if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
+                    out.push(next);
+                    term::decoded(1);
+                    if emit(&tok.decode(&out[start..])?)? { stopped = true; }
+                    break 'outer;
+                }
                 let k = std::mem::replace(&mut g.k, cap);
                 let r = g.spec_step(next, row, smp);
                 g.k = k;
@@ -4347,7 +4354,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
-    if let Runner::Gpu(g) = r { g.keep_reply(&fed, row)?; }
+    if let Runner::Gpu(g) = r {
+        // Templates trim the reply: its trailing whitespace is not in the next history.
+        let mut keep = fed.len();
+        if !fed.last().is_some_and(|t| eos.contains(t)) {
+            while keep > 0 && tok.decode(&fed[..keep])?.ends_with(char::is_whitespace) { keep -= 1; }
+        }
+        g.keep_reply(&fed, row, fed.len() - keep)?;
+    }
     Ok((out, stopped))
 }
 
