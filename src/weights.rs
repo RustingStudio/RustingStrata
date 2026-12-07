@@ -92,6 +92,42 @@ impl<'a> Tensor<'a> {
         });
     }
 
+    /// `matmul` through the register-blocked `sgemm_nt` for 8 or more tokens (vision encoder on the CPU). It sums in
+    /// another order than `dot`, so the text model keeps `matmul`.
+    pub fn matmul_tiled(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
+        assert_eq!((x.len(), out.len()), (n_tokens * self.cols, n_tokens * self.rows));
+        if n_tokens < 8 { return self.matmul(x, n_tokens, out); }
+        let n_threads = rayon::current_num_threads().max(1);
+        // Strip-mine weight rows so the decoded f32 band fits comfortably in L3 (~8-16 MB).
+        let r_band = ((4 << 20) / self.cols.max(1)).clamp(64, 1024);
+        let t_blk = (n_tokens.div_ceil(n_threads * 4)).clamp(16, 64);
+        let mut wf = vec![0f32; r_band.min(self.rows) * self.cols];
+        for r0 in (0..self.rows).step_by(r_band) {
+            let nr = (self.rows - r0).min(r_band);
+            let w_slice = &mut wf[..nr * self.cols];
+            w_slice.par_chunks_mut(self.cols).enumerate().for_each(|(r, dst)| self.row(r0 + r, dst));
+            out.par_chunks_mut(t_blk * self.rows).enumerate().for_each(|(bi, out_blk)| {
+                let t0 = bi * t_blk;
+                let mt = out_blk.len() / self.rows;
+                let x_blk = &x[t0 * self.cols..(t0 + mt) * self.cols];
+                // Tile `w` rows in L2-resident chunks of 64.
+                for rb in (0..nr).step_by(64) {
+                    let nb = (nr - rb).min(64);
+                    sgemm_nt(
+                        x_blk,
+                        &w_slice[rb * self.cols..(rb + nb) * self.cols],
+                        &mut out_blk[r0 + rb..],
+                        mt,
+                        nb,
+                        self.cols,
+                        self.rows,
+                        1.0,
+                    );
+                }
+            });
+        }
+    }
+
     /// Rows belonging to expert `e` of an [cols, out, n_expert] tensor.
     pub fn expert(&self, e: usize, n_expert: usize) -> Tensor<'a> {
         let rows = self.rows / n_expert;
@@ -781,6 +817,244 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
+/// Register-blocked `out[t * out_stride + r] = scale * dot(x[t], w[r])` for `t in 0..m`, `r in 0..n`
+/// (`x` is `[m][k]`, `w` is `[n][k]`). Dispatches to AVX-512F (`4x4`) or AVX2+FMA (`3x3`) on x86_64.
+pub fn sgemm_nt(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    if m == 0 || n == 0 { return; }
+    let x_need = m.checked_mul(k).expect("sgemm_nt: m * k overflow");
+    let w_need = n.checked_mul(k).expect("sgemm_nt: n * k overflow");
+    assert!(x.len() >= x_need, "sgemm_nt: x len {} < m * k ({})", x.len(), x_need);
+    assert!(w.len() >= w_need, "sgemm_nt: w len {} < n * k ({})", w.len(), w_need);
+    assert!(out_stride >= n, "sgemm_nt: out_stride {out_stride} < n {n}");
+    let out_need = (m - 1).checked_mul(out_stride).and_then(|o| o.checked_add(n)).expect("sgemm_nt: out index overflow");
+    assert!(out.len() >= out_need, "sgemm_nt: out len {} < required {}", out.len(), out_need);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: avx512f checked above.
+            unsafe { sgemm_nt_avx512(x, w, out, m, n, k, out_stride, scale); }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: avx2 + fma checked above.
+            unsafe { sgemm_nt_avx2(x, w, out, m, n, k, out_stride, scale); }
+            return;
+        }
+    }
+    sgemm_nt_scalar(x, w, out, m, n, k, out_stride, scale);
+}
+
+fn sgemm_nt_scalar(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    for t in 0..m {
+        let xt = &x[t * k..(t + 1) * k];
+        let o = &mut out[t * out_stride..t * out_stride + n];
+        for r in 0..n {
+            o[r] = dot(xt, &w[r * k..(r + 1) * k]) * scale;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sgemm_nt_avx512(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    use std::arch::x86_64::*;
+    let k16 = k & !15;
+    let mut t = 0;
+    while t + 4 <= m {
+        let xp = [
+            unsafe { x.as_ptr().add(t * k) },
+            unsafe { x.as_ptr().add((t + 1) * k) },
+            unsafe { x.as_ptr().add((t + 2) * k) },
+            unsafe { x.as_ptr().add((t + 3) * k) },
+        ];
+        let mut r = 0;
+        while r + 4 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+                unsafe { w.as_ptr().add((r + 3) * k) },
+            ];
+            let mut c = [[_mm512_setzero_ps(); 4]; 4];
+            let mut p = 0;
+            while p < k16 {
+                let w0 = unsafe { _mm512_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm512_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm512_loadu_ps(wp[2].add(p)) };
+                let w3 = unsafe { _mm512_loadu_ps(wp[3].add(p)) };
+                for ti in 0..4 {
+                    let xv = unsafe { _mm512_loadu_ps(xp[ti].add(p)) };
+                    c[ti][0] = _mm512_fmadd_ps(xv, w0, c[ti][0]);
+                    c[ti][1] = _mm512_fmadd_ps(xv, w1, c[ti][1]);
+                    c[ti][2] = _mm512_fmadd_ps(xv, w2, c[ti][2]);
+                    c[ti][3] = _mm512_fmadd_ps(xv, w3, c[ti][3]);
+                }
+                p += 16;
+            }
+            let mut rem = [[0f32; 4]; 4];
+            if p + 8 <= k {
+                let w0 = unsafe { _mm256_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm256_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm256_loadu_ps(wp[2].add(p)) };
+                let w3 = unsafe { _mm256_loadu_ps(wp[3].add(p)) };
+                for ti in 0..4 {
+                    let xv = unsafe { _mm256_loadu_ps(xp[ti].add(p)) };
+                    let h = |v: __m256| -> f32 {
+                        let lo = _mm256_castps256_ps128(v);
+                        let hi = _mm256_extractf128_ps(v, 1);
+                        let s = _mm_add_ps(lo, hi);
+                        let sh = _mm_movehdup_ps(s);
+                        let s = _mm_add_ps(s, sh);
+                        _mm_cvtss_f32(_mm_add_ss(s, _mm_movehl_ps(sh, s)))
+                    };
+                    rem[ti][0] = h(_mm256_mul_ps(xv, w0));
+                    rem[ti][1] = h(_mm256_mul_ps(xv, w1));
+                    rem[ti][2] = h(_mm256_mul_ps(xv, w2));
+                    rem[ti][3] = h(_mm256_mul_ps(xv, w3));
+                }
+                p += 8;
+            }
+            for ti in 0..4 {
+                for rj in 0..4 {
+                    let mut sum = _mm512_reduce_add_ps(c[ti][rj]) + rem[ti][rj];
+                    for q in p..k {
+                        sum += unsafe { *xp[ti].add(q) * *wp[rj].add(q) };
+                    }
+                    out[(t + ti) * out_stride + r + rj] = sum * scale;
+                }
+            }
+            r += 4;
+        }
+        while r < n {
+            let wp = unsafe { w.as_ptr().add(r * k) };
+            let mut c = [_mm512_setzero_ps(); 4];
+            let mut p = 0;
+            while p < k16 {
+                let wv = unsafe { _mm512_loadu_ps(wp.add(p)) };
+                for ti in 0..4 {
+                    c[ti] = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(xp[ti].add(p)) }, wv, c[ti]);
+                }
+                p += 16;
+            }
+            for ti in 0..4 {
+                let mut sum = _mm512_reduce_add_ps(c[ti]);
+                for q in k16..k { sum += unsafe { *xp[ti].add(q) * *wp.add(q) }; }
+                out[(t + ti) * out_stride + r] = sum * scale;
+            }
+            r += 1;
+        }
+        t += 4;
+    }
+    while t < m {
+        let xp = unsafe { x.as_ptr().add(t * k) };
+        let mut r = 0;
+        while r + 4 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+                unsafe { w.as_ptr().add((r + 3) * k) },
+            ];
+            let mut c = [_mm512_setzero_ps(); 4];
+            let mut p = 0;
+            while p < k16 {
+                let xv = unsafe { _mm512_loadu_ps(xp.add(p)) };
+                for rj in 0..4 { c[rj] = _mm512_fmadd_ps(xv, unsafe { _mm512_loadu_ps(wp[rj].add(p)) }, c[rj]); }
+                p += 16;
+            }
+            for rj in 0..4 {
+                let mut sum = _mm512_reduce_add_ps(c[rj]);
+                for q in k16..k { sum += unsafe { *xp.add(q) * *wp[rj].add(q) }; }
+                out[t * out_stride + r + rj] = sum * scale;
+            }
+            r += 4;
+        }
+        while r < n {
+            out[t * out_stride + r] = dot(&x[t * k..(t + 1) * k], &w[r * k..(r + 1) * k]) * scale;
+            r += 1;
+        }
+        t += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sgemm_nt_avx2(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usize, k: usize, out_stride: usize, scale: f32) {
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(s);
+        let s = _mm_add_ps(s, shuf);
+        let shuf = _mm_movehl_ps(shuf, s);
+        _mm_cvtss_f32(_mm_add_ss(s, shuf))
+    }
+    let k8 = k & !7;
+    let mut t = 0;
+    while t + 3 <= m {
+        let xp = [
+            unsafe { x.as_ptr().add(t * k) },
+            unsafe { x.as_ptr().add((t + 1) * k) },
+            unsafe { x.as_ptr().add((t + 2) * k) },
+        ];
+        let mut r = 0;
+        while r + 3 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+            ];
+            let mut c = [[_mm256_setzero_ps(); 3]; 3];
+            let mut p = 0;
+            while p < k8 {
+                let w0 = unsafe { _mm256_loadu_ps(wp[0].add(p)) };
+                let w1 = unsafe { _mm256_loadu_ps(wp[1].add(p)) };
+                let w2 = unsafe { _mm256_loadu_ps(wp[2].add(p)) };
+                for ti in 0..3 {
+                    let xv = unsafe { _mm256_loadu_ps(xp[ti].add(p)) };
+                    c[ti][0] = _mm256_fmadd_ps(xv, w0, c[ti][0]);
+                    c[ti][1] = _mm256_fmadd_ps(xv, w1, c[ti][1]);
+                    c[ti][2] = _mm256_fmadd_ps(xv, w2, c[ti][2]);
+                }
+                p += 8;
+            }
+            for ti in 0..3 {
+                for rj in 0..3 {
+                    let mut sum = unsafe { hsum256(c[ti][rj]) };
+                    for q in k8..k { sum += unsafe { *xp[ti].add(q) * *wp[rj].add(q) }; }
+                    out[(t + ti) * out_stride + r + rj] = sum * scale;
+                }
+            }
+            r += 3;
+        }
+        while r < n {
+            let wp = unsafe { w.as_ptr().add(r * k) };
+            let mut c = [_mm256_setzero_ps(); 3];
+            let mut p = 0;
+            while p < k8 {
+                let wv = unsafe { _mm256_loadu_ps(wp.add(p)) };
+                for ti in 0..3 { c[ti] = _mm256_fmadd_ps(unsafe { _mm256_loadu_ps(xp[ti].add(p)) }, wv, c[ti]); }
+                p += 8;
+            }
+            for ti in 0..3 {
+                let mut sum = unsafe { hsum256(c[ti]) };
+                for q in k8..k { sum += unsafe { *xp[ti].add(q) * *wp.add(q) }; }
+                out[(t + ti) * out_stride + r] = sum * scale;
+            }
+            r += 1;
+        }
+        t += 3;
+    }
+    while t < m {
+        for r in 0..n {
+            out[t * out_stride + r] = dot(&x[t * k..(t + 1) * k], &w[r * k..(r + 1) * k]) * scale;
+        }
+        t += 1;
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn nocow_file_counts_as_uncompressed() {
@@ -795,4 +1069,36 @@ fn nocow_file_counts_as_uncompressed() {
     std::fs::remove_dir_all(&d).ok();
     assert!(!plain);
     if set { assert!(after) }
+}
+
+#[test]
+fn sgemm_nt_matches_scalar_for_odd_shapes() {
+    for (m, n, k) in [(19, 23, 72), (17, 13, 37), (64, 65, 1152)] {
+        let x: Vec<f32> = (0..m * k).map(|i| ((i * 19 + 1) % 71) as f32 * 0.02 - 0.7).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 29 + 3) % 67) as f32 * 0.02 - 0.6).collect();
+        let mut got = vec![0f32; m * n];
+        let mut expected = vec![0f32; m * n];
+        sgemm_nt(&x, &w, &mut got, m, n, k, n, 0.25);
+        sgemm_nt_scalar(&x, &w, &mut expected, m, n, k, n, 0.25);
+        let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max_err < 1e-4, "({m},{n},{k}): max_err = {max_err}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "sgemm_nt:")]
+fn sgemm_nt_rejects_short_input_slice() {
+    let x = vec![0f32; 4];
+    let w = vec![0f32; 16];
+    let mut out = vec![0f32; 16];
+    sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
+}
+
+#[test]
+#[should_panic(expected = "sgemm_nt:")]
+fn sgemm_nt_rejects_short_output_slice() {
+    let x = vec![0f32; 16];
+    let w = vec![0f32; 16];
+    let mut out = vec![0f32; 10];
+    sgemm_nt(&x, &w, &mut out, 4, 4, 4, 4, 1.0);
 }

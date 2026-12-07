@@ -731,6 +731,18 @@ fn copy_rate(gpu: &dyn Backend) -> anyhow::Result<f64> {
     Ok(64.0 / secs)
 }
 
+fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow::Result<T>,
+    restore: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<T> {
+    let result = ready.and_then(|()| run());
+    let restored = restore();
+    result.and_then(|value| restored.map(|()| value))
+}
+
+fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
+    if draft_head { return &[]; }
+    &tokens[..keep.min(tokens.len().saturating_sub(1))]
+}
+
 impl<'a> GpuModel<'a> {
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
@@ -1498,6 +1510,7 @@ impl<'a> GpuModel<'a> {
         t.ext_draft_pend.clear();
         // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
         if head {
+            self.saved_ids.clear();
             self.parked.clear();
             let mut p = Some(&mut *self);
             while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
@@ -1532,9 +1545,10 @@ impl<'a> GpuModel<'a> {
         };
         let mut i = from;
         for (span, e) in p.images.iter().zip(embs) {
-            let end = span.start + e.len();
+            let end = span.start + span.n_tokens();
             if end <= i { continue; }
             if span.start >= to { break; }
+            ensure!(e.len() == span.n_tokens(), "image at {} has {} embeddings, expected {}", span.start, e.len(), span.n_tokens());
             text(self, i, span.start.min(to), &mut logits, between)?;
             // `between` after each batched run, or after 64 rows one per forward.
             let (mut k, mut since) = (i.max(span.start) - span.start, 0);
@@ -1906,6 +1920,59 @@ impl<'a> GpuModel<'a> {
         Ok(serde_json::json!({"status": "ok", "reserve_mib": reserve.map(|r| r >> 20), "expert_slots": slots,
             "expert_slots_full": full_slots, "expert_cache_mib": bytes >> 20, "expert_cache_full_mib": full_bytes >> 20,
             "vram_free_mib": free_min >> 20, "devices": devices}))
+    }
+
+    /// Temporarily shrink GPU 0's expert cache so at least `need` bytes of VRAM are free while `f` runs (e.g.
+    /// vision encoding when `--vram-margin 0` left GPU 0 full), then grow the cache back to its previous budget.
+    pub fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let Some(cache) = self.cache.as_mut().filter(|_| need > 0) else { return f(); };
+        self.gpu.sync_freed()?;
+        let free = self.gpu.mem_info()?.0;
+        if free >= need { return f(); }
+        let prev_budget = cache.slot_bytes_total();
+        let want = (prev_budget + free).saturating_sub(need);
+        if !cache.resize(self.m, &*self.gpu, want)? { return f(); }
+        let ready = self.gpu.graph_clear().and_then(|_| self.gpu.sync_freed());
+        after_cache_shrink(ready, f, || {
+            let cur_budget = cache.slot_bytes_total();
+            self.gpu.sync_freed()?;
+            let target = (cur_budget + self.gpu.mem_info()?.0)
+                .saturating_sub(self.vram_margin)
+                .min(prev_budget);
+            let resized = match cache.resize(self.m, &*self.gpu, target) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
+                    // (or 1-slot floor) so the cache is never left with empty pools.
+                    cache.resize(self.m, &*self.gpu, cur_budget)
+                        .or_else(|_| cache.resize(self.m, &*self.gpu, 0))
+                        .map_err(|r| anyhow::anyhow!("restoring expert cache failed ({r:#}) after {e:#}"))?;
+                    true
+                }
+            };
+            if resized {
+                self.gpu.graph_clear()?;
+                self.gpu.sync_freed()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
+    /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
+    pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
+        let t = self.tail();
+        let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
+        // As `cache_begin`: a slot whose K/V slid starts over.
+        if keys.is_empty() || self.windowed(self.cur) { return 0; }
+        let (hit, own) = (self.saved_ids.len(), self.owner);
+        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
+            .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
+        let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
+        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids))
+            .map(|p| p.ids.len()).max()
+            .filter(|&n| n > stashed && !(extends && n <= hit));
+        if let Some(n) = best { n } else if extends { hit } else { stashed }
     }
 
     /// The part that computes the logits.
@@ -4361,6 +4428,30 @@ mod tests {
     use super::{GpuModel, split_ends, split_shares, tally, KV_START};
     use crate::gguf::Gguf;
     use crate::model::Model;
+
+    #[test]
+    fn draft_head_excludes_saved_image_keys() {
+        let ids = [4, 5, 6];
+        assert!(!super::image_reuse_keys(&ids, 2, true).starts_with(&ids[..2]));
+        assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
+    }
+
+    #[test]
+    fn cache_shrink_restores_on_setup_and_encoder_errors() {
+        for setup_fails in [true, false] {
+            let mut restored = false;
+            let ready = if setup_fails { Err(anyhow::anyhow!("setup")) } else { Ok(()) };
+            let result = super::after_cache_shrink::<()>(ready, || {
+                assert!(!setup_fails);
+                anyhow::bail!("encoder")
+            }, || {
+                restored = true;
+                anyhow::bail!("restore")
+            });
+            assert!(restored);
+            assert_eq!(result.unwrap_err().to_string(), if setup_fails { "setup" } else { "encoder" });
+        }
+    }
 
     /// Regression (Qwen3.8-27B, `--parallel 2`, `--kv q8`): a greedy decode past a slot's growing KV wrote the row at
     /// `pos` before reserving it. `verify_greedy` — the forward `step_greedy` runs — was the one forward of the model
