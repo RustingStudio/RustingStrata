@@ -3110,7 +3110,7 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let (n, op) = (out.len(), SendPtr(out.as_mut_ptr()));
         let batch = batch * 4;
-        rayon::broadcast(|_| {
+        on_pool(|| {
             let op = op;
             let mut buf = Vec::new();
             loop {
@@ -3244,6 +3244,7 @@ pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
 fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per_expert: usize) -> Option<(usize, usize)> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let mut spins = 0u32;
     loop {
         let mut pending = false;
         for expert in (*cursor..chunks.len()).chain(0..*cursor) {
@@ -3261,8 +3262,18 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
             pending |= left == usize::MAX;
         }
         if !pending { return None; }
-        std::hint::spin_loop();
+        // The thread finishing that expert's gate/up may have lost its core (more pool threads than free cores):
+        // after a short spin, give the core back instead of holding it for a whole time slice.
+        spins += 1;
+        if spins < 256 { std::hint::spin_loop() } else { std::thread::yield_now() }
     }
+}
+
+/// Run `f` on the pool threads that come for it. `rayon::broadcast` waits until every pool thread has run it, so one
+/// thread without a core (all logical CPUs in the pool, the thread driving the GPU spinning beside them) stalls the
+/// whole layer for a time slice; here the threads that come take the work and a late one finds none left.
+fn on_pool(f: impl Fn() + Sync) {
+    (0..rayon::current_num_threads()).into_par_iter().for_each(|_| f());
 }
 
 /// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up row chunks in
@@ -3319,7 +3330,7 @@ impl DecodeExpertScratch {
         let (ap, op, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
         let next_a = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-        rayon::broadcast(|_| {
+        on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
             loop {
                 let i = next_a.fetch_add(1, Relaxed);
@@ -3454,7 +3465,7 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let down_chunks: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(usize::MAX)).collect();
     let next_a = AtomicUsize::new(0);
     let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
-    rayon::broadcast(|_| {
+    on_pool(|| {
         let (tp, dp) = (tp, dp);
         loop {
             let i = next_a.fetch_add(1, Relaxed);
