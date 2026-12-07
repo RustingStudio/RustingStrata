@@ -22,6 +22,7 @@ name = "rustingstrata"
 path = "src/main.rs"
 
 [dependencies]
+ring = "0.17"
 anyhow = "1"
 memmap2 = "0.9"
 rayon = "1"

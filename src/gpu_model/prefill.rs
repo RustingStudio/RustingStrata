@@ -748,7 +748,12 @@ impl GpuModel<'_> {
                 Ok(())
             })
         };
-        for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+        for (logical, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            let il = if let Some(state) = &self.loop_state {
+                let (physical, pass) = super::LoopState::visit(state.depth, logical);
+                state.before(&**g, physical, pass, &pf.slab, t)?;
+                physical
+            } else { logical };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -1330,7 +1335,7 @@ impl GpuModel<'_> {
                     // "mo" is zero: hc_write clears it after use.
                     let fx = if ly.hc.is_some() { at(l.mo) } else { x };
                     if early_enabled && c.hadamard.is_none()
-                        && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
+                        && self.loop_state.is_none() && self.layers.get(il + 1 - self.first).is_some_and(|next| matches!(next.ffn, Ffn::Moe { .. }))
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);

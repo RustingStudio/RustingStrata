@@ -4156,6 +4156,30 @@ extern "C" __global__ void norm_gate(float* o, const float* w, const float* z, i
 // ---- qwen4exp hyper-connections: the residual is hc streams of n values per token (rows of hc * n) ----
 
 // x = silu(x * sc) over n values.
+// One block owns a complete HC stream, including every reduction for that stream.
+extern "C" __global__ void loop_v4_update(const float* base, const float* ns, const float* delta,
+    const float* base_gate, const float* delta_gate, float* out, int hidden, int hc) {
+    const int token = blockIdx.y, stream = blockIdx.x;
+    const int gate_off = stream * hidden;
+    const int row = (token * hc + stream) * hidden;
+    const int ns_row = (2 * token * hc + stream) * hidden;
+    float b2 = 0.f, d2 = 0.f, s2 = 0.f;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float b = base[row + d], v = delta[row + d];
+        b2 += b * b;
+        d2 += v * v;
+        if (ns) { const float s = ns[ns_row + d]; s2 += s * s; }
+    }
+    const float ref_rms = sqrtf(block_sum(b2) / hidden + 1e-6f);
+    const float delta_scale = ref_rms / sqrtf(block_sum(d2) / hidden + 1e-6f);
+    const float ns_scale = ns ? ref_rms / sqrtf(block_sum(s2) / hidden + 1e-6f) : 0.f;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float b = base[row + d], gate = base_gate[gate_off + d];
+        const float mixed = ns ? b + gate * (ns[ns_row + d] * ns_scale - b) : gate * b;
+        out[row + d] = mixed + delta_gate[gate_off + d] * (delta[row + d] * delta_scale);
+    }
+}
+
 extern "C" __global__ void hc_silu(float* x, float sc, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = silu(x[i] * sc);

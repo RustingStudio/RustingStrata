@@ -668,6 +668,13 @@ pub trait Backend: Send {
         anyhow::bail!("{}: sigmoid-gated norm not implemented", self.name())
     }
     // qwen4exp hyper-connections (see `Model::hc_read`); the residual of a token is hc rows of n.
+    /// Finish a v4 loop update, matching RMS per token and HC stream in FP32. For an
+    /// entry, ns points to the normalized previous state in the first half of each
+    /// concatenated projection input. For a cross-pass mixer ns is zero.
+    fn loop_v4_update(&self, _base: u64, _ns: u64, _delta: u64, _base_gate: u64,
+        _delta_gate: u64, _out: u64, _hidden: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Qwen4 loop operations require CUDA", self.name())
+    }
     /// x = silu(x * sc) over n values.
     fn hc_silu(&self, _x: u64, _sc: f32, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// out[t] = sum over streams c of xn[t][c] * sigmoid(g[t][c]) / hc, for t < nt.

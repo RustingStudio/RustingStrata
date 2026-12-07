@@ -18,11 +18,11 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 92] = [
+pub(crate) const KERNELS: [&str; 93] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
-    "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
+    "loop_v4_update", "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
@@ -319,7 +319,7 @@ impl Tune {
     const fn def() -> Tune { Tune { gemm_bk: GEMM_BK, gemm_min_blocks: 1, gemv_loadw: 0 } }
 
     /// The window-selected candidates: `STRATA_GEMM_BK` (M2-T3 C3, a multiple of 8), `STRATA_GEMM_MIN_BLOCKS`
-    /// (M2-T3 C2, `__launch_bounds__(·, n)` on `gemm_*`/`gemms_*`) and `STRATA_GEMV_LOADW` (M2-T5, 0 or 1).
+    /// (M2-T3 C2, `__launch_bounds__(В·, n)` on `gemm_*`/`gemms_*`) and `STRATA_GEMV_LOADW` (M2-T5, 0 or 1).
     /// Invalid values fall back to the defaults.
     fn from_env() -> Tune {
         let gemm_bk = tuned(std::env::var("STRATA_GEMM_BK").ok().as_deref(), GEMM_BK, |v| v > 0 && v % 8 == 0);
@@ -2171,6 +2171,13 @@ impl Backend for Gpu {
         Ok(xq)
     }
 
+    fn loop_v4_update(&self, base: u64, ns: u64, delta: u64, base_gate: u64,
+        delta_gate: u64, out: u64, hidden: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "loop_v4_update", cfg((hc as u32, nt as u32), 256, 0),
+            base, ns, delta, base_gate, delta_gate, out, hidden as i32, hc as i32);
+        Ok(())
+    }
+
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> {
         launch!(self, "hc_silu", Self::grid(n), x, sc, n as i32);
         Ok(())
@@ -2399,7 +2406,7 @@ mod tests {
         super::nvrtc::cubin(&src, "sm_80").expect("the sm_80 path must keep compiling (cubin for sm_80)");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
         super::nvrtc::cubin(&super::source(0, 0, false), "sm_70").expect("the STRATA_GEMM_FMA sm_70 source must compile");
-        // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
+        // M2-T3 candidates C2 (`__launch_bounds__(В·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
         let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
         super::nvrtc::cubin(&c23, "sm_70").expect("the C2/C3 candidate tiles must compile for sm_70");
         // M2-T5 load-width candidate: one 16-byte Q4_K header load in the GEMV path must compile for both arches.
@@ -2559,12 +2566,15 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 469 names today (sm_80), 397 on sm_70.
+    /// them out. The loop update is available on both architectures.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 542);
-        assert_eq!(sm70.len(), 470);
+        assert_eq!(sm80.len(), 543);
+        assert_eq!(sm70.len(), 471);
+        for names in [&sm70, &sm80] {
+            assert!(names.iter().any(|name| name == "loop_v4_update"));
+        }
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2575,7 +2585,8 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 518);
+        assert_eq!(tu11x.len(), 519);
+        assert!(tu11x.iter().any(|name| name == "loop_v4_update"));
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -2879,12 +2890,12 @@ mod tests {
 
             for i in 0..q.len() {
                 let mut x = lcg(&mut rng) * 1.5;
-                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier Q channels (~±37.5)
+                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier Q channels (~В±37.5)
                 q[i] = x;
             }
             for i in 0..k_f16.len() {
                 let mut x = lcg(&mut rng) * 1.5;
-                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier K channels (~±37.5, |q*k| ~1400)
+                if outlier && (i % hd) < 8 { x *= 25.0; }  // outlier K channels (~В±37.5, |q*k| ~1400)
                 let h = half::f16::from_f32(x);
                 k_f16[i] = h.to_bits();
                 k_f32[i] = h.to_f32();
