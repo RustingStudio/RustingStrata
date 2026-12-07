@@ -61,7 +61,8 @@ fn files(repo: &str) -> anyhow::Result<Vec<(String, u64)>> {
 /// The models of `repo` as (file, bytes over all shards); see `serve::models`.
 pub fn list(repo: &str) -> anyhow::Result<Vec<(String, u64)>> { Ok(models(&files(repo)?)) }
 
-/// Downloads `file` of `repo` (with the other shards of a split model) into `dir`, without the repo's folders.
+/// Downloads `file` of `repo` (with the other shards of a split model) into `dir/<owner>`, without the repo's
+/// folders, so the model list shows where it came from. A file already in `dir` itself (saved there before) stays.
 /// Each file goes through a `.part` file that a later attempt resumes. `p` tracks the bytes; `p.cancel` stops it.
 pub fn download(repo: &str, file: &str, dir: &Path, p: &Mutex<Progress>) -> anyhow::Result<()> {
     let all = files(repo)?;
@@ -70,6 +71,9 @@ pub fn download(repo: &str, file: &str, dir: &Path, p: &Mutex<Progress>) -> anyh
         None => f == file,
     }).collect();
     ensure!(!want.is_empty(), "{repo} has no model file {file}");
+    // `files` checked the repo name, so the owner is a plain folder name.
+    let kept = want.iter().any(|(f, _)| local_name(f).is_some_and(|n| dir.join(n).is_file()));
+    let dir = &if kept { dir.to_path_buf() } else { dir.join(repo.split('/').next().unwrap_or_default()) };
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     p.lock().unwrap().total = want.iter().map(|x| x.1).sum();
     let mut before = 0;
