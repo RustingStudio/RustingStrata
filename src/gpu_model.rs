@@ -75,13 +75,31 @@ use host_share::{HOST_BLOCKS, HostShare};
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
 
-/// What is allocated after the expert slots and has no budget of its own: the prefetch's i32 per hidden token per
-/// expert used (only where the backend supports prefetch), and HIP's rounding of every later `HIP_MALLOC` to 2 MiB.
-/// The prefill scratch and the worker's mailbox are host memory on HIP (pinned and mapped), so they are not in it.
+/// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
+/// token per expert used, `HostShare`'s hidden buffer of the same shape when a share can be built, and a core layer's
+/// hyper-connection counts. Each may start a 2 MiB allocation of its own (HIP rounds every `hipMalloc` to that, and
+/// Vulkan gives each buffer its own block), so the reserve counts a 2 MiB granule per buffer. The prefill scratch is
+/// not in it (`small` covers it), and the worker's mailbox is host memory on HIP and a BAR buffer on Vulkan.
 fn after_pools(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
-    let prefetch = c.is_moe() && gpu.moe_prefetch_supported()
+    let moe = c.is_moe();
+    let prefetch = moe && gpu.moe_prefetch_supported()
         && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
-    (if prefetch { 4 * (c.n_layer + 1) * c.n_expert_used } else { 0 }) + (2 << 20)
+    let mut buffers = 0usize;
+    let mut bytes = 0usize;
+    if prefetch {
+        buffers += 1;
+        bytes += 4 * (c.n_layer + 1) * c.n_expert_used;
+    }
+    if moe {
+        // `HostShare` is built whenever the model's expert arena is pinned (`--host-share` at 2 or more, the default
+        // is 0 on CUDA and HIP, so this is the opt-in path) and skipped with a hadamard rotation or LoRA.
+        if gpu.host_share() && c.hadamard.is_none() {
+            buffers += 1;
+            bytes += 4 * crate::cpu_worker::TMAX * c.n_expert_used;
+        }
+    }
+    if c.hc_n > 0 { buffers += 1 }
+    (buffers << 21) + bytes
 }
 
 /// A tensor `GpuModel::load_part` converts on upload (`Backend::upload`): F16 to F32. Expert tensors (`*_exps.`) are
