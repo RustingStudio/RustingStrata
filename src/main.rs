@@ -155,7 +155,7 @@ struct Engine {
     /// flags above hold for clients that send their own and cannot be told not to.
     #[arg(long)]
     force_sampling: bool,
-    /// CPU threads for expert work [default: calibrated, else physical cores on Linux with --gpu or --fast-cpu, else all logical cores].
+    /// CPU threads for expert work [default: calibrated, else physical cores on Linux/Windows/macOS with --gpu or --fast-cpu, else all logical cores].
     #[arg(long)]
     threads: Option<usize>,
     /// Match llama.cpp's CPU numerics on the GPU (q8_K activations, f32 prefill attention, f16 decode attention
@@ -606,7 +606,7 @@ impl Engine {
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
-        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize))
+        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize).filter(|&n| n > 0))
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
@@ -815,6 +815,7 @@ impl Engine {
         // 6-core/12-thread Ryzen). `--fast-cpu` is memory-bound the same way (Qwen4-35B-A3B IQ4_XS on a 16-core/32-thread
         // Ryzen 9 7945HX: 14.5 tok/s on 16 threads, 11.8 on 32). The F32 reference keeps every logical core.
         let fast_cpu = self.fast_cpu && !self.gpu;
+        let cal_threads = get("threads").filter(|&n| n > 0);
         let threads = self.worker_threads(&v, bk.is_some() || fast_cpu);
         // Every tuning value and where it came from, so a run says what it uses.
         let settings = |e: &Self, chunk: usize, mtp: usize| {
@@ -827,7 +828,7 @@ impl Engine {
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
             e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
-            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
+            threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, cal_threads.is_some()), e.cache_ram);
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
@@ -1061,24 +1062,105 @@ struct ImageInput {
     hashes: Vec<u64>,
 }
 
-/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
-/// hyperthreads slows the CPU/GPU token loop. Linux reads the CPU topology; other platforms keep every logical CPU.
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
 /// `threads`: that size is for that load only.
 fn global_pool(n: usize) {
     if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
 }
 
+/// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
+/// hyperthreads slows the CPU/GPU token loop. Linux reads sysfs topology, Windows queries
+/// `GetLogicalProcessorInformationEx`, and macOS queries `hw.physicalcpu`; other platforms keep every logical CPU.
 fn physical_cores() -> Option<usize> {
     #[cfg(target_os = "linux")]
-    {
-        let groups = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu"));
-        let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
-        if groups > 0 {
-            return Some(if avail > 0 { groups.min(avail) } else { groups });
-        }
+    let cores = cpu_topology_groups(std::path::Path::new("/sys/devices/system/cpu"));
+    #[cfg(windows)]
+    let cores = windows_physical_core_count();
+    #[cfg(target_os = "macos")]
+    let cores = macos_physical_core_count();
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let cores = 0;
+    let avail = std::thread::available_parallelism().map_or(0, |n| n.get());
+    cap_physical_cores(cores, avail)
+}
+
+/// Cap detected physical cores to the process's available parallelism (cgroup, CPU affinity, or job object).
+fn cap_physical_cores(cores: usize, avail: usize) -> Option<usize> {
+    (cores > 0).then(|| if avail > 0 { cores.min(avail) } else { cores })
+}
+
+/// Physical core count on Windows via `GetLogicalProcessorInformationEx(RelationProcessorCore)`.
+#[cfg(windows)]
+fn windows_physical_core_count() -> usize {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, returned_length: *mut u32) -> i32;
+        fn GetLastError() -> u32;
     }
-    None
+    let mut len = 0u32;
+    let ok = unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if ok != 0 || len == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return 0;
+    }
+    // 8-byte aligned storage for SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records.
+    let mut buf = vec![0u64; (len as usize).div_ceil(size_of::<u64>())];
+    for _ in 0..2 {
+        let byte_len = buf.len() * size_of::<u64>();
+        let Ok(mut cap) = u32::try_from(byte_len) else { return 0; };
+        let ok = unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast::<u8>(), &mut cap) };
+        if ok != 0 {
+            let n = (cap as usize).min(byte_len);
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            return count_windows_processor_cores(bytes);
+        }
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || cap == 0 {
+            return 0;
+        }
+        buf.resize((cap as usize).div_ceil(size_of::<u64>()), 0);
+    }
+    0
+}
+
+/// Count `RelationProcessorCore` (0) records in a `GetLogicalProcessorInformationEx` buffer.
+/// Each `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` record starts with `(relationship: u32, size: u32)`.
+#[cfg(any(windows, test))]
+fn count_windows_processor_cores(bytes: &[u8]) -> usize {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let (mut off, mut cores) = (0usize, 0usize);
+    while bytes.len().saturating_sub(off) >= 8 {
+        let rel = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if size < 8 || off.checked_add(size).is_none_or(|end| end > bytes.len()) {
+            break;
+        }
+        if rel == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        off += size;
+    }
+    cores
+}
+
+/// Physical core count on macOS via `sysctlbyname("hw.physicalcpu")`.
+#[cfg(target_os = "macos")]
+fn macos_physical_core_count() -> usize {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut cores = 0i32;
+    let mut len = size_of::<i32>();
+    let ok = unsafe {
+        sysctlbyname(c"hw.physicalcpu".as_ptr(), (&raw mut cores).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if ok == 0 && len == size_of::<i32>() && cores > 0 { cores as usize } else { 0 }
 }
 
 /// Distinct `thread_siblings_list` values under `dir` (one per physical core).
@@ -5886,6 +5968,87 @@ mod flag_tests {
         std::fs::create_dir_all(d.join("cpufreq")).unwrap();
         assert_eq!(cpu_topology_groups(&d), 2);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn windows_physical_cores_counts_processor_core_records_and_guards_malformed_buffers() {
+        let rec = |rel: u32, size: u32| -> Vec<u8> {
+            let mut v = vec![0u8; size as usize];
+            v[0..4].copy_from_slice(&rel.to_le_bytes());
+            v[4..8].copy_from_slice(&size.to_le_bytes());
+            v
+        };
+        assert_eq!(super::count_windows_processor_cores(&[]), 0);
+
+        // 6 physical cores (e.g. 6-core / 12-thread Ryzen SMT): six RelationProcessorCore records.
+        let mut smt = Vec::new();
+        for _ in 0..6 { smt.extend(rec(0, 48)); }
+        assert_eq!(super::count_windows_processor_cores(&smt), 6);
+
+        // Mixed relationship types and variable record sizes (e.g. multi-group or hybrid cores).
+        let mut mixed = Vec::new();
+        mixed.extend(rec(0, 48));
+        mixed.extend(rec(2, 32)); // RelationCache
+        mixed.extend(rec(0, 64));
+        mixed.extend(rec(3, 48)); // RelationProcessorPackage
+        mixed.extend(rec(0, 48));
+        assert_eq!(super::count_windows_processor_cores(&mixed), 3);
+
+        // Zero-size or under-sized header stops cleanly without looping.
+        let mut zero_size = rec(0, 48);
+        zero_size.extend([0u8; 8]);
+        assert_eq!(super::count_windows_processor_cores(&zero_size), 1);
+
+        let mut tiny = Vec::new();
+        tiny.extend(0u32.to_le_bytes());
+        tiny.extend(4u32.to_le_bytes());
+        assert_eq!(super::count_windows_processor_cores(&tiny), 0);
+
+        // Truncated trailing record is ignored without losing earlier valid records.
+        let mut truncated = rec(0, 48);
+        truncated.extend(&rec(0, 48)[..20]);
+        assert_eq!(super::count_windows_processor_cores(&truncated), 1);
+    }
+
+    #[test]
+    fn cap_physical_cores_respects_available_parallelism() {
+        assert_eq!(super::cap_physical_cores(0, 12), None);
+        assert_eq!(super::cap_physical_cores(6, 12), Some(6));
+        assert_eq!(super::cap_physical_cores(6, 4), Some(4));
+        assert_eq!(super::cap_physical_cores(6, 0), Some(6));
+    }
+
+    #[test]
+    fn worker_threads_prefers_flag_then_positive_calibration_then_physical_cores() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let base = <T as clap::Parser>::parse_from(["t"]).e;
+        let flagged = <T as clap::Parser>::parse_from(["t", "--threads", "4"]).e;
+
+        assert_eq!(flagged.worker_threads(&serde_json::json!({"threads": 8}), true), Some(4));
+        assert_eq!(base.worker_threads(&serde_json::json!({"threads": 5}), true), Some(5));
+        assert_eq!(base.worker_threads(&serde_json::json!({"threads": 0}), false), None);
+        assert_eq!(base.worker_threads(&serde_json::json!({"threads": 0}), true), super::physical_cores());
+        assert_eq!(base.worker_threads(&serde_json::Value::Null, false), None);
+        assert_eq!(base.worker_threads(&serde_json::Value::Null, true), super::physical_cores());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_physical_cores_returns_positive_count_within_available_parallelism() {
+        let raw = super::windows_physical_core_count();
+        let avail = std::thread::available_parallelism().unwrap().get();
+        assert!(raw > 0, "GetLogicalProcessorInformationEx returned 0");
+        assert_eq!(super::physical_cores(), Some(raw.min(avail)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_physical_cores_returns_positive_count_within_available_parallelism() {
+        let raw = super::macos_physical_core_count();
+        let avail = std::thread::available_parallelism().unwrap().get();
+        assert!(raw > 0, "hw.physicalcpu returned 0");
+        assert_eq!(super::physical_cores(), Some(raw.min(avail)));
     }
 
     #[test]
