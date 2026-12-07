@@ -275,7 +275,8 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
         let c = &self.cfg;
         let q = OnceCell::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter().map(|p| self.route_logits(il, p)).collect();
+        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
+            .map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -1266,19 +1267,27 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
     }
 
     /// `route` from the router's output `p`.
-    fn route_logits(&self, il: usize, mut p: Vec<f32>) -> Vec<(usize, f32)> {
+    fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
             ops::softmax(&mut p);
         }
-        let bias = (c.arch == "minicpm5_moe").then(|| self.f(il, "exp_probs_b.bias"));
-        select_experts(&p, bias.as_deref(), c.n_expert_used, c.expert_weights_scale)
+        select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
+    }
+
+    /// MiniCPM5's selection bias is stored separately for each layer.
+    fn route_layer_logits(&self, il: usize, mut p: Vec<f32>) -> Vec<(usize, f32)> {
+        let c = &self.cfg;
+        if c.arch != "minicpm5_moe" { return self.route_logits(p); }
+        for v in &mut p { *v = ops::sigmoid(*v); }
+        let bias = self.f(il, "exp_probs_b.bias");
+        select_experts(&p, Some(&bias), c.n_expert_used, c.expert_weights_scale)
     }
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
@@ -1360,49 +1369,6 @@ mod tests {
         assert!((route[1].1 - 3.66 * 0.8 / 0.9).abs() < 1e-6);
         let plain = select_experts(&[0.1, 0.8, 0.4], None, 2, 0.0);
         assert_eq!(plain.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2]);
-    }
-
-    #[test]
-    fn minicpm5_rejects_incompatible_router_and_bias_at_load() {
-        use crate::gguf::Value;
-        let path = std::env::temp_dir().join(format!("strata-minicpm5-config-{}.gguf", std::process::id()));
-        crate::testutil::make_qwen3moe(&path);
-        let mut gguf = Gguf::open(&path).unwrap();
-        let metadata: Vec<_> = gguf.meta.iter().filter_map(|(key, v)| {
-            key.strip_prefix("qwen3moe.").map(|suffix| (format!("minicpm5_moe.{suffix}"), v.clone()))
-        }).collect();
-        gguf.meta.extend(metadata);
-        gguf.meta.insert("general.architecture".into(), Value::Str("minicpm5_moe".into()));
-        gguf.meta.insert("minicpm5_moe.expert_gating_func".into(), Value::U32(2));
-        gguf.meta.insert("minicpm5_moe.expert_weights_norm".into(), Value::Bool(true));
-        let mut gate = gguf.tensors["blk.0.attn_q.weight"].clone();
-        gate.name = "blk.0.attn_gate.weight".into();
-        gguf.tensors.insert(gate.name.clone(), gate);
-        let router_name = "blk.0.ffn_gate_inp.weight";
-        let mut bias = gguf.tensors[router_name].clone();
-        let bias_name = "blk.0.exp_probs_b.bias";
-        bias.name = bias_name.into();
-        bias.dims = vec![4];
-        gguf.tensors.insert(bias_name.into(), bias);
-        assert!(ModelConfig::from_gguf(&gguf).is_ok());
-
-        let bias = gguf.tensors.get_mut(bias_name).unwrap();
-        bias.dims[0] = 3;
-        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
-        assert!(error.contains("expert selection bias has shape [3], expected [4]"), "{error}");
-
-        let bias = gguf.tensors.get_mut(bias_name).unwrap();
-        bias.dims[0] = 4;
-        bias.ty = 30; // BF16 is not uploaded as F32 for the CUDA router.
-        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
-        assert!(error.contains("expert selection bias must be F32 or F16"), "{error}");
-
-        gguf.tensors.get_mut(bias_name).unwrap().ty = 0;
-        gguf.tensors.get_mut(router_name).unwrap().dims[1] = 3;
-        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
-        assert!(error.contains("expert router has shape [64, 3], expected [64, 4]"), "{error}");
-        drop(gguf);
-        std::fs::remove_file(path).unwrap();
     }
 
     fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }

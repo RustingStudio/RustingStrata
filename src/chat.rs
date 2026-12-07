@@ -616,7 +616,7 @@ fn minicpm5_calls(text: &str, tools: &[Json], finished_only: bool) -> Option<(St
         }
     }
     content.push_str(rest);
-    content.truncate(content.trim_end().len());
+    // The prefix may already have been sent in a stream. Preserve all text outside the tool markup.
     (!calls.is_empty()).then_some((content, calls))
 }
 
@@ -1201,7 +1201,7 @@ mod minicpm5_tests {
         let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"},"n":{"type":"integer"}}}}}"#).unwrap();
         let text = "First.\n<function name=\"run\"><param name=\"code\"><![CDATA[a < b\n</param>]]></param><param name=\"n\">3</param></function>\n<function name=\"run\"><param name=\"code\">second</param><param name=\"n\">7</param></function>";
         let (content, calls) = Template::MiniCpm5.parse_calls(text, &[tool]).unwrap();
-        assert_eq!(content, "First.");
+        assert_eq!(content, "First.\n\n");
         assert_eq!(calls.len(), 2);
         let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(args["code"], "a < b\n</param>");
@@ -1229,10 +1229,13 @@ mod minicpm5_tests {
         let t = Template::MiniCpm5;
         let mut hold = Hold::new(true, vec![]).tagged(t.call_tag());
         let mut visible = String::new();
-        for ch in "Hello <function name=\"run\"></function>".chars() { visible += hold.push(&ch.to_string()); }
-        assert_eq!(visible, "Hello ");
+        for ch in "Hello\n<function name=\"run\"></function>".chars() { visible += hold.push(&ch.to_string()); }
+        assert_eq!(visible, "Hello\n");
         assert!(hold.rest().starts_with("<function name=\""));
-        assert_eq!(t.parse_calls(&hold.text, &[]).unwrap().1[0].0, "run");
+        let (content, calls) = t.parse_calls(&hold.text, &[]).unwrap();
+        visible += hold.rest_of(&content);
+        assert_eq!(visible, content);
+        assert_eq!(calls[0].0, "run");
     }
 
     #[test]
@@ -1255,7 +1258,7 @@ mod minicpm5_tests {
         let reply = "<function name=\"first\"></function>\nlook\n<function name=\"second\"><param name=\"code\"><![CDATA[</function>";
         assert!(template.parse_calls(reply, &[]).is_none());
         let (content, calls) = template.finished_calls(reply, &[]).unwrap();
-        assert_eq!(content, "\nlook");
+        assert_eq!(content, "\nlook\n");
         assert_eq!(calls, [("first".into(), "{}".into())]);
         assert_eq!(template.partial_calls(reply, &[]), calls);
     }
