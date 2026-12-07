@@ -338,7 +338,7 @@ impl CalibSetup {
         let mut val = |flag: &str, v: Option<String>| if let Some(v) = v { a.extend([flag.to_string(), v]); };
         val("--k", self.k.clone());
         val("--v", self.v.clone());
-        val("--threads", self.threads.map(|n| n.to_string()));
+        val("--threads", self.threads.filter(|&n| n > 0).map(|n| n.to_string()));
         val("--cache-ram", self.cache_ram.map(|n| n.to_string()));
         val("--ram-margin", self.ram_margin.map(|n| n.to_string()));
         val("--max-ram", self.max_ram.map(|n| n.to_string()));
@@ -606,7 +606,8 @@ impl Engine {
     }
 
     fn worker_threads(&self, cal: &serde_json::Value, memory_bound: bool) -> Option<usize> {
-        self.threads.or_else(|| cal["threads"].as_u64().map(|n| n as usize).filter(|&n| n > 0))
+        self.threads.filter(|&n| n > 0)
+            .or_else(|| cal["threads"].as_u64().map(|n| n as usize).filter(|&n| n > 0))
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
@@ -640,7 +641,7 @@ impl Engine {
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
     /// misses, memory-bound work that SMT siblings only slow (as on the main engine). Before the first rayon use.
     fn ds_threads(&self) {
-        if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
+        if let Some(n) = self.threads.filter(|&n| n > 0).or_else(physical_cores) { global_pool(n); }
     }
 
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
@@ -788,7 +789,7 @@ impl Engine {
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
         let auto_chunk = self.chunk.is_none();
-        let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
+        let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some_and(|n| n > 0));
         let mut mtp_cal = false;
         self.chunk.get_or_insert(get("chunk").unwrap_or(4096));
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
@@ -940,7 +941,7 @@ impl Engine {
             k: self.k.clone(),
             v: self.v.clone(),
             ple: None, // `serve` sets `STRATA_PLE` before calibrating; `CalibSetup::args` does not emit `--ple`
-            threads: self.threads,
+            threads: self.threads.filter(|&n| n > 0),
             cache_ram: (self.cache_ram != 4096).then_some(self.cache_ram),
             ram_margin: (self.ram_margin != 512).then_some(self.ram_margin),
             max_ram: (self.max_ram != 0).then_some(self.max_ram),
@@ -2901,7 +2902,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut next = model.map(|p| (p, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
             let ple0 = std::env::var_os("STRATA_PLE");
-            // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
+            // `--threads`, which sizes rayon's global pool: 0 means default, and the page's `threads` 0 takes it back.
+            engine.threads = engine.threads.filter(|&n| n > 0);
             let threads0 = engine.threads;
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
@@ -6024,6 +6026,7 @@ mod flag_tests {
         struct T { #[command(flatten)] e: super::Engine }
         let base = <T as clap::Parser>::parse_from(["t"]).e;
         let flagged = <T as clap::Parser>::parse_from(["t", "--threads", "4"]).e;
+        let zero_flag = <T as clap::Parser>::parse_from(["t", "--threads", "0"]).e;
 
         assert_eq!(flagged.worker_threads(&serde_json::json!({"threads": 8}), true), Some(4));
         assert_eq!(base.worker_threads(&serde_json::json!({"threads": 5}), true), Some(5));
@@ -6031,6 +6034,13 @@ mod flag_tests {
         assert_eq!(base.worker_threads(&serde_json::json!({"threads": 0}), true), super::physical_cores());
         assert_eq!(base.worker_threads(&serde_json::Value::Null, false), None);
         assert_eq!(base.worker_threads(&serde_json::Value::Null, true), super::physical_cores());
+
+        // Explicit `--threads 0` matches web/calibration `0` (default/unset) and is not forwarded to `bench`.
+        assert_eq!(zero_flag.worker_threads(&serde_json::json!({"threads": 5}), true), Some(5));
+        assert_eq!(zero_flag.worker_threads(&serde_json::json!({"threads": 0}), true), super::physical_cores());
+        assert_eq!(zero_flag.worker_threads(&serde_json::json!({"threads": 0}), false), None);
+        assert!(!zero_flag.calib_setup().args().iter().any(|a| a == "--threads"));
+        assert!(!super::CalibSetup { threads: Some(0), ..Default::default() }.args().iter().any(|a| a == "--threads"));
     }
 
     #[cfg(windows)]
