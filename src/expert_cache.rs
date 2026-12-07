@@ -106,6 +106,11 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
         crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory (STRATA_MAP_EXPERTS)");
         return Ok(None);
     }
+    // CUDA registers a read-only mapping by copying its pages into RAM, and reads nothing in place.
+    if gpu.pin_cold_only() {
+        crate::say!("expert pages: this backend cannot read the mapped file in place, the experts go to device memory (STRATA_MAP_EXPERTS)");
+        return Ok(None);
+    }
     let t0 = std::time::Instant::now();
     // Whole merged ranges: the page-rounded ranges of two neighbouring tensors share a page, and the runtime refuses
     // a range that overlaps a registered one. A `--device` split registers the whole expert region on each part.
