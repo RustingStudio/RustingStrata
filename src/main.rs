@@ -427,12 +427,11 @@ impl Runner<'_> {
         }
     }
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
-    /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
+    /// (GPU; `h` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
-    /// `ids`, `s`: the prompt and the system block, tokenized.
-    fn chat(&mut self, tok: &Tokenizer, ids: Vec<u32>, history: &str, s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let h = tok.encode(history)?;
-        let keep = if ids.starts_with(&h) { h.len() } else { 0 };
+    /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
+    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+        let keep = if ids.starts_with(h) { h.len() } else { 0 };
         let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else { 0 };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
@@ -2688,7 +2687,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (ids, logits)
                     }
                     None => {
-                        let (ids, logits, _) = r.chat(&tok, tok.encode(&prompt)?, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), &[], &mut _live)?;
+                        let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.render(&msgs, &[], think, engine.preserve_thinking, false))?, &[], &mut _live)?;
                         (ids, logits)
                     }
                 };
@@ -5621,9 +5620,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
+            let mut hist_ids = Vec::new();
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
                 if images.is_empty() {
-                    return Ok((None, None, tok.encode(&prompt)?));
+                    // The history (for the tokens `chat` reuses) beside the prompt: each is ~30 ms at 64K tokens.
+                    let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                    let (ids, h) = rayon::join(|| tok.encode(&prompt), || tok.encode(&history));
+                    hist_ids = h?;
+                    return Ok((None, None, ids?));
                 }
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
@@ -5723,7 +5727,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(tok, ids.clone(), &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false),
+                    None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
