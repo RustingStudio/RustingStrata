@@ -1339,7 +1339,11 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                // AFTER_POOLS covers what `free1` does not: the cache's own tables, the worker's mailbox, and HIP
+                // rounding each of these buffers up to 2 MiB. Without it the pools ended exactly at the margin and the
+                // check that follows failed by 3 MB (Qwen3.6 on HIP at a 512 MB margin, once the dense weights
+                // stopped leaving rounding slack).
+                None => free1.saturating_sub(vram_margin).saturating_sub(16 << 20),
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
