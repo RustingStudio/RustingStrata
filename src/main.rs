@@ -1057,7 +1057,12 @@ fn load_margin(v: &serde_json::Value, devices: &[usize]) -> anyhow::Result<Optio
             anyhow::ensure!(mb <= 1 << 20, "vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`");
             vec![mb.to_string()]
         }
-        serde_json::Value::String(s) => s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+        serde_json::Value::String(s) => {
+            let parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+            // An empty entry (`512,,256`, `512,`) is a typo; dropping it would load with other margins than were sent.
+            anyhow::ensure!(parts.iter().all(|p| !p.is_empty()), "vram_margin `{s}` has an empty entry");
+            parts
+        }
         _ => anyhow::bail!("vram_margin must be a whole number of MB, or a string like `512,256` or `0:512,1:256`"),
     };
     anyhow::ensure!(!spec.is_empty(), "vram_margin: no value");
@@ -6176,6 +6181,10 @@ mod flag_tests {
         assert!(spec(serde_json::json!("512,256,128")).is_err(), "one value per device of the two");
         assert!(spec(serde_json::json!("0:512,0:256")).is_err());
         assert!(spec(serde_json::json!(",")).is_err());
+        assert!(spec(serde_json::json!("512,,256")).is_err());
+        assert!(spec(serde_json::json!("512,")).is_err());
+        assert!(spec(serde_json::json!("")).is_err());
+        assert_eq!(spec(serde_json::json!(" 512 , 256 ")).unwrap(), Some(strs(&["512", "256"])));
         assert!(spec(serde_json::json!([512, 256])).is_err());
         // Per-GPU indices are checked against the server's devices too.
         assert!(super::load_margin(&serde_json::json!("2:512"), &[0, 1]).is_err());
