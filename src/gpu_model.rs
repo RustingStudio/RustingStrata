@@ -4804,11 +4804,14 @@ mod tests {
             let got = greedy_gpu(gm, &first, n);
             assert!(gm.kv_drop[0] > drop, "the decode did not slide the window (drop {drop})");
             // The last decode step's cell list (row 0, the last QSA layer): selective, and every cell inside the window.
-            let (q, row) = (gm.qsa.as_ref().unwrap(), gm.pos - 1 - gm.kv_drop[0]);
-            let sel = gm.gpu.get::<i32>(&q.sel, 0, q.sst).unwrap();
-            assert!(sel[0] >= 0, "the decode attended its window densely: QSA never selected");
-            let cells = &sel[1..1 + sel[0] as usize];
-            assert!(cells.iter().all(|&c| c as usize + w > row && c as usize <= row), "a QSA cell outside rows {} ..= {row}: {cells:?}", row + 1 - w);
+            // A model without QSA (e.g. a dense test model) has no cell list to check.
+            if let Some(q) = gm.qsa.as_ref() {
+                let row = gm.pos - 1 - gm.kv_drop[0];
+                let sel = gm.gpu.get::<i32>(&q.sel, 0, q.sst).unwrap();
+                assert!(sel[0] >= 0, "the decode attended its window densely: QSA never selected");
+                let cells = &sel[1..1 + sel[0] as usize];
+                assert!(cells.iter().all(|&c| c as usize + w > row && c as usize <= row), "a QSA cell outside rows {} ..= {row}: {cells:?}", row + 1 - w);
+            }
             // The reference: every position in the cache, the same window.
             gm.reset().unwrap();
             gm.kv_need(0, p.len() + n).unwrap();
