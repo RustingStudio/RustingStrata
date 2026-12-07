@@ -11,6 +11,9 @@ pub fn step_rows_max() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
     *N
 }
+/// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them.
+const LAZY_SCRATCH: usize = 32 << 20;
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -1339,7 +1342,10 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                // The backend grows some scratch lazily, after the slots (the int8 activation buffer of `q8_x`: 2.8 MB at the
+                // first prefill of Qwen4-35B-A3B, up to about 12 MB at a 4096-token chunk). Slots that take free minus
+                // margin to the byte leave no room for it, and the floor then refuses it (docs/VRAM.md item 13).
+                None => free1.saturating_sub(vram_margin + if floor_on { LAZY_SCRATCH } else { 0 }),
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };

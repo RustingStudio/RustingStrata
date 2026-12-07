@@ -189,7 +189,7 @@ path. Each item below is one change that can be reviewed on its own:
 | 10 | Vulkan backend | no floor | floor in `alloc` for device-local memory, and Inkling 2's slabs leave `margin + state` free (done on `vram-margin`) |
 | 11 | vision encoder | own backend, no margin | set the margin on its backend (done) |
 | 12 | web UI `/api/load` | one margin for all devices | accept the per-device forms (done) |
-| 13 | main engine load, `qwen4exp` (bug) | load fails once the expert slots are sized | count the allocation made after the slots in the plan, or retry the slots 2% smaller as in 7a; see below |
+| 13 | main engine load, `qwen4exp` | load failed when the first prefill's lazily grown scratch no longer fit above the margin | the expert slots leave `LAZY_SCRATCH` (32 MiB) beyond the margin (done on `vram-margin`) |
 
 Items 1 to 4 make the margin hold on the machine where it was broken; 5 to 8 make it hold without slowing any engine
 down, and 6 has to land with 1 and 2, because the floor alone slows Inkling 2 at a large margin; 9 to 12 extend it to
@@ -197,14 +197,14 @@ the other backends and paths. Item 9 still needs a CUDA machine for the check, w
 backend: the peak stays under total minus margin, and the speed at the default margin matches the speed before the
 change.
 
-Item 13 is a bug on this branch. Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, main engine, Vulkan, with the Qwen4 loader
-patch that splits `hc_*_down_inject`) fails to load with
-`perplexity --gpu --mtp 0 --vram-margin 3072`: the plan prints `weights+state+scratch 3681 MB ..., expert slots
-7216 MB`, then `out of memory: 2 MiB requested with 3071 MiB of VRAM free would cut into the 3072 MiB --vram-margin`.
-The slots take free minus margin exactly, so any later allocation of 1 MiB or more is refused, and on this path the
-refusal ends the load instead of shrinking the slots. On `origin/main` the same command loads and keeps 3063 MiB free
-(no `alloc` floor there). `STRATA_EXPERT_MB=5000` works around it. Find the post-plan allocation (instrument `alloc`
-after the slots are sized), count it in the plan, and check Qwen3.8-Flash-Next, which shares the architecture.
+Item 13 was intermittent. Qwen4-35B-A3B UD-Q4_K_XL (`qwen4exp`, main engine, Vulkan) failed once to load with
+`perplexity --gpu --mtp 0 --vram-margin 3072`: `out of memory: 2 MiB requested with 3071 MiB of VRAM free would cut
+into the 3072 MiB --vram-margin`. The slots take free minus margin to the byte, and the allocation that refused is the
+int8 activation buffer of `Vk::q8_x` (2827 KiB), made lazily at the first prefill by Qwen4's `hc_read` matmul. In a
+traced run it fit by 0.3 MiB (3075 MiB free); five runs without the trace loaded. The slot budget now leaves
+`LAZY_SCRATCH` (32 MiB, about 0.4% of the slots) beyond the margin. After it, Qwen4 loaded in three of three runs and
+Qwen3.8-Flash-Next UD-IQ4_XS in two of two, both on Vulkan at `--vram-margin 3072`. The failure was not reproduced
+without the change on demand, so the runs show that it still loads, not that the cause was the only one.
 
 ## The measured reserves
 
