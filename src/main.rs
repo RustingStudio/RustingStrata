@@ -429,12 +429,11 @@ impl Runner<'_> {
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
     /// (GPU; `history` is the prompt without the assistant header, `system` its system and tools block, kept for
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
-    fn chat(&mut self, tok: &Tokenizer, prompt: &str, history: &str, system: &str, live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let ids = tok.encode(prompt)?;
+    /// `ids`, `s`: the prompt and the system block, tokenized.
+    fn chat(&mut self, tok: &Tokenizer, ids: Vec<u32>, history: &str, s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
         let h = tok.encode(history)?;
         let keep = if ids.starts_with(&h) { h.len() } else { 0 };
-        let s = if system.is_empty() { vec![] } else { tok.encode(system)? };
-        let sys = if ids.starts_with(&s) && s.len() <= keep { s.len() } else { 0 };
+        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else { 0 };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
@@ -2689,7 +2688,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (ids, logits)
                     }
                     None => {
-                        let (ids, logits, _) = r.chat(&tok, &prompt, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), "", &mut _live)?;
+                        let (ids, logits, _) = r.chat(&tok, tok.encode(&prompt)?, &tpl.render(&msgs, &[], think, engine.preserve_thinking, false), &[], &mut _live)?;
                         (ids, logits)
                     }
                 };
@@ -4258,10 +4257,37 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut saw_close, mut tail) = (false, String::new());
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
+    // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
+    macro_rules! out_text { () => {{
+        let s = tok.decode(&out[start..])?;
+        let mut stop = false;
+        if !s.ends_with('\u{fffd}') {
+            if budget > 0 && !saw_close {
+                tail.push_str(&s);
+                while tail.len() > 64 {
+                    let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
+                    tail.drain(..c);
+                }
+                if !in_think && tail.contains("<think>") { in_think = true; }
+                if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+            }
+            stop = emit(&s)?;
+            start = out.len();
+        }
+        stop
+    }} }
     'outer: while out.len() < n {
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let mut feed = false;
+        // The first token goes out before the forward that feeds it (time to first token); each step below returns
+        // it first. A stop on it leaves it unfed, so no reply is kept. Not for `--parallel`, which has its own order.
+        let first = out.is_empty() && !matches!(r, Runner::Slot(_));
+        if first {
+            out.push(next);
+            term::decoded(1);
+            if out_text!() { stopped = true; break; }
+        }
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -4273,9 +4299,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
-                    out.push(next);
-                    term::decoded(1);
-                    if emit(&tok.decode(&out[start..])?)? { stopped = true; }
+                    if !first {
+                        out.push(next);
+                        term::decoded(1);
+                        if emit(&tok.decode(&out[start..])?)? { stopped = true; }
+                    }
                     break 'outer;
                 }
                 let k = std::mem::replace(&mut g.k, cap);
@@ -4302,25 +4330,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
-        for t in toks {
+        for t in toks.into_iter().skip(first as usize) {
             if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
             out.push(t);
             term::decoded(1);
-            let s = tok.decode(&out[start..])?;
-            if !s.ends_with('\u{fffd}') {
-                if budget > 0 && !saw_close {
-                    tail.push_str(&s);
-                    while tail.len() > 64 {
-                        let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
-                        tail.drain(..c);
-                    }
-                    if !in_think && tail.contains("<think>") { in_think = true; }
-                    if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
-                }
-                if emit(&s)? { stopped = true; if feed { r.step(next)?; } break 'outer; }
-                start = out.len();
-            }
+            if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
@@ -5682,7 +5697,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
-            let n_system = tok.encode(&system)?.len();
+            let sys_ids = tok.encode(&system)?;
+            let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
             // Under `--parallel` a request is busy (and its prefill timed) from when the model takes it, not while it
             // waits for a slot.
@@ -5707,7 +5723,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
-                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
+                    None => r.chat(tok, ids.clone(), &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false),
+                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
