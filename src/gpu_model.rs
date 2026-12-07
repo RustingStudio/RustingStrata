@@ -3815,7 +3815,7 @@ impl<'a> GpuModel<'a> {
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
-        let short_on = head && allow_short && h.hc_head.is_none() && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
+        let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
         let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t)).collect();
@@ -3949,8 +3949,17 @@ impl<'a> GpuModel<'a> {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
                 let sl = h.short.as_ref().unwrap();
-                g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
-                g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                match &h.hc_head {
+                    // hc_read leaves the head input in hp and its quantization in hq, as the full-vocabulary path reads them.
+                    Some(hr) => {
+                        self.hc_read(hr, last, 1, &self.hc_at(), None)?;
+                        g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
+                    }
+                    None => {
+                        g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                    }
+                }
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), 1, self.amax.addr())?;
             } else {
                 match &h.hc_head {
