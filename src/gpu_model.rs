@@ -545,6 +545,8 @@ pub struct GpuModel<'a> {
     saved_pos: usize,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
     saved_ids: Vec<u32>,
+    /// The prompt of the last `prefill_cached`, which `keep_reply` extends with the reply (empty after another prefill).
+    reply_base: Vec<u32>,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
     /// conversation) restarts from it.
@@ -1396,7 +1398,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1405,6 +1407,7 @@ impl<'a> GpuModel<'a> {
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
         self.saved_ids.clear();
+        self.reply_base.clear();
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -2160,6 +2163,53 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// After a reply to a `prefill_cached` prompt: make the state after prompt + `fed` (the tokens decode fed) the
+    /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
+    /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
+    /// differently (reasoning dropped) restarts from there, as before. `row` is the hidden row of the last token fed
+    /// (decode's `row`, which the next `spec_step` would read).
+    pub fn keep_reply(&mut self, fed: &[u32], row: usize) -> anyhow::Result<()> {
+        let n = self.reply_base.len() + fed.len();
+        if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
+            crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
+            return Ok(());
+        }
+        // The draft head: the entries of the drafts accepted last (made from draft hidden states) are redone from
+        // the main rows, and the saved row is the last token's, as `spec_step` would do next. A head that fell
+        // behind (plain steps near the context end) keeps no reply: `restore_state` takes it as filled.
+        let pos = self.pos;
+        let t = self.tail_mut();
+        if let Some(h) = t.mtp.as_mut() {
+            let pend = std::mem::take(&mut h.pend);
+            if !pend.is_empty() && pend.len() == row { let hid = t.row_ptr(0); t.mtp_run(&pend, hid, false)?; }
+            if t.mtp.as_ref().unwrap().pos + 1 != pos {
+                crate::detail!("reply cache: not kept (draft head behind)");
+                return Ok(());
+            }
+        }
+        if !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
+            let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
+            let mut p = Some(&mut *self);
+            while let Some(q) = p {
+                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
+                q.sys_owner = owner;
+                p = q.next.as_deref_mut();
+            }
+        }
+        self.save_state()?;
+        let t = self.tail();
+        if let Some(h) = t.mtp.as_ref().filter(|_| row > 0) {
+            let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
+            t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x, 0, h.saved_x.len())?;
+        }
+        let mut ids = std::mem::take(&mut self.reply_base);
+        ids.extend_from_slice(fed);
+        crate::detail!("reply cache: kept {} tokens ({} of reply)", ids.len(), fed.len());
+        (self.saved_ids, self.saved_owner) = (ids, self.owner);
+        Ok(())
+    }
+
     /// The buffers `save_state` fills.
     fn slot(&self) -> Vec<&Buf> {
         let mut v: Vec<&Buf> = self.saved.iter().flat_map(|(c, s)| [c, s]).collect();
@@ -2441,7 +2491,22 @@ impl<'a> GpuModel<'a> {
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
         let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
-        self.write_states(path, &[&pk])?;
+        // The stash the saved state continues (the history before a kept reply) goes too: its KV rows are the
+        // saved state's first ones, so a restored slot can also answer that history again (a regenerate).
+        // ponytail: written as a second state with its KV rows again; a stash-only record would be smaller.
+        let mut stash = None;
+        if let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3)) {
+            let n = s.3.len();
+            let (mut parts, mut p) = (vec![], Some(&*self));
+            while let Some(q) = p {
+                let s = q.sys.as_ref().context("stash missing in a part")?;
+                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+                parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
+                p = q.next.as_deref();
+            }
+            stash = Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false });
+        }
+        self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
     }
 
@@ -2449,12 +2514,25 @@ impl<'a> GpuModel<'a> {
     /// continues it starts from there. Returns its tokens.
     pub fn restore_slot(&mut self, s: usize, path: &std::path::Path, owner: u64) -> anyhow::Result<usize> {
         ensure!(s < self.slots().max(1), "no slot {s}");
-        let mut pk = self.read_states(path)?.into_iter().next().context("no saved state in the file")?;
+        let mut states = self.read_states(path)?.into_iter();
+        let mut pk = states.next().context("no saved state in the file")?;
         self.use_slot(s);
         pk.owner = owner;
         let n = pk.ids.len();
         self.parked.insert(0, pk);
         if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
+        // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
+        // older stash is gone with the KV rows it named.
+        let mut q = Some(&mut *self);
+        while let Some(m) = q { m.sys = None; q = m.next.as_deref_mut(); }
+        if let Some(st) = states.next().filter(|st| st.ids.len() < n && self.saved_ids.starts_with(&st.ids) && st.parts.len() == self.parts().count()) {
+            let mut q = Some(&mut *self);
+            for c in st.parts {
+                let Some(m) = q else { break };
+                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                q = m.next.as_deref_mut();
+            }
+        }
         Ok(n)
     }
 

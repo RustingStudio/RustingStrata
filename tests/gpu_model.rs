@@ -576,6 +576,68 @@ fn prefill_cached_reuses_history() {
     }
 }
 
+/// `keep_reply` keeps the state after a reply: the next turn, whose history holds the reply, prefills only the new
+/// message, with the logits of feeding it right after the reply (the reply's rows come from decode, not from a
+/// prefill: as close to the CPU reference, measured, but a near-tie can go the other way). A history that renders
+/// the reply differently restarts from the end of the earlier history, with the logits of a fresh run split there.
+#[test]
+fn reply_kept_for_next_turn() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    for (bk, gpu) in common::backends() {
+        eprintln!("backend {bk}");
+        let mut gm = GpuModel::load(&m, gpu, 1024, 128, 512 << 20, 3).unwrap();
+        (gm.adapt_every, gm.cache_ram) = (0, 0);
+        let enc = |s: &str| tok.encode(s).unwrap();
+        let h1 = enc("<|im_start|>user\nTell me about rivers, the ways they carve valleys over thousands of years, and why towns grow on their banks.<|im_end|>\n");
+        let tail = enc("<|im_start|>assistant\n");
+        let next = enc("<|im_end|>\n<|im_start|>user\nAnd lakes?<|im_end|>\n");
+        let p1 = [&h1[..], &tail].concat();
+        // Greedy decode as `decode` runs it: the tokens fed and the hidden row of the last one.
+        let reply = |gm: &mut GpuModel, logits: &[f32], n: usize| {
+            let (mut t, mut row, mut fed) = (ops::argmax(logits) as u32, 0, vec![]);
+            while fed.len() < n {
+                let (toks, nx, r) = gm.spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+                (t, row) = (nx, r);
+                fed.extend(toks);
+            }
+            (fed, row)
+        };
+
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.keep_reply(&fed, row).unwrap();
+        let h2 = [&p1[..], &fed, &next].concat();
+        let p2 = [&h2[..], &tail].concat();
+        let (l2, r2) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
+        assert_eq!(r2, p1.len() + fed.len(), "{bk}: the reply is reused");
+        let got = reply(&mut gm, &l2, 32).0;
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        assert_eq!(reply(&mut gm, &l1, 24).0, fed);
+        gm.prefill(&next).unwrap();
+        let want = gm.prefill(&tail).unwrap();
+        assert_eq!(l2, want, "{bk}: turn 2 after the kept reply");
+        assert_eq!(got[..32], reply(&mut gm, &want, 32).0[..32], "{bk}: its reply");
+
+        // The next history drops the reply (as templates drop past reasoning): back to the end of h1.
+        gm.reset().unwrap();
+        let (l1, _) = gm.prefill_cached(&p1, 0, h1.len()).unwrap();
+        let (fed, row) = reply(&mut gm, &l1, 24);
+        gm.keep_reply(&fed, row).unwrap();
+        let h3 = [&h1[..], &enc("<|im_start|>assistant\nRivers carve valleys."), &next].concat();
+        let (l3, r3) = gm.prefill_cached(&[&h3[..], &tail].concat(), 0, h3.len()).unwrap();
+        assert_eq!(r3, h1.len(), "{bk}: restart after the earlier history");
+        gm.reset().unwrap();
+        gm.prefill(&h1).unwrap();
+        gm.prefill(&h3[h1.len()..]).unwrap();
+        assert_eq!(l3, gm.prefill(&tail).unwrap(), "{bk}: restart logits");
+    }
+}
+
 /// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
 /// file, the parked one and the last one, with the logits of a run without the file.
 #[test]
