@@ -155,7 +155,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
 | `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
 | `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
-| `--threads N` | calibrated, else the cores | CPU threads for expert work. Linux `--gpu` and `--fast-cpu` runs count physical cores, other runs logical ones. |
+| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux and Windows), other runs logical ones. |
 | `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
 | `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
 | `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
