@@ -336,7 +336,12 @@ impl<'a> Model<'a> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
-        if cfg.n_nextn > 0 && aux.is_some_and(|ag| ag.tensors.contains_key("dflash.fc.weight")) {
+        let is_dflash_gguf = aux.is_some_and(|ag| {
+            ag.tensors.contains_key("dflash.fc.weight")
+                || (ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
+                    && ag.tensors.contains_key("fc.weight"))
+        });
+        if cfg.n_nextn > 0 && is_dflash_gguf {
             crate::say!("note: DFlash draft model given: the target's own MTP head is not used");
             cfg.n_nextn = 0;
         }
@@ -373,10 +378,6 @@ impl<'a> Model<'a> {
             );
             draft_model = Some(Box::new(dm));
         } else if cfg.n_nextn == 0 {
-            let is_dflash_gguf = aux.is_some_and(|ag| {
-                ag.tensors.contains_key("dflash.fc.weight")
-                    || ag.meta.get("general.architecture").and_then(|v| v.as_str()) == Some("dflash")
-            });
             if let Some(ag) = aux.filter(|_| !is_dflash_gguf && w.layer(cfg.n_layer, "eagle3.fc.weight").is_ok()) {
                 let il = cfg.n_layer;
                 let wq = w.layer(il, "attn_q.weight")?;
@@ -1854,7 +1855,6 @@ mod tests {
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
         let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
 
         assert!(m.cfg.eagle3.is_none());
         assert_eq!(m.cfg.n_nextn, 0);
@@ -1862,6 +1862,44 @@ mod tests {
         assert_eq!(df.mask_token_id, 42);
         assert_eq!(df.target_layer_ids, vec![0, 1]);
         crate::gpu_model::dflash_check(&m, df).unwrap();
+
+        // Same llama.cpp unprefixed DFlash2 draft must also override a target carrying a built-in MTP head (n_nextn > 0).
+        let mut mtp_kvs = Vec::new();
+        add_str(&mut mtp_kvs, "general.architecture", "qwen3");
+        add_u32(&mut mtp_kvs, "qwen3.block_count", 3);
+        add_u32(&mut mtp_kvs, "qwen3.nextn_predict_layers", 1);
+        add_u32(&mut mtp_kvs, "qwen3.embedding_length", 32);
+        add_u32(&mut mtp_kvs, "qwen3.feed_forward_length", 32);
+        add_u32(&mut mtp_kvs, "qwen3.attention.head_count", 2);
+        add_u32(&mut mtp_kvs, "qwen3.attention.head_count_kv", 1);
+        add_u32(&mut mtp_kvs, "qwen3.attention.key_length", 16);
+        add_f32(&mut mtp_kvs, "qwen3.attention.layer_norm_rms_epsilon", 1e-6);
+        let pt_mtp = dir.join("target-mtp.gguf");
+        std::fs::write(&pt_mtp, pack_gguf(mtp_kvs, 9, &[
+            ("token_embd.weight", &[32, 64]),
+            ("output_norm.weight", &[32]),
+            ("output.weight", &[32, 64]),
+        ])).unwrap();
+        let gt_mtp = Gguf::open(&pt_mtp).unwrap();
+        let m_mtp = Model::load_with_aux(&gt_mtp, Some(&ga), &[]).unwrap();
+
+        assert_eq!(m_mtp.cfg.n_nextn, 0);
+        assert!(m_mtp.cfg.dflash.is_some(), "llamacpp dflash2 must replace target MTP head");
+
+        // An aux GGUF tagged general.architecture="dflash" without fc.weight (e.g. DSpark / incomplete file)
+        // must not disable the target's built-in MTP head.
+        let mut nofc_kvs = Vec::new();
+        add_str(&mut nofc_kvs, "general.architecture", "dflash");
+        let aux_nofc = dir.join("dflash-no-fc.gguf");
+        std::fs::write(&aux_nofc, pack_gguf(nofc_kvs, 1, &[
+            ("dspark_fuse.weight", &[32, 32]),
+        ])).unwrap();
+        let ga_nofc = Gguf::open(&aux_nofc).unwrap();
+        let m_nofc = Model::load_with_aux(&gt_mtp, Some(&ga_nofc), &[]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(m_nofc.cfg.n_nextn, 1, "aux without fc.weight must keep target MTP head");
+        assert!(m_nofc.cfg.dflash.is_none());
     }
 
     #[test]
