@@ -3473,8 +3473,9 @@ impl<'a> GpuModel<'a> {
         let hp = h.pos + nf - 1;
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
-        if partial_moe && h.adapt_skip > 0 {
-            h.adapt_skip -= 1;
+        // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
+        if k == 0 || partial_moe && h.adapt_skip > 0 {
+            if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;

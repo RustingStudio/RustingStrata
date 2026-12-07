@@ -4269,7 +4269,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                let (toks, nx, rw) = g.spec_step(next, row, smp)?;
+                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                let k = std::mem::replace(&mut g.k, cap);
+                let r = g.spec_step(next, row, smp);
+                g.k = k;
+                let (toks, nx, rw) = r?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
