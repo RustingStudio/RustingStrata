@@ -646,7 +646,9 @@ impl GpuModel<'_> {
                 };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
-                    for h in o.chunks_mut(ne) { m.embed_into(tk, h); }
+                    let (first, rest) = o.split_at_mut(ne);
+                    m.embed_into(tk, first);
+                    for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                 });
                 owned = (e, pe);
                 (&owned.0, &owned.1)
