@@ -796,6 +796,9 @@ const store = {
   set(k, v) { try { localStorage.setItem('strata.' + k, v); return true; } catch { return false; } },
 };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+// A streamed reply keeps the chat at its bottom only while the reader is there: a scroll up stops the follow.
+let stick = true;
+document.getElementById('chat')?.addEventListener('scroll', e => { const c = e.target; stick = c.scrollHeight - c.scrollTop - c.clientHeight < 8; });
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const gb = n => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + ' GB' : (n / 2 ** 20).toFixed(0) + ' MB';
 const num = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
@@ -1687,12 +1690,38 @@ document.addEventListener('click', async e => {
   if (p && await fwrite({ chat: wsKey(cur), path: p }, { content: text })) filesOpen(p);
 });
 
-// Thinking is shown folded above the answer.
+// Thinking is shown folded above the answer (open while the model thinks). The card is kept between the tokens of a
+// stream, so it stays open or closed as the reader left it, its scroll stays put (it follows new text only from the
+// bottom), and text selected in it stays selected. The answer is not redrawn while text in it is selected.
+const thinkOpen = new WeakMap();   // message -> the open state the reader clicked
 function body(node, m, live) {
   const thinking = live && !m.content;
   const label = thinking ? 'thinking…' : m.thinkS ? `thought ${secs(m.thinkS)}` : 'thought';
-  const think = m.think ? `<details class="think${thinking ? ' live" open' : '"'}><summary><span>${label}</span></summary><div>${esc(m.think)}</div></details>` : '';
-  node.innerHTML = think + md(m.content);
+  let d = node.querySelector(':scope > details.think');
+  if (!m.think) d?.remove(), d = null;
+  else {
+    if (!d) {
+      d = el('details', 'think', '<summary><span></span></summary><div></div>');
+      d.firstChild.onclick = () => thinkOpen.set(m, !d.open);
+      node.prepend(d);
+    }
+    d.classList.toggle('live', thinking);
+    d.open = thinkOpen.get(m) ?? thinking;
+    d.querySelector('span').textContent = label;
+    const t = d.querySelector('div'), n = t.textContent.length;
+    if (!m.think.startsWith(t.textContent)) t.textContent = m.think;
+    else if (m.think.length > n) {
+      const end = t.scrollHeight - t.scrollTop - t.clientHeight < 8;
+      t.append(m.think.slice(n));
+      if (end) t.scrollTop = t.scrollHeight;
+    }
+  }
+  const s = getSelection();
+  if (live && !s.isCollapsed && node.contains(s.anchorNode) && !d?.contains(s.anchorNode)) return;
+  const a = document.createElement('template');
+  a.innerHTML = md(m.content);
+  for (const c of [...node.childNodes]) if (c !== d) c.remove();
+  node.append(a.content);
   node.classList.remove('caret');
   if (!live) return;
   const lastEl = node.lastElementChild;
@@ -1957,7 +1986,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
           const s = (performance.now() - (tr || t1)) / 1000;
           live = { rate: s > .5 ? n / s : 0 }; sbar();
           status(t1 ? `writing… ${n} tokens` : 'thinking…');
-          const ch = $('chat'); if (ch.scrollHeight - ch.scrollTop - ch.clientHeight < 160) ch.scrollTop = ch.scrollHeight;
+          if (stick) $('chat').scrollTop = $('chat').scrollHeight;
         }
       }
     }
@@ -2754,6 +2783,12 @@ function selftest() {
       const bad = { ...c, msgs: [{ role: 'assistant', content: '', calls: 'x' }] }, md = chatMd(migrate(structuredClone(c)));
       return swap([], () => merge(v1([c])) === 1 && path(chats[0])[2].role === 'tool' && path(chats[0])[1].calls[0].id === 'c1') && md.includes('**tool a__x:**\n\n~~~\nr\n~~~') && !md.includes('**model:**\n\n\n')
         && swap([], () => { try { merge(v1([bad])); return false; } catch { return true; } });
+    }],
+    ['thinking card is kept between tokens', () => {
+      const n = el('div'), m = { think: 'a', content: '' };
+      body(n, m, true); const d = n.firstChild; d.firstChild.click();
+      m.think += 'b'; body(n, m, true); m.content = 'x'; body(n, m, true);
+      return n.firstChild === d && !d.open && d.querySelector('div').textContent === 'ab' && n.lastElementChild.textContent === 'x';
     }],
     ['table', () => { const h = md('| a | b |\n|---|---|\n| 1 | 2 |'); return h.includes('<th>a</th>') && h.includes('<td>2</td>'); }],
     ['quote', () => md('> hi').includes('<blockquote><p>hi</p></blockquote>')],
