@@ -445,6 +445,7 @@ impl GpuModel<'_> {
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;

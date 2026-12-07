@@ -630,6 +630,8 @@ pub struct GpuModel<'a> {
     /// Standalone external causal LM draft model (e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`, loaded via `--draft-model`).
     ext_draft: Option<Box<GpuModel<'a>>>,
     ext_draft_pend: Vec<u32>,
+    /// The drafters an image prompt set aside (`prefill_image_with`); the next text prompt takes them back.
+    drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
     /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
     hada: Option<[Buf; 2]>,
@@ -1404,7 +1406,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1514,20 +1516,20 @@ impl<'a> GpuModel<'a> {
     pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
-        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
-        let t = self.tail_mut();
+        // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
+        // aside until the next text prompt (`drafts_back`).
+        let t = self.tail();
         let head = t.mtp.is_some() || t.dflash.is_some();
-        t.mtp = None;
-        t.dflash = None;
-        t.ext_draft = None;
-        t.ext_draft_pend.clear();
-        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head {
-            self.saved_ids.clear();
-            self.parked.clear();
-            let mut p = Some(&mut *self);
-            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        if head || t.ext_draft.is_some() {
+            // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
+            // changes both). The prompt starts over anyway: the saved states go below.
+            if head { self.reset()?; }
+            let t = self.tail_mut();
+            t.drafts_off = Some((t.mtp.take(), t.dflash.take(), t.ext_draft.take()));
         }
+        self.tail_mut().ext_draft_pend.clear();
+        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
+        if head { self.forget_saved(); }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         let keys = p.cache_keys(hashes);
@@ -1540,6 +1542,27 @@ impl<'a> GpuModel<'a> {
         let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
         Ok((logits, reused))
+    }
+
+    /// Take back the drafters an image prompt set aside. The states saved without the head do not fit its buffers,
+    /// so they go: the prompt starts over (`cache_begin` resets the drafters with the rest). An external draft model
+    /// syncs itself (`ext_draft_sync_prompt`).
+    pub(super) fn drafts_back(&mut self) -> anyhow::Result<()> {
+        let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
+        let head = mtp.is_some() || dflash.is_some();
+        // Back to the start size first, which the head's KV cache kept.
+        if head { self.reset()?; self.forget_saved(); }
+        let t = self.tail_mut();
+        (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
+        Ok(())
+    }
+
+    /// Drop the saved, parked and stashed states.
+    fn forget_saved(&mut self) {
+        self.saved_ids.clear();
+        self.parked.clear();
+        let mut p = Some(&mut *self);
+        while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
     }
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
