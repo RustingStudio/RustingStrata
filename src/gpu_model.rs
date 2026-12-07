@@ -76,11 +76,12 @@ use host_share::{HOST_BLOCKS, HostShare};
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
 
 /// What is allocated in device memory after the expert slots and has no budget of its own: the prefetch's i32 per
-/// token per expert used, `HostShare`'s hidden buffer of the same shape when a share can be built, and a core layer's
-/// hyper-connection counts. Each may start a 2 MiB allocation of its own (HIP rounds every `hipMalloc` to that, and
-/// Vulkan gives each buffer its own block), so the reserve counts a 2 MiB granule per buffer. The prefill scratch is
-/// not in it (`small` covers it), and the worker's mailbox is host memory on HIP and a BAR buffer on Vulkan.
-fn after_pools(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
+/// token per expert used, `HostShare`'s hidden buffer of the same shape, and the hyper-connection counts. Each takes an
+/// allocation of its own, which HIP rounds to 2 MiB and Vulkan gives its own block, so the reserve adds a granule per
+/// buffer. The prefill scratch is not in it (`small` covers it); the worker's mailbox is host memory on HIP and a BAR
+/// buffer on Vulkan. `host_share_built`: whether `HostShare::new` will build one for this model (`--host-share` at 2
+/// or more, a pinned expert arena, no hadamard rotation and no LoRA).
+fn after_pools(gpu: &dyn Backend, c: &crate::config::ModelConfig, loras: usize, host_share_built: bool) -> usize {
     let moe = c.is_moe();
     let prefetch = moe && gpu.moe_prefetch_supported()
         && std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -90,13 +91,9 @@ fn after_pools(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
         buffers += 1;
         bytes += 4 * (c.n_layer + 1) * c.n_expert_used;
     }
-    if moe {
-        // `HostShare` is built whenever the model's expert arena is pinned (`--host-share` at 2 or more, the default
-        // is 0 on CUDA and HIP, so this is the opt-in path) and skipped with a hadamard rotation or LoRA.
-        if gpu.host_share() && c.hadamard.is_none() {
-            buffers += 1;
-            bytes += 4 * crate::cpu_worker::TMAX * c.n_expert_used;
-        }
+    if moe && host_share_built && loras == 0 {
+        buffers += 1;
+        bytes += 4 * crate::cpu_worker::TMAX * c.n_expert_used;
     }
     if c.hc_n > 0 { buffers += 1 }
     (buffers << 21) + bytes
@@ -1355,6 +1352,9 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
+        // `HostShare::new`'s own conditions (`--host-share` at 2 or more, the expert arena pinned, no hadamard, no LoRA).
+        let host_share_built = m.w.g.moe.host_share >= 2 && gpu.host_share()
+            && !m.w.g.anon_spans().is_empty() && c.hadamard.is_none() && m.loras.is_empty();
         let cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
@@ -1369,7 +1369,7 @@ impl<'a> GpuModel<'a> {
                 // The buffers that follow the slots have no budget: without their room the slots end at the margin
                 // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
                 // leaving rounding slack).
-                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, c)),
+                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, c, m.loras.len(), host_share_built)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
