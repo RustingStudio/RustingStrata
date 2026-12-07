@@ -9,6 +9,7 @@ fn matches_llama_cpp() {
     let pre = g.get("tokenizer.ggml.pre").unwrap().as_str().unwrap().to_string();
     let fx: serde_json::Value = serde_json::from_str(match pre.as_str() {
         "qwen2" => include_str!("fixtures/tokens-qwen2.json"),
+        "minicpm5" => include_str!("fixtures/tokens-minicpm5.json"),
         _ => include_str!("fixtures/tokens.json"),
     }).unwrap();
     for case in fx.as_array().unwrap() {
@@ -69,16 +70,20 @@ fn grammar_and_logit_bias_constrain_picks() {
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let gram = std::sync::Arc::new(Grammar::parse("root ::= \"{\" ws \"\\\"n\\\":\" ws [0-9]+ ws \"}\"\nws ::= [ ]?").unwrap());
     let eos = tok.eos_ids()[0];
+    let close = tok.encode("}").unwrap();
+    assert_eq!(close.len(), 1);
     for temp in [0.0, 1.0] {
         let mut s = Sampler { temp, rng: 5, limit: Constraint::of(&[], Some(gram.clone()), &tok).unwrap(), ..Sampler::greedy() };
         let mut out = vec![];
         let mut rng = 1u64;
         let t0 = std::time::Instant::now();
-        for _ in 0..40 {
+        for step in 0..40 {
             // Noise, with the end token and a letter favoured so the mask has work to do.
             let mut l: Vec<f32> = (0..tok.vocab_size()).map(|_| { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 40) as f32 / 1e6 }).collect();
             l[eos as usize] = 50.0;
             l[tok.encode("x").unwrap()[0] as usize] = 40.0;
+            // The vocabulary may contain long digit pieces; choose a legal close after exercising the grammar.
+            if step >= 20 { l[close[0] as usize] = 60.0; }
             let t = s.pick(&l).unwrap() as u32;
             if t == eos { break; }
             out.push(t);
@@ -86,7 +91,8 @@ fn grammar_and_logit_bias_constrain_picks() {
         let text = tok.decode(&out).unwrap();
         eprintln!("temp {temp}: {text:?} in {:.1} ms per token", t0.elapsed().as_secs_f64() * 1e3 / (out.len() + 1) as f64);
         let body = text.trim_start_matches('{').trim_end_matches('}').trim();
-        assert!(text.starts_with('{') && text.ends_with('}') && body.starts_with("\"n\":") && body[4..].trim().parse::<u64>().is_ok(), "{text:?}");
+        let digits = body.get(4..).unwrap_or("").trim();
+        assert!(text.starts_with('{') && text.ends_with('}') && body.starts_with("\"n\":") && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()), "{text:?}");
     }
     // Bias: the best token banned by id, another boosted through its text.
     let l: Vec<f32> = (0..tok.vocab_size()).map(|i| if i == 100 { 9.0 } else { 0.0 }).collect();

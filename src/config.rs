@@ -81,7 +81,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -315,7 +315,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -351,6 +351,17 @@ impl ModelConfig {
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
         let n_dense = opt("leading_dense_block_count");
         anyhow::ensure!(n_dense <= n_layer, "{n_dense} leading dense blocks for {n_layer} layers");
+        if arch == "minicpm5_moe" {
+            anyhow::ensure!(opt("expert_gating_func") == 2, "MiniCPM5 requires sigmoid expert gating");
+            anyhow::ensure!(opt("expert_count") > 0 && opt("expert_used_count") > 0, "MiniCPM5 requires routed experts");
+            anyhow::ensure!(opt("expert_used_count") <= opt("expert_count"), "MiniCPM5 selects more experts than it has");
+            anyhow::ensure!(g.meta.get(&format!("{arch}.expert_weights_norm")).and_then(|v| v.as_u64()) == Some(1), "MiniCPM5 requires normalized expert weights");
+            anyhow::ensure!(opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim, "MiniCPM5 requires equal key and value head sizes");
+            for il in 0..n_layer {
+                anyhow::ensure!(g.tensors.contains_key(&format!("blk.{il}.attn_gate.weight")), "MiniCPM5 layer {il} lacks its attention gate");
+                if il >= n_dense { anyhow::ensure!(g.tensors.contains_key(&format!("blk.{il}.exp_probs_b.bias")), "MiniCPM5 layer {il} lacks its expert selection bias"); }
+            }
+        }
         let mhc_streams = opt("mhc.streams");
         let loop_start = opt("loop.start");
         let loop_end = opt("loop.end");
@@ -423,10 +434,10 @@ impl ModelConfig {
             n_expert,
             n_expert_used: opt("expert_used_count"),
             n_ff_exp: opt("expert_feed_forward_length"),
-            n_ff_shexp: opt("expert_shared_feed_forward_length"),
+            n_ff_shexp: if arch == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: arch == "flint" && opt("expert_gating_func") == 2,
+            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe") && opt("expert_gating_func") == 2,
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,

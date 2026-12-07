@@ -9,7 +9,7 @@ fn prompts_match_llama_cpp() {
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
     // Json keeps key order, which the prompt depends on (serde_json's map sorts keys).
     let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
-    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next"] {
+    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next", "minicpm5"] {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
@@ -17,10 +17,24 @@ fn prompts_match_llama_cpp() {
             if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
-                Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }
+                // llama-server applies BOS when tokenizing, but MiniCPM5's renderer writes it explicitly.
+                Some(w) => { let q = q.unwrap(); let expected = if name == "minicpm5" { format!("<s>{w}") } else { w.to_owned() }; assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), expected, "{name} {case}") }
                 None => assert!(q.is_err(), "{name} {case} should be rejected"),
             }
         }
+    }
+}
+
+#[test]
+fn minicpm5_tool_separators_match_llama_cpp() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("minicpm5-extra-requests.json")).unwrap() else { panic!() };
+    let want: serde_json::Value = serde_json::from_str(&read("minicpm5-extra.json")).unwrap();
+    let tpl = Template::detect(Some(&read("minicpm5.jinja")));
+    for (case, body) in reqs {
+        let q = chat_request(body.dump().as_bytes()).unwrap();
+        assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), format!("<s>{}", want[&case].as_str().unwrap()), "{case}");
     }
 }
 

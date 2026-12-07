@@ -801,6 +801,10 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
+        if m.cfg.arch == "minicpm5_moe" {
+            anyhow::ensure!(!ngram_cfg.is_enabled() && self.draft_model.is_none() && self.mtp_model.is_none(),
+                "MiniCPM5 speculative decoding is not implemented; use --spec-type none without a draft model");
+        }
         let auto_chunk = self.chunk.is_none();
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
@@ -4801,9 +4805,9 @@ impl Sched {
         let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
-        // ponytail: a slot that holds an image prompt (RoPE offset from its KV rows) steps alone; give the batched
-        // forwards per-row offsets if image chats under --parallel get common.
-        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.slot_shifted(b.0));
+        // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
+        // may still serve multiple requests, interleaving their independent slot states.
+        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
             let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
@@ -5695,7 +5699,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let tools = req.tool_calls && !req.tools.is_empty();
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
-            let mut hold = Hold::new(tools, req.stop);
+            let mut hold = Hold::new(tools, req.stop).tagged(tpl.call_tag());
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
