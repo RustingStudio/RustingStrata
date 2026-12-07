@@ -1338,7 +1338,7 @@ impl<'a> GpuModel<'a> {
         // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
         // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
         if let Some(cache) = cache.as_ref().filter(|_| {
-            std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0")
+            crate::weights::mlock_experts_on()
                 && crate::weights::fits_ram()
                 && !(gpu.host_share() && !m.w.g.anon_spans().is_empty())
         }) {
