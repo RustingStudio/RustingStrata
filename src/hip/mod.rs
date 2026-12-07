@@ -608,8 +608,11 @@ impl Gpu {
         Ok((cols as i32, kname(prefix, ty) + if cols % 256 != 0 { "_p" } else { "" }))
     }
 
-    fn rpw(rows: usize, cols: usize, k: usize) -> usize {
-        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 { 2 } else { 1 };
+    /// MoE (k > 1): 4 rows per warp, which `moe_gemv` reads together (`gemv_rows_q`). Qwen4-35B-A3B on gfx1151, cold
+    /// experts (`tests/moe_probe.rs`), µs at rpw 2/4/8: gate/up 512x2048 Q4_K pair 59/48-52/54-70, down 2048x512 Q5_K
+    /// 42-47/37-41/34-41. The RX 9070 XT measured gate/up fastest at 4 too (22.5/10.8/28.4 at 2/4/16, older kernel).
+    fn rpw(rows: usize, _cols: usize, k: usize) -> usize {
+        let d = if k > 1 { 4 } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 { 2 } else { 1 };
         let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
         let family = std::env::var(fam).ok();
         rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
