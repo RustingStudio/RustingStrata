@@ -449,6 +449,7 @@ impl Runner<'_> {
             _ => { self.reset()?; (self.prefill(&ids)?, 0) }
         };
         live.prefill_cached(reused);
+        detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
         Ok((ids, logits, reused))
     }
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
@@ -543,7 +544,7 @@ impl Runner<'_> {
             let busy: f64 = g.parts().map(|p| p.cpu_time.as_secs_f64()).sum();
             let stalls = sum(&|p| p.resumed.get());
             // Stalls are a problem the user can act on (see docs/AMD.md), so a run that had some says so.
-            if stalls > 0 || term::verbose() { say!("worker busy {:.1} Вµs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
+            if stalls > 0 || term::verbose() { say!("worker busy {:.1} µs/token, worker stalls {stalls}", if tokens > 0 { 1e6 * busy / tokens as f64 } else { 0.0 }); }
             let mode = if !st.cached { "no expert cache".to_string() }
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
@@ -1554,7 +1555,7 @@ impl Stat {
         let (lo, hi) = v.iter().fold((f64::INFINITY, 0f64), |(a, b), &x| (a.min(x), b.max(x)));
         Self { mean: round1(v.iter().sum::<f64>() / v.len() as f64), min: round1(lo), max: round1(hi) }
     }
-    /// The `MEAN (MIN-MAX)` field of the `pp вЂ¦` line.
+    /// The `MEAN (MIN-MAX)` field of the `pp …` line.
     fn text(&self) -> String { format!("{:.1} ({:.1}-{:.1})", self.mean, self.min, self.max) }
 }
 
@@ -1888,7 +1889,7 @@ enum Cmd {
     },
 }
 
-/// `rustingstrata calibrate spec вЂ¦`: sweep speculative-decoding settings per task.
+/// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
 #[derive(Subcommand, Clone, Debug)]
 enum CalibrateSub {
     /// Measure every combination of spec type, draft count and n-gram size on each task corpus, and store the best
@@ -4121,8 +4122,8 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
-        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" В· draft {:.1}%", a as f64 * 100.0 / n as f64));
-        say!("baseline sample rates: prefill {p:.0} tok/s В· decode {d:.1} tok/s{draft}");
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
     }
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
@@ -4213,8 +4214,8 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
-        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" В· draft {:.1}%", a as f64 * 100.0 / n as f64));
-        say!("baseline sample rates: prefill {p:.0} tok/s В· decode {d:.1} tok/s{draft}");
+        let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
+        say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
     }
     if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
     say!("baseline (current defaults): {}", base.label());
@@ -4291,6 +4292,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
+    let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
     let (mut saw_close, mut tail) = (false, String::new());
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
@@ -4306,7 +4308,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                let (toks, nx, rw) = g.spec_step(next, row, smp)?;
+                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                let k = std::mem::replace(&mut g.k, cap);
+                let r = g.spec_step(next, row, smp);
+                g.k = k;
+                let (toks, nx, rw) = r?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
@@ -4322,6 +4329,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
+        fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
@@ -4357,7 +4365,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
                 ahead = None;
                 match r {
-                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; }
+                    Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
                     Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
@@ -4378,6 +4386,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
+    if let Runner::Gpu(g) = r { g.keep_reply(&fed, row)?; }
     Ok((out, stopped))
 }
 
@@ -5009,8 +5018,8 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
         (p.to_path_buf(), None)
     };
     if p.is_dir() && !gguf.exists() && !p.join("model.safetensors").exists() {
-        // A directory with shards picks the first shard, not `вЂ¦-00001-of-00004`'s neighbours: `found.sort()` puts
-        // `вЂ¦-00002-вЂ¦` first once there are ten or more shards.
+        // A directory with shards picks the first shard, not `…-00001-of-00004`'s neighbours: `found.sort()` puts
+        // `…-00002-…` first once there are ten or more shards.
         if let Ok(rd) = std::fs::read_dir(p) {
             let mut found: Vec<PathBuf> = rd
                 .flatten()
