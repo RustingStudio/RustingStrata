@@ -1031,7 +1031,7 @@ QTYPES(DEF_DEQUANT)
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
-                                            float sc1, float sc2) {                                             \
+                                            float sc1, float sc2, long long) {                                  \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1102,18 +1102,19 @@ FTYPES(DEF_FGEMV)
 ITYPES(DEF_IGEMV)
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
+// A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
 // token stride is rows2 (gemv and float types too).
 #define DEF_IGEMVN(T, NAME, SBB) DEF_IGEMVN_(T, NAME, SBB, false) DEF_IGEMVN_(T, NAME##_p, SBB, true)
 #define DEF_IGEMVN_(T, NAME, SBB, P)                                                                                  \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs_, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
-                                            int rows2, float sc1, float sc2) {                                  \
+                                            int rows2, float sc1, float sc2, long long xdo) {                   \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         const signed char* xs = xq ? xq : sx;                                                                   \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
-        const float* xd = (const float*)(xs + nt * cols);                                                  \
+        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
             quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
