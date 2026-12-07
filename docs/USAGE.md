@@ -368,7 +368,7 @@ device = [0, 1]
 
 ```bash
 rustingstrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
-rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp and short into the file
+rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
 ```
 
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
@@ -382,7 +382,7 @@ rustingstrata calibrate --model model.gguf
 rustingstrata calibrate --model ~/models     # every model in the folder and its subfolders
 ```
 
-`calibrate` measures the best chunk, draft count and short-prompt threshold. Later runs read them unless flags override.
+`calibrate` measures the best chunk, draft count, short-prompt threshold and CPU thread count. Later runs read them unless flags override.
 The options and the file names are in [CALIBRATION.md](CALIBRATION.md).
 
 The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata` when that is set, or to

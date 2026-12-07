@@ -2457,6 +2457,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.kv = kv;
             settings.extra = setup.args();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
+            // A `--threads` the user passes through to every measurement pins the value; there is nothing to search.
+            if !settings.extra.iter().any(|a| a == "--threads") { settings.threads_values = thread_candidates(physical_cores()); }
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3491,6 +3493,8 @@ struct CalibSettings {
     draft_max: Vec<usize>,
     ngram_n: Vec<usize>,
     mtp_values: Vec<usize>,
+    /// CPU-thread counts the main search measures (empty: `threads` is not a knob). See [`thread_candidates`].
+    threads_values: Vec<usize>,
 }
 
 impl CalibSettings {
@@ -3500,7 +3504,7 @@ impl CalibSettings {
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
-            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
+            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
     }
 }
@@ -3636,6 +3640,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     ];
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
+    if let Some(t) = knobs.i("threads").filter(|&t| t > 0) { args.extend(["--threads".into(), t.to_string().into()]); }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
@@ -3843,6 +3848,19 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
     Some((chunks.into_iter().map(|c| c as f64).collect(), notes))
 }
 
+/// The CPU-thread counts worth measuring for the expert pool on a machine with `cores` physical cores, ascending; the
+/// largest is the engine's own default. The pool spins while it waits for a layer's request, so each core it takes is
+/// one the CUDA driver and the serving thread cannot use: on a 6-core machine with experts on the CPU, 3 to 5 threads
+/// beat all 6 on decode. Fewer than 3 cores leave nothing to compare.
+fn thread_candidates(cores: Option<usize>) -> Vec<usize> {
+    let Some(p) = cores.filter(|&p| p >= 3) else { return vec![] };
+    let mut v = vec![p, p - 1, p - 2, (p * 3).div_ceil(4), p.div_ceil(2)];
+    v.retain(|&n| (2..=p).contains(&n));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -3864,6 +3882,8 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         debug_assert!(short.contains(&32.0));
         space.push(KnobSpec::new("mtp", mtp, false));
         space.push(KnobSpec::new("short", short, false));
+        // The expert pool is global and built once per process, so each sample is a fresh `bench` anyway.
+        if s.threads_values.len() > 1 { space.push(KnobSpec::new("threads", s.threads_values.iter().map(|&n| n as f64), false)); }
     }
     space
 }
@@ -3912,6 +3932,8 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
             "chunk" => default_chunk,
             "short" => 32.0,
             "mtp" => 0.0,
+            // The engine's own default is every physical core: the largest candidate.
+            "threads" => s.values.iter().copied().fold(0.0, f64::max),
             _ => s.values.first().copied().unwrap_or(0.0),
         };
         k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
@@ -3969,7 +3991,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -3986,6 +4008,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["chunk"] = json!(best.knobs.i("chunk").unwrap_or(4096));
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
+    if let Some(t) = best.knobs.i("threads") { v["threads"] = json!(t); }  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -4119,7 +4142,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
         say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
     }
@@ -6612,6 +6635,10 @@ mod calibrate_cli_tests {
         assert!(!main_args.iter().any(|a| a == "--spec-type"));
         let bench = parse(main_args);
         assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+        assert_eq!(bench.threads, None, "no threads knob, no --threads: the engine keeps its own default");
+        main_knobs.set("threads", 4.0);
+        let bench = parse(bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None));
+        assert_eq!(bench.threads, Some(4));
 
         // Spec sweep: mtp, spec_type, draft_max, and ngram_n are indices (distinct from values) and clamp at len - 1.
         let mut spec = CalibSettings::new(PathBuf::from("m.gguf"));
@@ -6712,6 +6739,32 @@ mod calibrate_cli_tests {
         assert_eq!(v["spec"]["prose"]["spec_type"], "ngram-mod");
         assert_eq!(v["gpu"], "RTX");
         assert_eq!(v["bytes"], 1234);
+    }
+
+    #[test]
+    fn thread_candidates_run_from_half_the_cores_to_all_of_them() {
+        assert_eq!(thread_candidates(None), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(2)), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(3)), vec![2, 3]);
+        assert_eq!(thread_candidates(Some(4)), vec![2, 3, 4]);
+        assert_eq!(thread_candidates(Some(6)), vec![3, 4, 5, 6]);
+        assert_eq!(thread_candidates(Some(8)), vec![4, 6, 7, 8]);
+        assert_eq!(thread_candidates(Some(16)), vec![8, 12, 14, 15, 16]);
+    }
+
+    #[test]
+    fn threads_knob_is_searched_only_when_asked_and_starts_at_all_cores() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        let names = |s: &CalibSettings, arch: &str| build_space(arch, s, true).iter().map(|k| k.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s, "qwen35moe"), ["chunk", "mtp", "short"]);
+        s.threads_values = vec![3, 4, 5, 6];
+        assert_eq!(names(&s, "qwen35moe"), ["chunk", "mtp", "short", "threads"]);
+        assert_eq!(names(&s, "inkling2_loop"), ["chunk"], "the own-arch engines read no calibrated threads");
+        s.threads_values = vec![4];
+        assert_eq!(names(&s, "qwen35moe"), ["chunk", "mtp", "short"], "one candidate is nothing to search");
+        s.threads_values = vec![3, 4, 5, 6];
+        let space = build_space("qwen35moe", &s, true);
+        assert_eq!(baseline_knobs(&space, "qwen35moe").i("threads"), Some(6));
     }
 
     #[test]
