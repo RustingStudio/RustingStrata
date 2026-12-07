@@ -779,9 +779,8 @@ fn serve_slot_save_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
-/// GPU-gated: skipped unless `STRATA_MODEL` names a model and `STRATA_TEST_BACKENDS` asks for cuda (the GPU windows set
-/// both).
+/// Concurrent chat requests through the CUDA server. MiniCPM5 uses six slots to cover prompt admission above
+/// STEP_ROWS, and compares each reply against the same prompt sent on its own.
 #[test]
 fn serve_parallel_smoke() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -793,12 +792,22 @@ fn serve_parallel_smoke() {
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
+    let minicpm5 = {
+        let gguf = rusting_strata::gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
+        gguf.get("general.architecture").unwrap().as_str() == Some("minicpm5_moe")
+    };
+    let slots = if minicpm5 { 6 } else { 2 };
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+    command
         .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", &addr])
-        .spawn().unwrap();
-    let result = (|| -> Result<Vec<String>, String> {
+        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
+    if minicpm5 {
+        command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"])
+            .env("STRATA_VERIFY_GEMM", "1");
+    }
+    let mut p = command.spawn().unwrap();
+    let result = (|| -> Result<_, String> {
         // The listener opens before the model is loaded: wait until `/health` answers 200.
         let mut up = false;
         for _ in 0..3000 {
@@ -812,26 +821,56 @@ fn serve_parallel_smoke() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !up { return Err("server did not become healthy within 300 s".into()) }
-        let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
         let ask = |i: usize| -> String {
+            let body = if minicpm5 {
+                let start = 1 + 30 * i;
+                let end = start + 19;
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": format!("List the consecutive integers from {start} through {end}, separated by commas.")}],
+                    "chat_template_kwargs": {"enable_thinking": false},
+                    "temperature": 0,
+                    "max_tokens": 80,
+                }).to_string()
+            } else {
+                r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#.to_owned()
+            };
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
             write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut s = String::new();
             c.read_to_string(&mut s).unwrap();
-            format!("request {i}: {s}")
+            s
         };
-        Ok(std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
-            .into_iter().map(|t| t.join().unwrap()).collect()))
+        let serial: Vec<_> = if minicpm5 { (0..slots).map(ask).collect() } else { Vec::new() };
+        let start = std::sync::Barrier::new(slots);
+        let concurrent: Vec<_> = std::thread::scope(|sc| {
+            let start = &start;
+            (0..slots).map(|i| sc.spawn(move || {
+                start.wait();
+                ask(i)
+            })).collect::<Vec<_>>().into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        Ok((serial, concurrent))
     })();
     #[cfg(unix)]
     let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
     let _ = p.kill();
     let _ = p.wait();
-    let replies = result.unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(replies.len(), 2);
-    for r in replies {
+    let (serial, concurrent) = result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(concurrent.len(), slots);
+    for r in serial.iter().chain(&concurrent) {
         assert!(r.contains("200 OK"), "{r}");
         assert!(r.contains("\"choices\""), "{r}");
+    }
+    let content = |reply: &str| -> String {
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let response: serde_json::Value = serde_json::from_str(body).unwrap();
+        response["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+    };
+    for (i, (single, grouped)) in serial.iter().zip(&concurrent).enumerate() {
+        let expected = content(single);
+        assert!(!expected.is_empty(), "slot {i} returned no text");
+        assert_eq!(content(grouped), expected, "slot {i}");
     }
 }
 

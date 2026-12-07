@@ -73,7 +73,7 @@ rustingstrata serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf 
 ```
 
 The current MiniCPM5 GPU implementation requires CUDA; Vulkan and HIP are not implemented for this architecture.
-The model is text-only. Multiple slots interleave individual decode steps rather than batching them. Speculative
+The model is text-only. The server processes each slot's prompt separately and interleaves individual decode steps. Speculative
 decoding (MTP, n-grams or the separate DSpark draft model) is not implemented for MiniCPM5. For split GGUFs, pass the
 first shard.
 

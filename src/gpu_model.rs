@@ -1321,7 +1321,8 @@ impl<'a> GpuModel<'a> {
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
+            // MiniCPM5 interleaves independent slots without a shared row forward for prefill or decode.
+            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && c.arch != "minicpm5_moe" => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
                 let cap = ns.min(p.chunk).min(128);
                 let rows = p.chunk;
@@ -1503,6 +1504,8 @@ impl<'a> GpuModel<'a> {
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
 
     fn verify_gemm(&self, nt: usize) -> bool {
+        // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
+        if self.serial_decode_only() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }

@@ -1362,6 +1362,49 @@ mod tests {
         assert_eq!(plain.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2]);
     }
 
+    #[test]
+    fn minicpm5_rejects_incompatible_router_and_bias_at_load() {
+        use crate::gguf::Value;
+        let path = std::env::temp_dir().join(format!("strata-minicpm5-config-{}.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&path);
+        let mut gguf = Gguf::open(&path).unwrap();
+        let metadata: Vec<_> = gguf.meta.iter().filter_map(|(key, v)| {
+            key.strip_prefix("qwen3moe.").map(|suffix| (format!("minicpm5_moe.{suffix}"), v.clone()))
+        }).collect();
+        gguf.meta.extend(metadata);
+        gguf.meta.insert("general.architecture".into(), Value::Str("minicpm5_moe".into()));
+        gguf.meta.insert("minicpm5_moe.expert_gating_func".into(), Value::U32(2));
+        gguf.meta.insert("minicpm5_moe.expert_weights_norm".into(), Value::Bool(true));
+        let mut gate = gguf.tensors["blk.0.attn_q.weight"].clone();
+        gate.name = "blk.0.attn_gate.weight".into();
+        gguf.tensors.insert(gate.name.clone(), gate);
+        let router_name = "blk.0.ffn_gate_inp.weight";
+        let mut bias = gguf.tensors[router_name].clone();
+        let bias_name = "blk.0.exp_probs_b.bias";
+        bias.name = bias_name.into();
+        bias.dims = vec![4];
+        gguf.tensors.insert(bias_name.into(), bias);
+        assert!(ModelConfig::from_gguf(&gguf).is_ok());
+
+        let bias = gguf.tensors.get_mut(bias_name).unwrap();
+        bias.dims[0] = 3;
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert selection bias has shape [3], expected [4]"), "{error}");
+
+        let bias = gguf.tensors.get_mut(bias_name).unwrap();
+        bias.dims[0] = 4;
+        bias.ty = 30; // BF16 is not uploaded as F32 for the CUDA router.
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert selection bias must be F32 or F16"), "{error}");
+
+        gguf.tensors.get_mut(bias_name).unwrap().ty = 0;
+        gguf.tensors.get_mut(router_name).unwrap().dims[1] = 3;
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert router has shape [64, 3], expected [64, 4]"), "{error}");
+        drop(gguf);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
 
     fn tiny_adapter(tag: &str) -> std::path::PathBuf {

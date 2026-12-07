@@ -5703,6 +5703,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
+            let call_start = |text: &str| {
+                if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
+                    text.find("</think>").map(|end| end + "</think>".len())
+                } else {
+                    Some(0)
+                }
+            };
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
@@ -5766,8 +5773,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             w.write_all(b": keep-alive\n\n")?;
                             last_stream_activity = Instant::now();
                         }
-                        if tools && !anth {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text, &req.tools), &mut streamed, i) {
+                        if tools && !anth && let Some(at) = call_start(&hold.text)
+                            && at <= hold.text.len() - hold.rest().len() {
+                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
                                 write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                                 last_stream_activity = Instant::now();
                             }
@@ -5814,12 +5822,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
-            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
-            // drops the rest. One cut by max_tokens still says "length".
-            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
-            let whole = full.is_some();
-            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            // Fall back to completed tool calls when the reply was cut off in a later call. A malformed first call
+            // goes out as plain text. An incomplete reply can still finish with "length".
+            let (whole, calls) = if tools && let Some(at) = call_start(&hold.text) {
+                let answer = &hold.text[at..];
+                let full = tpl.parse_calls(answer, &req.tools);
+                let whole = full.is_some();
+                let calls = full.or_else(|| tpl.finished_calls(answer, &req.tools)).map(|(mut content, calls)| {
+                    content.insert_str(0, &hold.text[..at]);
+                    (content, calls)
+                });
+                (whole, calls)
+            } else {
+                (false, None)
+            };
+            let unsent_text = match &calls {
+                Some((content, _)) if tpl == Template::MiniCpm5 => hold.rest_of(content),
+                Some(_) => "",
+                None => hold.rest(),
+            };
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
@@ -5854,8 +5875,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                // A parsed call's text stays held back: only the text before it (already sent) goes out.
-                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
+                blocks.finish(&mut w, unsent_text)?;
                 for (k, u) in uses.iter().enumerate() {
                     let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
@@ -5872,10 +5892,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
                 match &calls {
-                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) { write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?; },
+                    Some(c) => {
+                        if !unsent_text.is_empty() { send_split(&mut w, &chunk, think.feed(unsent_text))?; }
+                        for d in call_deltas(&c.1, &mut streamed, i) {
+                            write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
+                        }
+                    }
                     // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
                     None => {
-                        let (r, a) = think.feed(hold.rest());
+                        let (r, a) = think.feed(unsent_text);
                         send_split(&mut w, &chunk, (r, a))?;
                         send_split(&mut w, &chunk, think.finish())?;
                     }

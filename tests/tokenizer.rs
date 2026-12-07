@@ -22,6 +22,31 @@ fn matches_llama_cpp() {
 }
 
 #[test]
+fn minicpm5_chat_tokens_match_llama_cpp_with_one_bos() {
+    use rusting_strata::chat::{Msg, Template};
+
+    let Some(path) = common::model_path() else { return };
+    let gguf = Gguf::open(&path).unwrap();
+    if gguf.get("general.architecture").unwrap().as_str() != Some("minicpm5_moe") { return; }
+    assert_eq!(gguf.get("tokenizer.ggml.pre").unwrap().as_str(), Some("minicpm5"));
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let template = Template::detect(gguf.get("tokenizer.chat_template").unwrap().as_str());
+    assert_eq!(template, Template::MiniCpm5);
+    let messages = [Msg::new("user", "What is 2 + 2? Answer with just a number.")];
+    let prompt = template.render(&messages, &[], false, false, true);
+    let ids = tokenizer.encode(&prompt).unwrap();
+    // Official MiniCPM5-15B-A2.5B GGUF, llama-server b12973: /apply-template, then /tokenize with add_special.
+    let reference = [
+        0, 130072, 8448, 220, 2928, 357, 242, 39, 663, 242, 39, 52, 10893, 401, 1230, 280, 1471, 35,
+        130073, 220, 130072, 130071, 220, 8, 130063, 9, 130063,
+    ];
+    assert_eq!(ids, reference);
+    let bos = tokenizer.token_id("<s>").unwrap();
+    assert_eq!(ids.first(), Some(&bos));
+    assert_eq!(ids.iter().filter(|&&id| id == bos).count(), 1);
+}
+
+#[test]
 fn vision_special_tokens_are_atomic() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
