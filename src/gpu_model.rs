@@ -78,6 +78,7 @@ struct LoopState {
     ops: loop_ops::LoopOps,
     depth: usize,
     adapter_hash: String,
+    // Scratch for the current forward. The core entries overwrite both snapshots before their first use.
     anchor: Buf,
     previous: Buf,
 }
@@ -1470,10 +1471,12 @@ impl<'a> GpuModel<'a> {
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
-        if c.is_moe() && want_prefetch && !gpu.moe_prefetch_supported() {
+        if want_prefetch && loop_state.is_some() {
+            crate::say!("note: STRATA_MOE_PREFETCH is disabled in loop mode");
+        } else if c.is_moe() && want_prefetch && !gpu.moe_prefetch_supported() {
             crate::say!("note: STRATA_MOE_PREFETCH ignored on {} (gfx11xx/iGPU L2 cache too small for MoE expert prefetch)", gpu.device());
         }
-        let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
+        let prefetch = loop_state.is_none() && c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
         crate::say!(
@@ -4542,7 +4545,7 @@ impl<'a> GpuModel<'a> {
     /// layer runs. R3a, `STRATA_MOE_PREFETCH=1` only (`pids` is None otherwise), a hint with no correctness role.
     fn prefetch_next(&self, il: usize, g: &dyn Backend, cache: &ExpertCache, k: usize) -> anyhow::Result<()> {
         let Some(pids) = &self.pids else { return Ok(()) };
-        let last = (self.first + self.layers.len()).min(self.m.cfg.n_layer);
+        let last = self.first + self.layers.len();
         let Some(nil) = (il + 1..last).find(|&j| cache.layer(j).is_some()) else { return Ok(()) };
         let Some((table, base, stride, bytes)) = cache.prefetch_geom(nil) else { return Ok(()) };
         g.moe_prefetch(pids.addr() + (4 * k * nil) as u64, k, table, base, stride, bytes)
