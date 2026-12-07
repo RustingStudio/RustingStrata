@@ -344,7 +344,7 @@ impl Device {
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
         let (c, pos) = (&m.cfg, m.toks.len());
         let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        let decline = |why: &str| crate::say!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
+        let decline = |why: &str| crate::detail!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
         if off { return None; }
         if c.n_conv > 8 { decline(&format!("n_conv {}", c.n_conv)); return None; }
         if 128 % c.head_dim != 0 { decline(&format!("head_dim {}", c.head_dim)); return None; }
@@ -521,7 +521,7 @@ impl Device {
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
-            crate::say!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
+            crate::detail!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
                 && layers.iter().all(|l| l.full_exps.is_some())

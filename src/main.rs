@@ -287,9 +287,8 @@ fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(S
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
-        "turbo4v3" => ("turbo4", "turbo3"), "turbo4v2" => ("turbo4", "turbo2"), "turbo3v2" => ("turbo3", "turbo2"),
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
-        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (s, s) },
+        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
     };
     let (k, v) = match (k, v) {
         (None, None) => base,
@@ -7523,6 +7522,10 @@ mod kv_type_tests {
     fn symmetric_flag_and_overrides() {
         assert_eq!(pair("f16", None, None), ("f16".into(), "f16".into()));
         assert_eq!(pair("turbo4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("3", None, None), ("turbo3".into(), "turbo3".into()));
+        assert_eq!(pair("2", None, None), ("turbo2".into(), "turbo2".into()));
+        assert_eq!(pair("4-3", None, None), ("turbo4".into(), "turbo3".into()));
         assert_eq!(pair("f16", Some("turbo4"), None), ("turbo4".into(), "f16".into()));
         assert_eq!(pair("f16", None, Some("q8")), ("f16".into(), "q8".into()));
     }
