@@ -2498,7 +2498,7 @@ impl<'a> GpuModel<'a> {
         if let Some(rt) = kvrt.as_ref() {
             let lay = &rt.pool.layout;
             let page_b = lay.page_size * (lay.k_row + lay.v_row);
-            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared {}-page ring ({:.0} MB VRAM; resident caps prefill {:.0} MB / decode {:.0} MB across layers), {:.0} MB pinned host store for {ctx} tokens (page {})",
+            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared 2 x {}-page ping-pong ring ({:.0} MB VRAM; resident caps prefill {:.0} MB / decode {:.0} MB across layers), {:.0} MB pinned host store for {ctx} tokens (page {})",
                 lay.n_slots, lay.n_layers, lay.n_ring,
                 mb((lay.n_layers * lay.n_slots + lay.n_ring) * page_b),
                 mb(lay.n_layers * rt.stream.cap_prefill * page_b), mb(lay.n_layers * rt.stream.cap_decode * page_b),
