@@ -1818,11 +1818,10 @@ impl Backend for Gpu {
     }
 
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
-        if k == 0 || k > TOPK_MAX_K || rows == 0 || rows > TOPK_MAX_ROWS || n == 0 {
+        if k == 0 || k > n || k > TOPK_MAX_K || rows == 0 || rows > TOPK_MAX_ROWS || n == 0 || n > i32::MAX as usize {
             return Ok(None);
         }
-        let k_eff = k.min(n);
-        let n_out = rows * k_eff;
+        let n_out = rows * k;
         let tk_part = match self.tk_part.get() {
             Some(b) => b,
             None => {
@@ -1841,8 +1840,8 @@ impl Backend for Gpu {
         };
         let part = self.ptr(tk_part);
         let out = self.ptr(tk_out);
-        launch!(self, "topk_part", cfg((TOPK_PARTS as u32, rows as u32), 256, 0), x, n as i32, k_eff as i32, part);
-        launch!(self, "topk_rows", cfg((rows as u32, 1), 256, 0), part, n as i32, k_eff as i32, TOPK_PARTS as i32, out);
+        launch!(self, "topk_part", cfg((TOPK_PARTS as u32, rows as u32), 256, 0), x, n as i32, k as i32, part);
+        launch!(self, "topk_rows", cfg((rows as u32, 1), 256, 0), part, n as i32, k as i32, TOPK_PARTS as i32, out);
         self.ctx.bind_to_thread()?;
         let mut raw = [[0i32; 2]; TOPK_MAX_ROWS * TOPK_MAX_K];
         let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
@@ -1850,6 +1849,9 @@ impl Backend for Gpu {
         self.stream.synchronize()?;
         let mut res = Vec::with_capacity(n_out);
         for &[vb, idx] in &raw[..n_out] {
+            if idx < 0 || (idx as usize) >= n {
+                return Ok(None);
+            }
             res.push((idx as u32, f32::from_bits(vb as u32)));
         }
         Ok(Some(res))

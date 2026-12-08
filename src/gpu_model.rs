@@ -3423,7 +3423,9 @@ impl<'a> GpuModel<'a> {
                 None
             };
             let h_proj = tail.gpu.get::<f32>(&sel.h_proj, 0, k_eff * sel.rank)?;
-            let (sel_toks, sel_qdists) = if let Some(topk) = gpu_topk {
+            let (sel_toks, sel_qdists) = if let Some(topk) = gpu_topk
+                .filter(|t| t.len() == k_eff * k_top && t.iter().all(|&(idx, _)| (idx as usize) < row_len))
+            {
                 let res = sel.select_path_topk(t, k_eff, &topk, k_top, short_ids, &h_proj, out_mult, smp)?;
                 if topk_check && smp.temp <= 0.0 {
                     let raw_logits = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * row_len)?;
