@@ -146,8 +146,7 @@ fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec
     let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
     assert!(ids.len() > PAGE_SIZE, "prompt {} tokens must exceed one page ({PAGE_SIZE})", ids.len());
     assert!(ids.len() + NSTEP + 2 <= CTX, "prompt {} tokens + {NSTEP} steps exceed ctx {CTX}", ids.len());
-    let vk = common::vk_new()?;
-    let gpu: Box<dyn Backend> = Box::new(vk);
+    let gpu: Box<dyn Backend> = common::paged_backend_new()?;
     let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
     assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
     let pre = gm.prefill(&ids)?;
@@ -237,8 +236,7 @@ fn qsa_selection_is_deterministic_e2e() {
         let g = Gguf::open(p)?;
         let m = Model::load(&g)?;
         let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
-        let vk = common::vk_new()?;
-        let gpu: Box<dyn Backend> = Box::new(vk);
+        let gpu: Box<dyn Backend> = common::paged_backend_new()?;
         let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
         // One chunk only: the parity must not depend on later chunks' state.
         let pre = gm.prefill(&ids[..CHUNK.min(ids.len())])?;

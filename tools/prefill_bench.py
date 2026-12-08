@@ -40,6 +40,7 @@ ap.add_argument("--kv-resident-mib", type=int, default=None, help="the paged poo
 ap.add_argument("--kv-resident-mib-decode", type=int, default=None, help="the decode resident budget (MiB; the pool grows to max(prefill, decode), prefill keeps the smaller active cap; unset: no separate decode budget)")
 ap.add_argument("--no-kv", action="store_true", help="run the contiguous baseline (omit --kv-stream): the A/B for the paged path")
 ap.add_argument("--vram-margin", type=int, default=0, help="--vram-margin for the run (0 = omit)")
+ap.add_argument("--backend", default=None, help="pass --backend through to the binary (e.g. hip or vulkan); unset: the binary picks its default")
 ap.add_argument("--timeout", type=int, default=3600, help="seconds per run before it's killed (0 = no timeout)")
 ap.add_argument("--out", default="/tmp/opencode/prefill_bench", help="where to write the haystacks")
 ap.add_argument("--seed", type=int, default=None, help="base RNG seed (default: random each run)")
@@ -131,6 +132,8 @@ def run_one(hp, key, ctx):
             cmd += ["--kv-resident-mib-decode", str(a.kv_resident_mib_decode)]
     if a.vram_margin > 0:
         cmd += ["--vram-margin", str(a.vram_margin)]
+    if a.backend:
+        cmd += ["--backend", a.backend]
     with open(hp, "r", encoding="utf-8") as stdin:
         proc = subprocess.run(cmd, stdin=stdin, capture_output=True, text=True, env=env,
                               timeout=(a.timeout if a.timeout > 0 else None))

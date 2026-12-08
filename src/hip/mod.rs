@@ -521,20 +521,25 @@ impl Gpu {
             // The kernels ask for up to 49 KiB of dynamic shared memory, more than HIP allows by default. The ceiling
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
-            if let Some((_, need)) = dyn_shmem_need(&name) {
-                // The HIP prefill kernels stage their matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile
-                // (see attn_prefill_m's math, and the tile depth FA_BK_FOR picks: 16 keys at head_dim 256): the
-                // shared dyn_shmem_need knows only CUDA's tile layout, so the opt-in would sit 10 KiB under the
-                // launch's request and gfx1201 rejects the dispatch with invalid argument.
-                let need = if name.starts_with("attn_prefill_") && !name.starts_with("attn_prefill_gather") {
-                    match name["attn_prefill_".len()..].parse::<usize>() {
-                        Ok(hd) if matches!(hd, 64 | 128 | 256) => {
-                            let bk = if hd == 256 { 16 } else { FA_BK };
-                            attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)
-                        }
-                        _ => need,
+            // The HIP prefill kernels (contiguous and paged) stage their matrix-core scores through an extra
+            // FA_BQ x (bk + 8) f32 tile (see attn_prefill_m's math, and the tile depth FA_BK_FOR picks: 16 keys at
+            // head_dim 256): the shared dyn_shmem_need knows only CUDA's tile layout (and not the paged names), so
+            // the opt-in is computed here and would otherwise sit 10 KiB under the launch's request — gfx1201 (65536 B
+            // a block, so the feasibility check passes) rejects the dispatch with invalid argument.
+            let need = if name.starts_with("attn_prefill_") && !name.starts_with("attn_prefill_gather") {
+                let rest = &name["attn_prefill_".len()..];
+                let rest = rest.strip_prefix("paged_").unwrap_or(rest);
+                match rest.parse::<usize>() {
+                    Ok(hd) if matches!(hd, 64 | 128 | 256) => {
+                        let bk = if hd == 256 { 16 } else { FA_BK };
+                        attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)
                     }
-                } else { need };
+                    _ => 0,
+                }
+            } else {
+                dyn_shmem_need(&name).map_or(0, |(_, n)| n)
+            };
+            if need > 0 {
                 let mut want = need.min(max_smem);
                 loop {
                     let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
@@ -626,9 +631,17 @@ impl Gpu {
         self.use_dev();
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
-        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging). A copy may only go
+        // direct when its range lies wholly inside a registered range (the DMA reads it) or wholly outside every
+        // one (the runtime stages a pageable pointer): a copy that straddles a registered range's edge — its start
+        // inside, its end past — makes the runtime's pointer validation reject it with invalid value (the heap
+        // packs neighbours onto a registered page, so any small copy landing there can straddle). Those ride the
+        // ring instead.
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        let pins = self.pinned.read().unwrap();
+        let (fully_in, touches) = (pins.iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b),
+                                  pins.iter().any(|&(a, b, _, _)| s0 < b && a < s1));
+        if fully_in || (src.len() < RING_MIN && !touches) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -1120,6 +1133,17 @@ fn kernel_names() -> Vec<String> {
     // (the paged KV stream targets this card), so they ride the HIP-only list rather than the shared `KERNELS` (whose
     // count the CUDA `kernel_names` tests pin). `swiglu_q2` is upstream's fused HIP SwiGLU kernel, same ride.
     v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "ink_attn_paged", "ink_clip_paged"].map(String::from));
+    // The paged llama-path kernels (kv_store_paged, the paged decode pair and the paged prefill per head_dim):
+    // compiled from the shared kernels.cu, launched by HIP's paged methods below; CUDA compiles them but has no
+    // launch yet (the shared list's count is pinned by its tests), so they ride this list too.
+    for hd in [64, 128, 256, 512] {
+        v.push(format!("attn_decode_paged_{hd}"));
+        v.push(format!("attn_decode_gqa_paged_{hd}"));
+    }
+    for hd in [64, 128, 256] {
+        v.push(format!("attn_prefill_paged_{hd}"));
+    }
+    v.push("kv_store_paged".to_string());
     v
 }
 
@@ -1338,6 +1362,20 @@ impl Backend for Gpu {
         let m = self.mark(self.side)?;
         self.wait_mark(self.stream, m)
     }
+    /// The host copies of `f` on the copy queue beside the compute launches: `beside`'s shape — the side queue waits
+    /// for the main queue as it stands, the copies queue there, and the main queue proceeds (the lag-one wait hides
+    /// this step's copies behind the next step's kernels until a `copy_wait`). The paged stream-ins ride this: their
+    /// SDMA transfers overlap the compute queue, and the ping-pong ring banks keep a layer's attention reading a bank
+    /// no later layer's copy touches before it has run.
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { self.beside(f) }
+    /// As `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { self.beside(f) }
+    /// Ops queued after this see every `copy_beside` so far, without the CPU waiting: the main queue waits on the
+    /// side queue's current mark (a GPU-side event wait — `beside_join`). The paged `layer_table` calls this after
+    /// its stream-in: the layer's attention reads the landed pages when it runs, and the host proceeds to the next
+    /// layer's dispatches meanwhile.
+    fn copy_wait(&self) -> anyhow::Result<()> { self.beside_join() }
+    fn copy_join(&self) -> anyhow::Result<()> { self.beside_join() }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
@@ -1864,6 +1902,24 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// `attn_prefill_m` over the paged KV pool: `pool_k`/`pool_v` the layer's pool bases, each key position
+    /// resolving through `page_table` (the kernels' PAGED instantiation of `attn_prefill_t`). The shared-memory
+    /// math, the QSA mask, sink and window are `attn_prefill_m`'s; llama numerics are not paged (the host gate
+    /// rejects them), and the tiled non-coop kernel is Vulkan's (not offered here).
+    fn attn_prefill_m_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                            qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
+                            scale: f32, page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        if !matches!(hd, 64 | 128 | 256) { anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        let bk = if hd == 256 { 16 } else { FA_BK };
+        let smem = (attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)) as u32;
+        let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
+        anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_paged_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
+        launch!(self, &format!("attn_prefill_paged_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+                q, pool_k, pool_v, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32,
+                ring_k, ring_v, page_table, page_size as i32);
+        Ok(())
+    }
+
 
     #[allow(clippy::too_many_arguments)]
     fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
@@ -2053,6 +2109,17 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// `kv_store` into the layer's paged pool: each written cell's position resolves through the page table (the
+    /// written pages are resident, so their entries are pool slots) and the K/V rows land at the pool's physical
+    /// rows. The turbo modes are not in the paged store (the host gate rejects them).
+    fn kv_store_paged(&self, k: u64, v: u64, pool_k: u64, pool_v: u64, page_table: u64, n: usize, t: usize,
+                      step: u64, hd: usize, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "paged KV store: the turbo modes are not implemented");
+        launch!(self, "kv_store_paged", Self::grid(n * t), k, v, pool_k, pool_v, n as i32, (n * t) as i32, step, hd as i32, page_table, page_size as i32);
+        Ok(())
+    }
+
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
                       scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1)
@@ -2062,6 +2129,35 @@ impl Backend for Gpu {
                      scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if crate::cuda::llama_numerics() { 0 } else { xq };
         self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
+        Ok(xq)
+    }
+
+    /// `attn_decode_q` over the paged KV pool: `pool_k`/`pool_v` the layer's K/V pool bases, a streamed page's rows
+    /// read from the ring slot bases `ring_k`/`ring_v`, and each key position resolves through `page_table` (the
+    /// kernels' PAGED instantiation of `attn_decode_t`). The two-launch shape, the QSA cell lists, the splits, the
+    /// sink, the window and `attn_merge` are `attn_decode_q`'s; `kvt` stays null (one sequence).
+    fn attn_decode_q_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                           qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize,
+                           scale: f32, gq_min: i32, nt: usize, page_size: usize, xq: u64, sel: u64,
+                           sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        if ![64, 128, 256, 512].contains(&hd) { anyhow::bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        let xq = if crate::cuda::llama_numerics() { 0 } else { xq };
+        let group = nh / nkv;
+        let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
+        let (ns, ns1) = (ATT_SPLITS, ATT_SPLITS_1);
+        let pz = (nh * ns * (hd + 2)) as i32;
+        if gq_min != 0 {
+            launch!(self, &format!("attn_decode_paged_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32),
+                    q, pool_k, pool_v, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32,
+                    sel, sst as i32, sink, win as i32, 0u64, ring_k, ring_v, page_table, page_size as i32);
+        }
+        if gq_min != i32::MAX {
+            launch!(self, &format!("attn_decode_gqa_paged_{hd}"), cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4) as u32),
+                    q, pool_k, pool_v, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32,
+                    sel, sst as i32, sink, win as i32, 0u64, ring_k, ring_v, page_table, page_size as i32);
+        }
+        launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(xq)
     }
 
