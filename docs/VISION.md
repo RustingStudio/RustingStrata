@@ -92,6 +92,8 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 - Gemma 4 in `chat` and `serve` decodes greedily. Its `serve` rejects tools and answers on `/v1/chat/completions`
   only.
 - A Qwen3-VL image is resized with its aspect ratio kept, to a pixel count in `[8*32*32, 4096*32*32]`.
+  A 1920x1080 screenshot is not scaled down; it takes about 2000 tokens. `STRATA_IMAGE_MIN_TOKENS` and
+  `STRATA_IMAGE_MAX_TOKENS` change the range: more tokens show small text better but cost prefill time and context.
 - A Gemma 4 image takes at least 40 tokens: a 64x64 image grows to 336x336.
 
 ## Not working or planned
