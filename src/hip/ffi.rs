@@ -61,12 +61,25 @@ fn candidates(vars: Option<PathBuf>, default_suffix: &[&str]) -> Vec<PathBuf> {
     if let Some(p) = vars { return vec![p]; }
     let mut v: Vec<PathBuf> = Vec::new();
     for s in default_suffix { v.push(PathBuf::from(s)); }
-    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain).
-    for root in ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"] {
-        for s in default_suffix { v.push(PathBuf::from(root).join(s)); }
+    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain). On Windows the HIP SDK sets
+    // HIP_PATH and keeps the DLLs in its bin folder, which is usually not on PATH.
+    let roots: Vec<PathBuf> = if cfg!(windows) {
+        std::env::var_os("HIP_PATH").map(|p| PathBuf::from(p).join("bin")).into_iter().collect()
+    } else {
+        ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"].map(PathBuf::from).into()
+    };
+    for root in roots {
+        for s in default_suffix { v.push(root.join(s)); }
     }
     v
 }
+
+/// The runtime's file names: the Windows HIP SDK names its DLLs by version (amdhip64_7.dll, hiprtc0702.dll).
+const HIP_NAMES: &[&str] = if cfg!(windows) { &["amdhip64_7.dll", "amdhip64_6.dll"] }
+    else { &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"] };
+const HIPRTC_NAMES: &[&str] = if cfg!(windows) {
+    &["hiprtc0702.dll", "hiprtc0701.dll", "hiprtc0700.dll", "hiprtc0605.dll", "hiprtc0604.dll", "hiprtc0603.dll", "hiprtc0602.dll", "hiprtc0601.dll"]
+} else { &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"] };
 
 pub const BLAS_OP_N: c_int = 111;
 pub const BLAS_OP_T: c_int = 112;
@@ -228,8 +241,7 @@ pub struct Hip {
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
     pub fn open() -> anyhow::Result<Hip> {
-        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into),
-                              &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"]);
+        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { Library::new(path) } {
@@ -365,8 +377,7 @@ impl Rtc {
     pub fn get() -> Result<&'static Rtc, &'static str> { RTC.get_or_init(Self::open).as_ref().map_err(|e| e.as_str()) }
 
     fn open() -> Result<Rtc, String> {
-        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into),
-                              &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"]);
+        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES);
         let mut tried = Vec::new();
         for path in &want {
             let lib = match unsafe { Library::new(path) } {

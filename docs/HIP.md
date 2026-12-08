@@ -16,6 +16,8 @@ the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata
 
 RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
+On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
+`PATH`, then in `%HIP_PATH%\bin`. Windows is untested.
 
 | Variable | What it does |
 |---|---|
