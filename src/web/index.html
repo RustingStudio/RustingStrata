@@ -225,6 +225,8 @@ details.think.live summary span { background: linear-gradient(90deg, var(--muted
 .tcall.bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
 .tcall.bad summary { color: var(--bad); }
 .tcall pre { margin: 0; padding: 8px 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+.body .cut { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; padding: 6px 10px; border-left: 2px solid var(--accent); background: var(--surface); color: var(--muted); font-size: 12px; }
+.body .cut span { flex: 1 1 200px; }
 /* Actions under a message: quiet icons, shown on hover or focus, always on the last message and on touch screens. */
 .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .msg .meta { gap: 2px; margin: 6px -6px 0; min-height: 26px; }
@@ -1006,7 +1008,7 @@ $('close').onclick = () => $('dlg').close();
 $('dlg').addEventListener('click', e => { if (e.target === $('dlg')) $('dlg').close(); });
 
 // Chats, kept in this browser: {id, title, at, system, nodes, leaf}. A chat is a tree: each node is a message
-// {role, content, think, thinkS, finish, meta, error, images, calls} plus `nid`, `up` (parent nid or null), `at`, and on
+// {role, content, think, thinkS, finish, limit, meta, error, images, calls} plus `nid`, `up` (parent nid or null), `at`, and on
 // generated replies `model` and `set`. `pick` is the child last used, so a version switch comes back to the same tip.
 // `leaf` ends the active path. Nodes are stored parents first (add, migrate, branch and import keep that).
 const node = (chat, id) => chat.nodes.find(n => n.nid === id);
@@ -1693,6 +1695,13 @@ document.addEventListener('click', async e => {
 // Thinking is shown folded above the answer (open while the model thinks). The card is kept between the tokens of a
 // stream, so it stays open or closed as the reader left it, its scroll stays put (it follows new text only from the
 // bottom), and text selected in it stays selected. The answer is not redrawn while text in it is selected.
+// Notice under a reply that stopped at max_tokens, or '' when it finished normally.
+function cutNote(m) {
+  if (m.error || m.finish !== 'length') return '';
+  const n = m.limit || m.set?.max_tokens, lim = n ? ` (${n})` : '';
+  if (!m.content?.trim() && m.think) return `Stopped at the max tokens limit${lim} while thinking. Raise max tokens in run, or lower think.`;
+  return `Stopped at the max tokens limit${lim}.`;
+}
 const thinkOpen = new WeakMap();   // message -> the open state the reader clicked
 function body(node, m, live) {
   const thinking = live && !m.content;
@@ -1722,6 +1731,14 @@ function body(node, m, live) {
   a.innerHTML = md(m.content);
   for (const c of [...node.childNodes]) if (c !== d) c.remove();
   node.append(a.content);
+  const cut = !live && cutNote(m);
+  if (cut) {
+    const p = el('div', 'cut'), tx = el('span'), b = act('sliders', 'max tokens', 'Open run settings to raise max tokens');
+    tx.textContent = cut;
+    b.onclick = () => { dock('run'); const inp = $('maxtok'); inp.focus(); inp.select?.(); };
+    p.append(tx, b);
+    node.append(p);
+  }
   node.classList.remove('caret');
   if (!live) return;
   const lastEl = node.lastElementChild;
@@ -1994,10 +2011,11 @@ async function reply(cont, round = 0, set = runSet(), sum) {
   busy = null; live = null;
   $('send').innerHTML = ic('send') + 'send';
   const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
-  status(err ? why : '', !!err);
   if (err && !m.content && !m.think) { m.error = true; m.content = why; }
   else {
     m.finish = finish;
+    if (finish === 'length' && set?.max_tokens) m.limit = set.max_tokens; else delete m.limit;
+    if (tr && !t1) m.thinkS = (performance.now() - tr) / 1000;
     const first = tr || t1;   // first token of any kind: usage counts thinking tokens too
     if (usage && first) {
       const gen = (performance.now() - first) / 1000, k = usage.completion_tokens;
@@ -2005,6 +2023,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
     }
     if (usage) m.used = usage.prompt_tokens + usage.completion_tokens;   // the context this chat fills now
   }
+  status(err ? why : !sum && finish === 'length' ? cutNote(m) : '', !!err);
   // A summary that failed, was stopped or was cut leaves the chat as it was.
   if (sum && (err || finish !== 'stop' || !m.content.trim())) {
     unlink(chat, m, pick0);
@@ -2929,6 +2948,27 @@ function selftest() {
         const o = engineOpts();
         return o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o);
       } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
+    }],
+    ['max tokens cut notice', () => {
+      const th = { role: 'assistant', think: 'working...', content: '', finish: 'length', set: { max_tokens: 4096 } };
+      const ans = { role: 'assistant', think: '', content: 'partial', finish: 'length', limit: 8192, set: { max_tokens: 4096 } };
+      const ok1 = cutNote(th) === 'Stopped at the max tokens limit (4096) while thinking. Raise max tokens in run, or lower think.'
+        && cutNote(ans) === 'Stopped at the max tokens limit (8192).'
+        && cutNote({ role: 'assistant', content: 'x', finish: 'length' }) === 'Stopped at the max tokens limit.'
+        && !cutNote({ ...th, finish: 'stop' }) && !cutNote({ ...th, finish: 'abort' }) && !cutNote({ ...th, error: true });
+      const box = el('div', 'body'), was = document.body.className;
+      try {
+        body(box, th, true);
+        const noneLive = !box.querySelector('.cut');
+        body(box, th, false);
+        const cut = box.querySelector('.cut');
+        const hasDone = cut && cut.querySelector('span')?.textContent === cutNote(th);
+        cut?.querySelector('button')?.click();
+        const openedRun = document.body.classList.contains('showrun');
+        body(box, { ...th, finish: 'stop' }, false);
+        const cleared = !box.querySelector('.cut');
+        return ok1 && noneLive && hasDone && openedRun && cleared;
+      } finally { document.body.className = was; }
     }],
   ];
   const bad = tests.filter(([, f]) => { try { return !f(); } catch { return true; } }).map(([n]) => 'selftest: FAIL ' + n);
