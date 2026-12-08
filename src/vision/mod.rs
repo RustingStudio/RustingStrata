@@ -5,8 +5,10 @@ pub mod image;
 pub mod mmproj;
 pub mod projector;
 pub mod prompt;
+pub mod video;
 
 pub use image::{PreprocessedImage, Rgb, decode_bytes, decode_path, dimensions_from_bytes, image_dimensions, load_bytes, load_image, smart_resize};
 pub use mmproj::{ClipConfig, ClipModel, FfnKind, MergeKind, ProjectorKind, embedded, find_sibling, is_mmproj, validate_projection};
 pub use projector::{VisionProjector, encode_image, gpu_enabled, use_gpu};
 pub use prompt::{ImageSpan, Prompt, expand_image, expand_images, feed_prompt, next_text_position};
+pub use video::{VideoGroup, VideoInput, VideoSource, encode_video};

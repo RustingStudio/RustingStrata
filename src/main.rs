@@ -1322,6 +1322,32 @@ fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
     Ok(ImageInput { grids, embeddings, hashes })
 }
 
+/// Decode and encode one `--video` with the projector at `mmproj`. Each group's embeddings become one image span
+/// (all groups reuse the `<|image_pad|>` id) and its stamp line, returned apart.
+fn load_video(mmproj: &Path, path: &Path) -> anyhow::Result<(ImageInput, Vec<String>)> {
+    let path = vision::video::check_local_path(&path.to_string_lossy())?;
+    let projector = VisionProjector::open(mmproj)?;
+    let t0 = Instant::now();
+    let video = vision::encode_video(&projector, &vision::VideoSource::Path(path.clone()))?;
+    let (nx, ny) = video.groups.first().map_or((0, 0), |g| (g.nx, g.ny));
+    let input = ImageInput {
+        grids: video.groups.iter().map(|g| (g.nx, g.ny)).collect(),
+        embeddings: video.groups.iter().map(|g| g.embeddings.clone()).collect(),
+        hashes: video.groups.iter().enumerate().map(|(g, _)| image_key(mmproj, &format!("{}#video{g}", path.display()))).collect(),
+    };
+    let stamps: Vec<String> = video.groups.iter().map(|g| g.stamp.clone()).collect();
+    say!("video: {} groups of {nx}x{ny} tokens in {:.1} s", input.grids.len(), t0.elapsed().as_secs_f64());
+    Ok((input, stamps))
+}
+
+/// Put each group's stamp and vision tokens where the prompt has `<video>` (before it without a placeholder).
+fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    let n_mark = prompt.matches("<video>").count();
+    anyhow::ensure!(n_mark <= 1, "prompt has {n_mark} <video> placeholders for one --video");
+    let (before, after) = prompt.split_once("<video>").unwrap_or(("", prompt));
+    vision::video::video_prompt(tok, before, stamps, after, &input.grids)
+}
+
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
 fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
     let (start, end, pad) = (
@@ -1636,6 +1662,10 @@ enum Cmd {
         /// sibling mmproj next to the model).
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
+        /// Video file (one per run, not with --image), attached to the conversation. Needs --mmproj (or a sibling
+        /// mmproj next to the model) and a qwen3vl_merger projector.
+        #[arg(long)]
+        video: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -1847,6 +1877,10 @@ enum Cmd {
         /// without placeholders all images are prepended. Needs --mmproj (or a sibling mmproj next to the model).
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
+        /// Video file (one per run, not with --image); goes where the prompt has `<video>`, else before it. Needs
+        /// --mmproj and a qwen3vl_merger projector.
+        #[arg(long)]
+        video: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -2159,7 +2193,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
-        Cmd::Generate { model, prompt, n, image, mut engine } => {
+        Cmd::Generate { model, prompt, n, image, video, mut engine } => {
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
@@ -2168,6 +2202,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
+                anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
@@ -2178,12 +2213,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::glm::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 engine.ds_threads();
@@ -2191,29 +2228,34 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::hy4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
@@ -2243,13 +2285,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::io::stdin().read_to_string(&mut s)?;
                 s
             } else { prompt };
-            let vision_prompt = if image.is_empty() {
+            let vision_prompt = if image.is_empty() && video.is_none() {
                 None
             } else {
+                anyhow::ensure!(image.is_empty() || video.is_none(), "--video and --image cannot be combined");
                 let mmproj = engine.mmproj_for(&model);
-                let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
-                let input = load_images(mmproj, &image)?;
-                Some((build_image_prompt(&tok, &input, &image, &prompt)?, input))
+                let mmproj = mmproj.as_deref().context(if video.is_some() { "--video needs --mmproj" } else { "--image needs --mmproj" })?;
+                if let Some(v) = &video {
+                    let (input, stamps) = load_video(mmproj, v)?;
+                    Some((build_video_prompt(&tok, &input, &stamps, &prompt)?, input))
+                } else {
+                    let input = load_images(mmproj, &image)?;
+                    Some((build_image_prompt(&tok, &input, &image, &prompt)?, input))
+                }
             };
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
@@ -2564,7 +2612,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             #[cfg(not(unix))]
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
-        Cmd::Chat { model, system, n, image, mut engine } => {
+        Cmd::Chat { model, system, n, image, video, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
@@ -2574,6 +2622,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
+                anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {
                     let mmproj = engine.mmproj_for(&model);
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
@@ -2587,36 +2636,43 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let _live = term::Live::start();
                 return rusting_strata::glm::chat(&g, system, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let _live = term::Live::start();
                 engine.ds_threads();
                 return rusting_strata::deepseek::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let _live = term::Live::start();
                 return rusting_strata::hy4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let _live = term::Live::start();
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+                anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
@@ -2649,32 +2705,60 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 Some(load_images(mmproj, &image)?)
             };
+            anyhow::ensure!(image_input.is_none() || video.is_none(), "--video and --image cannot be combined");
+            let (video_input, video_stamps) = match &video {
+                Some(v) => {
+                    let mmproj = engine.mmproj_for(&model);
+                    let mmproj = mmproj.as_deref().context("--video needs --mmproj")?;
+                    let (input, stamps) = load_video(mmproj, v)?;
+                    (Some(input), stamps)
+                }
+                None => (None, Vec::new()),
+            };
+            // The video belongs to the first user turn: `<video>` goes in front of that line.
+            let mut video_pending = video_input.is_some();
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
             let tpl = template(&g);
+            // The video's vision tokens (nx * ny a group), stamps and markers sit in every prompt, so they count against --ctx.
+            let video_cost = match &video_input {
+                Some(v) => v.grids.iter().map(|&(nx, ny)| nx * ny).sum::<usize>()
+                    + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
+                None => 0,
+            };
+            anyhow::ensure!(video_cost + n.min(engine.ctx / 4).max(1) < engine.ctx,
+                "the video takes {video_cost} tokens of --ctx {}; raise --ctx", engine.ctx);
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
-            loop {
+            'turn: loop {
                 print!("{}", rusting_strata::term::prompt());
                 std::io::stdout().flush()?;
                 let mut line = String::new();
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
-                msgs.push(Msg::new("user", line.trim_end()));
+                let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
+                msgs.push(Msg::new("user", &text));
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
                 let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
-                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + video_cost + reserve > engine.ctx) };
                 let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
                 if over(&alone)? {
                     eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
                     msgs.pop();
                     continue;
                 }
+                // The first exchange carries the `<video>` placeholder, so it stays; the next oldest go instead.
+                let keep = first + if video_input.is_some() { 2 } else { 0 };
                 let mut dropped = 0;
                 while over(&msgs)? {
-                    msgs.drain(first..first + 2);
+                    if msgs.len() < keep + 3 {
+                        eprintln!("(the video and this message do not fit --ctx {}; raise --ctx)", engine.ctx);
+                        msgs.pop();
+                        continue 'turn;
+                    }
+                    msgs.drain(keep..keep + 2);
                     dropped += 1;
                 }
                 if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
@@ -2687,10 +2771,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
                         (ids, logits)
                     }
-                    None => {
-                        let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.render(&msgs, &[], think, engine.preserve_thinking, false))?, &[], &mut _live)?;
-                        (ids, logits)
-                    }
+                    None => match &video_input {
+                        Some(input) => {
+                            let p = build_video_prompt(&tok, input, &video_stamps, &prompt)?;
+                            let ids = p.ids.clone();
+                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                            (ids, logits)
+                        }
+                        None => {
+                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.render(&msgs, &[], think, engine.preserve_thinking, false))?, &[], &mut _live)?;
+                            (ids, logits)
+                        }
+                    },
                 };
                 let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
@@ -4495,6 +4587,20 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
     Ok(())
 }
 
+/// Finishes OpenAI text deltas. A parsed call keeps its markup held back, but the reasoning splitter
+/// can still be holding text that appeared before it.
+fn finish_openai_text(
+    w: &mut impl Write,
+    chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value,
+    think: &mut Think,
+    rest: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(rest) = rest {
+        send_split(w, chunk, think.feed(rest))?;
+    }
+    send_split(w, chunk, think.finish())
+}
+
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
@@ -5882,13 +5988,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
-                match &calls {
-                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) { write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?; },
-                    // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
-                    None => {
-                        let (r, a) = think.feed(hold.rest());
-                        send_split(&mut w, &chunk, (r, a))?;
-                        send_split(&mut w, &chunk, think.finish())?;
+                // If no call could be parsed, the held text still belongs in the reply.
+                finish_openai_text(&mut w, &chunk, &mut think, calls.is_none().then(|| hold.rest()))?;
+                if let Some(c) = &calls {
+                    for d in call_deltas(&c.1, &mut streamed, i) {
+                        write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
@@ -5905,6 +6009,38 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+    }
+}
+
+#[test]
+fn qwen4_tool_stream_flushes_pending_text() {
+    let tpl = Template::Qwen4 { effort: None };
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let chunk = |delta, _: Option<&str>| delta;
+    for (prefix, open, field) in [("<thin", false, "content"), ("</thin", true, "reasoning_content")] {
+        let mut hold = Hold::new(true, vec![]).tagged(tpl.call_tag());
+        let mut think = Think::new(open);
+        let mut out = Vec::new();
+
+        for piece in [prefix, &call[..4], &call[4..]] {
+            let text = hold.push(piece);
+            if !text.is_empty() {
+                send_split(&mut out, &chunk, think.feed(text)).unwrap();
+            }
+        }
+        let (content, calls) = tpl.parse_calls(&hold.text, &[]).unwrap();
+        assert_eq!(content, prefix);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+        let arguments: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(arguments, json!({"city": "Paris"}));
+        assert_eq!(hold.rest(), call);
+        assert!(out.is_empty());
+
+        finish_openai_text(&mut out, &chunk, &mut think, None).unwrap();
+        let data = String::from_utf8(out).unwrap();
+        let delta: serde_json::Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(delta[field], prefix);
     }
 }
 
