@@ -937,16 +937,20 @@ fn arena_wanted(len: usize) -> bool {
 }
 
 /// Free RAM headroom kept when `STRATA_PRELOAD_PLE=1` warms a separate PLE shard into the evictable page cache.
-const PLE_PRELOAD_MARGIN: usize = 4 << 30;
+const PLE_PRELOAD_MARGIN: u64 = 4 << 30;
 
-/// Whether `len` bytes of a separate PLE shard fit in `free` bytes of available RAM with `PLE_PRELOAD_MARGIN` headroom.
-fn preload_ple_fits(len: usize, free: usize) -> bool {
-    len.checked_add(PLE_PRELOAD_MARGIN).is_some_and(|need| free >= need)
+/// Whether the mapped model (`mapped` bytes) plus a separate PLE shard (`len` bytes) fit in `budget` bytes of RAM
+/// with `PLE_PRELOAD_MARGIN` to spare.
+fn preload_ple_fits(mapped: u64, len: u64, budget: u64) -> bool {
+    mapped
+        .checked_add(len)
+        .and_then(|n| n.checked_add(PLE_PRELOAD_MARGIN))
+        .is_some_and(|need| budget >= need)
 }
 
-/// Pure gating predicate for `STRATA_PRELOAD_PLE`: enabled, local FS, and fits in available RAM with margin.
-fn preload_ple_should_start(enabled: bool, on_net_fs: bool, len: usize, free: usize) -> bool {
-    enabled && !on_net_fs && preload_ple_fits(len, free)
+/// Pure gating predicate for `STRATA_PRELOAD_PLE`: enabled, local FS, and whole model + PLE shard fit in RAM budget.
+fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u64, budget: u64) -> bool {
+    enabled && !on_net_fs && preload_ple_fits(mapped, len, budget)
 }
 
 #[cfg(test)]
@@ -955,8 +959,8 @@ thread_local! {
 }
 
 /// `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
-/// (zero anonymous lock; active on Linux and Windows where `crate::memory::available_ram` is implemented) when free
-/// RAM holds it with 4 GiB to spare. Signalled to stop non-blockingly when `Gguf` is dropped.
+/// (zero anonymous lock) only when the whole mapped model plus the PLE shard fit in the host RAM budget with 4 GiB
+/// to spare (otherwise PLE pages evict host-side experts from the page cache). Signalled to stop non-blockingly on drop.
 fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
     let enabled = std::env::var_os("STRATA_PRELOAD_PLE").is_some_and(|v| !v.is_empty() && v != "0");
     if !enabled {
@@ -968,9 +972,13 @@ fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
         crate::say!("STRATA_PRELOAD_PLE: {name} is on a network file system, skipped");
         return None;
     }
-    let free = crate::memory::available_ram().unwrap_or(0) as usize;
-    if !preload_ple_should_start(enabled, on_net_fs, len, free) {
-        crate::say!("STRATA_PRELOAD_PLE: {} MB of {name} do not fit in the {} MB of free RAM with 4 GB to spare, skipped", len >> 20, free >> 20);
+    let mapped = crate::weights::mapped_bytes();
+    let budget = crate::weights::ram_budget().unwrap_or(0);
+    if !preload_ple_should_start(enabled, on_net_fs, mapped, len as u64, budget) {
+        crate::say!(
+            "STRATA_PRELOAD_PLE: {} MB model + {} MB of {name} do not fit in the {} MB RAM budget with 4 GB to spare, skipped",
+            mapped >> 20, len >> 20, budget >> 20,
+        );
         return None;
     }
     let owned = path.to_path_buf();
@@ -1300,13 +1308,17 @@ mod tests {
     /// `--ple` split overrides, and cancels non-blockingly on drop.
     #[test]
     fn ple_only_file_preloads_when_opted_in() {
-        assert!(preload_ple_fits(15 << 30, 19 << 30));
-        assert!(!preload_ple_fits(15 << 30, 18 << 30));
-        assert!(!preload_ple_fits(usize::MAX, usize::MAX));
-        assert!(preload_ple_should_start(true, false, 15 << 30, 19 << 30));
-        assert!(!preload_ple_should_start(false, false, 15 << 30, 19 << 30));
-        assert!(!preload_ple_should_start(true, true, 15 << 30, 19 << 30));
-        assert!(!preload_ple_should_start(true, false, 15 << 30, 18 << 30));
+        // Standalone PLE fits with 4 GiB margin; combined model + PLE must ALSO fit so PLE never evicts host experts.
+        assert!(preload_ple_fits(0, 15 << 30, 19 << 30));
+        assert!(!preload_ple_fits(0, 15 << 30, 18 << 30));
+        assert!(preload_ple_fits(27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_fits(27 << 30, 15 << 30, 45 << 30));
+        assert!(!preload_ple_fits(27 << 30, 15 << 30, 32 << 30));
+        assert!(!preload_ple_fits(u64::MAX, 1, u64::MAX));
+        assert!(preload_ple_should_start(true, false, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(false, false, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(true, true, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(true, false, 27 << 30, 15 << 30, 32 << 30));
 
         let env = PleEnvGuard::set(None);
         let d = std::env::temp_dir().join(format!("strata-{}-ple-optin", std::process::id()));
