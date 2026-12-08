@@ -30,7 +30,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--warmup N` | 0 | Extra discarded run before each sample. It loads the model a second time. |
 | `--pp A,B,C` | `128,512,2048` | Prompt depths. |
 | `--tg N` | 64 | Decoded tokens. |
-| `--task LABEL` | `prose` | `prose`, `coding` or `user:PATH` (your own prompt file). Repeatable. |
+| `--task LABEL` | `prose` | `prose` (the text of USAGE.md), `coding` (the source of calibrate) or `user:PATH` (your own prompt file). Repeatable. A file shorter than the prompt is repeated. |
 | `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
@@ -54,7 +54,7 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 
 A prompt shorter than `short` prefills one token at a time. Context length and KV format are never searched.
 
-The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run. The built-in `prose` task routes few experts, so it often shows no difference; `--task user:PATH` with a real prompt does.
+The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run.
 
 Each candidate is scored against the baseline, a run without a calibration file:
 

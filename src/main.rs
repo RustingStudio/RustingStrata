@@ -3607,35 +3607,19 @@ fn calib_work_dir() -> anyhow::Result<PathBuf> {
 
 static CALIB_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// A short, fixed coding corpus for the built-in `coding` task. The prose paragraph routes few experts; real code
-/// repeats punctuation and identifiers, which changes both n-gram acceptance and the prefill cost.
-const CALIB_CODE: &str = r#"fn parse_config(path: &str) -> Result<Config, Error> {
-    let text = std::fs::read_to_string(path)?;
-    let mut config = Config::default();
-    for (line_no, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
-        let mut parts = line.splitn(2, '=');
-        let key = parts.next().unwrap().trim();
-        let value = parts.next().ok_or(Error::Syntax(line_no))?.trim();
-        match key {
-            "threads" => config.threads = value.parse()?,
-            "chunk" => config.chunk = value.parse()?,
-            "kv" => config.kv = value.to_string(),
-            _ => return Err(Error::UnknownKey(line_no)),
-        }
-    }
-    Ok(config)
-}
-"#;
+/// Built-in calibrate texts: real files long enough that 2048 prompt tokens do not repeat. A short paragraph
+/// repeated to length made n-gram and MTP drafts hit almost every time, so speculative decode looked faster than in
+/// real chats. `coding` is real code: it repeats punctuation and identifiers, which changes both n-gram acceptance
+/// and the prefill cost.
+const CALIB_PROSE: &str = include_str!("../docs/USAGE.md");
+const CALIB_CODE: &str = include_str!("calibrate.rs");
 
-/// Resolve a task label to a prompt file. `None` means the built-in prose (no `--prompt-file`).
+/// Resolve a task label to a prompt file.
 fn calib_prompt(task: &str, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     match task {
-        "prose" => Ok(None),
-        "coding" => {
-            let p = dir.join("task-coding.txt");
-            std::fs::write(&p, CALIB_CODE)?;
+        "prose" | "coding" => {
+            let p = dir.join(format!("task-{task}.txt"));
+            std::fs::write(&p, if task == "prose" { CALIB_PROSE } else { CALIB_CODE })?;
             Ok(Some(p))
         }
         t if t.starts_with("user:") => {
