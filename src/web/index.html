@@ -613,9 +613,14 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="maxtok">max tokens</label><input id="maxtok" type="number" min="1" step="1" value="4096"></div>
       <div><label for="seed">seed</label><input id="seed" type="number" min="0" step="1" placeholder="random"></div>
     </div>
+    <div class="row">
+      <div><label for="minp">min_p</label><input id="minp" type="number" min="0" max="1" step="0.01" placeholder="server"></div>
+      <div><label for="pres">presence penalty</label><input id="pres" type="number" min="-2" max="2" step="0.1" placeholder="server"></div>
+      <div><label for="rep">repeat penalty</label><input id="rep" type="number" min="0" step="0.05" placeholder="server"></div>
+    </div>
     <label for="stop">stop strings, one per line (at most 16)</label>
     <textarea id="stop" rows="2"></textarea>
-    <p class="note">top_p and top_k at the left end, and an empty seed, are not sent: the server's own flags apply.</p>
+    <p class="note">top_p and top_k at the left end, and an empty seed, min_p or penalty, are not sent: the server's own flags apply.</p>
   </div>
   <div id="tab-tools">
     <h4>Tools</h4>
@@ -858,7 +863,7 @@ document.addEventListener('click', e => { for (const l of document.querySelector
 // Sliders show their value next to the label; top_p and top_k at 0 mean "not sent".
 const SHOW = { ectx: v => v + ' tokens', emtp: v => v || 'off', temp: v => v ? v.toFixed(2) : '0 (greedy)', topp: v => v ? v.toFixed(2) : 'server', topk: v => v || 'server' };
 const setv = (id, v) => { $(id).value = $(id).type === 'range' && v === '' ? 0 : v; if (SHOW[id]) $(id + '-o').textContent = SHOW[id](Number($(id).value)); };
-for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
+for (const id of ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop', 'key']) { setv(id, store.get(id, $(id).value)); $(id).addEventListener('input', () => { store.set(id, $(id).value); setv(id, $(id).value); }); }
 if (['0', '1'].includes(store.get('think', 'off'))) store.set('think', store.get('think', 'off') === '1' ? 'high' : 'off');   // the old checkbox
 $('think').value = store.get('think', 'off');
 if (!$('think').value) $('think').value = 'off';   // a level of another model: `thinkOpts` takes it from the store
@@ -1294,6 +1299,9 @@ function sampler(get = id => $(id).value) {
   if (+v('topp')) o.top_p = Number(v('topp'));
   if (+v('topk')) o.top_k = Number(v('topk'));
   if (v('seed')) o.seed = Number(v('seed'));
+  if (v('minp')) o.min_p = Number(v('minp'));
+  if (v('pres')) o.presence_penalty = Number(v('pres'));
+  if (v('rep')) o.repeat_penalty = Number(v('rep'));
   const stop = String(get('stop') ?? '').split('\n').filter(Boolean).slice(0, 16);
   if (stop.length) o.stop = stop;
   return o;
@@ -1307,7 +1315,7 @@ function fields({ think, system, ...o }) {
   return { ...o, reasoning_effort: think, chat_template_kwargs: { enable_thinking: !['off', 'none'].includes(think) } };
 }
 // Presets: named sets of the system prompt and sampler values.
-const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'stop'];
+const PF = ['system', 'temp', 'maxtok', 'topp', 'topk', 'seed', 'minp', 'pres', 'rep', 'stop'];
 let presets = [];
 try { presets = JSON.parse(store.get('presets', '[]')); } catch {}
 function presetList() { $('preset').replaceChildren(opt('', presets.length ? 'choose a preset' : 'no presets yet'), ...presets.map((p, i) => opt(i, p.name))); }
@@ -2873,9 +2881,9 @@ function selftest() {
         && turn(c, a1).length === 1 && pair(c, u).map(n => n.nid).join() === k.nid + ',' + b.nid;
     }],
     ['settings of one reply', () => {
-      const keep = [$('temp').value, store.get('temp', '')], p = { name: 'p', system: 'S', temp: '0.2', maxtok: '100', topp: '0', topk: '5', seed: '', stop: 'x\ny' };
+      const keep = [$('temp').value, store.get('temp', '')], p = { name: 'p', system: 'S', temp: '0.2', maxtok: '100', topp: '0', topk: '5', seed: '', minp: '0.05', pres: '1.5', rep: '', stop: 'x\ny' };
       const s = runSet(p, 'off'), f = fields(s), d = fields(runSet(undefined, 'high'));
-      return s.temperature === 0.2 && s.max_tokens === 100 && s.top_k === 5 && !('top_p' in s) && !('seed' in s) && s.stop.join() === 'x,y' && s.system === 'S' && s.think === 'off'
+      return s.temperature === 0.2 && s.max_tokens === 100 && s.top_k === 5 && !('top_p' in s) && !('seed' in s) && s.min_p === 0.05 && s.presence_penalty === 1.5 && !('repeat_penalty' in s) && s.stop.join() === 'x,y' && s.system === 'S' && s.think === 'off'
         && !('think' in f) && !('system' in f) && f.reasoning_effort === 'off' && !f.chat_template_kwargs.enable_thinking && f.temperature === 0.2
         && d.temperature === Number($('temp').value) && d.chat_template_kwargs.enable_thinking && $('temp').value === keep[0] && store.get('temp', '') === keep[1]
         && setDiff(s, { ...s, temperature: 0.7, think: 'high' }).join() === 'temperature 0.2,think off' && setDiff({ a: 1 }, {}).join() === 'a 1';
