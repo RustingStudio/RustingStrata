@@ -587,10 +587,12 @@ impl Gpu {
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
             if let Some((_, need)) = dyn_shmem_need(&name) {
-                // An `attn_prefill_{hd}` launch asks for more here than on CUDA (`attn_prefill_smem_hip`). With CUDA's
-                // size as the limit, head_dim 64 and 128 were refused as an invalid argument; 256 passed because its
-                // CUDA size is already above the device ceiling.
-                let need = name.strip_prefix("attn_prefill_").and_then(|hd| hd.parse().ok()).map_or(need, attn_prefill_smem_hip);
+                // An `attn_prefill_paged_{hd}` launch is the same kernel (its name carries the `paged_` infix),
+                // so strip it before picking the HIP size (`attn_prefill_smem_hip`).
+                let need = name.strip_prefix("attn_prefill_")
+                    .map(|s| s.strip_prefix("paged_").unwrap_or(s))
+                    .and_then(|hd| hd.parse().ok())
+                    .map_or(need, attn_prefill_smem_hip);
                 let mut want = need.min(max_smem);
                 loop {
                     let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
