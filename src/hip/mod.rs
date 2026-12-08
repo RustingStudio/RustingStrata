@@ -442,6 +442,11 @@ impl Gpu {
         };
         anyhow::ensure!(device < n, "HIP device {device}: {n} device(s) present");
         hip.check(unsafe { (hip.set_device)(device as i32) }, "hipSetDevice")?;
+        // `STRATA_HIP_BLOCKING`: the host sleeps in a wait instead of spinning a core (hipDeviceScheduleBlockingSync).
+        // On an APU the spinning core shares the package's power and thermal budget with the GPU.
+        if std::env::var_os("STRATA_HIP_BLOCKING").is_some_and(|v| v != "0") {
+            hip.check(unsafe { (hip.set_device_flags)(0x4) }, "hipSetDeviceFlags(BlockingSync)")?;
+        }
         let arch = hip.arch(device as i32)?;
         let warp = hip.attribute(ffi::ATTR_WARP_SIZE, device as i32)?;
         let wave = if warp != 32 && arch.starts_with("gfx10") { 32 } else { warp };
