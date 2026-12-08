@@ -2722,7 +2722,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let tpl = template(&g);
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
-            loop {
+            'turn: loop {
                 print!("{}", rusting_strata::term::prompt());
                 std::io::stdout().flush()?;
                 let mut line = String::new();
@@ -2730,20 +2730,33 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));
+                // The video's vision tokens, stamps and markers sit in every prompt, so they count against --ctx.
+                let video_cost = match &video_input {
+                    Some(v) => v.embeddings.iter().map(Vec::len).sum::<usize>()
+                        + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
+                    None => 0,
+                };
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
                 let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
-                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + video_cost + reserve > engine.ctx) };
                 let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
                 if over(&alone)? {
                     eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
                     msgs.pop();
                     continue;
                 }
+                // The first exchange carries the `<video>` placeholder, so it stays; the next oldest go instead.
+                let keep = first + if video_input.is_some() { 2 } else { 0 };
                 let mut dropped = 0;
                 while over(&msgs)? {
-                    msgs.drain(first..first + 2);
+                    if msgs.len() < keep + 3 {
+                        eprintln!("(the video and this message do not fit --ctx {}; raise --ctx)", engine.ctx);
+                        msgs.pop();
+                        continue 'turn;
+                    }
+                    msgs.drain(keep..keep + 2);
                     dropped += 1;
                 }
                 if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
