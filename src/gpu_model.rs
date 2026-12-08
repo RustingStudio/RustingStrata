@@ -818,7 +818,7 @@ pub struct GpuModel<'a> {
     /// attended pages and uploads its own table (`paged_table_for`). Cleared on `reset`.
     kvrt: Option<crate::kv_runtime::KvRuntime>,
     /// [n_pool_layers] each paged layer's device page table (I32 per context page): the layer streams its attended
-    /// pages into its own ring slot and uploads this table just before its attention, so the tables of one ubatch's
+    /// pages into the shared ring slot and uploads this table just before its attention, so the tables of one ubatch's
     /// layers never race (each dispatch reads its own layer's buffer).
     ptables: Vec<Buf>,
     /// [n_layer] this part's paged pool slot of each full-attention layer (None: a Delta layer, another part's layer,
@@ -1108,7 +1108,7 @@ impl<'a> GpuModel<'a> {
         // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), no drafts
         // (k == 0 covers the MTP head, DFlash and the external draft), no host-KV layers, and a non-turbo KV mode
         // (the paged store does not rotate yet). QSA models qualify: each layer streams its selected pages into its
-        // own ring slot just before its attention (Stage C). The pool is allocated before the layers so their kc/vc
+        // the shared ring slot just before its attention (Stage C). The pool is allocated before the layers so their kc/vc
         // stay empty; one that does not fit falls back to contiguous.
         let kv_stream = std::env::var_os("STRATA_KV_STREAM").is_some();
         let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
@@ -1758,9 +1758,10 @@ impl<'a> GpuModel<'a> {
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
         }
-        // The KV figure: the paged pool's VRAM when it is on, else the contiguous caches' bytes.
+        // The KV figure: the paged pool's VRAM when it is on (the pool slots per layer + the one shared ring slab),
+        // else the contiguous caches' bytes.
         let kv_bytes = match kvrt.as_ref() {
-            Some(rt) => { let lay = &rt.pool.layout; lay.n_layers * (lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row) }
+            Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row) }
             None => (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
         };
         crate::say!(
@@ -1778,9 +1779,9 @@ impl<'a> GpuModel<'a> {
         );
         if let Some(rt) = kvrt.as_ref() {
             let lay = &rt.pool.layout;
-            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + 2 x {}-page ring ({:.0} MB VRAM), {:.0} MB pinned host store for {ctx} tokens (page {})",
+            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared {}-page ring ({:.0} MB VRAM), {:.0} MB pinned host store for {ctx} tokens (page {})",
                 lay.n_slots, lay.n_layers, lay.n_ring,
-                mb((lay.n_layers * lay.n_slots + 2 * lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)), mb(lay.host_bytes()), lay.page_size);
+                mb((lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)), mb(lay.host_bytes()), lay.page_size);
         }
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
@@ -2770,7 +2771,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// One paged layer's streaming coordination, just before its attention: stream the layer's attended non-resident
-    /// pages host->device into its own ring slot, upload its page table to its own buffer, and return that buffer's
+    /// pages host->device into the shared ring slot, upload its page table to its own buffer, and return that buffer's
     /// address (the layer's `kv_store_paged` + attention read it). `attended` = the layer's selected cells (QSA), all
     /// cells so far (dense attention), plus whatever the caller adds (the written cells, the window tail). `n_kv` sizes
     /// the table.
@@ -5066,7 +5067,7 @@ impl<'a> GpuModel<'a> {
                         }
                         _ => (0, 0),
                     };
-                    // Paged: this layer's attended non-resident pages stream into its own ring slot here, and its page
+                    // Paged: this layer's attended non-resident pages stream into the shared ring slot here, and its page
                     // table uploads to its own buffer; the paged store then writes the ubatch's cells through it. A QSA
                     // layer attends its selected cells (read back from the device: rows of [count, cells ...], a
                     // negative count a dense row); a dense layer attends every cell so far. The window tail attends

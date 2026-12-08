@@ -1159,7 +1159,7 @@ impl GpuModel<'_> {
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     if paged {
-                        // This layer's attended non-resident pages stream into its own ring slot here, and its full
+                        // This layer's attended non-resident pages stream into the shared ring slab here, and its full
                         // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
                         // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
                         // back from the device; every bit set is a dense row, cells clamped to the context); rows
