@@ -16,7 +16,7 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork (PR #5) | RADV Mesa 26.0.8. See [AMD.md](AMD.md). |
 | AMD Radeon RX 9070 XT | RDNA 4 | Vulkan | Runs, known issues | user reports | Linux (RADV) and Windows (AMD driver). See [AMD.md](AMD.md) for the issues and what to send. |
 | NVIDIA Turing card | Turing, sm_75 | CUDA | Runs | x-Pepsy (PR #6) | The GPU model was not recorded in the PR. |
-| NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116, no tensor cores) | CUDA | Runs | PedroRossi | MTP 1-4 measured slower than off here. |
+| NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116, no tensor cores) | CUDA | Runs | PedroRossi | MTP pays with 1.8.0 (stock clocks, 125 W cap): chat decode +8% with `--mtp 1` on Qwen3.6-35B-A3B UD-Q2_K_XL, +14% on Qwen4-35B-A3B UD-IQ2_XXS (Unsloth's Dec 7 MTP layer); `--mtp 2` is no better. |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116) | Vulkan | Runs | PedroRossi | No cooperative matrices. |
 | NVIDIA GeForce GTX 1650 Max-Q 4 GB | Turing, sm_75 (TU117, no tensor cores) | CUDA | Runs, parity measured | keylimesoda | |
 | NVIDIA A100-SXM4 80 GB | Ampere, sm_80 | CUDA | Full test suite passes | yugt | See [datacenter-nvidia-results.md](datacenter-nvidia-results.md). |
