@@ -58,6 +58,7 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_NO_COND` | No conditional rendering. |
 | `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |
 | `STRATA_VK_NO_TQ` | No separate transfer queue for expert uploads. |
+| `STRATA_VK_PRIORITY=low` | Runs the compute queue at low priority, so the desktop on the same GPU stays smooth (`medium`, `high` also work). Needs a driver with queue priorities. |
 | `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. |
 | `radv_device_coherent_memory=false` | Undoes the RADV option RustingStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
 
