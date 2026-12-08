@@ -190,6 +190,15 @@ def main():
             rate, n_tok, stream_ms, layers_ms, nchunks, gen_rate = parse(out)
             rows.append((length, rep + 1, key, recalled, rate, n_tok, stream_ms, layers_ms, nchunks, gen_rate))
             line = f"   -> recall {'YES' if recalled else f"NO -> {reason}"}"
+            # The VRAM accounting of the run (what the pool took from the expert cache / prefill scratch), so an
+            # A/B is interpretable without re-running: the memory line, the resident-expert count, and any
+            # auto-chunk halving the load triggered.
+            mem = re.search(r"GPU memory: .*?KV (\d+) MB.*?(\d+) of (\d+) experts on the GPU in (\d+) MB", out)
+            if mem:
+                line += f" | kv {mem.group(1)} MB, experts {mem.group(2)}/{mem.group(3)} ({mem.group(4)} MB)"
+            half = re.search(r"prefill chunk (\d+) leaves too little VRAM, loading again with (\d+)", out)
+            if half:
+                line += f" | CHUNK HALVED {half.group(1)}->{half.group(2)}"
             if rate:
                 line += f" | prefill {rate:.1f} tok/s" + (f" ({n_tok} tok)" if n_tok else "")
             if gen_rate:
