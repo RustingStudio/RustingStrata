@@ -2974,3 +2974,44 @@ fn swiglu_q2_matches_two_swiglu_q() {
         eprintln!("{bk} swiglu_q2 bit-identical");
     }
 }
+
+#[test]
+fn topk_rows_matches_host() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        for &(rows, n, k) in &[(4usize, 143_038usize, 16usize), (3, 12, 12), (2, 1024, 16), (2, 4096, 24)] {
+            let mut data = vec![0f32; rows * n];
+            let mut st: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((rows as u64) << 16) ^ (n as u64) ^ (k as u64);
+            for v in &mut data {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *v = ((st as i32) as f32) * 1e-8;
+            }
+            // Inject exact ties to verify first-index tie-breaking.
+            if n >= 32 {
+                for r in 0..rows {
+                    let base = r * n;
+                    data[base + 7] = 42.5;
+                    data[base + n - 5] = 42.5;
+                    data[base + 13] = 42.5;
+                }
+            }
+            let buf = up(gpu, &data);
+            let Some(got) = gpu.topk_rows(buf.addr(), n, rows, k).unwrap() else { continue };
+            assert_eq!(got.len(), rows * k, "{bk} topk_rows len");
+            for r in 0..rows {
+                let mut ref_row: Vec<(u32, f32)> = data[r * n..(r + 1) * n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, v))
+                    .collect();
+                ref_row.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                ref_row.truncate(k);
+                let got_row = &got[r * k..(r + 1) * k];
+                assert_eq!(got_row, ref_row.as_slice(), "{bk} topk_rows mismatch on ({rows}x{n}, k={k}) row {r}");
+            }
+            eprintln!("{bk} topk_rows ({rows}x{n}, k={k}): BIT-EXACT");
+        }
+    }
+}

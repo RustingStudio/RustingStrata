@@ -2791,6 +2791,95 @@ extern "C" __global__ void argmax_rows(const int2* part, int n, int* out) {
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }
 
+// Stage 1 of GPU top-k (1 <= k <= 32): grid = (parts, rows), block = 256.
+// Single coalesced read of each row; maintains per-thread sorted registers (compile-time unrolled, zero local spill)
+// and writes `k` descending (val_bits, idx) pairs per block into `part`.
+template<int K>
+__device__ __forceinline__ void topk_part_k(const float* __restrict__ xr, int n, int k, int2* __restrict__ part) {
+    const float neg_inf = __int_as_float(0xff800000);
+    float lv[K];
+    int li[K];
+    #pragma unroll
+    for (int m = 0; m < K; ++m) { lv[m] = neg_inf; li[m] = n; }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float v = xr[i];
+        if (v > lv[K - 1] || (v == lv[K - 1] && i < li[K - 1])) {
+            lv[K - 1] = v;
+            li[K - 1] = i;
+            #pragma unroll
+            for (int m = K - 1; m > 0; --m) {
+                if (lv[m] > lv[m - 1] || (lv[m] == lv[m - 1] && li[m] < li[m - 1])) {
+                    float tv = lv[m - 1]; lv[m - 1] = lv[m]; lv[m] = tv;
+                    int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                }
+            }
+        }
+    }
+    __shared__ int s_win;
+    for (int j = 0; j < k; ++j) {
+        float b = lv[0];
+        int bi = li[0];
+        amax_reduce(b, bi, n);
+        if (threadIdx.x == 0) {
+            part[(blockIdx.y * gridDim.x + blockIdx.x) * k + j] = make_int2(__float_as_int(b), bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n && li[0] == s_win) {
+            #pragma unroll
+            for (int m = 0; m < K - 1; ++m) { lv[m] = lv[m + 1]; li[m] = li[m + 1]; }
+            lv[K - 1] = neg_inf;
+            li[K - 1] = n;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void topk_part(const float* x, int n, int k, int2* part) {
+    const float* xr = x + (size_t)blockIdx.y * n;
+    if (k <= 16) {
+        topk_part_k<16>(xr, n, k, part);
+    } else {
+        topk_part_k<32>(xr, n, k, part);
+    }
+}
+
+// Stage 2 of GPU top-k: grid = rows, block = 256, parts * k <= 1024.
+// Writes global top-k (val_bits, idx) per row in descending order (first index on ties).
+extern "C" __global__ void topk_rows(const int2* part, int n, int k, int parts, int2* out) {
+    const float neg_inf = __int_as_float(0xff800000);
+    const int m_tot = parts * k;
+    const int2* row_p = part + (size_t)blockIdx.x * m_tot;
+    __shared__ float cand_v[1024];
+    __shared__ int cand_i[1024];
+    __shared__ int s_win;
+    for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+        int2 c = row_p[p];
+        cand_v[p] = __int_as_float(c.x);
+        cand_i[p] = c.y;
+    }
+    __syncthreads();
+    for (int j = 0; j < k; ++j) {
+        float b = neg_inf; int bi = n;
+        for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+            float v = cand_v[p]; int idx = cand_i[p];
+            if (v > b || (v == b && idx < bi)) { b = v; bi = idx; }
+        }
+        amax_reduce(b, bi, n);
+        if (threadIdx.x == 0) {
+            out[blockIdx.x * k + j] = make_int2(__float_as_int(b), bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n) {
+            for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+                if (cand_i[p] == s_win) { cand_v[p] = neg_inf; cand_i[p] = n; }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // grid = rows, in place. Row r is vector r % per of token r / per (tokens `stride` floats apart).
 extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float eps) {
     float* xr = x + (size_t)(blockIdx.x / per) * stride + (size_t)(blockIdx.x % per) * n;
