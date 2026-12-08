@@ -1078,7 +1078,6 @@ fn status_worker() {
                     dd,
                     now.duration_since(r.started).as_secs_f64(),
                     secs,
-                    r.decode,
                 ) {
                     crate::say!("{line}");
                 }
@@ -1179,8 +1178,9 @@ fn format_duration(d: Duration) -> String {
     format!("{:.2}s", d.as_secs_f64())
 }
 
-/// The speed line from the tokens of this run (`dp`, `dd`), those since the last line (`np`, `nd`), the seconds the
-/// prompt tokens took and the seconds since the last line. None when nothing ran.
+/// The prefill speed line from the tokens of this run (`dp`), those since the last line (`np`), and the seconds the
+/// prompt tokens took. None when nothing ran. Decode progress is not logged; the completed request reports its
+/// decode speed once.
 fn speed_line(
     dp: usize,
     dd: usize,
@@ -1188,16 +1188,8 @@ fn speed_line(
     nd: usize,
     prefill_s: f64,
     window_s: f64,
-    decode: bool,
 ) -> Option<String> {
-    if dd > 0 {
-        return (decode && nd > 0).then(|| {
-            format!(
-                "decode: {:.1} tok/s, {dd} tok",
-                nd as f64 / window_s.max(1e-9)
-            )
-        });
-    }
+    let _ = (dd, nd, window_s);
     (np > 0).then(|| {
         format!(
             "prefill: {:.1} tok/s, {dp} tok",
@@ -1621,18 +1613,15 @@ mod tests {
             c.len() == 10 && c.starts_with('[') && c.ends_with(']') && c.as_bytes()[3] == b':',
             "{c}"
         );
-        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0, true), None);
+        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0), None);
         assert_eq!(
-            speed_line(1000, 0, 500, 0, 4.0, 2.0, true).as_deref(),
+            speed_line(1000, 0, 500, 0, 4.0, 2.0).as_deref(),
             Some("prefill: 250.0 tok/s, 1000 tok")
         );
         // A prompt chunk still running: no new prompt tokens, no line.
-        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true), None);
-        assert_eq!(
-            speed_line(1000, 40, 0, 30, 4.0, 2.0, true).as_deref(),
-            Some("decode: 15.0 tok/s, 40 tok")
-        );
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false), None);
+        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0), None);
+        // Decode progress is not logged.
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0), None);
         assert_eq!(server_average_status(0, "PREFILL", 0, 0.0), "");
         assert!(server_average_status(1, "PREFILL", 24, 2.0).contains("AVG PREFILL · 12.0 tok/s"));
         assert!(server_last_status("DECODE", 8, 2.0).contains("LAST 8 tokens · 4.0 tok/s · 2.00s"));
