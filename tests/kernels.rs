@@ -2933,3 +2933,26 @@ fn gemvq2_silu_matches_gemvq2_then_hc_silu() {
         }
     }
 }
+
+/// `swiglu_q2` gives the bits of two `swiglu_q` launches, for sets of different widths and row counts (one with a
+/// partial last block).
+#[test]
+fn swiglu_q2_matches_two_swiglu_q() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let sets = [(512usize, 8usize), (352, 1)];
+        let bufs: Vec<_> = sets.iter().enumerate().map(|(j, &(n, rows))| {
+            let g: Vec<f32> = xs(n * rows + 3 + j)[3 + j..].iter().map(|v| 6.0 * v).collect();
+            let u: Vec<f32> = xs(n * rows + 11 + j)[11 + j..].iter().map(|v| 3.0 * v).collect();
+            (up(gpu, &g), up(gpu, &u), gpu.zeros::<u8>(rows * (n + n / 8)).unwrap(), gpu.zeros::<u8>(rows * (n + n / 8)).unwrap())
+        }).collect();
+        let arg = |j: usize, q: u64| (bufs[j].0.addr(), bufs[j].1.addr(), sets[j].0, sets[j].1, q);
+        if !gpu.swiglu_q2(arg(0, bufs[0].3.addr()), arg(1, bufs[1].3.addr())).unwrap() { continue; }
+        for j in 0..2 {
+            let r = gpu.swiglu_q(bufs[j].0.addr(), bufs[j].1.addr(), sets[j].0, sets[j].1, bufs[j].2.addr()).unwrap();
+            assert_ne!(r, 0, "{bk} swiglu_q2 on a backend whose swiglu_q does not quantize");
+            assert_eq!(down::<u8>(gpu, &bufs[j].2), down::<u8>(gpu, &bufs[j].3), "{bk} swiglu_q2 set {j}");
+        }
+        eprintln!("{bk} swiglu_q2 bit-identical");
+    }
+}

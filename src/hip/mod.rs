@@ -1012,7 +1012,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2"].map(String::from));
     v
 }
 
@@ -1459,6 +1459,13 @@ impl Backend for Gpu {
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         launch!(self, "swiglu_q", cfg((n.div_ceil(256) as u32, rows as u32), 32, 0), g, u, n as i32, xq);
         Ok(xq)
+    }
+
+    fn swiglu_q2(&self, a: (u64, u64, usize, usize, u64), b: (u64, u64, usize, usize, u64)) -> anyhow::Result<bool> {
+        let mut c = cfg((a.2.max(b.2).div_ceil(256) as u32, a.3.max(b.3) as u32), 32, 0);
+        c.grid_dim.2 = 2;
+        launch!(self, "swiglu_q2", c, a.0, a.1, a.2 as i32, a.3 as i32, a.4, b.0, b.1, b.2 as i32, b.3 as i32, b.4);
+        Ok(true)
     }
 
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()> {

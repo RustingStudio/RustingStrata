@@ -4364,6 +4364,9 @@ impl<'a> GpuModel<'a> {
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
                     if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
                     if fast { route()?; }
+                    // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
+                    let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
+                        && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
@@ -4377,18 +4380,26 @@ impl<'a> GpuModel<'a> {
                         if let Some((hid, _, hl)) = hs {
                             g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
                         }
-                        if !sh_gemm {
+                        if !sh_gemm && !sw2 {
                             if let Some(s) = shared { sq = sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")?; }
                         }
                         Ok(())
                     })?;
+                    if sw2 {
+                        if g.swiglu_q2((p("ge"), p("ue"), c.n_ff_exp, kt, p("ffq")), (p("shg"), p("shu"), c.n_ff_shexp, nt, p("shq")))? {
+                            (dq, sq) = (p("ffq"), p("shq"));
+                        } else {
+                            if let Some(s) = shared { sq = sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")?; }
+                            dq = swd()?;
+                        }
+                    }
                     if sh_gemm {
                         let s = shared.as_ref().unwrap();
                         g.gemm_dense(&s.down, nt, p("shg"), c.n_ff_shexp, p("shy"), ne, 0)?;
                         dq = swd()?;
                     } else {
                         g.batch(&mut || {
-                            dq = swd()?;
+                            if !sw2 { dq = swd()?; }
                             if let Some(s) = shared { g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)?; }
                             Ok(())
                         })?;

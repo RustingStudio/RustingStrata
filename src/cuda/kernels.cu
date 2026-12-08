@@ -4075,6 +4075,29 @@ extern "C" __global__ void swiglu_q(const float* g, const float* u, int n, signe
     if (part) quant8(a, c, i, out + o, d, m); else quant8(a, c, i, out + o, d);
 }
 
+#if STRATA_HIP
+// swiglu_q of two row sets in one launch (HIP: the routed experts' and the shared expert's SwiGLU; a launch costs ~3 us
+// of dispatch gap on gfx1151). blockIdx.z picks the set; its blocks do what swiglu_q's do, blocks past its grid return.
+__device__ __forceinline__ void swiglu_q_set(const float* g, const float* u, int n, int rows, signed char* out) {
+    if ((int)blockIdx.x * 256 >= n || (int)blockIdx.y >= rows) return;
+    size_t o = (size_t)blockIdx.y * n + blockIdx.x * 256;
+    int i = threadIdx.x * 8;
+    bool part = (int)blockIdx.x * 256 + 256 > n;
+    unsigned m = part ? __ballot_sync(0xffffffff, blockIdx.x * 256 + i < n) : 0xffffffff;
+    if (blockIdx.x * 256 + i >= n) return;
+    float4 a = *(const float4*)(g + o + i), c = *(const float4*)(g + o + i + 4);
+    float4 ua = *(const float4*)(u + o + i), uc = *(const float4*)(u + o + i + 4);
+    a = make_float4(silu(a.x) * ua.x, silu(a.y) * ua.y, silu(a.z) * ua.z, silu(a.w) * ua.w);
+    c = make_float4(silu(c.x) * uc.x, silu(c.y) * uc.y, silu(c.z) * uc.z, silu(c.w) * uc.w);
+    float* d = (float*)(out + (size_t)rows * n) + o / 32;
+    if (part) quant8(a, c, i, out + o, d, m); else quant8(a, c, i, out + o, d);
+}
+extern "C" __global__ void swiglu_q2(const float* g0, const float* u0, int n0, int r0, signed char* o0,
+                                     const float* g1, const float* u1, int n1, int r1, signed char* o1) {
+    if (blockIdx.z == 0) swiglu_q_set(g0, u0, n0, r0, o0); else swiglu_q_set(g1, u1, n1, r1, o1);
+}
+#endif
+
 // ---- Gated DeltaNet ----
 
 // n = tokens * nv values; per-head parameters repeat every nv.
