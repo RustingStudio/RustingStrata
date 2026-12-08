@@ -317,6 +317,31 @@ pub fn setup() -> R<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn windows_mount_path(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    use std::path::{Component, Prefix};
+
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    if !path.is_absolute() { return None; }
+    let source = path.to_str()?.strip_prefix(r"\\?\")?;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(_) => Some(source.into()),
+        Prefix::VerbatimUNC(_, _) => Some(format!(r"\\{}", source.strip_prefix(r"UNC\")?).into()),
+        _ => None,
+    }
+}
+
+/// Use an ordinary Windows mount path only after it resolves to the same canonical source.
+fn docker_bind_source(path: &Path) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if let Some(source) = windows_mount_path(path)
+        && std::fs::canonicalize(source.as_ref()).is_ok_and(|canonical| canonical == path)
+    {
+        return source;
+    }
+    path.to_string_lossy()
+}
+
 /// The `docker run` arguments for one command: no network (unless `net`), read-only root, no capabilities, no new
 /// privileges, a non-root user, CPU, memory, process and /tmp limits, files up to 32 MB, and a kill inside the
 /// container `timeout` + 2 seconds in, in case this process is gone by then. `git` (from [`git_mount`]) are the
@@ -326,15 +351,15 @@ pub fn docker_args(name: &str, image: &str, ws: &Path, user: Option<(u32, u32)>,
     let mut a: Vec<String> = ["run", "--rm", "--init", "--pull", "never", "--name", name].map(String::from).into();
     if !net { a.extend(["--network", "none"].map(String::from)); }
     let (u, g) = user.unwrap_or((65534, 65534));
-    let src = ws.to_string_lossy().replace('"', "\"\"");
+    let q = |s: &str| s.replace('"', "\"\"");
+    let src = q(&docker_bind_source(ws));
     a.extend([
         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--pids-limit", "128", "--memory", "512m",
         "--memory-swap", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "--workdir", "/workspace",
         "--env", "HOME=/tmp", "--stop-timeout", "1",
     ].map(String::from));
     a.extend(["--user".into(), format!("{u}:{g}"), "--mount".into(), format!("type=bind,\"src={src}\",dst=/workspace")]);
-    let q = |s: &str| s.replace('"', "\"\"");
-    for (g, rel) in git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",\"dst=/workspace/{}\",readonly", q(&g.to_string_lossy()), q(rel))]); }
+    for (g, rel) in git { a.extend(["--mount".into(), format!("type=bind,\"src={}\",\"dst=/workspace/{}\",readonly", q(&docker_bind_source(g)), q(rel))]); }
     a.extend([image.into(), "/bin/sh".into(), "-c".into(),
         format!("ulimit -f 65536; (sleep {}; kill -9 -1) >/dev/null 2>&1 & exec /bin/sh -c \"$1\"", timeout + 2), "sh".into(), command.into()]);
     a
@@ -734,6 +759,28 @@ mod tests {
         delete(&ws, None).unwrap();
         assert_eq!(std::fs::read_to_string(outside.join("secret")).unwrap(), "s");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_docker_bind_paths() {
+        for (canonical, ordinary) in [
+            (r"\\?\C:\project, notes", r"C:\project, notes"),
+            (r"\\?\UNC\server\share\project", r"\\server\share\project"),
+        ] {
+            assert_eq!(windows_mount_path(Path::new(canonical)).as_deref(), Some(ordinary));
+        }
+        assert!(windows_mount_path(Path::new(r"C:\project")).is_none());
+
+        let canonical = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let ordinary = windows_mount_path(&canonical).unwrap();
+        assert_eq!(docker_bind_source(&canonical), ordinary);
+
+        let alternate = PathBuf::from(format!(r"{}\.", canonical.display()));
+        let normalized = windows_mount_path(&alternate).unwrap();
+        assert_eq!(std::fs::canonicalize(normalized.as_ref()).unwrap(), canonical);
+        assert_ne!(alternate, canonical);
+        assert_eq!(docker_bind_source(&alternate), alternate.to_str().unwrap());
     }
 
     #[test]

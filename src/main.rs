@@ -4292,6 +4292,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             term::decoded(1);
             if out_text!() { stopped = true; break; }
         }
+        // Near the token limit, whitespace after text may end the reply, and the next history trims it: save the
+        // state before it, as the last `spec_step` may not reach back that far (`keep_reply`).
+        // ponytail: a trailing run longer than 16 tokens still keeps the whole reply (the next turn misses).
+        if let Runner::Gpu(g) = r && n - out.len() <= 16 && !fed.is_empty()
+            && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty())
+            && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
+            g.mark_reply(fed.len(), row)?;
+        }
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
@@ -5818,6 +5826,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
                         serve::exit_if_gpu_dead(&err);
                         return sent;
+                    }
+                    // A stream that already started ends with an error event, so the client shows the message
+                    // instead of a stream that just stops (as llama-server does).
+                    if req.stream && !gone {
+                        let msg = format!("{err:#}");
+                        let _ = if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
+                            else { write!(w, "data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})).map_err(Into::into) };
                     }
                     return Err(err);
                 }

@@ -372,8 +372,27 @@ impl<'a> Weights<'a> {
     /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
     /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
     pub fn clear_baked(&mut self) {
-        for name in std::mem::take(&mut self.lora_baked) { self.built.remove(&name); }
+        for name in std::mem::take(&mut self.lora_baked) {
+            self.built.remove(&name);
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
+                && let Ok(orig) = self.get(&name)
+            {
+                self.split_qkv_gate(prefix, orig);
+            }
+        }
         self.baked.clear();
+    }
+
+    /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
+    fn split_qkv_gate(&mut self, prefix: &str, qkvg: Tensor<'a>) {
+        let qkv_name = format!("{prefix}.attn_qkv.weight");
+        let gate_name = format!("{prefix}.attn_gate.weight");
+        let (Some(qkv), Some(gate)) = (self.built.get(&qkv_name), self.built.get(&gate_name)) else { return };
+        let (qkv_rows, gate_rows) = (qkv.rows, gate.rows);
+        if qkvg.rows != qkv_rows + gate_rows { return; }
+        let split_at = qkv_rows * qkvg.row_bytes();
+        self.built.insert(qkv_name, Tensor { rows: qkv_rows, data: &qkvg.data[..split_at], ..qkvg });
+        self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
     }
 
     pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
@@ -427,6 +446,9 @@ impl<'a> Weights<'a> {
             self.baked.insert(name.clone(), bytes);
             self.built.insert(name.clone(), t);
             self.lora_baked.insert(name.clone());
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
+                self.split_qkv_gate(prefix, t);
+            }
         }
         Ok(())
     }
@@ -783,6 +805,16 @@ pub fn cold(b: &[u8]) {
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
+}
+
+/// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its
+/// page, not a readahead window. With the window each 96-byte row of a 15 GB table brought ~88 KB into the page
+/// cache, so a long prompt filled GBs of it and pushed out the experts that decode reads from the host.
+/// Nothing when the model fits in RAM (`fits_ram`).
+pub fn random_access(b: &[u8]) {
+    if fits_ram() { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 1); }
 }
 
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
