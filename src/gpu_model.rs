@@ -911,6 +911,14 @@ impl<'a> GpuModel<'a> {
             parts.push(Self::load_part(m, gpu, ctx, chunk, vram_margin[i], k, r, ns, auto)?);
         }
         if auto.is_some() {
+            // A part without its arena sized its prefill buffers for its fixed chunk, so it cannot grow with the
+            // others: then every part keeps its resting chunk.
+            if parts.iter().any(|p| p.pf_auto.is_none()) {
+                if parts.iter().any(|p| p.pf_auto.is_some()) {
+                    crate::say!("--chunk dynamic: not every device got its expert arena, so this load runs a fixed chunk");
+                }
+                for p in &mut parts { p.pf_auto = None; }
+            }
             let max = parts.iter().filter_map(|p| p.pf_auto).map(|a| a.max).min().unwrap_or(chunk);
             for p in &mut parts { if let Some(a) = p.pf_auto.as_mut() { a.max = max; } }
         }
