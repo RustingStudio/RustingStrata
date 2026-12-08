@@ -1240,6 +1240,30 @@ ITYPES(DEF_IGEMV)
     }
 ITYPES(DEF_IGEMVN)
 
+// gemvr: gemvn over an indexed subset of rows: y[t * rows + i] = W[ids[i]] x[t] for i < rows, t < nt <= 4 (the MTP
+// draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
+#define DEF_IGEMVR(T, NAME, SBB) DEF_IGEMVR_(T, NAME, SBB, false) DEF_IGEMVR_(T, NAME##_p, SBB, true)
+#define DEF_IGEMVR_(T, NAME, SBB, P)                                                                                  \
+    extern "C" __global__ void gemvr_##NAME(const u8* w, const int* ids, const float* x, int xs_, float* y, int rows,  \
+                                            int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
+                                            float sc) {                                                         \
+        extern __shared__ __align__(16) signed char sx[];                                                       \
+        const signed char* xs = xq ? xq : sx;                                                                   \
+        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
+        if (!xq) for (int t = 0; t < nt; t++)                                                                   \
+            quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
+        for (int row = r0; row < r1; row += nw) {                                                               \
+            const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                              \
+            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                         \
+            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                                 \
+        }                                                                                                       \
+    }
+ITYPES(DEF_IGEMVR)
+
 // ---- prefill GEMM: Y[m, n] = sum_k X[m, k] W[n, k] on tensor cores (fp16 inputs, fp32 accumulate) ----
 // Work is a list of tiles of up to GEMM_BM consecutive positions m0 .. m0 + cnt, each with its own weight matrix (so one
 // launch covers every expert of a MoE layer). X row of position m is xrow[m] (or m when xrow is null).
