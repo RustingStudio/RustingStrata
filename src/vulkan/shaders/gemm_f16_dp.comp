@@ -1,0 +1,4 @@
+#version 460
+#define COOP 0
+#define ACC16 1
+#include "gemm_f.glsl"
