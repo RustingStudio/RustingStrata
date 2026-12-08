@@ -1106,8 +1106,8 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // Paged KV streaming (--kv-stream): this part's full-attention layers take their KV from a paged pool
         // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), drafts
-        // limited to the MTP head (the `nextn` block at layer n_layer joins the pool as one more logical layer when
-        // it is the in-file head ‒ head_paged below ‒ while DFlash and an external draft model do not compose), no
+        // limited to the MTP head (the `nextn` block at layer n_layer can join the pool as one more logical layer
+        // under --kv-stream-mtp ‒ head_paged below ‒ while DFlash and an external draft model do not compose), no
         // host-KV layers, and a non-turbo KV mode (the paged store does not rotate yet). QSA models qualify: each
         // layer streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
         // allocated before the layers so their kc/vc stay empty; one that does not fit falls back to contiguous.
@@ -1119,11 +1119,15 @@ impl<'a> GpuModel<'a> {
         // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
         let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
         let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !turbo_kv;
-        // The in-file MTP head (il == n_layer) rides the pool as logical layer n_pl too: its KV shares the pool's
-        // slots, the ping-pong ring banks and the LRU, saving the head's own full-context contiguous cache (at
-        // ctx 524288 q8 hd 256 that is ~512 MB). An EAGLE3 companion head (its own geometry + buffers) and a
-        // host-KV head layer (its CPU attention reads the contiguous cache) stay contiguous.
-        let head_paged = paged_kv && k > 0 && c.n_nextn > 0 && range.end == c.n_layer
+        // The in-file MTP head (il == n_layer) can ride the pool as logical layer n_pl too — opt-in
+        // (--kv-stream-mtp, STRATA_KV_STREAM_MTP): its KV then shares the pool's slots, the ping-pong ring banks
+        // and the LRU, saving the head's own full-context contiguous cache (at ctx 524288 q8 hd 256 that is
+        // ~512 MB) for the expert cache. Off by default: at 450K+ context the graphed contiguous head decodes
+        // faster — the pool's eviction churn costs the head's dense history more than the saved VRAM pays. An
+        // EAGLE3 companion head (its own geometry + buffers) and a host-KV head layer (its CPU attention reads the
+        // contiguous cache) stay contiguous either way.
+        let head_paged = paged_kv && std::env::var_os("STRATA_KV_STREAM_MTP").is_some()
+            && k > 0 && c.n_nextn > 0 && range.end == c.n_layer
             && c.eagle3.is_none() && !crate::host_attn::on_host(c.n_layer);
         if kv_stream && !paged_kv {
             let why = if ns > 1 { format!("--parallel {ns} slots") }

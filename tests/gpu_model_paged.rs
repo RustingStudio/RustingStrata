@@ -291,10 +291,11 @@ fn spec_decode(gm: &mut GpuModel, ids: &[u32]) -> anyhow::Result<(Vec<u32>, (usi
     Ok((out, gm.drafts))
 }
 
-/// One MTP run: load with `k = 2` drafts, the q8 KV under the single-slot budget (or contiguous), then two prompts —
-/// the second shares the first's first half (prefix reuse across a `reset`: the pool's pages and the head's position
-/// restart clean). Returns both token lists, both draft-counter snapshots and whether the head rode the pool.
-fn run_mtp(p: &std::path::Path, kv_stream: bool, ring: usize, ids: &[u32], ids2: &[u32]) -> anyhow::Result<(Vec<u32>, Vec<u32>, (usize, usize), bool)> {
+/// One MTP run: load with `k = 2` drafts, the q8 KV under the single-slot budget (or contiguous; `mtp_flag` sets
+/// STRATA_KV_STREAM_MTP, which pages the head), then two prompts — the second shares the first's first half (prefix
+/// reuse across a `reset`: the pool's pages and the head's position restart clean). Returns both token lists, the
+/// draft counters and whether the head rode the pool.
+fn run_mtp(p: &std::path::Path, kv_stream: bool, mtp_flag: bool, ring: usize, ids: &[u32], ids2: &[u32]) -> anyhow::Result<(Vec<u32>, Vec<u32>, (usize, usize), bool)> {
     unsafe {
         std::env::set_var("STRATA_KV_K", "q8");
         std::env::set_var("STRATA_KV_V", "q8");
@@ -304,10 +305,12 @@ fn run_mtp(p: &std::path::Path, kv_stream: bool, ring: usize, ids: &[u32], ids2:
             std::env::set_var("STRATA_KV_STREAM", "1");
             std::env::set_var("STRATA_KV_RESIDENT_MIB", "5");
             std::env::set_var("STRATA_KV_RING_PAGES", &ring.to_string());
+            if mtp_flag { std::env::set_var("STRATA_KV_STREAM_MTP", "1"); } else { std::env::remove_var("STRATA_KV_STREAM_MTP"); }
         } else {
             std::env::remove_var("STRATA_KV_STREAM");
             std::env::remove_var("STRATA_KV_RESIDENT_MIB");
             std::env::remove_var("STRATA_KV_RING_PAGES");
+            std::env::remove_var("STRATA_KV_STREAM_MTP");
         }
     }
     let g = Gguf::open(p)?;
@@ -315,8 +318,8 @@ fn run_mtp(p: &std::path::Path, kv_stream: bool, ring: usize, ids: &[u32], ids2:
     let gpu: Box<dyn Backend> = common::paged_backend_new()?;
     let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 2)?;
     assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
-    assert_eq!(gm.mtp_paged(), kv_stream, "the MTP head should ride the pool when the pool is on");
-    gm.adapt_every = 0; // fixed draft depth: no adaptive probing between the two runs
+    assert_eq!(gm.mtp_paged(), kv_stream && mtp_flag, "the MTP head should ride the pool only under --kv-stream-mtp");
+    gm.adapt_every = 0; // fixed draft depth: no adaptive probing between the runs
     let (toks1, drafts) = spec_decode(&mut gm, ids)?;
     let (toks2, _) = spec_decode(&mut gm, ids2)?;
     unsafe {
@@ -327,13 +330,16 @@ fn run_mtp(p: &std::path::Path, kv_stream: bool, ring: usize, ids: &[u32], ids2:
         std::env::remove_var("STRATA_KV_STREAM");
         std::env::remove_var("STRATA_KV_RESIDENT_MIB");
         std::env::remove_var("STRATA_KV_RING_PAGES");
+        std::env::remove_var("STRATA_KV_STREAM_MTP");
     }
     Ok((toks1, toks2, drafts, gm.mtp_paged()))
 }
 
-/// The MTP draft head's KV rides the paged pool (logical layer n_layer): drafted decode gives the same greedy tokens
-/// as the contiguous head — verification makes speculation lossless, so both equal plain greedy — the draft
-/// counters land, and after a `reset` the second prompt sharing the first's prefix prefills and drafts again.
+/// The MTP draft head's KV under the pool, opt-in (--kv-stream-mtp): drafted decode gives the same greedy tokens as
+/// the contiguous head — verification makes speculation lossless, so every run equals plain greedy — the draft
+/// counters land, and after a `reset` the second prompt sharing the first's prefix prefills and drafts again. The
+/// default (`--kv-stream` without the flag) keeps the head contiguous beside the pool, which is what long-context
+/// runs use: its tokens match too.
 #[test]
 fn gpu_model_paged_mtp_matches_contiguous() {
     let _gpu = common::gpu_lock();
@@ -347,14 +353,17 @@ fn gpu_model_paged_mtp_matches_contiguous() {
         .chain((0..N_IDS / 2).map(|i| ((i + N_IDS / 2) % (VOCAB - 1) + 1) as u32)).collect();
     assert!(ids.len() + NSTEP + 2 <= CTX && ids2.len() + NSTEP + 2 <= CTX);
 
-    let (toks_c, toks2_c, drafts_c, paged_c) = run_mtp(&p, false, 8, &ids, &ids2).unwrap();
-    let (toks_p, toks2_p, drafts_p, paged_p) = run_mtp(&p, true, 8, &ids, &ids2).unwrap();
-    eprintln!("contiguous (head pool {}): drafts {}/{}; paged (head pool {}): drafts {}/{}",
-        paged_c, drafts_c.1, drafts_c.0, paged_p, drafts_p.1, drafts_p.0);
-    assert!(!paged_c, "the contiguous run keeps the head's cache whole");
-    assert!(paged_p, "the paged run puts the head in the pool");
+    let (toks_c, toks2_c, drafts_c, paged_c) = run_mtp(&p, false, false, 8, &ids, &ids2).unwrap();
+    let (toks_p, toks2_p, drafts_p, paged_p) = run_mtp(&p, true, true, 8, &ids, &ids2).unwrap();
+    let (toks_d, toks2_d, _, paged_d) = run_mtp(&p, true, false, 8, &ids, &ids2).unwrap();
+    eprintln!("contiguous: drafts {}/{} (head pool {}); paged head: drafts {}/{} (head pool {}); pool + contiguous head: head pool {}",
+        drafts_c.1, drafts_c.0, paged_c, drafts_p.1, drafts_p.0, paged_p, paged_d);
+    assert!(!paged_c && !paged_d, "the contiguous run keeps the head's cache whole; the default pool run keeps it too");
+    assert!(paged_p, "--kv-stream-mtp puts the head in the pool");
     assert!(drafts_p.0 > 0, "speculation should have drafted");
     assert_eq!(toks_c, toks_p, "greedy tokens differ between the contiguous and the paged MTP head");
+    assert_eq!(toks_c, toks_d, "greedy tokens differ between the contiguous and the default (pool + contiguous head) runs");
     assert_eq!(toks2_c, toks2_p, "greedy tokens differ on the shared-prefix prompt after the reset");
+    assert_eq!(toks2_c, toks2_d, "greedy tokens differ on the shared-prefix prompt, default run");
     std::fs::remove_dir_all(&dir).ok();
 }

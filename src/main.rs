@@ -261,6 +261,11 @@ struct Engine {
     /// VRAM MiB the paged KV pool keeps resident for decode (used with `--kv-stream`; 0 = auto-size).
     #[arg(long, default_value_t = 0)]
     kv_resident_mib_decode: usize,
+    /// Page the MTP draft head's KV into the paged pool too (used with `--kv-stream`; the flag also turns it on).
+    /// Off by default: the graphed contiguous head decodes faster at 450K+ context. The pool saves the head's
+    /// full-context cache (~512 MB at ctx 524288 q8 hd 256) for the expert cache instead.
+    #[arg(long)]
+    kv_stream_mtp: bool,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
@@ -336,18 +341,21 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
-/// Publish the paged-KV streaming config to the backends (read by the HIP paged path in Phase 2). All three are set
-/// only when `--kv-stream` is on; the two MiB budgets size the VRAM-resident pool (0 = auto-size from free VRAM).
-fn set_kv_stream_env(stream: bool, mib: usize, mib_decode: usize) {
+/// Publish the paged-KV streaming config to the backends (read by the HIP paged path in Phase 2). The first three
+/// are set only when `--kv-stream` is on; the two MiB budgets size the VRAM-resident pool (0 = auto-size from free
+/// VRAM). `STRATA_KV_STREAM_MTP` pages the MTP draft head's KV into the pool too (opt-in `--kv-stream-mtp`).
+fn set_kv_stream_env(stream: bool, mib: usize, mib_decode: usize, mtp: bool) {
     unsafe {
         if stream {
             std::env::set_var("STRATA_KV_STREAM", "1");
             std::env::set_var("STRATA_KV_RESIDENT_MIB", mib.to_string());
             std::env::set_var("STRATA_KV_RESIDENT_MIB_DECODE", mib_decode.to_string());
+            if mtp { std::env::set_var("STRATA_KV_STREAM_MTP", "1"); } else { std::env::remove_var("STRATA_KV_STREAM_MTP"); }
         } else {
             std::env::remove_var("STRATA_KV_STREAM");
             std::env::remove_var("STRATA_KV_RESIDENT_MIB");
             std::env::remove_var("STRATA_KV_RESIDENT_MIB_DECODE");
+            std::env::remove_var("STRATA_KV_STREAM_MTP");
         }
     }
 }
@@ -903,7 +911,7 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        set_kv_stream_env(self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0, self.kv_resident_mib, self.kv_resident_mib_decode);  // a budget also turns the paged path on; read by the paged KV path
+        set_kv_stream_env(self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0 || self.kv_stream_mtp, self.kv_resident_mib, self.kv_resident_mib_decode, self.kv_stream_mtp);  // a budget or the head flag also turns the paged path on; read by the paged KV path
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }

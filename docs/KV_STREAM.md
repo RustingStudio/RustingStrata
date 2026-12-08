@@ -11,8 +11,10 @@ kernels but has no launchers yet.
 ## How it works
 
 - **Paged layers only.** The model's full-attention layers take their KV from the pool; recurrent and
-  DeltaNet layers keep their fixed state, and an MTP head (`--mtp`) keeps its own contiguous cache —
-  `--mtp` composes with `--kv-stream`.
+  DeltaNet layers keep their fixed state. The MTP draft head (`--mtp`) keeps its own contiguous cache by
+  default — `--mtp` composes with `--kv-stream`, and the graphed head decodes faster at 450K+ context —
+  but `--kv-stream-mtp` pages it into the pool as one more logical layer, saving its full-context cache
+  (~512 MB at ctx 524288 q8 hd 256) for the expert cache.
 - **Stream-ins ride the copy engine.** A page the context needs but VRAM does not hold is DMA'd
   host→device into a ring slot on a side queue, ordered against compute with GPU-side event waits, so
   the transfer overlaps the kernels instead of stopping them. Two ping-pong ring banks are shared by
@@ -37,6 +39,7 @@ kernels but has no launchers yet.
 | `--kv-stream` | `STRATA_KV_STREAM=1` | Turns the paged path on. Off by default. |
 | `--kv-resident-mib N` | `STRATA_KV_RESIDENT_MIB=N` | VRAM MiB the pool keeps resident for prefill. `0` = auto-size from free VRAM. A nonzero value also turns `--kv-stream` on. |
 | `--kv-resident-mib-decode N` | `STRATA_KV_RESIDENT_MIB_DECODE=N` | VRAM MiB kept resident for decode. The pool grows to `max(prefill, decode)`; prefill keeps the smaller active cap. Also turns `--kv-stream` on. |
+| `--kv-stream-mtp` | `STRATA_KV_STREAM_MTP=1` | Pages the MTP draft head's KV into the pool too (it keeps its contiguous cache by default — faster at 450K+ context). Saves the head's full-context cache (~512 MB at ctx 524288). Also turns `--kv-stream` on. |
 
 The budgets trade KV residency against the expert cache: every MiB the pool takes is a MiB the expert
 cache does not get, and decode-time promotion traffic rides the same copy engine the expert stream-ins
