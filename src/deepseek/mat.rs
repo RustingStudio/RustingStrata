@@ -998,7 +998,7 @@ pub(crate) mod dev {
         /// (0: all). None when the backend has no kernel for it or the cache is not f16 there.
         pub fn attn_rows(&self, q: &[f32], k: &[u16], v: &[u16], base: usize, nt: usize, nh: usize, nkv: usize, hd: usize, win: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len()) != k.len() { return None; }
+            if be.kv_words(k.len(), hd) != k.len() { return None; }
             let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;
@@ -1013,7 +1013,7 @@ pub(crate) mod dev {
         /// positions a query, `cnt` how many of them count; `k`/`v` are all the f16 rows of the layer.
         pub fn attn_sel(&self, q: &[f32], k: &[u16], v: &[u16], idx: &[u32], cnt: &[i32], nt: usize, nh: usize, nkv: usize, hd: usize) -> Option<Vec<f32>> {
             let be = &self.parts.first()?.be;
-            if be.kv_words(k.len()) != k.len() { return None; }
+            if be.kv_words(k.len(), hd) != k.len() { return None; }
             let (b, o) = sections(&self.parts[0], &[4 * q.len(), 2 * k.len(), 2 * v.len(), 4 * idx.len(), 4 * nt, 4 * q.len()])?;
             be.put(q, &b, 0).ok()?;
             be.put(k, &b, o[1] / 2).ok()?;

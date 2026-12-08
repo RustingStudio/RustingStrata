@@ -98,7 +98,7 @@ fn run(g: &Gpu, nh: usize, nkv: usize, hd: usize, t: usize, pos0: usize) -> (Vec
     let qg = xs(t * nh * 2 * hd);
     let scale = 1.0 / (hd as f32).sqrt();
     let g: &dyn Backend = g;
-    let (kc_n, vc_n) = (g.kv_words(n), g.kv_words_v(n));
+    let (kc_n, vc_n) = (g.kv_words(n, hd), g.kv_words_v(n, hd));
     let (dk, dv) = (up(g, &k), up(g, &v));
     let (kc, vc) = (g.zeros::<u16>(kc_n).unwrap(), g.zeros::<u16>(vc_n).unwrap());
     let zero = up(g, &[0i32]);
@@ -155,7 +155,7 @@ fn turboquant_kv_modes() {
     let Some(gt4) = open("turbo4", "turbo4") else { return };
     for &(nh, nkv, hd) in shapes.iter().filter(|&&(_, _, hd)| hd % 128 == 0) {
         let n = (pos0 + t) * nkv * hd;
-        assert_eq!(gt4.kv_words(n), gq4.kv_words(n), "turbo4 and q4 must use the same cache size");
+        assert_eq!(gt4.kv_words(n, hd), gq4.kv_words(n, hd), "turbo4 and q4 must use the same cache size");
         let (_, _, pf16, dec16) = run(&g16, nh, nkv, hd, t, pos0);
         let (_, _, _, dec4) = run(&gq4, nh, nkv, hd, t, pos0);
         let (_, _, pft, dect) = run(&gt4, nh, nkv, hd, t, pos0);
@@ -167,8 +167,8 @@ fn turboquant_kv_modes() {
     }
     // 3. Mixed halves are sized independently: only the K half changes when --k changes.
     let Some(gmix) = open("turbo4", "f16") else { return };
-    let n = 4096;
-    assert_eq!((gmix.kv_words(n), gmix.kv_words_v(n)), (gt4.kv_words(n), g16.kv_words(n)));
+    let (n, hd) = (4096, 128);
+    assert_eq!((gmix.kv_words(n, hd), gmix.kv_words_v(n, hd)), (gt4.kv_words(n, hd), g16.kv_words(n, hd)));
 }
 
 /// Inkling 2 attention at a head width that is not 128: the clip/store path must rotate and normalize K/V
@@ -183,8 +183,8 @@ fn ink_run(g: &Gpu, hd: usize, nh: usize, nkv: usize, nt: usize, pos0: usize, ri
     let bias = xs(ext * nr);
     let k_in = xs(nt * nkv * hd);
     let v_in = xs(nt * nkv * hd + 7)[7..].iter().map(|x| 0.5 * x).collect::<Vec<_>>();
-    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring)).unwrap();
-    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring)).unwrap();
+    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring, hd)).unwrap();
+    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring, hd)).unwrap();
     g.ink_clip_n(up(g, &k_in).addr(), 0, hd, nkv, nt, 8.0, 0.0, 1.0, kc.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
     g.ink_clip_n(up(g, &v_in).addr(), 0, hd, nkv, nt, 0.0, 1e-6, 1.0, vc.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
     let (dq, dr, ds, dg, db) = (up(g, &q), up(g, &r), up(g, &sink), up(g, &gate), up(g, &bias));
@@ -215,5 +215,113 @@ fn turboquant_ink_clip_hd64() {
     let (pft, dect) = ink_run(&gt, hd, nh, nkv, nt, pos0, ring);
     eprintln!("turbo hd 64: prefill vs decode {:.2e}, vs f16 {:.2e}", rel_l2(&pft, &dect), rel_l2(&pft, &pf16));
     assert!(rel_l2(&pft, &dect) < 5e-4, "turbo hd 64 prefill vs decode");
-    assert!(rel_l2(&pft, &pf16) < 0.9, "turbo hd 64 vs f16");
+    assert!(rel_l2(&pft, &pf16) < 0.2, "turbo hd 64 vs f16");
+}
+
+/// TurboQuant 3-bit uses a 2-bit code plane plus a sign plane: 25 u16 words per 128 values, against 36 for the
+/// 4-bit modes. Prefill and decode still have to agree, and the result stays close to f16.
+#[test]
+fn turbo3_uses_3_bit_packing() {
+    let _gpu = common::gpu_lock();
+    let Some(g3) = open("turbo3", "turbo3") else { return };
+    let Some(g4) = open("turbo4", "turbo4") else { return };
+    let Some(g16) = open("f16", "f16") else { return };
+    let (nh, nkv, hd, t, pos0) = (4usize, 2usize, 128usize, 32usize, 5usize);
+    let n = (pos0 + t) * nkv * hd;
+    assert_eq!(g3.kv_words(n, hd), n * 25 / 128);
+    assert_eq!(g4.kv_words(n, hd), n * 9 / 32);
+    assert_eq!(g3.kv_words(n, hd) * 36, g4.kv_words(n, hd) * 25, "3-bit must use 25/36 of the 4-bit words");
+    let (_, _, pf3, dec3) = run(&g3, nh, nkv, hd, t, pos0);
+    let (_, _, _, dec16) = run(&g16, nh, nkv, hd, t, pos0);
+    let e = rel_l2(&pf3, &dec3);
+    eprintln!("turbo3 prefill vs decode {e:.2e}, vs f16 {:.2e}", rel_l2(&dec3, &dec16));
+    assert!(e < 5e-4, "turbo3 prefill vs decode {e}");
+    assert!(rel_l2(&dec3, &dec16) < 0.2, "turbo3 decode drifted from f16");
+}
+
+fn wht64(x: &mut [f32; 64], inv: bool) {
+    use rusting_strata::kv_turbo::{WHT_S1, WHT_S2};
+    let (sa, sb) = if inv { (&WHT_S2, &WHT_S1) } else { (&WHT_S1, &WHT_S2) };
+    for i in 0..64 { x[i] *= sa[i]; }
+    let mut h = 1;
+    while h < 64 {
+        let mut i = 0;
+        while i < 64 {
+            for j in i..i + h {
+                let (a, b) = (x[j], x[j + h]);
+                x[j] = a + b;
+                x[j + h] = a - b;
+            }
+            i += 2 * h;
+        }
+        h *= 2;
+    }
+    for i in 0..64 { x[i] *= 0.125 * sb[i]; }
+}
+
+/// CUDA turbo3 at head width 64: buffer size is 13 u16 words (26 B) per 64-value row, packed codes/signs match
+/// `kv_turbo::quantize3`, `kv_turbo::dequantize3` reconstructs the input, and Inkling 2 attention matches f16.
+#[test]
+fn turbo3_hd64_matches_cpu_quantize3() {
+    use rusting_strata::kv_turbo::{CENTROIDS3, dequantize3, quantize3};
+    let _gpu = common::gpu_lock();
+    let Some(g3) = open("turbo3", "turbo3") else { return };
+    let Some(g16) = open("f16", "f16") else { return };
+    let (nh, nkv, hd, nt, pos0, ring) = (4usize, 2usize, 64usize, 8usize, 3usize, 8usize);
+    assert_eq!(g3.kv_words(nkv * hd * ring, hd), nkv * ring * 13);
+
+    // Fill every row of the ring buffer (pos0=3, nt=8, ring=8) and verify each 26-byte row against quantize3/dequantize3.
+    let g: &dyn Backend = &g3;
+    let k_in = xs(nt * nkv * hd);
+    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring, hd)).unwrap();
+    g.ink_clip_n(up(g, &k_in).addr(), 0, hd, nkv, nt, 1e6, 0.0, 1.0, kc.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
+    let raw_words = down::<u16>(g, &kc);
+    let raw_bytes: Vec<u8> = raw_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(raw_bytes.len(), nkv * ring * 26);
+
+    for tok in 0..nt {
+        let dst_pos = (pos0 + tok) % ring;
+        for h in 0..nkv {
+            let src = &k_in[(tok * nkv + h) * hd..][..hd];
+            let mut rot = [0f32; 64];
+            rot.copy_from_slice(src);
+            wht64(&mut rot, false);
+            let l2 = src.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let mut rot128 = [0f32; 128];
+            rot128[..64].copy_from_slice(&rot);
+            let (want_qs, want_signs, _) = quantize3(&rot128, l2 * 2f32.sqrt());
+
+            let row_off = (dst_pos * nkv + h) * 26;
+            let row = &raw_bytes[row_off..row_off + 26];
+            assert_eq!(&row[..16], &want_qs[..16], "tok {tok} head {h} 2-bit codes mismatch quantize3");
+            assert_eq!(&row[16..24], &want_signs[..8], "tok {tok} head {h} sign bits mismatch quantize3");
+
+            let gpu_norm = half::f16::from_le_bytes([row[24], row[25]]).to_f32();
+            let mut recon2 = 0f32;
+            for i in 0..64 {
+                let q = ((row[i / 4] >> (2 * (i % 4))) & 3) | (((row[16 + i / 8] >> (i % 8)) & 1) << 2);
+                recon2 += CENTROIDS3[q as usize] * CENTROIDS3[q as usize];
+            }
+            let want_norm = l2 / recon2.sqrt().max(1e-6);
+            assert!((gpu_norm - want_norm).abs() <= want_norm * 2e-3 + 1e-4,
+                    "tok {tok} head {h} norm {gpu_norm} vs {want_norm}");
+
+            let mut qs128 = [0u8; 32];
+            let mut signs128 = [0u8; 16];
+            qs128[..16].copy_from_slice(&row[..16]);
+            signs128[..8].copy_from_slice(&row[16..24]);
+            let deq = dequantize3(&qs128, &signs128, gpu_norm);
+            let mut back = [0f32; 64];
+            back.copy_from_slice(&deq[..64]);
+            wht64(&mut back, true);
+            let err = rel_l2(&back, src);
+            assert!(err < 0.25, "tok {tok} head {h} dequantize3 round-trip rel_l2 {err}");
+        }
+    }
+
+    let (pf16, _) = ink_run(&g16, hd, nh, nkv, 6, 3, 16);
+    let (pf3, dec3) = ink_run(&g3, hd, nh, nkv, 6, 3, 16);
+    eprintln!("turbo3 hd64: prefill vs decode {:.2e}, vs f16 {:.2e}", rel_l2(&pf3, &dec3), rel_l2(&pf3, &pf16));
+    assert!(rel_l2(&pf3, &dec3) < 5e-4, "turbo3 hd64 prefill vs decode");
+    assert!(rel_l2(&pf3, &pf16) < 0.25, "turbo3 hd64 vs f16");
 }

@@ -1254,7 +1254,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         assert_eq!(down::<f32>(gpu, &d2), down::<f32>(gpu, &d1), "rms_norm_rope");
         // rms_norm_rope_kv == rms_norm_rope then kv_store of 3 tokens of 2 heads.
         let dv = up(gpu, &x[6 * hd..12 * hd]);
-        let c: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * 2 * hd)).unwrap()).collect();
+        let c: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * 2 * hd, hd)).unwrap()).collect();
         let d3 = gpu.zeros::<f32>(6 * hd).unwrap();
         gpu.kv_store(d2.addr(), dv.addr(), c[0].addr(), c[1].addr(), 2 * hd, 3, step.addr(), hd).unwrap();
         gpu.rms_norm_rope_kv(dx.addr(), 160, dw.addr(), d3.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), 1e7, dv.addr(), c[2].addr(), c[3].addr()).unwrap();
@@ -1263,7 +1263,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         // rms_norm_rope_qk == rms_norm_rope of 3 tokens of 2 q heads (rows 160 apart), then rms_norm_rope_kv of 1 k head each.
         let dk = up(gpu, &x[12 * hd..15 * hd]);
         let (d4, d5, d6, d7) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap());
-        let c2: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * hd)).unwrap()).collect();
+        let c2: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * hd, hd)).unwrap()).collect();
         gpu.rms_norm_rope(dx.addr(), 160, dw.addr(), d4.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), 1e7).unwrap();
         gpu.rms_norm_rope_kv(dk.addr(), hd, dw.addr(), d5.addr(), hd, 3, 1e-6, 1, n_rot, step.addr(), 1e7, dv.addr(), c2[0].addr(), c2[1].addr()).unwrap();
         gpu.rms_norm_rope_qk(dx.addr(), 160, dw.addr(), d6.addr(), 6, 2, dk.addr(), dw.addr(), d7.addr(), 3, 1, hd, 1e-6, n_rot, step.addr(), 1e7,
@@ -2825,7 +2825,7 @@ fn ink_prefill_and_batch_match_decode() {
         let src0 = kv_nt - keep;
         let dst0 = (pos0 + src0) % win;
         let first = keep.min(win - dst0);
-        let rb = 2 * gpu.kv_words(nkv * hd);
+        let rb = 2 * gpu.kv_words(nkv * hd, hd);
         gpu.dtod(&kc_new, src0 * rb, &kc_swab, dst0 * rb, first * rb).unwrap();
         gpu.dtod(&vc_new, src0 * rb, &vc_swab, dst0 * rb, first * rb).unwrap();
         if first < keep {

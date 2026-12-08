@@ -276,9 +276,19 @@ pub fn kv_mode() -> u32 {
 /// TurboQuant bits of a cache side in mode `m` (turbo3 = 5, turbo2 = 6, else 4).
 pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
 
-/// u16 words a cache row of `n` values occupies in mode `m`.
-pub(crate) fn kv_mode_words(m: u32, n: usize) -> usize {
-    match m { 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => n }
+/// u16 words a cache buffer of `n` values at head width `hd` occupies in mode `m`.
+/// Mode 5 (turbo3) stores 3*hd/8 code+sign bytes plus one 2-byte fp16 norm per started 128-value group per head.
+pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
+    match m {
+        1 => n * 17 / 32,
+        2 | 4 | 6 => n * 9 / 32,
+        5 => {
+            let hd = hd.max(1);
+            3 * n / 16 + (n / hd) * hd.div_ceil(128)
+        }
+        3 => n * 3 / 16,
+        _ => n,
+    }
 }
 
 /// `--kv q8`: KV cache rows in ggml q8_0 form (`kv_mode() == 1`).
@@ -2363,8 +2373,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn kv_words(&self, n: usize) -> usize { kv_mode_words(self.kv_k_mode, n) }
-    fn kv_words_v(&self, n: usize) -> usize { kv_mode_words(self.kv_v_mode, n) }
+    fn kv_words(&self, n: usize, hd: usize) -> usize { kv_mode_words(self.kv_k_mode, n, hd) }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize { kv_mode_words(self.kv_v_mode, n, hd) }
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each warp quantizes one 32-value block of one row.
