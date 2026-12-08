@@ -1,7 +1,8 @@
-//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, one ring slot per layer (the layers
-//! stream the same pages at the same ring indices, so a slot shared between layers would be overwritten), and the
-//! pinned host store that pages stream between, with the async RAM<->VRAM copies over the backend's
-//! copy queue (`Backend::copy_beside`/`htod_side`, `pin_host`). Mirrors the device half of the fork's
+//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, one ring slab shared by all layers (the
+//! layers run one after another in a ubatch, and each layer's stream-in submits only after the previous layer's
+//! attention is submitted and waits for it on the copy queue, so a later layer's streamed pages land only once the
+//! earlier layer's attention has read its own), and the pinned host store that pages stream between, with the async
+//! RAM<->VRAM copies over the backend's copy queue (`Backend::copy_beside`/`htod_side`, `pin_host`). Mirrors the device half of the fork's
 //! `llama_kv_stream` (`achyudh/llama.cpp`, `feature/adaptive-kv-stream-rocm`). The paged HIP attention kernels that
 //! read these buffers land in Phase 2c/3; this module allocates them, addresses them and moves pages between host
 //! and VRAM. `KvLayout` is the pure addressing math (unit-testable without a GPU); `KvPool` owns the device buffers
@@ -37,11 +38,11 @@ pub struct KvLayout {
     pub pool_k_base: Vec<u64>,
     /// [n_layers] base device address of each layer's V pool tensor.
     pub pool_v_base: Vec<u64>,
-    /// [n_layers] base device address of each layer's K ring slot (one slot per layer ‒ layers sharing two global
-    /// buffers would overwrite each other's streamed pages, since every KV layer streams the same pages at the same
-    /// ring indices).
+    /// [n_layers] base device address of each layer's K ring pages ‒ every layer's is the one shared slab (the
+    /// layers' attentions run one after another, each stream-in ordered after the previous layer's attention by the
+    /// backend's queue dependencies, so sharing is safe; see `KvPool::new`).
     pub ring_k_base: Vec<u64>,
-    /// [n_layers] base device address of each layer's V ring slot.
+    /// [n_layers] base device address of each layer's V ring pages ‒ the one shared slab likewise.
     pub ring_v_base: Vec<u64>,
     /// [n_layers] byte offset of each layer's K pages in the host store.
     pub host_base: Vec<usize>,
@@ -119,10 +120,9 @@ pub struct KvPool {
     pub layout: KvLayout,
     pool_k: Vec<Buf>,
     pool_v: Vec<Buf>,
-    /// One K ring-slot buffer per layer (layers stream the same pages at the same ring indices, so a shared slot
-    /// would overwrite ‒ see `KvPool::new`).
+    /// The shared K ring slab (one buffer; `ring_k[l]` is the same handle for every layer).
     ring_k: Vec<Buf>,
-    /// One V ring-slot buffer per layer.
+    /// The shared V ring slab.
     ring_v: Vec<Buf>,
     /// The pinned host store: per layer, K pages then V pages, in page order.
     host: Vec<u8>,
@@ -143,18 +143,21 @@ impl KvPool {
             pool_k.push(bk);
             pool_v.push(bv);
         }
+        // One ring slab shared by every layer: a ubatch runs the layers one after another, and each layer's
+        // stream-in (via `Backend::copy_beside`) first submits the pending compute work ‒ including the previous
+        // layer's attention ‒ and queues its copies after it, so layer pl+1's streamed pages land only once layer
+        // pl's attention has read the ring. Each layer's `layer_table` packs its own streamed pages from ring index
+        // 0, so its table resolves within its own stream set; the shared slab keeps the ring's VRAM at one layer's
+        // worth instead of every layer's.
         let mut ring_k = Vec::with_capacity(n_layers);
         let mut ring_v = Vec::with_capacity(n_layers);
+        let rk = gpu.alloc(n_ring * page_size * k_row)?;
+        let rv = gpu.alloc(n_ring * page_size * v_row)?;
         for l in 0..n_layers {
-            // One ring slot per layer: every KV layer streams the same pages at the same ring indices in a ubatch,
-            // so a layer sharing a slot with another would have its pages overwritten (the bus's per-layer flag
-            // protocol orders one slot, not two layers' worth of bytes).
-            let bk = gpu.alloc(n_ring * page_size * k_row)?;
-            let bv = gpu.alloc(n_ring * page_size * v_row)?;
-            layout.ring_k_base[l] = bk.addr();
-            layout.ring_v_base[l] = bv.addr();
-            ring_k.push(bk);
-            ring_v.push(bv);
+            layout.ring_k_base[l] = rk.addr();
+            layout.ring_v_base[l] = rv.addr();
+            ring_k.push(rk.clone());
+            ring_v.push(rv.clone());
         }
         let host = vec![0u8; layout.host_bytes()];
         // Best-effort pin the host store so the stream-in copies are DMAs from it (not a host copy through the ring). A
@@ -175,7 +178,7 @@ impl KvPool {
     /// `layer`'s V ring-slot buffer.
     pub fn ring_v_buf(&self, layer: usize) -> &Buf { &self.ring_v[layer] }
 
-    /// Stream `jobs` (page, ring) pairs of `layer` into its ring slot on the backend's copy queue, beside the
+    /// Stream `jobs` (page, ring) pairs of `layer` into the shared ring slab on the backend's copy queue, beside the
     /// compute stream: K and V rows of each host-store page to the ring-slot page.
     ///
     /// The destination is a fresh `Buf::new(dst_off, bytes, ())` view at the ring-slot page's device address, not
@@ -328,7 +331,7 @@ mod tests {
     #[test]
     fn ring_addr_is_per_layer() {
         let l = fake_layout();
-        // each layer has its own ring slot: layer 0 at 0x3000_0000, layer 1 at 0x3100_0000 (V likewise)
+        // distinct bases (the shared allocator gives every layer the same base): addressing is per-layer either way
         assert_eq!(l.ring_addr(0, 0, false), 0x3000_0000);
         assert_eq!(l.ring_addr(0, 3, false), 0x3000_0000 + (3 * 256 * 128) as u64);
         assert_eq!(l.ring_addr(1, 0, false), 0x3100_0000);

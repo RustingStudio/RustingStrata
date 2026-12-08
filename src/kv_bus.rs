@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 /// The ring-bus state of one paged KV cache: ring assignment for the current ubatch and the per-layer flag protocol.
 pub struct KvBus {
-    /// Attention (KV) layers, each with its own ring slot (its own device buffers).
+    /// Attention (KV) layers (the ring slab is shared; the flags order each layer's stream-in after its attention).
     n_layers: usize,
     /// Pages each ring slot holds (streamed pages pack at the start of the slot).
     n_ring: usize,
@@ -101,7 +101,7 @@ impl KvBus {
     /// Pages each ring slot holds.
     pub fn n_ring(&self) -> usize { self.n_ring }
 
-    /// The number of attention (KV) layers, each with its own ring slot.
+    /// The number of attention (KV) layers.
     pub fn n_layers(&self) -> usize { self.n_layers }
 
     /// Mark a layer's ring-slot copies as landed (the publisher thread sets this when the copy engine finishes):

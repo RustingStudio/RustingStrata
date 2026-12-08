@@ -30,7 +30,7 @@ pub struct KvRuntime {
     pub bus: KvBus,
     /// The copier job queue (the ubatches' `(page, ring)` copy jobs, in order).
     pub copier: KvCopier,
-    /// The device pool + the per-layer ring slots + the pinned host store.
+    /// The device pool + the shared ring slab + the pinned host store.
     pub pool: KvPool,
 }
 
@@ -133,7 +133,8 @@ impl KvRuntime {
     }
 
     /// Stage C per-layer coordination: the pages of `attended` (the layer's selected cells, the written cells, the
-    /// window tail) that are not resident stream host->device into layer `pl`'s own ring slot at packed indices, and
+    /// window tail) that are not resident stream host->device into the shared ring slab at indices packed from 0 for
+    /// this layer's own stream set (the previous layer's attention has read the slab by the time these copies land), and
     /// the page table that layer's attention reads is returned: a resident page's entry is its pool slot (>= 0), one of
     /// this layer's streamed pages `-1 - ring` (< 0), a page neither `i32::MIN`. The copies queue on the backend's copy
     /// queue and are joined, so the attention dispatched after this reads landed pages. Errors when more pages need to
@@ -153,7 +154,7 @@ impl KvRuntime {
             }
         }
         anyhow::ensure!(jobs.len() <= self.pool.layout.n_ring,
-            "layer {pl} streams {} pages but its ring slot holds {}: raise --kv-resident-mib or narrow the selection",
+            "layer {pl} streams {} pages but the shared ring holds {}: raise --kv-resident-mib or narrow the selection",
             jobs.len(), self.pool.layout.n_ring);
         self.pool.stream_in(gpu, pl, &jobs)?;
         gpu.copy_join()?;
