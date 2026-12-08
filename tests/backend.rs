@@ -146,8 +146,7 @@ fn glsl_tables_are_fresh() {
     let want = rusting_strata::vulkan::iq_tables().1;
     let path = "src/vulkan/shaders/tables.glsl";
     if std::env::var_os("STRATA_WRITE_TABLES").is_some() { std::fs::write(path, &want).unwrap(); }
-    let actual = std::fs::read_to_string(path).unwrap();
-    assert!(actual.replace("\r\n", "\n") == want, "{path} is stale: rerun with STRATA_WRITE_TABLES=1");
+    assert!(std::fs::read_to_string(path).unwrap_or_default() == want, "{path} is stale: rerun with STRATA_WRITE_TABLES=1");
 }
 
 #[test]

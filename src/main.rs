@@ -5707,7 +5707,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let tools = req.tool_calls && !req.tools.is_empty();
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
-            let mut hold = Hold::new(tools, req.stop).tagged(tpl.call_tag());
+            let mut hold = Hold::new(tools, req.stop);
+            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
@@ -5903,14 +5904,20 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
+            if req.stream && tpl == Template::MiniCpm5 && calls.is_some() {
+                send_split(&mut w, &chunk, think.feed(unsent_text))?;
+                send_split(&mut w, &chunk, think.finish())?;
+            }
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
-                send_split(&mut w, &chunk, think.feed(unsent_text))?;
-                send_split(&mut w, &chunk, think.finish())?;
-                if let Some(c) = &calls {
-                    for d in call_deltas(&c.1, &mut streamed, i) {
-                        write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
+                match &calls {
+                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) { write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?; },
+                    // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
+                    None => {
+                        let (r, a) = think.feed(hold.rest());
+                        send_split(&mut w, &chunk, (r, a))?;
+                        send_split(&mut w, &chunk, think.finish())?;
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
