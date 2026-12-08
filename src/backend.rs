@@ -285,6 +285,11 @@ pub trait Backend: Send {
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Like `copy_join`, but the caller's CPU does not wait: the wait happens GPU-side (Vulkan: the pending
+    /// transfer queue's semaphore value joins the next compute submit's wait list, so the ops queued after this see
+    /// the copies when they run, while the CPU proceeds). Backends without async transfer semaphores fall back to
+    /// `copy_join`.
+    fn copy_wait(&self) -> anyhow::Result<()> { self.copy_join() }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }

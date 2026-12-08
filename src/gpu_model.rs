@@ -1774,7 +1774,7 @@ impl<'a> GpuModel<'a> {
         // + the MTP head's own contiguous cache — its layer keeps one even under the pool), else the contiguous
         // caches' bytes.
         let kv_bytes = match kvrt.as_ref() {
-            Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)
+            Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + 2 * lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)
                 + if mtp { (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 } else { 0 } },
             None => (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
         };
@@ -1794,7 +1794,7 @@ impl<'a> GpuModel<'a> {
         if let Some(rt) = kvrt.as_ref() {
             let lay = &rt.pool.layout;
             let page_b = lay.page_size * (lay.k_row + lay.v_row);
-            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared {}-page ring ({:.0} MB VRAM; resident caps prefill {:.0} MB / decode {:.0} MB across layers), {:.0} MB pinned host store for {ctx} tokens (page {})",
+            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared 2 x {}-page ping-pong ring ({:.0} MB VRAM; resident caps prefill {:.0} MB / decode {:.0} MB across layers), {:.0} MB pinned host store for {ctx} tokens (page {})",
                 lay.n_slots, lay.n_layers, lay.n_ring,
                 mb((lay.n_layers * lay.n_slots + lay.n_ring) * page_b),
                 mb(lay.n_layers * rt.stream.cap_prefill * page_b), mb(lay.n_layers * rt.stream.cap_decode * page_b),

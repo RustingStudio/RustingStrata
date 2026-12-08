@@ -125,8 +125,9 @@ impl KvRuntime {
                     self.bus.set_ready(layer);
                 }
             }
-            // The copies above are on the copy queue; ops after this see them, so the attention reads landed pages.
-            gpu.copy_join()?;
+            // The copies above are on the copy queue; ops after this see them (GPU-side wait), so the attention
+            // reads landed pages without the CPU blocking.
+            gpu.copy_wait()?;
         }
         Ok(())
     }
@@ -211,7 +212,9 @@ impl KvRuntime {
             jobs.len(), self.pool.layout.n_ring);
         self.last_jobs.set(jobs.len());
         if !jobs.is_empty() { self.pool.stream_in(gpu, pl, &jobs)?; }
-        gpu.copy_join()?;
+        // GPU-side wait: this layer's attention (dispatched after this) sees the copies when it runs, and the host
+        // proceeds to the next layer's dispatches meanwhile ‒ no CPU stall between the stream-in and the attention.
+        gpu.copy_wait()?;
         let mut table: Vec<i32> = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
             table.push(if self.stream.is_resident(p) { self.stream.slot_of(p) } else if ring_of[p] >= 0 { -1 - ring_of[p] } else { i32::MIN });

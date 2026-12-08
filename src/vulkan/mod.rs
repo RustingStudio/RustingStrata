@@ -1381,6 +1381,25 @@ impl Backend for Vk {
         st.tlag = 0;
         Ok(())
     }
+    /// The host copies of `f` on the device's transfer queue (when it has one): queued after the submitted compute,
+    /// beside the ops queued after them, on their own queue ‒ the DMA runs while the compute queue proceeds. Without
+    /// a transfer queue they run in order (the trait default's semantics).
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return f(); }
+        self.beside(f)
+    }
+    /// As `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return f(); }
+        self.beside(f)
+    }
+    fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() }
+    /// Ops queued after this see the copies of every `copy_beside` so far, without the CPU waiting: the next compute
+    /// submit puts the transfer queue's current timeline value on its wait list (an already-signalled value resolves
+    /// at once). This is the GPU-side `copy_join` ‒ the paged KV stream-ins wait for their copies on the GPU while
+    /// the host proceeds to the next layer's dispatches.
+    fn copy_wait(&self) -> anyhow::Result<()> { self.beside_join() }
+    fn copy_join(&self) -> anyhow::Result<()> { self.beside_join() }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
         if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
