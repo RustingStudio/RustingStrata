@@ -1253,6 +1253,9 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
                 ("assistant", "tool_use") => calls.push(obj(vec![("id", b.get("id").clone()), ("type", s("function")),
                     ("function", obj(vec![("name", b.get("name").clone()), ("arguments", b.get("input").clone())]))])),
                 ("user", "tool_result") => {
+                    if !parts.is_empty() {
+                        msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(std::mem::take(&mut parts)))]));
+                    }
                     let is_error = matches!(b.get("is_error"), Json::Bool(true));
                     let mut res_parts = vec![];
                     let mut has_image = false;
@@ -1487,6 +1490,71 @@ mod messages_tests {
             {"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"url","url":"/etc/hostname"}}]}
         ]}]}"#).unwrap();
         assert!(super::chat_request(&bad).is_err());
+    }
+
+    /// Plain text-only `assistant` turns (string or text blocks, with no `tool_use` or `thinking`)
+    /// stay in the translated conversation history.
+    #[test]
+    fn text_only_assistant_turns_are_preserved() {
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"plain string reply"},
+            {"role":"user","content":"second"},
+            {"role":"assistant","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}]},
+            {"role":"user","content":"third"}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let summary: Vec<_> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len(), m.reasoning.as_deref())).collect();
+        assert_eq!(summary, [
+            ("user", "first", 0, None),
+            ("assistant", "plain string reply", 0, None),
+            ("user", "second", 0, None),
+            ("assistant", "line 1\nline 2", 0, None),
+            ("user", "third", 0, None),
+        ]);
+    }
+
+    /// A `user` turn mixing `tool_result` with surrounding text/image blocks preserves exact order.
+    #[test]
+    fn mixed_user_tool_result_preserves_surrounding_text_and_image_order() {
+        let mark = crate::chat::IMAGE_MARK;
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"t1","name":"snap","input":{}},
+                {"type":"tool_use","id":"t2","name":"check","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"text","text":"Before:"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"text","text":"Tool shot:"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"BB=="}}
+                ]},
+                {"type":"text","text":"Between"},
+                {"type":"tool_result","tool_use_id":"t2","content":"ok"},
+                {"type":"image","source":{"type":"url","url":"https://example.com/c.png"}},
+                {"type":"text","text":"After"}
+            ]}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let roles_and_text: Vec<_> = q.messages.iter().skip(1).map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        assert_eq!(roles_and_text, [
+            ("user", format!("Before:\n{mark}").as_str()),
+            ("tool", format!("Tool shot:\n{mark}").as_str()),
+            ("user", "Between"),
+            ("tool", "ok"),
+            ("user", format!("{mark}\nAfter").as_str()),
+        ]);
+        let images: Vec<&str> = q.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+        assert_eq!(images, ["data:image/png;base64,AA==", "data:image/png;base64,BB==", "https://example.com/c.png"]);
+        let rendered = crate::chat::Template::Xml.render(&q.messages, &[], false, false, true);
+        assert_eq!(rendered.matches(mark).count(), 3);
+        let p_before = rendered.find("Before:").unwrap();
+        let p_tool1 = rendered.find("Tool shot:").unwrap();
+        let p_between = rendered.find("Between").unwrap();
+        let p_tool2 = rendered.find("<tool_response>\nok\n</tool_response>").unwrap();
+        let p_after = rendered.find("After").unwrap();
+        assert!(p_before < p_tool1 && p_tool1 < p_between && p_between < p_tool2 && p_tool2 < p_after);
     }
 }
 
