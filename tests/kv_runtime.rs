@@ -44,7 +44,7 @@ fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     assert_eq!(page_1.len(), page_size * k_row);
 
     // The runtime + the device pool.
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Stage page 1 in the host store (K then V), the page that will stream in.
     rt.pool.write_host(0, false, 1, &page_1).unwrap();
@@ -157,7 +157,7 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     let page_0: Vec<u8> = (0..page_size).flat_map(|_| row_1.iter().map(|x| *x)).collect();
     assert_eq!(page_0.len(), page_size * k_row);
 
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Ub 1: write page 0 (it becomes resident in the single slot) + attend page 0. No eviction (one written page, one
     // slot). Then fill the pool slot (K and V) with page_0's pattern, where the write-back will read it from.
@@ -248,7 +248,7 @@ fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
     assert_eq!(row_1.len(), k_row);
     let page_3: Vec<u8> = (0..page_size).flat_map(|_| row_3.iter().map(|x| *x)).collect();   // the stale occupant's page
 
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Ub 1: write page 0's cell 0 (it becomes resident in the single slot) + attend it. No eviction, no reload (page 0
     // is first-time, not saved). Then put the 1.0 pattern into the slot's cell 0 (K + V), where the paged store writes
@@ -306,4 +306,110 @@ fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
     assert_eq!(&got_v[v_row..2 * v_row], &row_2[..], "cell 1's V holds the new value");
 
     rt.release(0);
+}
+/// The decode resident budget's warm-up + demotion, on Vulkan: a prefill under the small cap leaves its early pages
+/// evicted (saved, host store holding their patterns); a decode ubatch promotes the previous ubatch's attended cold
+/// pages into the decode budget's free slots (host->pool loads the patterns back), so a layer's table over that set
+/// streams zero ring copies; and the next prefill demotes the warm-up pages above its cap without leaking or
+/// corrupting slots. This is the `--kv-resident-mib-decode` story end to end on the real components.
+#[test]
+fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
+    let _gpu = common::gpu_lock();
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &vk;
+
+    // One layer, prefill cap 1 slot, decode cap 4 (the pool is sized to the larger), a 2-page ring, page_size 4,
+    // a 4-page (16-cell) context, q8 rows at hd 64.
+    let (n_layers, n_slots, n_slots_decode, n_ring, page_size, n_pages, hd) =
+        (1usize, 1usize, 4usize, 2usize, 4usize, 4usize, 64usize);
+    let k_row = hd + hd / 16;
+    let v_row = k_row;
+    let n_kv = n_pages * page_size;
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    assert_eq!(rt.stream.n_slots, 4, "the pool is sized to the larger budget");
+    assert_eq!(rt.stream.active_cap(), 1, "the active cap starts at the prefill budget");
+
+    // Each page's pattern: K bytes of 0x30 + page, V bytes of 0x80 + page (distinct per page, so a misaddressed
+    // copy is caught).
+    let pat = |fill: u8| vec![fill; page_size * k_row];
+    let (pat_k, pat_v) = ((0..n_pages).map(|pg| pat(0x30 + pg as u8)).collect::<Vec<_>>(),
+                           (0..n_pages).map(|pg| pat(0x80 + pg as u8)).collect::<Vec<_>>());
+
+    // Prefill pages 0..3 one by one under the cap of 1: each placement evicts the previous (dirty -> saved -> its
+    // pattern writes back to the host store). After each, fill the resident page's pool slot with its pattern, where
+    // the next eviction's write-back reads it from.
+    for pg in 0..n_pages {
+        let written: Vec<usize> = (pg * page_size..(pg + 1) * page_size).collect();
+        let (victims, reloades) = rt.place(&written, false).unwrap();
+        rt.write_back(g, &victims).unwrap();
+        rt.load_page(g, &reloades).unwrap();
+        let slot = rt.stream.slot_of(pg);
+        assert!(slot >= 0, "page {pg} resident after its placement");
+        let at = slot as usize * page_size * k_row;
+        g.put(&pat_k[pg], rt.pool.pool_k_buf(0), at).unwrap();
+        g.put(&pat_v[pg], rt.pool.pool_v_buf(0), at).unwrap();
+        g.sync().unwrap();
+        assert_eq!(rt.stream.resident_count(), 1, "prefill never exceeds its cap");
+    }
+    assert!(rt.stream.is_saved(0) && rt.stream.is_saved(1) && rt.stream.is_saved(2),
+        "the evicted pages are saved: the host store holds their patterns");
+
+    // Decode ub 1: the previous ubatch's layers attended the whole context (seeded as the real layer loop would have
+    // recorded it); the decode placement promotes the cold pages (0..2, the host store holds them) into the decode
+    // budget's free slots, host->pool.
+    *rt.prev_attended.borrow_mut() = (0..n_kv).collect::<Vec<_>>();
+    let written: Vec<usize> = (3 * page_size..n_kv).collect();   // the decode step writes the last page's cells
+    let (victims, reloades) = rt.place(&written, true).unwrap();
+    assert_eq!(rt.last_promotes, 3, "the three cold pages promote into the decode budget's free slots");
+    assert!(rt.stream.is_resident(0) && rt.stream.is_resident(1) && rt.stream.is_resident(2));
+    rt.write_back(g, &victims).unwrap();
+    rt.load_page(g, &reloades).unwrap();
+    g.sync().unwrap();
+
+    // The promoted slots hold the host store's patterns (the load landed the right bytes at the right slots).
+    for pg in 0..3 {
+        assert!(rt.stream.is_resident(pg));
+        let slot = rt.stream.slot_of(pg) as usize;
+        let mut got_k = vec![0u8; page_size * k_row];
+        let mut got_v = vec![0u8; page_size * v_row];
+        g.dtoh(rt.pool.pool_k_buf(0), slot * page_size * k_row, &mut got_k).unwrap();
+        g.dtoh(rt.pool.pool_v_buf(0), slot * page_size * v_row, &mut got_v).unwrap();
+        assert_eq!(got_k, pat_k[pg], "page {pg}'s promoted K slot holds the wrong bytes");
+        assert_eq!(got_v, pat_v[pg], "page {pg}'s promoted V slot holds the wrong bytes");
+    }
+
+    // A layer's table over the promoted set: every attended page is resident, so zero ring copies ‒ the warm-up's
+    // goal (before it, these pages streamed over PCIe every token).
+    let table = rt.layer_table(g, 0, &(0..n_kv).collect::<Vec<_>>(), n_kv).unwrap();
+    assert_eq!(rt.last_jobs.get(), 0, "the warm-up leaves zero ring copies for the attended set");
+    for pg in 0..n_pages {
+        assert_eq!(table[pg], rt.stream.slot_of(pg), "page {pg}'s table entry is its pool slot");
+    }
+
+    // A second decode step: the same attended set, still all resident ‒ zero copies again (no re-promotion churn).
+    let (victims2, reloades2) = rt.place(&written, true).unwrap();
+    assert!(victims2.is_empty() && reloades2.is_empty(), "the warm pages neither evict nor reload");
+    assert_eq!(rt.last_promotes, 0, "nothing left to promote");
+    let _ = rt.layer_table(g, 0, &(0..n_kv).collect::<Vec<_>>(), n_kv).unwrap();
+    assert_eq!(rt.last_jobs.get(), 0, "still zero ring copies");
+
+    // The next prefill: the cap drops back to 1 and the warm-up pages above it demote (their slots free, the pages
+    // cold); the written page (page 3) stays. Its pool slot's bytes are untouched (no corruption).
+    let (victims3, _) = rt.place(&written, false).unwrap();
+    rt.write_back(g, &victims3).unwrap();
+    assert_eq!(victims3.len(), 3, "the three warm-up pages demote above the prefill cap");
+    assert!(!rt.stream.is_resident(0) && !rt.stream.is_resident(1) && !rt.stream.is_resident(2));
+    assert!(rt.stream.is_resident(3), "the written page stays");
+    assert_eq!(rt.stream.resident_count(), 1, "prefill respects its cap again");
+    assert!(rt.stream.is_resident(3));
+    let slot3 = rt.stream.slot_of(3) as usize;
+    let mut got_k = vec![0u8; page_size * k_row];
+    g.dtoh(rt.pool.pool_k_buf(0), slot3 * page_size * k_row, &mut got_k).unwrap();
+    assert_eq!(got_k, pat_k[3], "the kept page's slot is untouched by the demotion");
+    // The freed slots are usable again: another prefill placement evicts nothing and leaks nothing.
+    let (victims4, _) = rt.place(&written, false).unwrap();
+    assert!(victims4.is_empty(), "the written page is resident: no eviction, no leak");
 }

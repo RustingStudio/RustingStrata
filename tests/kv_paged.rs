@@ -192,7 +192,7 @@ fn kv_runtime_layer_table_streams_per_layer() {
 
     // 2 KV layers, page_size 4, 3 context pages (12 cells), 2 pool slots, 2 ring pages per layer.
     let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize);
-    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Known per-layer patterns in the host store: layer 0's page 0 is 0xAA, layer 1's page 0 is 0xBB, and layer 0's
     // page 2 is 0xCC (its V rows double the fill).
@@ -207,7 +207,7 @@ fn kv_runtime_layer_table_streams_per_layer() {
     rt.pool.write_host(0, true, 2, &v2).unwrap();
 
     // Place page 1's cells (4..8) resident: no victims, no reloads (nothing was evicted).
-    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>()).unwrap();
+    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>(), false).unwrap();
     assert!(victims.is_empty() && reloades.is_empty(), "a fresh pool places without eviction: {victims:?} {reloades:?}");
     assert!(rt.stream.is_resident(1));
 
@@ -256,7 +256,7 @@ fn shared_ring_overwrite_keeps_the_earlier_layers_attention() {
     // 2 KV layers, page_size 4, 3 context pages, 2 pool slots, a 2-page shared ring; 8 query tokens at position 0
     // attend keys 0..7 (pages 0 and 1), so each layer streams page 0 and attends resident page 1.
     let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring, nkv, hd) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize, 1usize, 64usize);
-    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // The q8 row of a constant decoded value (hd i8 bytes of `iv` + hd/32 f16 1.0 scales): decodes to `iv` exactly.
     let row = |iv: u8| -> Vec<u8> {
@@ -275,7 +275,7 @@ fn shared_ring_overwrite_keeps_the_earlier_layers_attention() {
     rt.pool.write_host(1, true, 0, &r3).unwrap();
 
     // Place page 1's cells resident (no victims, no reloads), fill both layers' pool slot with the 2.0 rows.
-    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>()).unwrap();
+    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>(), false).unwrap();
     assert!(victims.is_empty() && reloades.is_empty());
     let slot = rt.stream.slot_of(1);
     assert!(slot >= 0, "page 1 should be resident after place");

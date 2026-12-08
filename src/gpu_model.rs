@@ -1127,11 +1127,17 @@ impl<'a> GpuModel<'a> {
             let page_size = crate::kv_stream::PAGE_SIZE;
             let n_pages = ctx.div_ceil(page_size);
             // The resident budget: STRATA_KV_RESIDENT_MIB (--kv-resident-mib), or a quarter of the VRAM the weights
-            // and the margin leave (as inkling2's paged pool).
+            // and the margin leave (as inkling2's paged pool). The decode budget (STRATA_KV_RESIDENT_MIB_DECODE,
+            // --kv-resident-mib-decode) sizes the pool to the larger of the two; prefill keeps the smaller active cap
+            // so its streaming stays predictable, and a decode ubatch promotes its attended cold pages into the
+            // extra slots instead of re-streaming them every token.
             let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let mib_decode = std::env::var("STRATA_KV_RESIDENT_MIB_DECODE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last) + vram_margin);
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
-            let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_pl * (k_row + v_row));
+            let per_cell = n_pl * (k_row + v_row);
+            let n_slots = crate::kv_stream::KvStream::slots_for(resident, per_cell);
+            let n_slots_decode = if mib_decode > 0 { crate::kv_stream::KvStream::slots_for(resident.max(mib_decode * (1 << 20)), per_cell) } else { n_slots };
             if n_slots == 0 {
                 crate::say!("gpu_model: --kv-stream's resident budget ({:.0} MB) fits no pool slot; the contiguous caches are used", resident as f64 / 1048576.0);
                 paged_kv = false;
@@ -1142,7 +1148,7 @@ impl<'a> GpuModel<'a> {
                 // 90K tokens — so the slot defaults to the whole context), tunable (STRATA_KV_RING_PAGES); each extra
                 // page costs page_size * (k_row + v_row) bytes per layer. The 4096 cap is a full 1M-token context.
                 let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(n_pages.min(4096));
-                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
                     Ok(rt) => Some(rt),
                     Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
                 }
@@ -1779,9 +1785,12 @@ impl<'a> GpuModel<'a> {
         );
         if let Some(rt) = kvrt.as_ref() {
             let lay = &rt.pool.layout;
-            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared {}-page ring ({:.0} MB VRAM), {:.0} MB pinned host store for {ctx} tokens (page {})",
+            let page_b = lay.page_size * (lay.k_row + lay.v_row);
+            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + shared {}-page ring ({:.0} MB VRAM; prefill cap {} MB, decode cap {} MB), {:.0} MB pinned host store for {ctx} tokens (page {})",
                 lay.n_slots, lay.n_layers, lay.n_ring,
-                mb((lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)), mb(lay.host_bytes()), lay.page_size);
+                mb((lay.n_layers * lay.n_slots + lay.n_ring) * page_b),
+                mb(rt.stream.cap_prefill * page_b), mb(rt.stream.cap_decode * page_b),
+                mb(lay.host_bytes()), lay.page_size);
         }
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
@@ -2763,7 +2772,10 @@ impl<'a> GpuModel<'a> {
         let written: Vec<usize> = (pos0..pos0 + nt).collect();
         let debug = std::env::var_os("STRATA_KV_DEBUG").is_some();
         let rt = self.kvrt.as_mut().unwrap();
-        let (victims, reloades) = rt.place(&written)?;
+        // A ubatch of decode size (a token, or a short batch) lifts the resident cap to the decode budget: its
+        // layers promote attended cold pages into the extra slots; a prefill chunk keeps the prefill cap and demotes
+        // the warm-up pages back.
+        let (victims, reloades) = rt.place(&written, nt <= crate::kv_stream::DECODE_MAX_TOKENS)?;
         rt.write_back(self.gpu.as_ref(), &victims)?;
         rt.load_page(self.gpu.as_ref(), &reloades)?;
         if debug { crate::say!("kvdbg ubatch {pos0}+{nt}: victims {victims:?} reloads {reloades:?}"); }
