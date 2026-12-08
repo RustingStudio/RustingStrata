@@ -1493,16 +1493,31 @@ impl Backend for Gpu {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
         if pb <= pa { return Ok(false); }
+        let len = pb - pa;
         self.ctx.bind_to_thread()?;
         let mut reg = self.pinned.lock().unwrap();
-        if let Some(&(_, _, ro)) = reg.iter().find(|&&(s, e, _)| s <= pa && pb <= e) { return Ok(!ro); }
-        let r = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, sys::CU_MEMHOSTREGISTER_PORTABLE) };
+        if let Some(&(_, _, ro)) = reg.iter().find(|&&(s, n, _)| s <= pa && pb <= s.saturating_add(n)) { return Ok(!ro); }
+        let r = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE) };
         if r == sys::CUresult::CUDA_SUCCESS {
-            reg.push((pa, pb, false));
+            reg.push((pa, len, false));
             return Ok(true);
         }
-        crate::say!("warning: registering {} MB of host memory for the prefill host cache failed ({r:?}); its copies go through pageable memory", (pb - pa) >> 20);
+        crate::say!("warning: registering {} MB of host memory for the prefill host cache failed ({r:?}); its copies go through pageable memory", len >> 20);
         Ok(false)
+    }
+    fn unpin_host(&self, data: &[u8]) {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        if pb <= pa { return; }
+        let len = pb - pa;
+        let mut reg = self.pinned.lock().unwrap();
+        if let Some(i) = reg.iter().position(|&(s, n, _)| s == pa && n == len) {
+            if self.ctx.bind_to_thread().is_ok() {
+                unsafe { sys::cuMemHostUnregister(pa as *mut _) };
+            }
+            reg.swap_remove(i);
+        }
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
@@ -1607,9 +1622,13 @@ impl Backend for Gpu {
 
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.side.join(&self.stream)?;
-        self.nb.store(BESIDE, Relaxed);
+        struct Off<'a>(&'a AtomicUsize, usize);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
+        let prev = self.nb.swap(BESIDE, Relaxed);
+        let _off = Off(&self.nb, prev);
         let r = f();
-        self.nb.store(usize::MAX, Relaxed);
         let e = self.side.record_event(None)?;
         if let Some(p) = self.lag.lock().unwrap().replace(e) { self.stream.wait(&p)?; }
         r
