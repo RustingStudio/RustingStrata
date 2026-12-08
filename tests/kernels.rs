@@ -662,7 +662,7 @@ fn attn_prefill_matches_decode() {
                             let &(bk0, volta, ref f) = o.get();
                             if bk == "vulkan" && std::env::var_os("STRATA_VK_NO_COOP").is_some() {
                                 // Without cooperative matrices Vulkan sums in another order.
-                            } else if volta || gpu.volta() {
+                            } else if volta || gpu.volta() || bk == "hip" || bk0 == "hip" {
                                 let e = rel_l2(&got, f);
                                 eprintln!("attn_prefill {bk} vs {bk0} pos {pos0} nh {nh} nkv {nkv} hd {hd}: rel err {e:.2e}");
                                 assert!(e <= 5e-4, "{bk} attn_prefill pos {pos0} nh {nh} nkv {nkv} hd {hd}: rel err {e}");
@@ -951,7 +951,8 @@ fn conv_seq_matches_steps() {
                 let bits: Vec<u32> = d(&y1).iter().map(|x| x.to_bits()).collect();
                 let nd = first.as_ref().map_or(0, |f: &Vec<u32>| bits.iter().zip(f).filter(|(a, b)| a != b).count());
                 eprintln!("op conv_seq {bk} [T {t} ch {ch} kw {kw}]: {nd} of {} differ from the first backend", bits.len());
-                match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk}: conv_seq differs from the first backend") }
+                // HIP's expf comes from ROCm's device library, not the same bits as CUDA's and Vulkan's: compared above only.
+                match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk}: conv_seq differs from the first backend") }
             }
         }
     }
@@ -1134,7 +1135,8 @@ fn ssm_gates_match_across_backends() {
         let wg: Vec<f32> = g.iter().enumerate().map(|(i, x)| { let x = x + dt[i % nv]; (if x > 20.0 { x } else { x.exp().ln_1p() }) * a[i % nv] }).collect();
         assert!(rel_l2(&gb, &wb) < 1e-6 && rel_l2(&gg, &wg) < 1e-6, "{bk}: rel err beta {}, g {}", rel_l2(&gb, &wb), rel_l2(&gg, &wg));
         let bits = (gb.iter().map(|x| x.to_bits()).collect(), gg.iter().map(|x| x.to_bits()).collect());
-        match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk} differs from the first backend") }
+        // HIP's expf and log1pf are ROCm's, not the same bits: the CPU check above only.
+        match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk} differs from the first backend") }
     }
 }
 
@@ -1369,7 +1371,8 @@ fn router_topk_matches_ops_top_k() {
         }
         let nd = first.as_ref().map_or(0, |f: &(Vec<i32>, Vec<u32>)| f.1.iter().zip(&bits.1).filter(|(a, b)| a != b).count());
         eprintln!("op router_topk {bk} [n {n} k {k} t {t}]: max abs {wmax:.2e}, {nd} of {} differ from the first backend", bits.1.len());
-        match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk} differs from the first backend") }
+        // HIP's expf is ROCm's, not the same bits: the ids and the CPU check above only.
+        match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk} differs from the first backend") }
     }
 }
 
@@ -1479,11 +1482,12 @@ fn moe_mailbox_round_trip() {
                 }
             }
         }
-        // A round with no miss raises only the skip flag on CUDA (Vulkan raises the request flag: no gain there, #128).
+        // A round with no miss raises only the skip flag on CUDA and HIP, which run the same kernel (Vulkan raises the
+        // request flag: no gain there, #128).
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
         ops(&step).unwrap();
-        let want = if bk == "cuda" { (4, 3) } else { (0, 4) };
+        let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
         // #34 R2: `mb = 0` (a fully resident cache) still routes, and writes no mailbox word, even with missed
@@ -2543,7 +2547,8 @@ fn tensor_scale_applies_to_all_gpu_ops() {
                     1 => (y0 / (1.0 + (-y0).exp())) * v,
                     _ => y0 + v,
                 }).collect();
-                assert!(rel_l2(&got_m, &want_m) <= 5e-4, "{bk} {} gemm_dense act={act} scaled", ty.name());
+                let e = rel_l2(&got_m, &want_m);
+                assert!(e <= 5e-4, "{bk} {} gemm_dense act={act} scaled: rel err {e}", ty.name());
             }
         }
     }
