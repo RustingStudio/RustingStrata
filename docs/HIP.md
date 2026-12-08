@@ -245,10 +245,15 @@ An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is
 - `STRATA_MAP_EXPERTS=1` registers the expert tensors' pages of the mapped model file with the device, and the
   kernels read every expert there. The experts take no device memory and are not copied at load. The CPU and the GPU
   share the page cache. The registered pages do not count against the GTT pool.
-- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check). Registered pages cannot be reclaimed, so a
-  model larger than RAM would leave nothing for the rest of the machine; the switch then falls back to the expert
-  pool with a message. A registration that fails does the same, and releases the ranges it had registered already.
-- Not measured: what happens when the host runs short of memory while the pages are registered.
+- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check); a larger model makes the switch fall back to
+  the expert pool with a message. A registration that fails does the same, and releases the ranges it had registered
+  already.
+- Registration does not pin the pages: amdgpu tracks them as a userptr through HMM, and `VmPin` stays at 0 with
+  20.9 GB registered. The kernel may still reclaim or migrate them, and the GPU then waits while the driver
+  restores the mapping. On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
+  migrations). `STRATA_MLOCK_EXPERTS=1` locks them (raise `ulimit -l` first); it measured no faster there,
+  36.2-36.5 against 36.1-37.0 tok/s.
+- Not measured: decode while the host runs short of memory with the pages registered and not locked.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
 set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it: that variable asks for the expert
@@ -298,12 +303,12 @@ Environment variables for tests and tuning.
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
+| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
-| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_DS_PROF=1` | Prints timers of the forward (route, experts, attention). |
 | `STRATA_DS_CHUNK=N` | GigaChat 4: prompt chunk in tokens. |
 | `STRATA_DS_PIN=1` | GigaChat 4: page-locks the routed experts (about 21 GB of RAM). |
