@@ -785,6 +785,16 @@ pub fn cold(b: &[u8]) {
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
 }
 
+/// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its
+/// page, not a readahead window. With the window each 96-byte row of a 15 GB table brought ~88 KB into the page
+/// cache, so a long prompt filled GBs of it and pushed out the experts that decode reads from the host.
+/// Nothing when the model fits in RAM (`fits_ram`).
+pub fn random_access(b: &[u8]) {
+    if fits_ram() { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 1); }
+}
+
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model
 /// larger than RAM keeps room there for the experts it still reads from the host. STRATA_NO_PAGEOUT turns it off.
 pub fn drop_cached(b: &[u8]) {
