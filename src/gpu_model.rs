@@ -258,6 +258,77 @@ impl DFlash2Selector {
         }
     }
 
+    fn select_path_topk(
+        &self,
+        anchor_tok: u32,
+        k_eff: usize,
+        topk: &[(u32, f32)],
+        k_top: usize,
+        short_ids: Option<&[u32]>,
+        h_proj: &[f32],
+        out_mult: f32,
+        smp: &mut Sampler,
+    ) -> anyhow::Result<(Vec<u32>, Vec<Vec<(usize, f32)>>)> {
+        let rank = self.rank;
+        let mut pred = anchor_tok;
+        let mut toks = Vec::with_capacity(k_eff);
+        let mut q_dists = Vec::new();
+        let mut pred_buf = [0f32; 256];
+        let mut succ_buf = [0f32; 256];
+        let mut q_buf = [0f32; 256];
+        let mut scores_buf = [0f32; 32];
+        let mut pred_heap = Vec::new();
+        let mut succ_heap = Vec::new();
+        let mut q_heap = Vec::new();
+        let mut scores_heap = Vec::new();
+        let pred_vec: &mut [f32] = if rank <= pred_buf.len() { &mut pred_buf[..rank] } else { pred_heap.resize(rank, 0.0); &mut pred_heap };
+        let succ_vec: &mut [f32] = if rank <= succ_buf.len() { &mut succ_buf[..rank] } else { succ_heap.resize(rank, 0.0); &mut succ_heap };
+        let q_vec: &mut [f32] = if rank <= q_buf.len() { &mut q_buf[..rank] } else { q_heap.resize(rank, 0.0); &mut q_heap };
+        let scores: &mut [f32] = if k_top <= scores_buf.len() { &mut scores_buf[..k_top] } else { scores_heap.resize(k_top, 0.0); &mut scores_heap };
+
+        for pos in 0..k_eff {
+            let row_cands = &topk[pos * k_top..(pos + 1) * k_top];
+            Self::dequant_codebook_row(&self.pred_raw, self.pred_ty, pred, rank, pred_vec);
+            let hp = &h_proj[pos * rank..(pos + 1) * rank];
+            for r in 0..rank {
+                q_vec[r] = pred_vec[r] * hp[r];
+            }
+            let mut best_i = 0usize;
+            let mut best_s = f32::NEG_INFINITY;
+            for (j, &(idx_u32, u)) in row_cands.iter().enumerate() {
+                let idx = idx_u32 as usize;
+                let tok_id = short_ids.map_or(idx_u32, |ids| ids[idx]);
+                Self::dequant_codebook_row(&self.succ_raw, self.succ_ty, tok_id, rank, succ_vec);
+                let dot: f32 = q_vec.iter().zip(succ_vec.iter()).map(|(&a, &b)| a * b).sum();
+                let s = u * out_mult + dot;
+                scores[j] = s;
+                if s > best_s {
+                    best_s = s;
+                    best_i = j;
+                }
+            }
+            if smp.temp <= 0.0 {
+                let chosen_idx = row_cands[best_i].0 as usize;
+                pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
+                toks.push(pred);
+            } else {
+                let (loc_i, q_local) = smp.draft_dist(&scores[..row_cands.len()])?;
+                let chosen_idx = row_cands[loc_i as usize].0 as usize;
+                pred = short_ids.map_or(chosen_idx as u32, |ids| ids[chosen_idx]);
+                toks.push(pred);
+                let q_mapped = q_local
+                    .into_iter()
+                    .map(|(j, p)| {
+                        let idx = row_cands[j].0 as usize;
+                        (short_ids.map_or(idx, |ids| ids[idx] as usize), p)
+                    })
+                    .collect();
+                q_dists.push(q_mapped);
+            }
+        }
+        Ok((toks, q_dists))
+    }
+
     fn select_path(
         &self,
         anchor_tok: u32,
@@ -3337,9 +3408,37 @@ impl<'a> GpuModel<'a> {
             let tail = self.tail();
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
             let row_len = short_ids.map_or(n_voc, |ids| ids.len());
-            let raw_logits = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * row_len)?;
+            let k_top = sel.top_k.min(row_len).max(1);
+            static CPU_TOPK_FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static TOPK_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let cpu_topk_force = *CPU_TOPK_FORCE.get_or_init(|| {
+                std::env::var_os("STRATA_DFLASH_CPU_TOPK").is_some_and(|v| !v.is_empty() && v != "0")
+            });
+            let topk_check = *TOPK_CHECK.get_or_init(|| {
+                std::env::var_os("STRATA_DFLASH_TOPK_CHECK").is_some_and(|v| !v.is_empty() && v != "0")
+            });
+            let gpu_topk = if !cpu_topk_force {
+                tail.gpu.topk_rows(tail.logits.addr(), row_len, k_eff, k_top)?
+            } else {
+                None
+            };
             let h_proj = tail.gpu.get::<f32>(&sel.h_proj, 0, k_eff * sel.rank)?;
-            let (sel_toks, sel_qdists) = sel.select_path(t, k_eff, &raw_logits, row_len, short_ids, &h_proj, out_mult, smp)?;
+            let (sel_toks, sel_qdists) = if let Some(topk) = gpu_topk
+                .filter(|t| t.len() == k_eff * k_top && t.iter().all(|&(idx, _)| (idx as usize) < row_len))
+            {
+                let res = sel.select_path_topk(t, k_eff, &topk, k_top, short_ids, &h_proj, out_mult, smp)?;
+                if topk_check && smp.temp <= 0.0 {
+                    let raw_logits = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * row_len)?;
+                    let cpu_res = sel.select_path(t, k_eff, &raw_logits, row_len, short_ids, &h_proj, out_mult, smp)?;
+                    if res.0 != cpu_res.0 {
+                        crate::say!("TOPK_CHECK MISMATCH: gpu={:?} cpu={:?}", res.0, cpu_res.0);
+                    }
+                }
+                res
+            } else {
+                let raw_logits = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * row_len)?;
+                sel.select_path(t, k_eff, &raw_logits, row_len, short_ids, &h_proj, out_mult, smp)?
+            };
             toks.extend_from_slice(&sel_toks);
             q_dists = sel_qdists;
         } else if greedy {

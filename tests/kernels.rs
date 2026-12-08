@@ -2974,3 +2974,83 @@ fn swiglu_q2_matches_two_swiglu_q() {
         eprintln!("{bk} swiglu_q2 bit-identical");
     }
 }
+
+#[test]
+fn topk_rows_matches_host() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let check = |rows: usize, n: usize, k: usize, data: &[f32]| {
+            let buf = up(gpu, data);
+            let got = match gpu.topk_rows(buf.addr(), n, rows, k).unwrap() {
+                Some(v) => v,
+                None => {
+                    assert_ne!(bk, "cuda", "{bk} topk_rows returned None for valid ({rows}x{n}, k={k})");
+                    return;
+                }
+            };
+            assert_eq!(got.len(), rows * k, "{bk} topk_rows len");
+            for r in 0..rows {
+                let mut ref_row: Vec<(u32, u32)> = data[r * n..(r + 1) * n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, v.to_bits()))
+                    .collect();
+                ref_row.sort_by(|a, b| f32::from_bits(b.1).total_cmp(&f32::from_bits(a.1)).then_with(|| a.0.cmp(&b.0)));
+                ref_row.truncate(k);
+                let got_row: Vec<(u32, u32)> = got[r * k..(r + 1) * k]
+                    .iter()
+                    .map(|&(i, v)| (i, v.to_bits()))
+                    .collect();
+                assert_eq!(got_row, ref_row, "{bk} topk_rows mismatch on ({rows}x{n}, k={k}) row {r}");
+            }
+            eprintln!("{bk} topk_rows ({rows}x{n}, k={k}): BIT-EXACT");
+        };
+
+        for &(rows, n, k) in &[(4usize, 143_038usize, 16usize), (3, 12, 12), (2, 1024, 16), (2, 4096, 24)] {
+            let mut data = vec![0f32; rows * n];
+            let mut st: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((rows as u64) << 16) ^ (n as u64) ^ (k as u64);
+            for v in &mut data {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *v = ((st as i32) as f32) * 1e-8;
+            }
+            // Inject exact ties to verify first-index tie-breaking.
+            if n >= 32 {
+                for r in 0..rows {
+                    let base = r * n;
+                    data[base + 7] = 42.5;
+                    data[base + n - 5] = 42.5;
+                    data[base + 13] = 42.5;
+                }
+            }
+            check(rows, n, k, &data);
+        }
+
+        // Edge IEEE-754 bit patterns: +NaN, -NaN, +/-inf, -0.0 vs +0.0 (must match f32::total_cmp).
+        let (rows, n, k) = (2usize, 64usize, 16usize);
+        let mut edge = vec![-1.0f32; rows * n];
+        for r in 0..rows {
+            let b = r * n;
+            edge[b + 1] = f32::NEG_INFINITY;
+            edge[b + 2] = -0.0;
+            edge[b + 3] = 0.0;
+            edge[b + 4] = f32::INFINITY;
+            edge[b + 5] = f32::from_bits(0x7fc0_0001); // +qNaN
+            edge[b + 6] = f32::from_bits(0xffff_ffff); // -qNaN (lowest total_cmp)
+            edge[b + 7] = 0.0;
+            edge[b + 8] = -0.0;
+            edge[b + 9] = f32::from_bits(0x7fc0_0001); // +qNaN tie
+        }
+        check(rows, n, k, &edge);
+        // All -qNaN (lowest total_cmp key 0u) must still beat the sentinel (idx == n).
+        check(1, 16, 16, &[f32::from_bits(0xffff_ffff); 16]);
+
+        // Out-of-bounds shapes must cleanly fall back to None.
+        let small = up(gpu, &[1.0f32; 64]);
+        assert!(gpu.topk_rows(small.addr(), 8, 1, 9).unwrap().is_none(), "{bk} k > n must return None");
+        assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
+        assert!(gpu.topk_rows(small.addr(), 4, 17, 1).unwrap().is_none(), "{bk} rows > 16 must return None");
+        assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
+    }
+}
