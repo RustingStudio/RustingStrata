@@ -1112,6 +1112,32 @@ QTYPES(DEF_DEQUANT)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
+        if constexpr (T == 30 && !P) { /* BF16 only: gemv_cfg_sk is the one source of rpw > 1 here */             \
+            if (rpw > 1) { /* split-K: rpw warps share a row, the block holds blockDim / 32 / rpw rows */        \
+                __shared__ float red[32];                                                                       \
+                int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
+                int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
+                int nsb = cols >> 8, per = (nsb + S - 1) / S, s0 = part * per, s1 = min(nsb, s0 + per);         \
+                const u8* wr = w + (size_t)min(r, rows - 1) * ROWB(cols, SBB);                                  \
+                float acc = 0.0f, v[8];                                                                         \
+                _Pragma("unroll 4")                                                                             \
+                for (int s = s0; s < s1; s++) {                                                                 \
+                    const float4* xs = (const float4*)(x + s * 256 + lane * 8);                                 \
+                    float4 a = xs[0], c = xs[1];                                                                \
+                    deq8<T>(wr + (size_t)s * SBB, lane, v);                                                     \
+                    acc += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; \
+                }                                                                                               \
+                acc = warp_sum(acc);                                                                            \
+                if (lane == 0) red[warp] = acc;                                                                 \
+                __syncthreads();                                                                                \
+                if (lane == 0 && part == 0 && r < rows) {                                                       \
+                    float t = 0.0f;                                                                             \
+                    for (int q = 0; q < S; q++) t += red[rl * S + q];                                           \
+                    y[r] = silu_out ? silu(t * sc) : t * sc;                                                    \
+                }                                                                                               \
+                return;                                                                                         \
+            }                                                                                                   \
+        }                                                                                                       \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc, silu_out); \

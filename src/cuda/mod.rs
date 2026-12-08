@@ -680,12 +680,44 @@ const HA_W: usize = 64 * 514;
 static HA_STAGE: std::sync::Mutex<Option<(Buf, Buf, Buf, Buf, Buf)>> = std::sync::Mutex::new(None);
 static CTX: std::sync::Mutex<Vec<(u64, u64, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// `STRATA_KPROF`: device time of every kernel launch (CUDA events around it), summed by kernel name and launch shape
+/// and printed when the `Gpu` drops. Debugging only: no graphs, and every launch waits for the stream. On a V100 the
+/// total stayed within ~5% of the graphed decode time (Qwen4-35B-A3B: 10.8 vs 11.35 ms a token).
+static KPROF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
+static KPROF_T: std::sync::Mutex<BTreeMap<String, (f64, u64)>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn kprof_dump() {
+    let t = KPROF_T.lock().unwrap();
+    let mut v: Vec<_> = t.iter().collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let tot: f64 = v.iter().map(|e| e.1.0).sum();
+    eprintln!("kprof: {:<44} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
+    for (n, (ms, c)) in v.iter().take(30) {
+        eprintln!("kprof: {:<44} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
+    }
+    eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
+}
+
 macro_rules! launch {
     ($g:expr, $name:expr, $cfg:expr, $($a:expr),* $(,)?) => {{
         let f = $g.f($name);
         let mut b = $g.st().launch_builder(f);
         $( let v = $a; b.arg(&v); )*
+        let kt = if *KPROF {
+            let fl = Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+            Some(CudaTimer { stream: $g.st().clone(), start: $g.st().record_event(fl)?, end: $g.ctx.new_event(fl)? })
+        } else { None };
         unsafe { b.launch($cfg) }.with_context(|| format!("launch {}", $name))?;
+        if let Some(mut kt) = kt {
+            kt.stop()?;
+            $g.stream.synchronize().and_then(|_| $g.side.synchronize())?;
+            let d = kt.elapsed()?;
+            let mut m = KPROF_T.lock().unwrap();
+            let cf = $cfg;
+            let e = m.entry(format!("{} g{}x{}z{} b{}", $name, cf.grid_dim.0, cf.grid_dim.1, cf.grid_dim.2, cf.block_dim.0)).or_insert((0.0, 0));
+            e.0 += d.as_secs_f64() * 1000.0;
+            e.1 += 1;
+        }
         if *SYNC_EACH {
             $g.stream.synchronize().and_then(|_| $g.side.synchronize()).with_context(|| format!("kernel {} failed", $name))?;
         }
@@ -1076,6 +1108,18 @@ impl Gpu {
         }
         let (rpw, wpb) = (Self::rpw(rows, cols, k), Self::gemv_block(k) as usize / 32);
         (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
+    }
+
+    /// Split-K for a BF16 matrix of few long rows (qwen4exp's hyper-connection down/inject, 256 + 4 rows of 8192): one
+    /// warp a row left 256 warps on a V100's 80 SMs, too few loads in flight. 4 warps share a row (`gemv_bf16` with
+    /// rpw > 1, partial sums through shared memory): 16.2 -> 13.4 us a call. Opt-in, because the sum order differs
+    /// from one warp a row (rounding only) and the default output stays bit for bit: `STRATA_SK=1` or `4` takes
+    /// 4 warps a row, `STRATA_SK=2|8` sets them; unset or anything else keeps the one-warp-a-row kernel.
+    fn gemv_cfg_sk(ty: GgmlType, rows: usize, cols: usize) -> Option<(LaunchConfig, i32)> {
+        if ty != GgmlType::BF16 || rows >= 4096 || cols < 4096 || cols % 256 != 0 { return None; }
+        let s: usize = match std::env::var("STRATA_SK").ok()?.parse().ok()? { 1 => 4, s => s };
+        if ![2, 4, 8].contains(&s) { return None; }
+        Some((cfg((rows as u32, 1), 32 * s as u32, 0), s as i32))
     }
 
     fn grid(n: usize) -> LaunchConfig { cfg((n.div_ceil(256) as u32, 1), 256, 0) }
@@ -1554,7 +1598,7 @@ impl Backend for Gpu {
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
-        if *SYNC_EACH || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
+        if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let r = f();
         let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -1689,7 +1733,7 @@ impl Backend for Gpu {
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
@@ -1706,7 +1750,7 @@ impl Backend for Gpu {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
         if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(a.ty, a.rows, a.cols, 1);
+        let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
         launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
         Ok(true)
@@ -3039,6 +3083,7 @@ static LIVE_GPUS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if *KPROF { kprof_dump(); }
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
             for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
