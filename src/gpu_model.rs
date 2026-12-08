@@ -1105,16 +1105,20 @@ impl<'a> GpuModel<'a> {
 
         let k = k.min(gpu.verify_rows() - 1);
         // Paged KV streaming (--kv-stream): this part's full-attention layers take their KV from a paged pool
-        // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), no drafts
-        // (k == 0 covers the MTP head, DFlash and the external draft), no host-KV layers, and a non-turbo KV mode
-        // (the paged store does not rotate yet). QSA models qualify: each layer streams its selected pages into its
-        // the shared ring slot just before its attention (Stage C). The pool is allocated before the layers so their kc/vc
-        // stay empty; one that does not fit falls back to contiguous.
+        // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), drafts
+        // limited to the MTP head (the `nextn` block at layer n_layer keeps its own contiguous cache ‒ `kv_pl.get`
+        // is None past the model's layers ‒ while DFlash and an external draft model do not compose), no host-KV
+        // layers, and a non-turbo KV mode (the paged store does not rotate yet). QSA models qualify: each layer
+        // streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
+        // allocated before the layers so their kc/vc stay empty; one that does not fit falls back to contiguous.
         let kv_stream = std::env::var_os("STRATA_KV_STREAM").is_some();
         let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
             || ["STRATA_KV_K", "STRATA_KV_V"].iter().any(|e| std::env::var(e).ok().is_some_and(|v| v.starts_with("turbo")));
         let host_kv = (0..c.n_layer).any(crate::host_attn::on_host);
-        let mut paged_kv = kv_stream && ns == 1 && k == 0 && !host_kv && !turbo_kv;
+        // The MTP head composes with the paged pool (its layer's contiguous cache is the kv_pl.get fallback);
+        // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
+        let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
+        let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !turbo_kv;
         if kv_stream && !paged_kv {
             let why = if ns > 1 { format!("--parallel {ns} slots") }
                 else if k > 0 { "a draft model".to_string() } else if host_kv { "host-KV layers".to_string() }
@@ -1196,8 +1200,10 @@ impl<'a> GpuModel<'a> {
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     // The paged pool holds these layers' KV instead (kvrt Some): the contiguous caches stay empty.
-                    kc: if paged_kv { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
-                    vc: if paged_kv { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
+                    // The MTP head layer (il == n_layer) keeps its contiguous cache even under the paged pool
+                    // (kv_pl covers only the model's layers; the head's KV is its own), so only paged layers empty.
+                    kc: if paged_kv && il < c.n_layer { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
+                    vc: if paged_kv && il < c.n_layer { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
                     qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1764,10 +1770,12 @@ impl<'a> GpuModel<'a> {
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
         }
-        // The KV figure: the paged pool's VRAM when it is on (the pool slots per layer + the one shared ring slab),
-        // else the contiguous caches' bytes.
+        // The KV figure: the paged pool's VRAM when it is on (the pool slots per layer + the one shared ring slab,
+        // + the MTP head's own contiguous cache — its layer keeps one even under the pool), else the contiguous
+        // caches' bytes.
         let kv_bytes = match kvrt.as_ref() {
-            Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row) }
+            Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)
+                + if mtp { (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 } else { 0 } },
             None => (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
         };
         crate::say!(

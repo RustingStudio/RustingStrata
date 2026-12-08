@@ -1119,9 +1119,10 @@ fn serve_parallel_smoke() {
 
 /// A multi-turn conversation on the GPU under `--kv-stream`: the second request continues the first's history, and
 /// the server's parked-state path must not touch the paged layers' empty contiguous caches (their KV lives in the
-/// pool — nothing is parked under `--kv-stream`). The `--mtp 2` pass adds the draft head, whose layer sits past the
-/// model's layers: it must not index past the paged pool's per-layer table (it keeps a contiguous cache). Model-
-/// and GPU-gated like `serve_parallel_smoke`.
+/// pool — nothing is parked under `--kv-stream`). The `--mtp 2` pass adds the draft head, which composes with the
+/// paged pool: its layer sits past the model's layers and keeps a contiguous cache (`kv_pl.get` is None there), so
+/// it must not index past the paged pool's per-layer table. Both passes must log the paged pool (never the
+/// "--kv-stream is not used here" fallback). Model- and GPU-gated like `serve_parallel_smoke`.
 #[test]
 fn serve_kv_stream_multi_turn() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -1131,12 +1132,17 @@ fn serve_kv_stream_multi_turn() {
     use std::io::{Read, Write};
     for extra in [Vec::<&str>::new(), vec!["--mtp", "2"]] {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let log = std::env::temp_dir().join(format!("strata_kv_stream_serve_{}.log", std::process::id()));
+        let lf = std::fs::File::create(&log).unwrap();
+        let lf2 = lf.try_clone().unwrap();
         let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model"]).arg(&model)
             .args(["--gpu", "--kv", "q8", "--ctx", "4096", "--kv-stream", "--kv-resident-mib", "64",
                     "--vram-margin", "0", "--addr", &addr])
             .args(&extra)
             .env_remove("STRATA_API_KEY")
+            .stdout(std::process::Stdio::from(lf))
+            .stderr(std::process::Stdio::from(lf2))
             .spawn().unwrap();
         let result = (|| -> Result<(), String> {
             let mut up = false;
@@ -1169,6 +1175,12 @@ fn serve_kv_stream_multi_turn() {
         let _ = p.kill();
         let _ = p.wait();
         result.unwrap_or_else(|e| panic!("serve with {extra:?}: {e}"));
+        // The server took the paged path (never the contiguous fallback), and did not panic.
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert!(log.contains("paged pool"), "serve with {extra:?} did not log the paged pool");
+        assert!(!log.contains("not used here"), "serve with {extra:?} fell back to the contiguous caches");
+        assert!(!log.contains("panicked"), "serve with {extra:?} panicked");
     }
 }
 
