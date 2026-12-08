@@ -1715,6 +1715,31 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// Vision encoder attention: the scalar `vit_attn` of `kernels.cu` (32 query rows a block, 4 wave32 waves). CUDA's
+    /// tensor-core variant needs m16n8k16, which gfx11/12 do not have, so this is the only one. The head dim is capped at 117 (48 KiB of LDS), as on CUDA.
+    fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        let smem = (64 * hd + 32 * (hd + 1) + 1024) * 4;
+        anyhow::ensure!(hd > 0 && smem <= 48 << 10, "vit_attn: head dim {hd} not supported");
+        launch!(self, "vit_attn", cfg((n.div_ceil(32) as u32, nh as u32), 128, smem as u32),
+            q, k, v, out, n as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "vit_norm", cfg((rows as u32, 1), 256, 0), x, out, w, b, n as i32, eps);
+        Ok(())
+    }
+
+    fn vit_bias(&self, y: u64, stride: usize, bias: u64, rows: usize, cols: usize, act: i32) -> anyhow::Result<()> {
+        launch!(self, "vit_bias", cfg((cols.div_ceil(256) as u32, rows as u32), 256, 0), y, stride as i32, bias, cols as i32, act);
+        Ok(())
+    }
+
+    fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
+        launch!(self, "vit_rope", cfg((n as u32, 1), 256, 0), x, nh as i32, hd as i32, m as i32, mx as i32, base);
+        Ok(())
+    }
+
     /// Absorbed MLA attention. CUDA's prompt kernel (`mla_attn_tc`) needs m16n8k16, which Wave32 cards (gfx11/12) do
     /// not have; a prompt or split queries take `mla_attn_wmma` instead, the same kernel on the WMMA matrix cores.
     /// Without WMMA (`STRATA_HIP_WMMA=0`, `STRATA_MLA_SIMT`, an unsupported shape) the one-wave-a-head kernel runs
@@ -2159,6 +2184,84 @@ mod tests {
             eprintln!("nt {nt} sel {sel} split {split}: max |diff| {worst:e} of max |want| {scale:e}");
             assert!(worst < 1e-3, "nt {nt} sel {sel} split {split}: max |diff| {worst} (max |want| {scale})");
         }
+    }
+
+    /// The vision-encoder kernels against the CPU encoder's maths: layer norm, bias with SiLU, the Qwen3-VL RoPE and the
+    /// unmasked attention, on a 10x8-patch grid (2x2 merge blocks, 80 tokens: three key tiles, the last partial) with 5 heads of 72.
+    #[test]
+    fn vit_ops_match_cpu() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (mx, my, m, nh, hd) = (5usize, 4usize, 2usize, 5usize, 72usize);
+        let n = mx * my * m * m;
+        let mut st = 5u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let put = |v: &[f32]| { let b = g.alloc(4 * v.len()).unwrap(); g.put(v, &b, 0).unwrap(); b };
+        let close = |name: &str, got: &[f32], want: &[f64], tol: f64| {
+            let scale = want.iter().fold(0f64, |a, w| a.max(w.abs()));
+            let worst = got.iter().zip(want).fold(0f64, |a, (g, w)| a.max((*g as f64 - w).abs()));
+            eprintln!("{name}: max |diff| {worst:e} of {scale:e}");
+            assert!(worst <= tol * scale.max(1.0), "{name}: max |diff| {worst} of {scale}");
+        };
+        // layer norm
+        let (rows, d) = (7usize, 1152usize);
+        let x: Vec<f32> = (0..rows * d).map(|_| 3.0 * rnd() + 0.5).collect();
+        let (w, b): (Vec<f32>, Vec<f32>) = ((0..d).map(|_| 1.0 + rnd()).collect(), (0..d).map(|_| rnd()).collect());
+        let (gx, gw, gb, go) = (put(&x), put(&w), put(&b), g.alloc(4 * rows * d).unwrap());
+        g.vit_norm(gx.addr(), go.addr(), gw.addr(), gb.addr(), rows, d, 1e-6).unwrap();
+        g.sync().unwrap();
+        let want: Vec<f64> = (0..rows * d).map(|i| {
+            let r = &x[i / d * d..i / d * d + d];
+            let mean = r.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
+            let var = r.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / d as f64;
+            (x[i] as f64 - mean) / (var + 1e-6).sqrt() * w[i % d] as f64 + b[i % d] as f64
+        }).collect();
+        close("vit_norm", &g.get::<f32>(&go, 0, rows * d).unwrap(), &want, 1e-5);
+        // bias + SiLU, rows 300 floats apart over 260 columns
+        let (rows, stride, cols) = (5usize, 300usize, 260usize);
+        let y: Vec<f32> = (0..rows * stride).map(|_| 4.0 * rnd()).collect();
+        let bias: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+        let (gy, gbias) = (put(&y), put(&bias));
+        g.vit_bias(gy.addr(), stride, gbias.addr(), rows, cols, 4).unwrap();
+        g.sync().unwrap();
+        let got: Vec<f32> = g.get(&gy, 0, rows * stride).unwrap();
+        let want: Vec<f64> = (0..rows * stride).map(|i| {
+            let (r, c) = (i / stride, i % stride);
+            if c >= cols { return y[i] as f64 }
+            let v = (y[r * stride + c] + bias[c]) as f64;
+            v / (1.0 + (-v).exp())
+        }).collect();
+        close("vit_bias silu", &got, &want, 1e-5);
+        // RoPE
+        let x: Vec<f32> = (0..n * nh * hd).map(|_| 2.0 * rnd()).collect();
+        let gx = put(&x);
+        g.vit_rope(gx.addr(), n, nh, hd, m, mx, 10000.0).unwrap();
+        g.sync().unwrap();
+        let mut want = x.clone();
+        for t in 0..n {
+            let (dx, dy, blk) = (t % m, (t / m) % m, t / (m * m));
+            let (px, py) = ((blk % mx) * m + dx, (blk / mx) * m + dy);
+            for h in 0..nh { let o = (t * nh + h) * hd; crate::ops::rope_vision(&mut want[o..o + hd], py as i32, px as i32, 10000.0); }
+        }
+        close("vit_rope", &g.get::<f32>(&gx, 0, n * nh * hd).unwrap(), &want.iter().map(|&v| v as f64).collect::<Vec<_>>(), 1e-4);
+        // attention
+        let sz = n * nh * hd;
+        let (q, k, v): (Vec<f32>, Vec<f32>, Vec<f32>) = ((0..sz).map(|_| rnd()).collect(), (0..sz).map(|_| rnd()).collect(), (0..sz).map(|_| rnd()).collect());
+        let (gq, gk, gv, go) = (put(&q), put(&k), put(&v), g.alloc(4 * sz).unwrap());
+        let scale = 1.0 / (hd as f32).sqrt();
+        g.vit_attn(gq.addr(), gk.addr(), gv.addr(), go.addr(), n, nh, hd, scale).unwrap();
+        g.sync().unwrap();
+        let mut want = vec![0f64; sz];
+        for h in 0..nh {
+            for i in 0..n {
+                let s: Vec<f64> = (0..n).map(|j| (0..hd).map(|d| q[(i * nh + h) * hd + d] as f64 * k[(j * nh + h) * hd + d] as f64).sum::<f64>() * scale as f64).collect();
+                let mx_ = s.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = s.iter().map(|x| (x - mx_).exp()).collect();
+                let z: f64 = e.iter().sum();
+                for d in 0..hd { want[(i * nh + h) * hd + d] = (0..n).map(|j| e[j] / z * v[(j * nh + h) * hd + d] as f64).sum(); }
+            }
+        }
+        close("vit_attn", &g.get::<f32>(&go, 0, sz).unwrap(), &want, 1e-4);
     }
 
     /// Lightning-indexer scores (64 heads of 128) against an f64 reference: a prompt (`idx_score`, or `idx_score_wmma`
