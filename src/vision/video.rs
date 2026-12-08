@@ -345,14 +345,22 @@ impl FrameReader {
     pub fn frame(&mut self, want: i32) -> anyhow::Result<Option<&[u8]>> {
         if self.last == Some(want) { return Ok(Some(&self.frame)); }
         while self.pos < want {
-            if !read_frame(&mut self.out, &mut self.frame)? { return Ok(None); }
+            if !read_frame(&mut self.out, &mut self.frame)? { return self.end_of_stream(); }
             self.pos += 1;
         }
         anyhow::ensure!(self.pos == want, "video: frame {want} is behind the decoder at {}", self.pos);
-        if !read_frame(&mut self.out, &mut self.frame)? { return Ok(None); }
+        if !read_frame(&mut self.out, &mut self.frame)? { return self.end_of_stream(); }
         self.pos += 1;
         self.last = Some(want);
         Ok(Some(&self.frame))
+    }
+
+    /// The pipe ended on a frame boundary: that is the end of the video only when ffmpeg exited cleanly.
+    fn end_of_stream(&mut self) -> anyhow::Result<Option<&[u8]>> {
+        self.out.take();
+        let status = self.child.wait().context("wait for ffmpeg")?;
+        anyhow::ensure!(status.success(), "ffmpeg exited with {status} after {} frames", self.pos);
+        Ok(None)
     }
 }
 
@@ -365,14 +373,20 @@ impl Drop for FrameReader {
     }
 }
 
-/// Read one RGB24 frame; `false` at a clean end of stream.
-fn read_frame(out: &mut Option<std::process::ChildStdout>, buf: &mut [u8]) -> anyhow::Result<bool> {
+/// Read one RGB24 frame; `false` at an end of stream on a frame boundary. A frame cut short is an error.
+fn read_frame<R: Read>(out: &mut Option<R>, buf: &mut [u8]) -> anyhow::Result<bool> {
     let Some(stdout) = out else { return Ok(false) };
-    match stdout.read_exact(buf) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(e).context("read a frame from ffmpeg"),
+    let mut got = 0;
+    while got < buf.len() {
+        match stdout.read(&mut buf[got..]) {
+            Ok(0) if got == 0 => return Ok(false),
+            Ok(0) => anyhow::bail!("ffmpeg ended in the middle of a frame ({got} of {} bytes)", buf.len()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e).context("read a frame from ffmpeg"),
+        }
     }
+    Ok(true)
 }
 
 /// Decode, sample and encode a video into one image token group per pair of frames.
@@ -414,6 +428,19 @@ mod tests {
     fn indices_of(n_src: i32, fps: f32) -> Vec<i32> {
         let n = sample_count(n_src, fps);
         sample_indices(n_src, n)
+    }
+
+    #[test]
+    fn a_frame_cut_short_is_an_error() {
+        let mut buf = [0u8; 6];
+        let mut src = Some(std::io::Cursor::new(vec![1u8; 12]));
+        assert!(read_frame(&mut src, &mut buf).unwrap());
+        assert!(read_frame(&mut src, &mut buf).unwrap());
+        assert!(!read_frame(&mut src, &mut buf).unwrap(), "a boundary end is a clean end");
+        let mut cut = Some(std::io::Cursor::new(vec![1u8; 9]));
+        assert!(read_frame(&mut cut, &mut buf).unwrap());
+        let err = read_frame(&mut cut, &mut buf).unwrap_err().to_string();
+        assert!(err.contains("3 of 6"), "{err}");
     }
 
     #[test]
