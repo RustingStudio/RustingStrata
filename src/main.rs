@@ -6390,7 +6390,20 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
     if r.expert_bytes_per_token() > 0 {
-        rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
+        // Prefill fills the expert cache; eight decode steps then initialize the decode kernels and GPU state so the
+        // first real reply is not the one paying that one-time cost.
+        rusting_strata::serve::warm_up(&tok, |ids| {
+            let extra = 8usize.min(engine.ctx.saturating_sub(ids.len()));
+            let warm = r.prefill(ids).and_then(|_| {
+                let t = *ids.last().unwrap_or(&0);
+                for _ in 0..extra { r.step(t)?; }
+                r.reset()
+            });
+            if let Err(e) = warm {
+                let _ = r.reset();
+                say!("warm-up: {e:#}");
+            }
+        })?;
     }
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
     g.start_deferred_preload();
