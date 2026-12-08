@@ -1263,6 +1263,8 @@ impl Backend for Vk {
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
+    fn batch_overlaps(&self) -> bool { true }
+
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.0.st().batch = true;
