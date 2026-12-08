@@ -192,6 +192,35 @@ Caveats:
 
 [Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](qwen4-long-context-results.md).
 
+## Qwen4-35B-A3B UD-IQ2_S on RX 6800 XT (RADV/gfx1030, uncensored cvec)
+
+- Machine: AMD Radeon RX 6800 XT 16 GB (`gfx1030`, RADV Mesa 26.3.1), Ryzen 5 5600X, 31 GB RAM; the service runs in
+  `ai.slice` with 4 logical CPUs.
+- File: `Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf` (13.4 GB); serving adds the uncensored vector
+  `qwen4-35b-a3b-cvec-nht.gguf` in `project` mode, layers 1-39.
+- Service: `--gpu --backend vulkan --ctx 131072 --kv q4 --chunk 2048 --mtp 0 --short 32 --vram-margin 512`.
+  All **10,240/10,240 experts** are resident: 720 MB KV, 611 MB prefill scratch, 10,928 MB experts, 3,335 MB
+  weights/state. The prefill path uses the 24 KiB single-buffer `gemmi_dp` change and the phase temperatures
+  (`--think-temp 0.9 --answer-temp 0.6`).
+- Fixed greedy prompts, two runs each, warm GPU: 32K prefill **1,414.8 tok/s**, decode **97.5 tok/s**; 63K prefill
+  **1,197.5 tok/s**, decode **96.2 tok/s**. Idle after `auto`: ~44 W; sustained prefill: ~2,443 MHz sclk, 285-290 W,
+  92-97 °C junction.
+- Two slots at 64K each (same 720 MB total KV) keep all experts resident: one stream 104.5 tok/s; two concurrent
+  streams 78.0-83.9 tok/s each, **135.7 tok/s aggregate**. Two slots at 96K spill 200 experts to CPU
+  (10,040/10,240) and are slower: 96.3 single, 131.2 aggregate. `STRATA_KV_HOST=3|all` with
+  `STRATA_HA_NO_STAGE=1` did **not** free VRAM on this Vulkan backend (10,005/10,240 experts, unchanged 16.64 GB
+  used), so it is not a capacity fix here.
+- Calibration with the command defaults (ctx 4096, `--kv f16`, prose, pp 128/512/2048, 30-minute budget) took 22
+  samples and 198 s: baseline 1,006 prefill / 106.0 decode tok/s; best `mtp=2, short=129`, score 1.255, measured
+  392.5 prefill / 180.3 decode tok/s. The chunk search contained only 4096 because the longest pp (2048) did not
+  reach the default chunk, so this run does **not** compare 2048; production pins `--chunk 2048 --mtp 0 --short 32`
+  and ignores those calibration fields. It is not a 128K/q4 calibration.
+- Negative results: chunk 1408 (L2-fitting) lost 7-9% prefill; the register-prefetch `gemmi` variant lost ~3%
+  decode; the 25.5 KiB `gemm_f` variant was flat prefill and lost ~3% decode; KV padding to 256 B was worse than the
+  current 144 B rows. Decode RGP counters show 12.25% L2 hit (2.95M misses) versus 92.61% on a prefill dispatch,
+  with L0 77.94%, L1 3.79%, instruction/scalar ~99.5%, and zero LDS bank conflicts: decode is weight-stream/latency
+  bound, not line-alignment bound.
+
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
 - File: two-shard GGUF. Shard 1 is 39,225,954,592 B (SHA-256

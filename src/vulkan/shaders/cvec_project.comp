@@ -1,0 +1,19 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Control-vector projection (Strata --cvec-mode project): one workgroup per (stream c, token t) of the residual
+// stacks. h <- h - s * (h . v_layer) * v_layer, exactly cvec_kernel's mode 0 in the C++ engine.
+layout(push_constant) uniform P { F32 r; F32 dir; uint n; uint hc; uint layer; uint on; float scale; } p;
+shared float red[256];
+void main() {
+    if (p.on == 0u) return;
+    uint t = gl_WorkGroupID.y, c = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint off = (t * p.hc + c) * p.n, vo = p.layer * p.n;
+    float dot = 0.0;
+    for (uint d = tid; d < p.n; d += 256u) dot += p.r.v[off + d] * p.dir.v[vo + d];
+    red[tid] = dot;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+    float f = p.scale * red[0];
+    for (uint d = tid; d < p.n; d += 256u) p.r.v[off + d] -= f * p.dir.v[vo + d];
+}

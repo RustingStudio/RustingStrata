@@ -265,6 +265,8 @@ the tokens of the reply, and not inside a tool call.
 | Flag | Default | What it does |
 |---|---|---|
 | `--temp T` | 0 | Sampling temperature. |
+| `--think-temp T` | unset (`--temp`) | Temperature while the reply is inside `<think>`. A request's `think_temperature` overrides it. |
+| `--answer-temp T` | unset (`--temp`) | Temperature after `</think>`. A request's `answer_temperature` overrides it. |
 | `--top-k K` | 0 (all) | Samples only from the K most likely tokens. |
 | `--top-p P` | 1 | Top-p. |
 | `--min-p P` | 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
@@ -437,6 +439,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | `chat_template_kwargs.enable_thinking` | Thinking on or off. Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`. |
 | `reasoning_effort` | `"none"` turns thinking off on every model. It has priority over `enable_thinking`. |
 | `thinking_budget`, `chat_template_kwargs.thinking_budget` | Overrides `--thinking-budget`. Anthropic: `thinking.budget_tokens`. |
+| `think_temperature`, `answer_temperature` | Per-request phase temperatures; override `--think-temp` and `--answer-temp`. |
 | `chat_template_kwargs.preserve_thinking` | Overrides `--preserve-thinking`. |
 
 - `model`: replies in progress end first, and the request is answered after the load. An unknown name is answered by

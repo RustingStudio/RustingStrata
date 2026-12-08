@@ -863,8 +863,16 @@ impl<'a> Model<'a> {
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
-        let mut emb = vec![0f32; self.cfg.n_embd];
-        self.ple_read(&rows, &mut emb);
+        self.ple_prefetch(&rows);
+        self.ple_gather(&rows)
+    }
+
+    /// Gather the table rows of one token or of a whole chunk, head after head (rows.len() * n_embd_ple floats).
+    pub fn ple_gather(&self, rows: &[u64]) -> Vec<f32> {
+        if rows.is_empty() { return Vec::new(); }
+        let d = self.cfg.n_embd_ple;
+        let mut emb = vec![0f32; rows.len() * d];
+        self.ple_read(rows, &mut emb);
         emb
     }
 
@@ -872,7 +880,6 @@ impl<'a> Model<'a> {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
         let mut buf = Vec::new();
         for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
             match direct.map(|f| f.read(*r as usize, &mut buf)) {
@@ -881,6 +888,27 @@ impl<'a> Model<'a> {
                 None => table.row(*r as usize, e),
             }
         }
+    }
+
+    /// Queue the mapped pages of the PLE rows into the page cache before the gather faults them in. No-op with
+    /// O_DIRECT rows (they bypass the cache) or a table not in this file.
+    pub fn ple_prefetch(&self, rows: &[u64]) {
+        if rows.is_empty() { return; }
+        if self.ple.as_ref().and_then(|p| p.direct.as_ref()).is_some() { return; }
+        let Ok(t) = self.w.get("per_layer_token_embd.weight") else { return };
+        let (rb, base, len) = (t.row_bytes(), t.data.as_ptr() as usize, t.data.len());
+        let mut sorted: Vec<usize> = rows.iter().map(|&r| r as usize).filter(|&r| r * rb < len).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        // Coalesce adjacent rows into one madvise range and step 128 KB windows (will_need).
+        let (mut a, mut e) = (usize::MAX, 0usize);
+        for r in sorted {
+            let (ra, rn) = (base + r * rb, rb.min(len - r * rb));
+            if a == usize::MAX { (a, e) = (ra, ra + rn); }
+            else if ra <= e { e = e.max(ra + rn); }
+            else { crate::weights::will_need(a, e - a); (a, e) = (ra, ra + rn); }
+        }
+        if a != usize::MAX { crate::weights::will_need(a, e - a); }
     }
 
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the

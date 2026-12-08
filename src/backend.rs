@@ -6,7 +6,7 @@ use crate::weights::Tensor;
 use std::any::Any;
 
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
-pub const ATT_SPLITS: usize = 32;
+pub const ATT_SPLITS: usize = 128;
 /// Splits of the one-head-per-block decode attention used below ATT_GQA_MIN positions.
 pub const ATT_SPLITS_1: usize = 16;
 /// Positions from which decode attention shares K/V loads across a GQA group (break-even measured near 2K).
@@ -676,6 +676,11 @@ pub trait Backend: Send {
     fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// `hc_write` and then `rms_norm_streams` of the streams it wrote (into `xn`), in one launch where the backend can.
     /// `cnt`: `nt` zeroed u32 the fused kernel uses (and leaves zero) to clear `out` after every stream read it.
+    /// GPU profiler: tag later dispatches with the model layer (STRATA_VK_PROF builds).
+    fn prof_layer(&self, _l: u32) {}
+    /// GPU profiler: clear totals when the STRATA_VK_PROF_RESET file exists (then remove it).
+    fn prof_reset_step(&self) {}
+
     fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
         let _ = cnt;
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
@@ -689,6 +694,8 @@ pub trait Backend: Send {
     }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
+    /// Residual control-vector projection: r[t][c] -= scale * (r[t][c] . dir[layer]) * dir[layer].
+    fn cvec_project(&self, _r: u64, _dir: u64, _layer: usize, _n: usize, _hc: usize, _nt: usize, _scale: f32, _on: u32) -> anyhow::Result<()> { anyhow::bail!("{}: control-vector projection not implemented", self.name()) }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.
     fn ple_gate(&self, _key: u64, _query: u64, _value: u64, _gated: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: PLE not implemented", self.name()) }
     /// PLE conv and residual add for nt tokens at positions step[0] .. (rows of d); `ring`: 16 rows of d.

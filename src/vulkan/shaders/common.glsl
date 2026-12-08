@@ -152,9 +152,10 @@ void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
         if (abs(y - qf) >= 0.5) qf += sign(y);  // roundf: halves away from zero
         uint nib = uint(clamp(int(qf), -7, 7) + 8);
         uint pair = nib | (subgroupShuffleXor(nib, 1u) << 4);
-        uint w = e % hd, r = e / hd * (hd / 2 + hd / 16);
-        if ((w & 1u) == 0u) U8(uint64_t(c)).v[r + w / 2] = uint8_t(pair);
-        if ((w & 31u) == 0u) c.v[(r + hd / 2) / 2 + w / 32] = uint16_t(f2h(d));
+        // 18-byte blocks: 16 B packed nibbles then the f16 scale, one stream per row (llama q4_0 layout)
+        uint w = e % hd, r = e / hd * (hd / 32u * 18u), b = w / 32u;
+        if ((w & 1u) == 0u) U8(uint64_t(c)).v[r + b * 18u + (w & 31u) / 2u] = uint8_t(pair);
+        if ((w & 31u) == 0u) c.v[(r + b * 18u + 16u) / 2u] = uint16_t(f2h(d));
         return;
     }
     float d = rcp_d(warp_max(abs(x)), 127.0), y = d == 0.0 ? 0.0 : rcp_d(x, d), q = trunc(y);
@@ -174,9 +175,10 @@ float ldkv(U16 c, uint off, uint hd, uint mode) {
         return rh(fma(float(q), d, mn));
     }
     if (mode == 2u) {
-        uint w = off % hd, r = off / hd * (hd / 2 + hd / 16), b = uint(U8(uint64_t(c)).v[r + w / 2]);
-        float d = unpackHalf2x16(uint(c.v[(r + hd / 2) / 2 + w / 32])).x;
-        int q = int((w & 1u) == 0u ? (b & 15u) : (b >> 4)) - 8;
+        uint w = off % hd, r = off / hd * (hd / 32u * 18u), bl = w / 32u;
+        uint byte = uint(U8(uint64_t(c)).v[r + bl * 18u + (w & 31u) / 2u]);
+        float d = unpackHalf2x16(uint(c.v[(r + bl * 18u + 16u) / 2u])).x;
+        int q = int((w & 1u) == 0u ? (byte & 15u) : (byte >> 4)) - 8;
         return rh(float(q) * d);
     }
     uint w = off % hd, r = off / hd * (hd + hd / 16);
@@ -193,9 +195,10 @@ uint ldkv2(U16 c, uint off, uint hd, uint mode) {
         return packHalf2x16(vec2(rh(fma(float(s & 3u), d, mn)), rh(fma(float(s >> 2), d, mn))));
     }
     if (mode == 2u) {
-        uint w = off % hd, r = off / hd * (hd / 2 + hd / 16), b = uint(U8(uint64_t(c)).v[r + w / 2]);
-        float d = unpackHalf2x16(uint(c.v[(r + hd / 2) / 2 + w / 32])).x;
-        return packHalf2x16(vec2(rh(float(int(b & 15u) - 8) * d), rh(float(int(b >> 4) - 8) * d)));
+        uint w = off % hd, r = off / hd * (hd / 32u * 18u), bl = w / 32u;
+        uint byte = uint(U8(uint64_t(c)).v[r + bl * 18u + (w & 31u) / 2u]);
+        float d = unpackHalf2x16(uint(c.v[(r + bl * 18u + 16u) / 2u])).x;
+        return packHalf2x16(vec2(rh(float(int(byte & 15u) - 8) * d), rh(float(int(byte >> 4) - 8) * d)));
     }
     uint w = off % hd, r = off / hd * (hd + hd / 16), b = uint(c.v[(r + w) / 2]);
     float d = unpackHalf2x16(uint(c.v[(r + hd) / 2 + w / 32])).x;
@@ -213,8 +216,9 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
     if (mode == 2u) {
-        uint w = off % hd, r = off / hd * (hd / 2 + hd / 16), b = uint(c.v[(r + w / 2) / 2]);
-        float16_t d = uint16BitsToHalf(c.v[(r + hd / 2) / 2 + w / 32]);
+        uint w = off % hd, r = off / hd * (hd / 32u * 18u), bl = w / 32u;
+        uint b = uint(c.v[(r + bl * 18u + (w & 31u) / 2u) / 2u]);
+        float16_t d = uint16BitsToHalf(c.v[(r + bl * 18u + 16u) / 2u]);
         precise f16vec2 m = f16vec2(1032.0hf);
         precise f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m) * d;
         precise f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m) * d;

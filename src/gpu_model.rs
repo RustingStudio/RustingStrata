@@ -502,13 +502,34 @@ struct MtpHead {
     pend: Vec<u32>,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
     adapt_window: u16,
-    /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
+    /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
     short_oob: std::cell::Cell<usize>,
     use_short: std::cell::Cell<bool>,
+}
+
+/// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
+/// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
+fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
+    if k <= 1 { return k; }
+    let low = if partially_resident {
+        hits12 < if is_eagle { 7 } else { 11 }
+    } else {
+        hits12 <= 2 && hits6 == 0
+    };
+    if low { 1 } else { k }
+}
+
+/// Whether a rejected speculative step should be followed by plain/one-token bypass steps.
+fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
+    if partially_resident {
+        if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }
+    } else {
+        adaptive_draft_len(2, hits12, hits6, false, is_eagle) == 1
+    }
 }
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
@@ -525,8 +546,14 @@ type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
 pub const SNAP_MAX: usize = 16;
 pub const SNAP_STRIDE: usize = 4;
 
+/// Loaded control vector (--cvec-mode project): one unit direction per steered layer.
+struct Cvec { dir: GpuTensor, first: usize, last: usize, scale: f32 }
+impl Cvec { fn covers(&self, il: usize) -> bool { il >= self.first && il <= self.last }
+            fn on(&self, il: usize) -> u32 { self.covers(il) as u32 } }
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    cvec: Option<Cvec>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -1432,15 +1459,23 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let mtp = mtp_head;
+        let cvec = load_cvec(&*gpu, m)?;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, cvec, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+    }
+
+    /// Apply the loaded control vector to residual stacks `r` (stride hc*n_embd) for `layer`.
+    fn cvec_apply(&self, r: u64, layer: usize, nt: usize) -> anyhow::Result<()> {
+        let Some(cv) = &self.cvec else { return Ok(()) };
+        let (c, g) = (&self.m.cfg, &self.gpu);
+        g.cvec_project(r, cv.dir.ptr, layer - cv.first, c.n_embd, c.hc_n, nt, cv.scale, cv.on(layer))
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2825,8 +2860,10 @@ impl<'a> GpuModel<'a> {
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
+        g.prof_reset_step();
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
+            g.prof_layer(il as u32);
             if from != Some(il) {
                 if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -3536,8 +3573,8 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
-        let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
-            && std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
+        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
@@ -3547,7 +3584,7 @@ impl<'a> GpuModel<'a> {
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
         // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || partial_moe && h.adapt_skip > 0 {
+        if k == 0 || adaptive && h.adapt_skip > 0 {
             if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
@@ -3560,7 +3597,11 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
-        let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
+        let k_eff = if adaptive {
+            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
+        } else {
+            k
+        };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
@@ -3587,7 +3628,9 @@ impl<'a> GpuModel<'a> {
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
         h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
-        if partial_moe && n == 0 && (if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }) {
+        if adaptive && n == 0
+            && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
+        {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
         toks.truncate(n + 1);
@@ -4018,11 +4061,16 @@ impl<'a> GpuModel<'a> {
             // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
             // something else reads the stacks first.
             let pend = self.hc_pend.take();
+            // The deferred write is layer il-1's (the previous forward's last layer at il == 0): steer it before
+            // anything reads the stacks, and keep the write unfused in that case.
+            let pend_layer = if il == 0 { c.n_layer.saturating_sub(1) } else { il - 1 };
+            let steer = pend != 0 && self.cvec.as_ref().is_some_and(|cv| cv.covers(pend_layer));
             let pre = (pend != 0).then_some((pend, true));
-            if pre.is_some() && (l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
+            if pre.is_some() && (steer || l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
+                if steer { self.cvec_apply(x, pend_layer, nt)?; }
             }
-            let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
+            let pre = pre.filter(|_| !steer && l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
             if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
@@ -4588,7 +4636,10 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally, KV_START};
+    use super::{
+        adaptive_draft_len, adaptive_pause_after_miss, GpuModel, split_ends, split_shares, tally,
+        KV_START,
+    };
     use crate::gguf::Gguf;
     use crate::model::Model;
 
@@ -4763,6 +4814,21 @@ mod tests {
     fn routing_tally_of_a_resident_layer_has_no_miss() {
         let r: Vec<(i32, f32, i32)> = (0..8).map(|e| (e, 0.125, e)).collect();
         assert_eq!(tally(&r), (8, 0));
+    }
+
+    #[test]
+    fn adaptive_spec_keeps_depth_until_acceptance_collapses() {
+        // Fully resident: one bad step does not throw away MTP depth.
+        assert_eq!(adaptive_draft_len(4, 12, 12, false, false), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 2, false, false), 4);
+        // Fully resident, sustained collapse: one draft, then pause.
+        assert_eq!(adaptive_draft_len(4, 2, 0, false, false), 1);
+        assert!(adaptive_pause_after_miss(2, 0, false, false));
+        // Partial MoE keeps the stricter threshold; no draft slot stays no draft.
+        assert_eq!(adaptive_draft_len(4, 10, 10, true, false), 1);
+        assert_eq!(adaptive_draft_len(4, 11, 11, true, false), 4);
+        assert_eq!(adaptive_draft_len(4, 7, 7, true, true), 4);
+        assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
@@ -4993,4 +5059,36 @@ mod tests {
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
     if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+}
+
+
+/// Load a control-vector GGUF for `--cvec-mode project` from the environment (bring-up wiring):
+/// STRATA_CVEC=file, STRATA_CVEC_SCALE (default 1.0), STRATA_CVEC_RANGE "first last" (default 1..n_layer-1).
+fn load_cvec(gpu: &dyn Backend, m: &Model) -> anyhow::Result<Option<Cvec>> {
+    let Ok(path) = std::env::var("STRATA_CVEC") else { return Ok(None) };
+    let path = std::path::PathBuf::from(path);
+    let scale: f32 = std::env::var("STRATA_CVEC_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (first, last) = match std::env::var("STRATA_CVEC_RANGE").ok().and_then(|v| {
+        let mut it = v.split_whitespace();
+        Some((it.next()?.parse::<usize>().ok()?, it.next()?.parse::<usize>().ok()?))
+    }) {
+        Some(r) => r,
+        None => (1, m.cfg.n_layer.saturating_sub(1)),
+    };
+    anyhow::ensure!(first <= last && last < m.cfg.n_layer, "STRATA_CVEC_RANGE {first} {last} outside 0..{} layers", m.cfg.n_layer);
+    let g = crate::gguf::Gguf::open(&path).with_context(|| format!("control vector {}", path.display()))?;
+    let n = m.cfg.n_embd;
+    let count = last - first + 1;
+    let mut bytes = Vec::with_capacity(count * n * 4);
+    for il in first..=last {
+        let t = g.tensors.get(&format!("direction.{il}"))
+            .with_context(|| format!("control vector {}: no direction.{il}", path.display()))?;
+        anyhow::ensure!(t.ty == 0 && t.dims.len() == 1 && t.dims[0] as usize == n,
+            "control vector direction.{il}: type {} dims {:?}, expected F32[{n}]", t.ty, t.dims);
+        bytes.extend_from_slice(g.bytes(t));
+    }
+    let t = crate::weights::Tensor { ty: crate::quant::GgmlType::F32, cols: n, rows: count, data: &bytes, scale: 1.0 };
+    let dir = gpu.upload(&t)?;
+    crate::say!("control vector: {} directions, layers {}..{}, scale {scale}", count, first, last);
+    Ok(Some(Cvec { dir, first, last, scale }))
 }

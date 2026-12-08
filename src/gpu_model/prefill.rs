@@ -385,7 +385,12 @@ impl GpuModel<'_> {
         self.kv_need(self.cur, self.pos + n)?;
         let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
         let pe: Vec<f32> = if self.ple_ring.is_some() {
-            ids[..n].iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect()
+            // All rows of the chunk first, one page-cache prefetch pass, then the gather: a long prompt asks for
+            // ~16 rows per token and the gather must not fault them in one at a time.
+            let mut rows: Vec<u64> = Vec::with_capacity(n * 16);
+            for &tk in &ids[..n] { rows.extend(self.m.ple_rows(&mut self.ple_prev, tk)); }
+            self.m.ple_prefetch(&rows);
+            self.m.ple_gather(&rows)
         } else {
             vec![]
         };
@@ -551,7 +556,7 @@ impl GpuModel<'_> {
             reused.push(n);
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
-        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
+        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, 32);
         let (mut out, mut first) = (vec![], true);
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
@@ -759,7 +764,9 @@ impl GpuModel<'_> {
                 Ok(())
             })
         };
+        g.prof_reset_step();
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            g.prof_layer(il as u32);
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -1362,7 +1369,10 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?;
+                        if self.cvec.is_some() { self.cvec_apply(x, il, t)?; }
+                    }
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;

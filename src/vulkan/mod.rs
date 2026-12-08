@@ -39,6 +39,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
+    ("gemm_f16_dp", include_bytes!("spv/gemm_f16_dp.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
@@ -54,6 +55,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
+    ("cvec_project", include_bytes!("spv/cvec_project.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
@@ -296,7 +298,7 @@ struct State {
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
-    prof: Option<(vk::QueryPool, Vec<&'static str>, HashMap<&'static str, (u64, usize)>)>,
+    prof: Option<(vk::QueryPool, Vec<(&'static str, u16)>, HashMap<(&'static str, u16), (u64, usize)>)>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -320,11 +322,12 @@ impl Drop for Inner {
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| **k != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+            let all: f64 = v.iter().filter(|(k, _)| k.0 != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
             eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
-            for (n, (ticks, c)) in v {
+            for ((name, layer), (ticks, c)) in v {
                 let ns = *ticks as f64 * scale;
-                eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
+                let label = if *layer == u16::MAX { format!("{name}") } else { format!("{name}@L{layer}") };
+                eprintln!("prof {label:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
             }
         }
         unsafe {
@@ -783,7 +786,7 @@ impl Inner {
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
                     if i > 0 && t[2 * i] >= t[2 * i - 1] {
-                        let g = tot.entry("_barrier_gap").or_default();
+                        let g = tot.entry(("_barrier_gap", u16::MAX)).or_default();
                         g.0 += t[2 * i] - t[2 * i - 1];
                         g.1 += 1;
                     }
@@ -921,6 +924,9 @@ impl Vk {
     /// writes out quantized into xq when not null).
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
         ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
+        // QSA selects at most ~2051 cells (indexer budget 2048, kpool 4): 65 splits of one 32-cell block.
+        // The shader then gives every split exactly one block; dense decode uses the caller's split count.
+        let splits = if sel != 0 { 65 } else { splits };
         let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
         if self.0.llama != 0 {  // one head per workgroup, merged as the attn_decode splits (empty ones weigh 0)
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
@@ -976,7 +982,7 @@ impl Vk {
                 ("moe_down_combine", Some(11)) => "moe_down_combine:Q3_K",
                 _ => name,
             };
-            unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
+            unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push((label, PROF_LAYER.load(std::sync::atomic::Ordering::Relaxed))); } } }
         Ok(())
     }
 
@@ -1068,7 +1074,8 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
-            self.run(if !self.0.coop { "gemm_f_dp" } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
+            let gname = if !self.0.coop { if std::env::var_os("STRATA_NO_ACC16").is_none() { "gemm_f16_dp" } else { "gemm_f_dp" } } else if sm { "gemm_fs" } else { "gemm_f" };
+            self.run(gname, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
             return Ok(());
@@ -1110,7 +1117,23 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 }
 
 #[allow(unused_variables)]
+/// GPU profiler layer tag (u16::MAX = no layer) and the optional reset-file path (`STRATA_VK_PROF_RESET`).
+static PROF_LAYER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(u16::MAX);
+static PROF_RESET: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
 impl Backend for Vk {
+    fn prof_layer(&self, l: u32) { PROF_LAYER.store(l.min(u16::MAX as u32 - 1) as u16, std::sync::atomic::Ordering::Relaxed); }
+    fn prof_reset_step(&self) {
+        let p = PROF_RESET.get_or_init(|| std::env::var_os("STRATA_VK_PROF_RESET").map(std::path::PathBuf::from));
+        if let Some(p) = p {
+            if p.exists() {
+                let mut st = self.0.st();
+                if let Some((_, _, tot)) = &mut st.prof { tot.clear(); }
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
     fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
@@ -1668,7 +1691,7 @@ impl Backend for Vk {
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        let default = 1usize << 28; // unsliced at chunk 2048 up to ~128K; slices beyond that (amdgpu 10 s reset).
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
         let sliced = per_slice < t;
@@ -1680,7 +1703,7 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !self.0.coop {
-                if self.0.dp_tile {
+                if self.0.dp_tile && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
                     let g = nh / nkv;
@@ -1724,6 +1747,9 @@ impl Backend for Vk {
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> { self.run("hc_silu", &[], [n.div_ceil(256), 1, 1], &[&x, &sc, &(n as u32)]) }
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
+    }
+    fn cvec_project(&self, r: u64, dir: u64, layer: usize, n: usize, hc: usize, nt: usize, scale: f32, on: u32) -> anyhow::Result<()> {
+        self.run("cvec_project", &[], [hc, nt, 1], &[&r, &dir, &(n as u32), &(hc as u32), &(layer as u32), &on, &scale])
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
