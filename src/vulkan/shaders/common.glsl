@@ -124,6 +124,17 @@ layout(constant_id = 0) const bool LLAMA_Q8 = false;
 layout(constant_id = 15) const uint KV_MODE = 0u;   // K cache: 0 f16, 1 q8, 2 q4, 3 q2, 4 turbo4, 5 turbo3, 6 turbo2
 layout(constant_id = 16) const uint VKV_MODE = 0u;  // V cache: same encoding
 #include "tq.glsl"
+// Paged KV row resolution (the PAGED kernels): the logical position i -> its physical row index + whether its page
+// streams (a ring-slot page, read from the ring base) or is resident (a pool page, read from the K/V base). Table 0:
+// the contiguous cache, phys = i. The same resolution ink_attn_paged's paged_phys does, including the absent-page
+// guard: an entry at the i32 minimum marker clamps to ring page 0, so a stray entry cannot form a wild pointer.
+void kv_resolve(uint i, uint64_t table, uint page_size, out uint phys, out bool ring) {
+    if (table == 0) { phys = i; ring = false; return; }
+    int slot = I32(uint64_t(table)).v[i / page_size];
+    uint sp = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
+    phys = sp * page_size + i % page_size;
+    ring = slot < 0;
+}
 // Store x at value offset e; with quantized KV the 32 lanes of the subgroup hold one 32-value block.
 void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
     if (mode == 0u) { c.v[e] = uint16_t(f2h(x)); return; }

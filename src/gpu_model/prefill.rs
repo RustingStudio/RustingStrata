@@ -714,6 +714,21 @@ impl GpuModel<'_> {
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
+        // Paged KV: this chunk's placement (the written cells' pages resident for every layer, victims written back,
+        // saved pages reloaded); each Attn layer's attended pages stream + its table uploads in its branch below
+        // (a QSA layer's selection is not known until its turn). Image/batch rows keep contiguous caches (the runtime
+        // is single-sequence). Before the self borrows below; its sync lands the previous chunk's attention (a ring
+        // slot must not refill while it reads).
+        let (pos0, nt0) = (self.pos, toks.len());
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
+        let mut stream_ms = 0.0f64;
+        if self.kvrt.is_some() {
+            anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
+            let t0 = std::time::Instant::now();
+            self.kv_stream_ubatch(pos0, nt0)?;
+            stream_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_compute = std::time::Instant::now();
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -1070,6 +1085,19 @@ impl GpuModel<'_> {
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    // The paged pool's bases + this layer's page table when its KV lives in it (table 0: contiguous).
+                    // The MTP head layer (il == n_layer) is outside kv_pl: its KV stays contiguous.
+                    let kv_pl = self.kv_pl.get(il).copied().flatten();
+                    let pl = kv_pl.unwrap_or(0);
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
+                        (Some(rt), Some(pl)) => {
+                            let lay = &rt.pool.layout;
+                            (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
+                             self.ptables[pl].addr(), lay.page_size)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
+                    };
+                    let paged = table != 0;
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
@@ -1078,7 +1106,18 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if paged {
+                        // The store runs before the QSA block below: that block's indexer scratch aliases this
+                        // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
+                        // first. Its table is fresh: the placement-only table (the written pages' current slots,
+                        // uploaded here); the layer's attention reads the full table re-uploaded after its
+                        // selection streams (below).
+                        let place = self.kvrt.as_ref().unwrap().placement_table(self.pos + t);
+                        self.gpu.put(&place, &self.ptables[pl], 0)?;
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                    } else {
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    }
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
@@ -1087,7 +1126,8 @@ impl GpuModel<'_> {
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
                     // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
-                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    // The gather kernel reads the contiguous caches, so a paged layer keeps the mask path.
+                    let gather = gather && !paged && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
@@ -1118,24 +1158,58 @@ impl GpuModel<'_> {
                         _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
-                            (sk.addr(), sv.addr())
+                    if paged {
+                        // This layer's attended non-resident pages stream into its own ring slot here, and its full
+                        // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
+                        // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
+                        // back from the device; every bit set is a dense row, cells clamped to the context); rows
+                        // without a mask yet (or a dense layer) attend every cell so far. The window tail and the
+                        // chunk's own cells always attend.
+                        let n_kv = self.pos + t;
+                        let mut attended: Vec<usize> = Vec::new();
+                        if qm != 0 {
+                            let b = self.qsa.as_ref().unwrap();
+                            let mut raw = vec![0u8; 4 * t * mw];
+                            self.gpu.dtoh(&b.mask, 0, &mut raw)?;
+                            for r in 0..t {
+                                for w in 0..mw {
+                                    let at = 4 * (r * mw + w);
+                                    let mut word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+                                    while word != 0 {
+                                        let blk = w * 32 + word.trailing_zeros() as usize;
+                                        word &= word - 1;
+                                        attended.extend((4 * blk..(4 * blk + 4).min(n_kv)).map(|c| c as usize));
+                                    }
+                                }
+                            }
+                        } else {
+                            attended.extend(0..n_kv);
                         }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                    };
-                    if qsel.0 != 0 {
-                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
-                        // table, not this slot's cache, and rows never take the gather gate).
-                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
-                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
-                    } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        attended.extend(self.pos..self.pos + t);
+                        if win > 0 { attended.extend((n_kv - win)..n_kv); }
+                        self.paged_table_for(pl, &attended, n_kv)?;
+                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
+                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {
-                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        let (kca, vca) = match &self.kv_stage {
+                            Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                                let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
+                                g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
+                                g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                                (sk.addr(), sv.addr())
+                            }
+                            _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        };
+                        if qsel.0 != 0 {
+                            // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                            // table, not this slot's cache, and rows never take the gather gate).
+                            g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                                  1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                        } else if rows.is_none() {
+                            g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        } else {
+                            g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        }
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
@@ -1529,6 +1603,9 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+        }
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt0} tok: stream {stream_ms:.2} ms, layers {:.2} ms", t_compute.elapsed().as_secs_f64() * 1e3);
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);

@@ -2,7 +2,12 @@
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // Store `total` values (consecutive tokens of n each, heads of hd) of k and v into the caches from position step[0].
-layout(push_constant) uniform P { F32 k; F32 v; U16 kc; U16 vc; I32 step; uint n; uint total; uint hd; } p;
+// PAGED: the caches are the layer's pool K/V (pool_k/pool_v in the contiguous call's place); the cell of each token is
+// resolved through the page table (written pages are resident by `prepare`, so the table entry is its pool slot) and
+// the value lands at the pool's physical row, `phys * n + i % n` ‒ the same position-major row layout the contiguous
+// cache and the paged attention kernels use.
+layout(constant_id = 1) const bool PAGED = false;
+layout(push_constant) uniform P { F32 k; F32 v; U16 kc; U16 vc; I32 step; uint n; uint total; uint hd; U32 page_table; uint page_size; } p;
 shared float kq[128], vq[128];
 // A 128-value WHT group is gathered as 4*lane+j so all five butterfly stages stay inside one warp.
 void rotate(inout float s[128], uint gbase, uint lane, bool inv) {
@@ -15,6 +20,12 @@ void main() {
     uint tid = gl_LocalInvocationID.x, i = gl_WorkGroupID.x * 256u + tid;
     uint e = uint(p.step.v[0]) * p.n + i;
     bool valid = i < p.total;
+    if (PAGED && valid) {
+        // The token's cell through the page table (resident: its entry is the pool slot), the pool's physical row.
+        uint phys; bool rk;
+        kv_resolve(uint(p.step.v[0]) + i / p.n, uint64_t(p.page_table), p.page_size, phys, rk);
+        e = phys * p.n + i % p.n;
+    }
     float kv = valid ? p.k.v[i] : 0.0, vv = valid ? p.v.v[i] : 0.0;
     kq[tid] = kv; vq[tid] = vv;
     barrier();

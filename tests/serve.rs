@@ -1117,6 +1117,61 @@ fn serve_parallel_smoke() {
     }
 }
 
+/// A multi-turn conversation on the GPU under `--kv-stream`: the second request continues the first's history, and
+/// the server's parked-state path must not touch the paged layers' empty contiguous caches (their KV lives in the
+/// pool — nothing is parked under `--kv-stream`). The `--mtp 2` pass adds the draft head, whose layer sits past the
+/// model's layers: it must not index past the paged pool's per-layer table (it keeps a contiguous cache). Model-
+/// and GPU-gated like `serve_parallel_smoke`.
+#[test]
+fn serve_kv_stream_multi_turn() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    for extra in [Vec::<&str>::new(), vec!["--mtp", "2"]] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--kv", "q8", "--ctx", "4096", "--kv-stream", "--kv-resident-mib", "64",
+                    "--vram-margin", "0", "--addr", &addr])
+            .args(&extra)
+            .env_remove("STRATA_API_KEY")
+            .spawn().unwrap();
+        let result = (|| -> Result<(), String> {
+            let mut up = false;
+            for _ in 0..3000 {
+                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
+                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                    let mut s = String::new();
+                    let _ = c.read_to_string(&mut s);
+                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                }
+                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !up { return Err("server did not become healthy within 300 s".into()) }
+            let ask = |body: &str| -> String {
+                let mut c = std::net::TcpStream::connect(&addr).unwrap();
+                write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let mut s = String::new();
+                c.read_to_string(&mut s).unwrap();
+                s
+            };
+            let t1 = ask(r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#);
+            if !t1.contains("200 OK") || !t1.contains("\"choices\"") { return Err(format!("first turn: {t1}")) }
+            let t2 = ask(r#"{"messages":[{"role":"user","content":"Reply with one word."},{"role":"assistant","content":"OK"},{"role":"user","content":"Now another word."}],"max_tokens":4}"#);
+            if !t2.contains("200 OK") || !t2.contains("\"choices\"") { return Err(format!("second turn: {t2}")) }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        result.unwrap_or_else(|e| panic!("serve with {extra:?}: {e}"));
+    }
+}
+
 #[test]
 fn assistant_last_message_is_continued() {
     let m = vec![Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];

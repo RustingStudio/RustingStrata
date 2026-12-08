@@ -1,0 +1,255 @@
+//! gpu_model's paged KV end to end (`--kv-stream`): the same model, prompt and greedy decode under the contiguous and
+//! the paged pool must land on the same tokens ‒ the paged kernels are bit-identical to the contiguous ones over the
+//! same values (tests/kv_paged_attn.rs), so the whole path (paged store, paged attention, and the streaming
+//! coordination: prepare → write-back → reload → stream-ins → page table) must not move the logits.
+//! The model is a small synthetic dense `qwen3` built on disk (the model.rs `sensenova_loop` test's pattern), so the
+//! test needs no external model file: 16 all-attention layers, n_embd 64, 8 query heads of 256 over 2 KV heads (the
+//! qwen4exp cache geometry: hd 256, GQA 8:2), ff 128, vocab 32, deterministic pseudo-random f32 weights. q8 K/V (the
+//! paged cache's target mode): a K/V row is 512*17/16 = 544 bytes, so one layer's K+V page is 2*544*256 = 278528
+//! bytes ‒ past the 64 KiB inline-copy limit, so the stream-ins take the backend's staging path, as the real model's
+//! do. The 16 layers' 4456448-byte slot fits STRATA_KV_RESIDENT_MIB=5 exactly once (one resident pool slot), and
+//! STRATA_KV_RING_PAGES=8 keeps the ring slots small (2.2 MB a layer). The context spans 8 pages (ctx 2048): the
+//! prefill chunks evict the early pages, whose KV writes back to the host store and streams back through the ring in
+//! later ubatches (several pages at a time, as a long context's attended set does); every decode step streams the
+//! evicted pages again. Vulkan only (the paged kernels' home backend; the CUDA/HIP mirror follows). Serialized
+//! around Vk::new like the kv tests.
+mod common;
+use rusting_strata::{backend::Backend, gguf::Gguf, gpu_model::GpuModel, kv_stream::PAGE_SIZE, model::Model, ops};
+
+const N_LAYER: usize = 16;
+const N_EMBD: usize = 64;
+const N_HEAD: usize = 8;
+const N_KV: usize = 2;
+const HD: usize = 256;
+const N_FF: usize = 128;
+const VOCAB: usize = 32;
+const CTX: usize = 2048;
+const CHUNK: usize = 256;
+const N_IDS: usize = 1024;
+const NSTEP: usize = 6;
+
+/// Build the synthetic dense qwen3 GGUF in `dir` (tensor dims in the ggml order the codebase uses: `[in, out]`,
+/// `token_embd` `[n_embd, vocab]`), deterministic values, F32. `qsa`: add the QSA indexer (its four weight sets per
+/// layer + the `attention.indexer.*` metadata), so `qsa_on` fires and the selection-driven streaming path runs.
+/// Returns the file path.
+fn build_model(dir: &std::path::Path, qsa: bool) -> std::path::PathBuf {
+    let mut kvs = Vec::new();
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+    let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+    let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+    s(&mut kvs, "general.architecture", "qwen3");
+    u(&mut kvs, "qwen3.block_count", N_LAYER as u32);
+    u(&mut kvs, "qwen3.embedding_length", N_EMBD as u32);
+    u(&mut kvs, "qwen3.feed_forward_length", N_FF as u32);
+    u(&mut kvs, "qwen3.attention.head_count", N_HEAD as u32);
+    u(&mut kvs, "qwen3.attention.head_count_kv", N_KV as u32);
+    u(&mut kvs, "qwen3.attention.key_length", HD as u32);
+    w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &(1e-6f32).to_le_bytes());
+    // The rope's rotated dims, as real models carry it (Qwen4-35B-A3B: 64 of its 256-dim heads). Without it the
+    // config defaults n_rot to head_dim (256) — wider than the indexer's 128-dim heads: qsa_pool would read shared
+    // memory past its 128 floats and rope_neox would rotate across head rows, so the selection would race.
+    u(&mut kvs, "qwen3.rope.dimension_count", 64);
+    let mut n_kv = 9;  // the entries above
+    if qsa {
+        // The indexer: 4 heads of 128 (the GPU kernels' QSA_H/QSA_D), top_k 8 (2 blocks + the tail): the selection
+        // path fires from position 12 on, as the mask/sel read-backs and their streaming exercise.
+        u(&mut kvs, "qwen3.attention.indexer.head_count", 4);
+        u(&mut kvs, "qwen3.attention.indexer.key_length", 128);
+        u(&mut kvs, "qwen3.attention.indexer.top_k", 8);
+        n_kv += 3;
+    }
+
+    let mut hdr = Vec::new();
+    let mut body = Vec::new();
+    let mut seed = 1usize;
+    let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(0u32.to_le_bytes()); // F32
+        hdr.extend((body.len() as u64).to_le_bytes());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        for i in 0..n {
+            let v = if scale == 0.0 { 1.0f32 } else { (((seed * 31 + i * 17 + 7) % 97) as f32 - 48.0) * scale };
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        seed += 1;
+        while body.len() % 32 != 0 { body.push(0); }
+    };
+    add_t("token_embd.weight", &[N_EMBD as u64, VOCAB as u64], 0.02);
+    add_t("output_norm.weight", &[N_EMBD as u64], 0.0);
+    add_t("output.weight", &[N_EMBD as u64, VOCAB as u64], 0.02);
+    for il in 0..N_LAYER {
+        add_t(&format!("blk.{il}.attn_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.post_attention_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_k_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q.weight"), &[N_EMBD as u64, (N_HEAD * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_k.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_v.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_output.weight"), &[(N_HEAD * HD) as u64, N_EMBD as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_gate.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_up.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_down.weight"), &[N_FF as u64, N_EMBD as u64], 0.01);
+        if qsa {
+            // The indexer's weights: k_proj out of QSA_D (the pooled key dim), q_proj out of QSA_H * QSA_D (the
+            // query heads), and the two 128-value norms.
+            add_t(&format!("blk.{il}.indexer.k_proj.weight"), &[N_EMBD as u64, 128], 0.01);
+            add_t(&format!("blk.{il}.indexer.q_proj.weight"), &[N_EMBD as u64, 512], 0.01);
+            add_t(&format!("blk.{il}.indexer.q_norm.weight"), &[128], 0.0);
+            add_t(&format!("blk.{il}.indexer.k_norm.weight"), &[128], 0.0);
+        }
+    }
+    let n_tensors = 3 + N_LAYER * (if qsa { 15 } else { 11 });
+    let mut gg = Vec::new();
+    gg.extend(b"GGUF");
+    gg.extend(3u32.to_le_bytes());
+    gg.extend((n_tensors as u64).to_le_bytes());
+    gg.extend((n_kv as u64).to_le_bytes());
+    gg.extend(&kvs);
+    gg.extend(&hdr);
+    while gg.len() % 32 != 0 { gg.push(0); }
+    gg.extend(&body);
+    let p = dir.join("paged_qwen3.gguf");
+    std::fs::write(&p, &gg).unwrap();
+    p
+}
+
+/// One run: load the synthetic model with (or without) the paged pool, chunk-prefill the ids, then greedy-decode
+/// `NSTEP` tokens. The paged run sets the single-slot resident budget; `ring` caps each layer's ring slot's pages
+/// (a scattered QSA selection can span many pages, so the QSA run raises it). Returns the greedy tokens (the prompt's
+/// next + `NSTEP` decoded) and the last prompt token's logits.
+fn run(p: &std::path::Path, kv_stream: bool, ring: usize) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+    unsafe {
+        std::env::set_var("STRATA_KV_K", "q8");
+        std::env::set_var("STRATA_KV_V", "q8");
+        std::env::set_var("STRATA_KV", "q8");
+        std::env::set_var("STRATA_KV_Q8", "1");
+        if kv_stream {
+            std::env::set_var("STRATA_KV_STREAM", "1");
+            // One slot: the 16 layers' K+V slot (4456448 bytes) fits 5 MB exactly once, so the context's early pages
+            // evict and the eviction write-back + the ring stream-ins run for real, several pages at a time. The ring
+            // slots stay small (8 pages a layer) so the test fits beside other GPU work.
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", "5");
+            std::env::set_var("STRATA_KV_RING_PAGES", &ring.to_string());
+        } else {
+            std::env::remove_var("STRATA_KV_STREAM");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+            std::env::remove_var("STRATA_KV_RING_PAGES");
+        }
+    }
+    let g = Gguf::open(p)?;
+    let m = Model::load(&g)?;
+    // The ids cycle through the small vocab (they need not be unique); the prompt must span both pages so page 1 is
+    // written (and page 0 evicted + streamed back), and fit the context with the decode steps.
+    let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
+    assert!(ids.len() > PAGE_SIZE, "prompt {} tokens must exceed one page ({PAGE_SIZE})", ids.len());
+    assert!(ids.len() + NSTEP + 2 <= CTX, "prompt {} tokens + {NSTEP} steps exceed ctx {CTX}", ids.len());
+    let vk = common::vk_new()?;
+    let gpu: Box<dyn Backend> = Box::new(vk);
+    let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
+    assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
+    let pre = gm.prefill(&ids)?;
+    let mut toks = vec![ops::argmax(&pre) as u32];
+    for _ in 0..NSTEP {
+        let lg = gm.step(toks[toks.len() - 1])?;
+        toks.push(ops::argmax(&lg) as u32);
+    }
+    unsafe {
+        std::env::remove_var("STRATA_KV_K");
+        std::env::remove_var("STRATA_KV_V");
+        std::env::remove_var("STRATA_KV");
+        std::env::remove_var("STRATA_KV_Q8");
+        std::env::remove_var("STRATA_KV_STREAM");
+        std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+        std::env::remove_var("STRATA_KV_RING_PAGES");
+    }
+    Ok((toks, pre))
+}
+
+#[test]
+fn gpu_model_paged_kv_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let dir = std::env::temp_dir().join(format!("strata_paged_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, false);
+    let (toks_c, pre_c) = run(&p, false, 8).unwrap();
+    let (_, pre_c2) = run(&p, false, 8).unwrap();
+    let (toks_p, pre_p) = run(&p, true, 8).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let diff2 = pre_c.iter().zip(&pre_c2).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("dense contiguous-vs-contiguous max |dlogit| {diff2:.6}");
+    // The prompt's logits: the same ops over the same cache bytes (the paged store writes them identically), so they
+    // must match to rounding; the greedy tokens must match exactly.
+    let range = pre_c.iter().fold(f32::MIN, |a, &b| a.max(b)) - pre_c.iter().fold(f32::MAX, |a, &b| a.min(b));
+    let diff = pre_c.iter().zip(&pre_p).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("last prompt token: argmax {} vs {}, max |dlogit| {diff:.6} (range {range:.2}); tokens {:?}",
+        ops::argmax(&pre_c), ops::argmax(&pre_p), &toks_p);
+    assert!(diff < 1e-4, "last prompt logits differ by {diff} (range {range})");
+    assert_eq!(toks_c, toks_p, "greedy tokens differ between the contiguous and the paged KV");
+}
+
+/// The same parity end to end with the QSA indexer on: every layer selects its top blocks + the tail, and the
+/// selection-driven streaming runs (the prefill mask and the decode sel read-backs, the per-layer tables, the
+/// resident/streamed mix under eviction). The paged run must still land the contiguous one's tokens ‒ the selection
+/// sets and the pages they resolve to are the same on both sides.
+#[test]
+fn gpu_model_paged_qsa_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let dir = std::env::temp_dir().join(format!("strata_paged_qsa_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, true);
+    let (toks_c, pre_c) = run(&p, false, 8).unwrap();
+    let (toks_c2, pre_c2) = run(&p, false, 8).unwrap();
+    let (toks_p, pre_p) = run(&p, true, 16).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let range = pre_c.iter().fold(f32::MIN, |a, &b| a.max(b)) - pre_c.iter().fold(f32::MAX, |a, &b| a.min(b));
+    let diff = pre_c.iter().zip(&pre_p).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    let diff2 = pre_c.iter().zip(&pre_c2).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("contiguous-vs-contiguous max |dlogit| {diff2:.6}; tokens equal {}", toks_c == toks_c2);
+    eprintln!("QSA last prompt token: argmax {} vs {}, max |dlogit| {diff:.6} (range {range:.2}); tokens {:?}",
+        ops::argmax(&pre_c), ops::argmax(&pre_p), &toks_p);
+    assert!(diff < 1e-4, "QSA paged logits differ by {diff} (range {range})");
+    assert_eq!(toks_c, toks_p, "QSA greedy tokens differ between the contiguous and the paged KV");
+}
+
+/// The QSA selection's run-to-run determinism at model scale: two contiguous runs of the same model and prompt must
+/// land the same masks and the same logits, bit for bit. (A model whose rope.dimension_count exceeds the indexer's
+/// head dim makes qsa_pool read shared memory past its rows and rope_neox rotate across head rows — the selection
+/// then races — so the model must carry a sane rope.dimension_count, as build_model now does.)
+#[test]
+fn qsa_selection_is_deterministic_e2e() {
+    let _gpu = common::gpu_lock();
+    let dir = std::env::temp_dir().join(format!("strata_qsa_det_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir, true);
+    unsafe {
+        std::env::set_var("STRATA_KV_K", "q8");
+        std::env::set_var("STRATA_KV_V", "q8");
+        std::env::set_var("STRATA_KV_Q8", "1");
+        std::env::remove_var("STRATA_KV_STREAM");
+    }
+    let probe = |p: &std::path::Path| -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+        let g = Gguf::open(p)?;
+        let m = Model::load(&g)?;
+        let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
+        let vk = common::vk_new()?;
+        let gpu: Box<dyn Backend> = Box::new(vk);
+        let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
+        // One chunk only: the parity must not depend on later chunks' state.
+        let pre = gm.prefill(&ids[..CHUNK.min(ids.len())])?;
+        Ok((gm.qsa_mask_dbg(CHUNK * 16), pre))
+    };
+    let (mask1, pre1) = probe(&p).unwrap();
+    let (mask2, pre2) = probe(&p).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let mask_diff = mask1.iter().zip(&mask2).filter(|(a, b)| a != b).count();
+    let dlogit = pre1.iter().zip(&pre2).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("masks: {mask_diff} of {} words differ; max |dlogit| {dlogit:.6}", mask1.len());
+    assert_eq!(mask_diff, 0, "QSA masks differ between two identical runs");
+    assert_eq!(dlogit, 0.0, "QSA logits differ between two identical runs");
+}

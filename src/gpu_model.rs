@@ -812,6 +812,18 @@ pub struct GpuModel<'a> {
     kv_drop: Vec<usize>,
     /// Whether a slot that cannot grow may open such a window (`STRATA_KV_WINDOW=1`); off, it keeps the error.
     kv_window_on: bool,
+    /// The paged KV streaming runtime (`--kv-stream`, qualifying single-sequence models): the pool + the page
+    /// bookkeeping the full-attention layers' KV lives in, instead of their contiguous `kc`/`vc` (which stay empty when
+    /// this is `Some`). Per ubatch, `kv_stream_ubatch` places the written pages; each paged layer then streams its own
+    /// attended pages and uploads its own table (`paged_table_for`). Cleared on `reset`.
+    kvrt: Option<crate::kv_runtime::KvRuntime>,
+    /// [n_pool_layers] each paged layer's device page table (I32 per context page): the layer streams its attended
+    /// pages into its own ring slot and uploads this table just before its attention, so the tables of one ubatch's
+    /// layers never race (each dispatch reads its own layer's buffer).
+    ptables: Vec<Buf>,
+    /// [n_layer] this part's paged pool slot of each full-attention layer (None: a Delta layer, another part's layer,
+    /// or the paged pool off). The pool's layers are the Attn layers of `range`, in order.
+    kv_pl: Vec<Option<usize>>,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
     rows: Vec<(usize, usize)>,
     /// Graph keys of the `step_rows` forwards, one per (slot, attention regime) list.
@@ -1092,6 +1104,55 @@ impl<'a> GpuModel<'a> {
         if qsa_on { ensure!(c.idx_head_dim == QSA_D && c.idx_n_head == QSA_H, "QSA indexer: {} heads of {} (the GPU kernels take {QSA_H} of {QSA_D})", c.idx_n_head, c.idx_head_dim); }
 
         let k = k.min(gpu.verify_rows() - 1);
+        // Paged KV streaming (--kv-stream): this part's full-attention layers take their KV from a paged pool
+        // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), no drafts
+        // (k == 0 covers the MTP head, DFlash and the external draft), no host-KV layers, and a non-turbo KV mode
+        // (the paged store does not rotate yet). QSA models qualify: each layer streams its selected pages into its
+        // own ring slot just before its attention (Stage C). The pool is allocated before the layers so their kc/vc
+        // stay empty; one that does not fit falls back to contiguous.
+        let kv_stream = std::env::var_os("STRATA_KV_STREAM").is_some();
+        let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
+            || ["STRATA_KV_K", "STRATA_KV_V"].iter().any(|e| std::env::var(e).ok().is_some_and(|v| v.starts_with("turbo")));
+        let host_kv = (0..c.n_layer).any(crate::host_attn::on_host);
+        let mut paged_kv = kv_stream && ns == 1 && k == 0 && !host_kv && !turbo_kv;
+        if kv_stream && !paged_kv {
+            let why = if ns > 1 { format!("--parallel {ns} slots") }
+                else if k > 0 { "a draft model".to_string() } else if host_kv { "host-KV layers".to_string() }
+                else { "turbo KV modes".to_string() };
+            crate::say!("gpu_model: --kv-stream is not used here ({why}); the contiguous caches are");
+        }
+        let kvrt = if paged_kv {
+            let n_pl = range.clone().filter(|&il| c.layers[il] == LayerKind::Attn).count();
+            let (k_row, v_row) = (gpu.kv_words(kv, c.head_dim) * 2, gpu.kv_words_v(kv, c.head_dim) * 2);
+            let page_size = crate::kv_stream::PAGE_SIZE;
+            let n_pages = ctx.div_ceil(page_size);
+            // The resident budget: STRATA_KV_RESIDENT_MIB (--kv-resident-mib), or a quarter of the VRAM the weights
+            // and the margin leave (as inkling2's paged pool).
+            let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last) + vram_margin);
+            let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
+            let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_pl * (k_row + v_row));
+            if n_slots == 0 {
+                crate::say!("gpu_model: --kv-stream's resident budget ({:.0} MB) fits no pool slot; the contiguous caches are used", resident as f64 / 1048576.0);
+                paged_kv = false;
+                None
+            } else {
+                // The ring slot's pages per layer: room for one ubatch's streamed attended pages. QSA's selection can
+                // scatter across a long context (a 4K chunk's union spans up to every page it has reached — 272 at
+                // 90K tokens — so the slot defaults to the whole context), tunable (STRATA_KV_RING_PAGES); each extra
+                // page costs page_size * (k_row + v_row) bytes per layer. The 4096 cap is a full 1M-token context.
+                let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(n_pages.min(4096));
+                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+                    Ok(rt) => Some(rt),
+                    Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
+                }
+            }
+        } else { None };
+        // The pool slot of each full-attention layer of this part (the Attn layers of `range`, in order); None elsewhere.
+        let mut n_pl = 0usize;
+        let kv_pl: Vec<Option<usize>> = (0..c.n_layer).map(|il| {
+            if paged_kv && range.contains(&il) && c.layers[il] == LayerKind::Attn { let p = n_pl; n_pl += 1; Some(p) } else { None }
+        }).collect();
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
@@ -1128,8 +1189,9 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                    // The paged pool holds these layers' KV instead (kvrt Some): the contiguous caches stay empty.
+                    kc: if paged_kv { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
+                    vc: if paged_kv { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
                     qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1696,17 +1758,30 @@ impl<'a> GpuModel<'a> {
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
         }
+        // The KV figure: the paged pool's VRAM when it is on, else the contiguous caches' bytes.
+        let kv_bytes = match kvrt.as_ref() {
+            Some(rt) => { let lay = &rt.pool.layout; lay.n_layers * (lay.n_slots + lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row) }
+            None => (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
+        };
         crate::say!(
-            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}{}, prefill {:.0} MB){}",
+            mb(free0.saturating_sub(free1)), mb(kv_bytes),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
-            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
+            if grow { format!(", growing to {ctx} on demand") } else { String::new() },
+            if kvrt.is_some() { ", paged pool".to_string() } else { String::new() },
+            mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| if x.mapped() {
                 format!("; plus {} of {} experts read in place from the model file ({:.0} MB)", x.resident_count(), x.total_experts(), mb(x.mapped_bytes()))
             } else {
                 format!("; plus {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))
             }),
         );
+        if let Some(rt) = kvrt.as_ref() {
+            let lay = &rt.pool.layout;
+            crate::detail!("paged KV pool (--kv-stream): {} resident slots x {} layers + 2 x {}-page ring ({:.0} MB VRAM), {:.0} MB pinned host store for {ctx} tokens (page {})",
+                lay.n_slots, lay.n_layers, lay.n_ring,
+                mb((lay.n_layers * lay.n_slots + 2 * lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)), mb(lay.host_bytes()), lay.page_size);
+        }
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
         if let Some(ca) = &cache {
@@ -1722,11 +1797,17 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
+        // Each paged layer's page-table buffer (its attention reads its own; uploads never race across layers).
+        let ptables = match &kvrt {
+            Some(rt) => (0..rt.pool.layout.n_layers).map(|_| gpu.alloc(rt.pool.layout.n_pages * 4)).collect::<anyhow::Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(),
+                      kvrt, ptables, kv_pl })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1769,10 +1850,14 @@ impl<'a> GpuModel<'a> {
         for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
-                Mixer::Attn { kc, vc, .. } if !shrink => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
+                // The paged layers' KV is not in contiguous caches (they stay empty); the pool is cleared below.
+                Mixer::Attn { kc, vc, .. } if !shrink && self.kvrt.is_none() => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
                 Mixer::Attn { .. } => {}
             }
         }
+        // The paged pool forgets every page (a replayed prompt rewrites the cells); its table buffers' contents go
+        // stale with them (the next ubatch re-uploads each layer's before its attention reads it).
+        if let Some(rt) = self.kvrt.as_mut() { rt.clear(); }
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
@@ -2045,8 +2130,19 @@ impl<'a> GpuModel<'a> {
 
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
 
-    /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
+/// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
     pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+
+    /// Whether this part's full-attention KV lives in the paged pool (`--kv-stream` on a qualifying model); the
+    /// contiguous `kc`/`vc` stay empty when so.
+    pub fn paged_kv(&self) -> bool { self.kvrt.is_some() }
+
+    /// Debug: the QSA mask buffer's first `n` words (comparing selection between two runs).
+    #[doc(hidden)]
+    pub fn qsa_mask_dbg(&self, n: usize) -> Vec<u32> {
+        let b = self.qsa.as_ref().expect("no QSA");
+        self.gpu.get::<u32>(&b.mask, 0, n).unwrap()
+    }
 
 
 
@@ -2227,6 +2323,7 @@ impl<'a> GpuModel<'a> {
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
+        ensure!(self.kvrt.is_none(), "paged KV: step_rows (multi-slot decode) is not supported yet");
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
@@ -2615,6 +2712,9 @@ impl<'a> GpuModel<'a> {
     /// parts after it. The last part's forward is left running, as `run` leaves it.
     fn pass(&mut self, nt: usize) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
+        // Paged KV: this ubatch's placement (the written cells' pages resident for every layer, victims written back,
+        // saved pages reloaded); each paged layer streams its own attended pages + uploads its own table in `run`.
+        if self.kvrt.is_some() { self.kv_stream_ubatch(self.pos, nt)?; }
         self.run(nt)?;
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
@@ -2650,6 +2750,34 @@ impl<'a> GpuModel<'a> {
         }
         self.note_short_tokens(tokens);
         Ok(())
+    }
+
+    /// One ubatch's paged KV placement: the sync lands the previous ubatch's attention (a layer's ring slot must not
+    /// be refilled while it still reads), `place` makes the written cells' pages resident — the one residency every
+    /// layer shares — and the evicted victims' KV writes back pool->host + the re-promoted saved pages load host->pool
+    /// before any layer's stream-in reads the host store. The layers' attended pages stream per layer, just before each
+    /// layer's attention (`paged_table_for`), since a QSA layer's selection is not known until its turn in the loop.
+    fn kv_stream_ubatch(&mut self, pos0: usize, nt: usize) -> anyhow::Result<()> {
+        self.gpu.sync()?;
+        let written: Vec<usize> = (pos0..pos0 + nt).collect();
+        let debug = std::env::var_os("STRATA_KV_DEBUG").is_some();
+        let rt = self.kvrt.as_mut().unwrap();
+        let (victims, reloades) = rt.place(&written)?;
+        rt.write_back(self.gpu.as_ref(), &victims)?;
+        rt.load_page(self.gpu.as_ref(), &reloades)?;
+        if debug { crate::say!("kvdbg ubatch {pos0}+{nt}: victims {victims:?} reloads {reloades:?}"); }
+        Ok(())
+    }
+
+    /// One paged layer's streaming coordination, just before its attention: stream the layer's attended non-resident
+    /// pages host->device into its own ring slot, upload its page table to its own buffer, and return that buffer's
+    /// address (the layer's `kv_store_paged` + attention read it). `attended` = the layer's selected cells (QSA), all
+    /// cells so far (dense attention), plus whatever the caller adds (the written cells, the window tail). `n_kv` sizes
+    /// the table.
+    fn paged_table_for(&self, pl: usize, attended: &[usize], n_kv: usize) -> anyhow::Result<u64> {
+        let table = self.kvrt.as_ref().unwrap().layer_table(self.gpu.as_ref(), pl, attended, n_kv)?;
+        self.gpu.put(&table, &self.ptables[pl], 0)?;
+        Ok(self.ptables[pl].addr())
     }
 
     /// Run one token; returns logits over the vocabulary.
@@ -2907,7 +3035,13 @@ impl<'a> GpuModel<'a> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
         self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
+                Mixer::Attn { kc, vc, qsa, .. } => {
+                    // A paged layer's KV lives in the pool: its contiguous caches are empty (kvrt gates the park).
+                    let mut out: Vec<(&Buf, usize)> = vec![];
+                    if kc.len() > self.cur && vc.len() > self.cur { out.push((&kc[self.cur], n)); out.push((&vc[self.cur], n)); }
+                    if let Some(a) = qsa { out.push((&a.pool[self.cur], ctx)); }
+                    out
+                }
                 _ => vec![],
             })
             .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
@@ -2922,6 +3056,9 @@ impl<'a> GpuModel<'a> {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
+        // The paged KV lives in the pool and the host store, not in the per-layer contiguous caches a parked state
+        // snapshots and restores: under --kv-stream there is nothing coherent to park (multi-turn then re-prefills).
+        if self.kvrt.is_some() { return Ok(None) }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
@@ -3415,7 +3552,9 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        // The paged pool's per-layer coordination (the selection read-back + the stream-ins) runs inside the forward
+        // and needs host copies, which a recorded graph cannot carry: a paged model's forward records directly.
+        if !self.lora_host && self.kvrt.is_none() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -4802,6 +4941,19 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    // The paged pool's bases + the page table when this layer's KV lives in it (table 0: contiguous).
+                    // The MTP head layer (il >= n_layer) is outside kv_pl: its KV stays contiguous.
+                    let kv_pl = self.kv_pl.get(il).copied().flatten();
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
+                        (Some(rt), Some(pl)) => {
+                            let lay = &rt.pool.layout;
+                            (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
+                             self.ptables[pl].addr(), lay.page_size)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
+                    };
+                    let pl = kv_pl.unwrap_or(0);
+                    let paged = table != 0;
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;
                         g.batch(&mut || {
@@ -4869,7 +5021,9 @@ impl<'a> GpuModel<'a> {
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
-                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
+                    // The fused norm+rope+store kernel writes the contiguous cache; paged layers take the separate
+                    // norm/rope/store path below (its store is the paged one).
+                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 && !paged {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                                            hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
                     } else {
@@ -4891,7 +5045,11 @@ impl<'a> GpuModel<'a> {
                                 Ok(())
                             })?;
                         }
-                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        if !paged {
+                            g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        }
+                        // The paged store runs after this layer's streaming coordination below (its table is fresh
+                        // there); the fused path above never serves a paged layer.
                     }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
@@ -4908,10 +5066,48 @@ impl<'a> GpuModel<'a> {
                         }
                         _ => (0, 0),
                     };
+                    // Paged: this layer's attended non-resident pages stream into its own ring slot here, and its page
+                    // table uploads to its own buffer; the paged store then writes the ubatch's cells through it. A QSA
+                    // layer attends its selected cells (read back from the device: rows of [count, cells ...], a
+                    // negative count a dense row); a dense layer attends every cell so far. The window tail attends
+                    // with them, and the written cells always do (their page is resident from the ubatch's placement).
+                    if paged {
+                        let n_kv = self.pos + nt;
+                        let mut attended: Vec<usize> = Vec::new();
+                        if sel != 0 {
+                            let mut raw = vec![0u8; 4 * nt * sst];
+                            self.gpu.dtoh(&self.qsa.as_ref().unwrap().sel, 0, &mut raw)?;
+                            let dense = (0..nt).any(|r| {
+                                let c = i32::from_le_bytes(raw[4 * r * sst..4 * r * sst + 4].try_into().unwrap());
+                                c < 0
+                            });
+                            if dense {
+                                attended.extend(0..n_kv);
+                            } else {
+                                for r in 0..nt {
+                                    let base = 4 * r * sst;
+                                    let c = i32::from_le_bytes(raw[base..base + 4].try_into().unwrap()).max(0) as usize;
+                                    for i in 0..c.min(sst - 1) {
+                                        let cell = i32::from_le_bytes(raw[base + 4 + 4 * i..base + 8 + 4 * i].try_into().unwrap());
+                                        if cell >= 0 && (cell as usize) < n_kv { attended.push(cell as usize); }
+                                    }
+                                }
+                            }
+                        } else {
+                            attended.extend(0..n_kv);
+                        }
+                        attended.extend(self.pos..self.pos + nt);
+                        if win > 0 { attended.extend((n_kv - win)..n_kv); }
+                        self.paged_table_for(pl, &attended, n_kv)?;
+                        g.kv_store_paged(p("k"), p("v"), pool_k, pool_v, table, kv, nt, step, hd, page_size)?;
+                    }
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                    let aq = if host { 0 } else if paged {
+                        g.attn_decode_q_paged(p("q"), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                            1.0 / (hd as f32).sqrt(), gq, nt, page_size, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)?
+                    } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;

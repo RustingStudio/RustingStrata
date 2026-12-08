@@ -12,7 +12,11 @@ layout(local_size_x = 128) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
-layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint q_off; F32 sink; int win; } p;
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint q_off; F32 sink; int win; U32 page_table; U32 ring_k; U32 ring_v; uint page_size; } p;
+// PAGED: kc/vc are the layer's pool K/V bases; each key row resolves through the page table (page_table) to a
+// physical row, and a streamed page's rows read from the ring slot bases (ring_k/ring_v) instead. The tile's rows are
+// resolved like ink_attn_prefill_paged does (the same phys = slot * page_size + within).
+layout(constant_id = 1) const bool PAGED = false;
 // PQ: tile rows in uvec4 (8 halves).
 const uint BQ = 64, BK = 32, PQ = HD / 8 + 1, PP = BK + 8;
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -133,19 +137,30 @@ void main() {
         const uint N = BK * HD / 8 / 128;
         if (HD > 128) {
             for (uint n = 0; n < N; n++) {
-                uint i = tid + n * 128, r = i / (HD / 8), c = i % (HD / 8), off = (min(k0 + r, last) * kvd + kvh * HD) / 8 + c, o = off * 8;
+                uint i = tid + n * 128, r = i / (HD / 8), c = i % (HD / 8);
+                // The key row's physical position through the page table when PAGED, read from the pool or ring base.
+                uint phys = min(k0 + r, last); bool rk = false;
+                if (PAGED) kv_resolve(phys, uint64_t(p.page_table), p.page_size, phys, rk);
+                U16 kb = p.kc, vb = p.vc;
+                if (rk) { kb = U16(uint64_t(p.ring_k)); vb = U16(uint64_t(p.ring_v)); }
+                uint off = (phys * kvd + kvh * HD) / 8 + c, o = off * 8;
                 bool in_ = k0 + r <= last;
-                uvec4 kl = K_MODE > 0u ? uvec4(ldkv4_k(p.kc, o, HD), ldkv4_k(p.kc, o + 4, HD)) : UV4(uint64_t(p.kc)).v[off];
-                uvec4 vl = V_MODE > 0u ? uvec4(ldkv4_v(p.vc, o, HD), ldkv4_v(p.vc, o + 4, HD)) : UV4(uint64_t(p.vc)).v[off];
+                uvec4 kl = K_MODE > 0u ? uvec4(ldkv4_k(kb, o, HD), ldkv4_k(kb, o + 4, HD)) : UV4(uint64_t(kb)).v[off];
+                uvec4 vl = V_MODE > 0u ? uvec4(ldkv4_v(vb, o, HD), ldkv4_v(vb, o + 4, HD)) : UV4(uint64_t(vb)).v[off];
                 kvs[r * PQ + c] = in_ ? kl : uvec4(0);
                 kvs[(BK + r) * PQ + c] = in_ ? vl : uvec4(0);
             }
         } else {
             uvec4 kl[N], vl[N];
             [[unroll]] for (uint n = 0; n < N; n++) {
-                uint i = tid + n * 128, r = i / (HD / 8), c = i % (HD / 8), off = (min(k0 + r, last) * kvd + kvh * HD) / 8 + c, o = off * 8;
-                kl[n] = K_MODE > 0u ? uvec4(ldkv4_k(p.kc, o, HD), ldkv4_k(p.kc, o + 4, HD)) : UV4(uint64_t(p.kc)).v[off];
-                vl[n] = V_MODE > 0u ? uvec4(ldkv4_v(p.vc, o, HD), ldkv4_v(p.vc, o + 4, HD)) : UV4(uint64_t(p.vc)).v[off];
+                uint i = tid + n * 128, r = i / (HD / 8), c = i % (HD / 8);
+                uint phys = min(k0 + r, last); bool rk = false;
+                if (PAGED) kv_resolve(phys, uint64_t(p.page_table), p.page_size, phys, rk);
+                U16 kb = p.kc, vb = p.vc;
+                if (rk) { kb = U16(uint64_t(p.ring_k)); vb = U16(uint64_t(p.ring_v)); }
+                uint off = (phys * kvd + kvh * HD) / 8 + c, o = off * 8;
+                kl[n] = K_MODE > 0u ? uvec4(ldkv4_k(kb, o, HD), ldkv4_k(kb, o + 4, HD)) : UV4(uint64_t(kb)).v[off];
+                vl[n] = V_MODE > 0u ? uvec4(ldkv4_v(vb, o, HD), ldkv4_v(vb, o + 4, HD)) : UV4(uint64_t(vb)).v[off];
             }
             [[unroll]] for (uint n = 0; n < N; n++) {
                 uint i = tid + n * 128, r = i / (HD / 8), c = i % (HD / 8);
