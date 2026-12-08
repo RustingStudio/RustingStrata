@@ -44,7 +44,7 @@ pub struct Gpu {
     next_mark: std::sync::atomic::AtomicUsize,
     /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
     /// directly, and `host_ptr` hands kernels the device address.
-    pinned: std::sync::RwLock<Vec<(usize, usize, u64)>>,
+    pinned: std::sync::RwLock<Vec<(usize, usize, u64, bool)>>,
     /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
@@ -578,7 +578,7 @@ impl Gpu {
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
         // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _)| a <= s0 && s1 <= b) {
+        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -887,7 +887,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
-        for &(s, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
+        for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
     }
 }
 
@@ -1023,6 +1023,33 @@ fn wmma_arch(arch: &str) -> bool {
     ARCHS.contains(&arch.split(':').next().unwrap_or(arch))
 }
 
+impl Gpu {
+    fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let held = self.pinned.read().unwrap().iter().find(|&&(s, e, _, _)| s <= a && b <= e).map(|&(_, _, _, ro)| ro);
+        if let Some(ro) = held { return Ok(!ro || read_only); }
+        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let mut flags = vec![ffi::HOST_REGISTER_PORTABLE];
+        if read_only { flags.insert(0, ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE) }
+        let mut last = 0;
+        for f in flags {
+            last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, f) };
+            if last == ffi::HIP_SUCCESS {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
+                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
+                    return Ok(false);
+                }
+                let ro = f & ffi::HOST_REGISTER_READ_ONLY != 0;
+                self.pinned.write().unwrap().push((pa, pb, dev as u64, ro));
+                return Ok(true);
+            }
+        }
+        self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+}
+
 impl Backend for Gpu {
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -1099,33 +1126,13 @@ impl Backend for Gpu {
 
     /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).
-    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
-        const PAGE: usize = 4096;
-        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        if self.pinned.read().unwrap().iter().any(|&(s, e, _)| s <= a && b <= e) { return Ok(true); }
-        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
-        let mut last = 0;
-        for flags in [ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE, ffi::HOST_REGISTER_PORTABLE] {
-            last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, flags) };
-            if last == ffi::HIP_SUCCESS {
-                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
-                let mut dev: *mut c_void = std::ptr::null_mut();
-                // Without a device address the range is not counted as registered: unregister it, the ring stages it.
-                if unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } != ffi::HIP_SUCCESS {
-                    unsafe { (self.hip.host_unregister)(pa as *mut c_void) };
-                    return Ok(false);
-                }
-                self.pinned.write().unwrap().push((pa, pb, dev as u64));
-                return Ok(true);
-            }
-        }
-        self.hip.check(last, "hipHostRegister").map(|_| false)
-    }
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, false) }
     /// Release the registration that holds `data` (the one `pin_host` answered `Ok(true)` from, which may be a
     /// larger range the caller then keeps nothing of). A registration that only partly covers `data` is left alone.
     fn unpin_host(&self, data: &[u8]) {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        self.pinned.write().unwrap().retain(|&(s, e, _)| {
+        self.pinned.write().unwrap().retain(|&(s, e, _, _)| {
             if s <= a && b <= e { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; return false; }
             true
         });
@@ -1133,11 +1140,11 @@ impl Backend for Gpu {
     /// `htod` from a range this registered reads `src` directly, without the ring.
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        self.pinned.read().unwrap().iter().any(|&(s, e, _)| s <= a && b <= e)
+        self.pinned.read().unwrap().iter().any(|&(s, e, _, _)| s <= a && b <= e)
     }
     fn host_ptr(&self, data: &[u8]) -> Option<u64> {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        self.pinned.read().unwrap().iter().find(|&&(s, e, d)| s <= a && b <= e && d != 0).map(|&(s, _, d)| d + (a - s) as u64)
+        self.pinned.read().unwrap().iter().find(|&&(s, e, d, _)| s <= a && b <= e && d != 0).map(|&(s, _, d, _)| d + (a - s) as u64)
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(self.side) }
     fn main_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.stream, m) }
@@ -1149,6 +1156,15 @@ impl Backend for Gpu {
         self.wait()?;
         let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
                                            ffi::MEMCPY_D2H) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+    }
+
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()),
+            "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
+                                                 ffi::MEMCPY_D2H, st) };
         self.hip.check(r, "hipMemcpyAsync(dtoh)")
     }
 
@@ -1175,6 +1191,8 @@ impl Backend for Gpu {
 
     fn beside_overlaps(&self) -> bool { true }
 
+    fn beside_active(&self) -> bool { self.beside.load(std::sync::atomic::Ordering::Relaxed) }
+
     /// CUDA's shape on the copy queue `htod_side` already has: the side queue waits for the main one as it stands
     /// now, `f`'s copies queue there beside its launches, and the main queue waits on the PREVIOUS `beside`'s mark
     /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
@@ -1182,9 +1200,13 @@ impl Backend for Gpu {
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let start = self.mark(self.stream)?;
         self.wait_mark(self.side, start)?;
-        self.beside.store(true, std::sync::atomic::Ordering::Relaxed);
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
+        }
+        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let _off = Off(&self.beside, prev);
         let r = f();
-        self.beside.store(false, std::sync::atomic::Ordering::Relaxed);
         let m = self.mark(self.side)?;
         // Only the previous beside's copies: waiting on this one would put the kernels behind them.
         if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }

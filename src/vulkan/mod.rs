@@ -1302,6 +1302,8 @@ impl Backend for Vk {
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
+    fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
+
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
         {
