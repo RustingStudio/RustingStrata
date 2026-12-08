@@ -325,34 +325,29 @@ fn pin_host() {
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
-    let t0 = Instant::now();
+    let (t0, mut nap) = (Instant::now(), Duration::from_micros(50));
     loop {
         let r = req();
         if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
         if stop.load(Ordering::Relaxed) { return None; }
-        if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
+        if t0.elapsed() < Duration::from_micros(200) {
+            std::hint::spin_loop();
+        } else {
+            // Back off: sleep between polls instead of spinning through the whole decode. The combine waits up to
+            // SPINS polls (mb_wait) for a missed expert, so a nap of a few hundred microseconds is safe.
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_micros(500));
+        }
     }
 }
 
-/// `wait_req` on one thread of the current pool while the others spin until it returns (2 ms at most each), so the
-/// expert passes that follow start on awake threads instead of waking a sleeping pool on the critical path. On the
-/// Qwen3.8-Flash-Next Gyro file (RTX 3060, 6 threads) worker time went from ~10.4 to ~9.1 ms a token. A request
-/// already there skips the broadcast: the threads are still awake from the last layer.
-fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
-    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
-    let r = req();
-    if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
-    let (done, out) = (AtomicBool::new(false), std::sync::Mutex::new(None));
-    rayon::broadcast(|ctx| {
-        if ctx.index() == 0 {
-            *out.lock().unwrap() = wait_req(seq, &req, &skip, stop);
-            done.store(true, Ordering::Release);
-        } else {
-            let t0 = Instant::now();
-            while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); }
-        }
-    });
-    out.into_inner().unwrap()
+/// The pool's wait for the next layer. It used to broadcast to the other pool threads and spin all of them for 2 ms
+/// so an expert pass would start on awake threads (~12 µs less per layer on CUDA); under decode that kept four
+/// threads at 100% for every layer, most of which have no CPU pick at all. The request thread now waits alone and
+/// `wait_req` naps between polls; the pool is woken only for real CPU expert work, and a skip (raised by Vulkan and
+/// CUDA for layers with no CPU pick) returns without touching the routing.
+fn wait_req_hot(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
+    wait_req(seq, req, skip, stop)
 }
 
 /// Copies `out.len()` (a multiple of 4) words from 16-byte aligned `p`. On write-combining memory (the Vulkan BAR

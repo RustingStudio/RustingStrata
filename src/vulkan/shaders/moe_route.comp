@@ -9,7 +9,9 @@ layout(push_constant) uniform P { F32 p; I32 table; I32 ids; F32 wts; I32 slots;
 
 // Decode routing of T tokens in one workgroup (subgroup i routes tokens i, i + 8, ...): router_topk, the expert cache
 // lookup (slots = table[ids], -1 = not resident; wh = weight of hits, else 0), then the routing (and h, if an expert
-// missed) copied to the host-mapped mailbox, T stored in word 1, word 8 zeroed and the request flag (word 0) raised to step[1].
+// missed) copied to the host-mapped mailbox, T stored in word 1, word 8 zeroed. A layer with a CPU pick raises the
+// request flag (word 0); a layer with no CPU pick raises only the skip flag (word 2), as CUDA does, so the workers
+// skip it without copying its routing or running an expert pass (and the combine never waits for it).
 // A null mb skips every mailbox store (`Backend::moe_mailbox_optional`: every expert is resident, nothing can miss).
 shared bool miss;
 void main() {
@@ -35,5 +37,10 @@ void main() {
     if (gl_LocalInvocationID.x == 0) { p.mb.v[1] = p.T; p.mb.v[8] = 0; }  // word 8: the combine's verdict (mb_wait)
     // barrier() orders only shared memory: every invocation's mailbox writes must happen before the release below.
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
-    if (gl_LocalInvocationID.x == 0) atomicStore(p.mb.v[0], uint(p.step.v[1]), gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    if (gl_LocalInvocationID.x == 0) {
+        uint seq = uint(p.step.v[1]);
+        // No CPU pick in the layer: skip it instead of copying its routing and running a no-op expert pass.
+        if (miss) atomicStore(p.mb.v[0], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        else atomicStore(p.mb.v[2], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    }
 }
