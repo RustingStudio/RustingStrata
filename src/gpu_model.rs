@@ -1106,10 +1106,10 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // Paged KV streaming (--kv-stream): this part's full-attention layers take their KV from a paged pool
         // (KvRuntime) instead of contiguous kc/vc. Qualifying: one slot (the runtime is single-sequence), drafts
-        // limited to the MTP head (the `nextn` block at layer n_layer keeps its own contiguous cache ‒ `kv_pl.get`
-        // is None past the model's layers ‒ while DFlash and an external draft model do not compose), no host-KV
-        // layers, and a non-turbo KV mode (the paged store does not rotate yet). QSA models qualify: each layer
-        // streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
+        // limited to the MTP head (the `nextn` block at layer n_layer joins the pool as one more logical layer when
+        // it is the in-file head ‒ head_paged below ‒ while DFlash and an external draft model do not compose), no
+        // host-KV layers, and a non-turbo KV mode (the paged store does not rotate yet). QSA models qualify: each
+        // layer streams its selected pages into the shared ring slot just before its attention (Stage C). The pool is
         // allocated before the layers so their kc/vc stay empty; one that does not fit falls back to contiguous.
         let kv_stream = std::env::var_os("STRATA_KV_STREAM").is_some();
         let turbo_kv = std::env::var("STRATA_KV").ok().is_some_and(|v| v.starts_with("turbo"))
@@ -1119,6 +1119,12 @@ impl<'a> GpuModel<'a> {
         // DFlash (its own draft machinery over the main model's states) and a draft without an MTP head do not.
         let mtp_ok = k == 0 || (c.n_nextn > 0 && c.dflash.is_none());
         let mut paged_kv = kv_stream && ns == 1 && mtp_ok && !host_kv && !turbo_kv;
+        // The in-file MTP head (il == n_layer) rides the pool as logical layer n_pl too: its KV shares the pool's
+        // slots, the ping-pong ring banks and the LRU, saving the head's own full-context contiguous cache (at
+        // ctx 524288 q8 hd 256 that is ~512 MB). An EAGLE3 companion head (its own geometry + buffers) and a
+        // host-KV head layer (its CPU attention reads the contiguous cache) stay contiguous.
+        let head_paged = paged_kv && k > 0 && c.n_nextn > 0 && range.end == c.n_layer
+            && c.eagle3.is_none() && !crate::host_attn::on_host(c.n_layer);
         if kv_stream && !paged_kv {
             let why = if ns > 1 { format!("--parallel {ns} slots") }
                 else if k > 0 { "a draft model".to_string() } else if host_kv { "host-KV layers".to_string() }
@@ -1127,6 +1133,8 @@ impl<'a> GpuModel<'a> {
         }
         let kvrt = if paged_kv {
             let n_pl = range.clone().filter(|&il| c.layers[il] == LayerKind::Attn).count();
+            // The head rides the pool as one more logical layer (its KV rows are the model's: same hd, same mode).
+            let n_lay = n_pl + head_paged as usize;
             let (k_row, v_row) = (gpu.kv_words(kv, c.head_dim) * 2, gpu.kv_words_v(kv, c.head_dim) * 2);
             let page_size = crate::kv_stream::PAGE_SIZE;
             let n_pages = ctx.div_ceil(page_size);
@@ -1139,7 +1147,7 @@ impl<'a> GpuModel<'a> {
             let mib_decode = std::env::var("STRATA_KV_RESIDENT_MIB_DECODE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last) + vram_margin);
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
-            let per_cell = n_pl * (k_row + v_row);
+            let per_cell = n_lay * (k_row + v_row);
             let n_slots = crate::kv_stream::KvStream::slots_for(resident, per_cell);
             let n_slots_decode = if mib_decode > 0 { crate::kv_stream::KvStream::slots_for(resident.max(mib_decode * (1 << 20)), per_cell) } else { n_slots };
             if n_slots == 0 {
@@ -1152,17 +1160,19 @@ impl<'a> GpuModel<'a> {
                 // 90K tokens — so the slot defaults to the whole context), tunable (STRATA_KV_RING_PAGES); each extra
                 // page costs page_size * (k_row + v_row) bytes per layer. The 4096 cap is a full 1M-token context.
                 let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(n_pages.min(4096));
-                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_lay, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
                     Ok(rt) => Some(rt),
                     Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
                 }
             }
         } else { None };
-        // The pool slot of each full-attention layer of this part (the Attn layers of `range`, in order); None elsewhere.
+        // The pool slot of each full-attention layer of this part (the Attn layers of `range`, in order); None
+        // elsewhere. The paged head (layer n_layer) takes the slot after them.
         let mut n_pl = 0usize;
-        let kv_pl: Vec<Option<usize>> = (0..c.n_layer).map(|il| {
+        let mut kv_pl: Vec<Option<usize>> = (0..c.n_layer).map(|il| {
             if paged_kv && range.contains(&il) && c.layers[il] == LayerKind::Attn { let p = n_pl; n_pl += 1; Some(p) } else { None }
         }).collect();
+        if paged_kv && head_paged { kv_pl.push(Some(n_pl)); }
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
@@ -1200,10 +1210,10 @@ impl<'a> GpuModel<'a> {
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     // The paged pool holds these layers' KV instead (kvrt Some): the contiguous caches stay empty.
-                    // The MTP head layer (il == n_layer) keeps its contiguous cache even under the paged pool
-                    // (kv_pl covers only the model's layers; the head's KV is its own), so only paged layers empty.
-                    kc: if paged_kv && il < c.n_layer { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
-                    vc: if paged_kv && il < c.n_layer { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
+                    // The paged MTP head (head_paged: layer n_layer rides the pool as the last logical layer) empties
+                    // too; an unpaged head (no --kv-stream, EAGLE3, host-KV, turbo) keeps its contiguous cache.
+                    kc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
+                    vc: if paged_kv && (il < c.n_layer || head_paged) { vec![] } else { (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()? },
                     qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1770,12 +1780,12 @@ impl<'a> GpuModel<'a> {
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
         }
-        // The KV figure: the paged pool's VRAM when it is on (the pool slots per layer + the one shared ring slab,
-        // + the MTP head's own contiguous cache — its layer keeps one even under the pool), else the contiguous
-        // caches' bytes.
+        // The KV figure: the paged pool's VRAM when it is on (the pool slots per layer — the paged head included —
+        // + the one shared ring slab, + an unpaged MTP head's own contiguous cache, which it keeps), else the
+        // contiguous caches' bytes.
         let kv_bytes = match kvrt.as_ref() {
             Some(rt) => { let lay = &rt.pool.layout; (lay.n_layers * lay.n_slots + 2 * lay.n_ring) * lay.page_size * (lay.k_row + lay.v_row)
-                + if mtp { (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 } else { 0 } },
+                + if mtp && !head_paged { (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 } else { 0 } },
             None => (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
         };
         crate::say!(
@@ -2154,6 +2164,10 @@ impl<'a> GpuModel<'a> {
     /// Whether this part's full-attention KV lives in the paged pool (`--kv-stream` on a qualifying model); the
     /// contiguous `kc`/`vc` stay empty when so.
     pub fn paged_kv(&self) -> bool { self.kvrt.is_some() }
+
+    /// Whether this part's MTP draft head (the `nextn` block at layer n_layer) rides the paged pool too: its KV
+    /// shares the pool's slots, the ring banks and the LRU instead of its own contiguous full-context cache.
+    pub fn mtp_paged(&self) -> bool { self.kvrt.is_some() && self.kv_pl.get(self.m.cfg.n_layer).is_some() }
 
     /// Debug: the QSA mask buffer's first `n` words (comparing selection between two runs).
     #[doc(hidden)]
@@ -4618,9 +4632,17 @@ impl<'a> GpuModel<'a> {
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
-        // The head's KV grows with the slot's (#150).
+        // The head's KV grows with the slot's (#150); under a paged pool with the head in it (kv_pl covers layer
+        // n_layer), its written cells' pages go resident at the head's own position base instead — the eviction
+        // write-backs and reloads land before the run, as every other ubatch's.
         let upto = self.mtp.as_ref().map_or(0, |h| h.pos) + nt;
-        self.kv_need(self.cur, upto)?;
+        let head_paged = self.kvrt.is_some() && self.kv_pl.get(self.m.cfg.n_layer).is_some();
+        if head_paged {
+            let hpos = self.mtp.as_ref().unwrap().pos;
+            self.kv_stream_ubatch(hpos, nt)?;
+        } else {
+            self.kv_need(self.cur, upto)?;
+        }
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -4632,10 +4654,19 @@ impl<'a> GpuModel<'a> {
         g.put(&emb, &h.emb, 0)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(h.pos + t) as i32, seq as i32]).collect();
         g.put(&steps, &h.step_buf, 0)?;
+        // The paged head's attention takes the non-fused rope path (the paged store splits it from the fused
+        // norm+rope+store kernel), which reads its positions from `rope_buf`: the head's own history positions,
+        // offset like the main model's rope buffer.
+        if head_paged {
+            let rp: Vec<i32> = (0..nt).flat_map(|t| [(h.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
+            g.put(&rp, &self.rope_buf, 0)?;
+        }
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        // A paged head's run carries host copies (the ubatch's placement, the page-table upload) that a recorded
+        // graph cannot carry: it records directly, as the paged model's forward does.
+        if !self.lora_host && !head_paged { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -4963,7 +4994,8 @@ impl<'a> GpuModel<'a> {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     // The paged pool's bases + the page table when this layer's KV lives in it (table 0: contiguous).
-                    // The MTP head layer (il >= n_layer) is outside kv_pl: its KV stays contiguous.
+                    // The paged MTP head (kv_pl covers layer n_layer when head_paged) reads its own pool slot; an
+                    // unpaged head's kv_pl.get is None and its KV stays contiguous.
                     let kv_pl = self.kv_pl.get(il).copied().flatten();
                     let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
                         (Some(rt), Some(pl)) => {
@@ -5093,7 +5125,11 @@ impl<'a> GpuModel<'a> {
                     // negative count a dense row); a dense layer attends every cell so far. The window tail attends
                     // with them, and the written cells always do (their page is resident from the ubatch's placement).
                     if paged {
-                        let n_kv = self.pos + nt;
+                        // The MTP head's KV history is the commit order of the generated tokens — its own position
+                        // base (`h.pos`), not the main model's `pos`; its placement, table and store size to that.
+                        // Model layers use `self.pos`.
+                        let pos0 = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) } else { self.pos };
+                        let n_kv = pos0 + nt;
                         let mut attended: Vec<usize> = Vec::new();
                         if sel != 0 {
                             let mut raw = vec![0u8; 4 * nt * sst];
@@ -5114,10 +5150,15 @@ impl<'a> GpuModel<'a> {
                                     }
                                 }
                             }
+                        } else if il >= c.n_layer {
+                            // The head's dense causal attention (it carries no QSA selection): one representative cell
+                            // per page — pages are what stream, and scanning the whole context cell by cell would be
+                            // O(ctx) host work per token that the head's small runs do not need.
+                            attended.extend((0..n_kv.div_ceil(page_size)).map(|p| p * page_size));
                         } else {
                             attended.extend(0..n_kv);
                         }
-                        attended.extend(self.pos..self.pos + nt);
+                        attended.extend(pos0..pos0 + nt);
                         if win > 0 { attended.extend((n_kv - win)..n_kv); }
                         self.paged_table_for(pl, &attended, n_kv)?;
                         g.kv_store_paged(p("k"), p("v"), pool_k, pool_v, table, kv, nt, step, hd, page_size)?;
