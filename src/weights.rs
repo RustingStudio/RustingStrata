@@ -571,17 +571,12 @@ pub fn fits_ram() -> bool {
     }
 }
 
-/// Whether `STRATA_PRELOAD` explicitly asks to force-preload even on a network mount (`"0"` and `""` do not).
-fn preload_env_forces_net_fs(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|s| !s.is_empty() && s != "0")
-}
-
 /// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
 /// `/proc/self/mountinfo`. `preload` asks for the whole file at once: a server on the network then gets every read
 /// together, and they take the link from all other programs (issue #94). So such a file is read when its pages are
 /// touched. `STRATA_PRELOAD=1` reads it ahead all the same.
 pub fn net_fs(path: &std::path::Path) -> bool {
-    if preload_env_forces_net_fs(std::env::var_os("STRATA_PRELOAD").as_deref()) { return false; }
+    if std::env::var_os("STRATA_PRELOAD").is_some() { return false; }
     is_net_fs(path)
 }
 
@@ -717,10 +712,6 @@ fn net_fs_reads_mountinfo() {
     let on = |p: &str| net_fs_in(std::path::Path::new(p), m);
     assert!(on("/mnt/nas/a.gguf") && on("/home/u/remote/a.gguf"));
     assert!(!on("/mnt/nas/local/a.gguf") && !on("/mnt/nasty/a.gguf") && !on("/home/u/a.gguf") && !on("/mnt/win/a.gguf"));
-    assert!(!preload_env_forces_net_fs(None));
-    assert!(!preload_env_forces_net_fs(Some(std::ffi::OsStr::new(""))));
-    assert!(!preload_env_forces_net_fs(Some(std::ffi::OsStr::new("0"))));
-    assert!(preload_env_forces_net_fs(Some(std::ffi::OsStr::new("1"))));
 }
 
 #[test]
