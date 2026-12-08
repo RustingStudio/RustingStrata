@@ -176,10 +176,11 @@ fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
 }
 
 /// The Stage C per-layer coordination on Vulkan: `place` makes the written cells' pages resident once (every layer
-/// shares the placement), and each layer's `layer_table` streams its own attended non-resident pages into its own ring
-/// slot at packed indices + returns its page table. Two layers attend the same page: each ring slot must hold its own
-/// layer's host-store bytes (the shared-ring-slot bug this mirrors let same-parity layers overwrite each other), and
-/// the tables carry the resident page's slot, the streamed pages' `-1 - ring`, and `i32::MIN` for the rest.
+/// shares the placement), and each layer's `layer_table` streams its own attended non-resident pages into the one
+/// shared ring slab at indices packed from 0 + returns its page table. The slab holds one layer's worth of VRAM:
+/// layer 1's stream-in overwrites layer 0's streamed pages (safe — layer 0's attention reads the slab before layer
+/// 1's copies land, pinned by the ordering test below), and a page layer 1 does not stream keeps layer 0's bytes.
+/// The tables carry the resident page's slot, the streamed pages' `-1 - ring`, and `i32::MIN` for the rest.
 #[test]
 fn kv_runtime_layer_table_streams_per_layer() {
     let _gpu = common::gpu_lock();
@@ -218,25 +219,134 @@ fn kv_runtime_layer_table_streams_per_layer() {
     let t1 = rt.layer_table(g, 1, &[0, 1], 12).unwrap();
     assert_eq!(t1, vec![-1i32, 0, i32::MIN], "layer 1's table: {:?}", t1);
 
-    // Each layer's ring slot holds its own host-store bytes: layer 0's ring pages 0 and 1 are its 0xAA/0xCC pages,
-    // layer 1's ring page 0 is its 0xBB page (not layer 0's — the overwrite bug), page 1 untouched.
+    // The ring is one shared slab: every layer's base is the same allocation.
+    assert_eq!(rt.pool.layout.ring_k_base[0], rt.pool.layout.ring_k_base[1], "the ring slab is shared by the layers");
+    assert_eq!(rt.pool.layout.ring_v_base[0], rt.pool.layout.ring_v_base[1], "the ring slab is shared by the layers");
+
+    // The slab holds the last writer per page: layer 1's stream-in overwrote ring page 0 with its 0xBB page, and ring
+    // page 1 still holds layer 0's 0xCC page 2 (layer 1 did not stream it).
     let pg = page_size * k_row;
-    let (mut r0p0, mut r0p1, mut r1p0, mut r1p1) = (vec![0u8; pg], vec![0u8; pg], vec![0u8; pg], vec![0u8; pg]);
+    let (mut r0p0, mut r0p1) = (vec![0u8; pg], vec![0u8; pg]);
     g.dtoh(rt.pool.ring_k_buf(0), 0, &mut r0p0).unwrap();
     g.dtoh(rt.pool.ring_k_buf(0), pg, &mut r0p1).unwrap();
-    g.dtoh(rt.pool.ring_k_buf(1), 0, &mut r1p0).unwrap();
-    g.dtoh(rt.pool.ring_k_buf(1), pg, &mut r1p1).unwrap();
-    assert_eq!(r0p0, k0, "layer 0's ring page 0 is not its host page 0");
-    assert_eq!(r0p1, k2, "layer 0's ring page 1 is not its host page 2");
-    assert_eq!(r1p0, k1, "layer 1's ring page 0 is not its own host page 0 (overwrite?)");
-    assert!(r1p1.iter().all(|&b| b == 0), "layer 1's ring page 1 was written but nothing streamed there");
+    assert_eq!(r0p0, k1, "ring page 0 should hold layer 1's stream-in (the overwrite)");
+    assert_eq!(r0p1, k2, "ring page 1 should still hold layer 0's streamed page 2");
 
-    // The V rows landed beside the K rows the same way (each layer's own host V page).
-    let (mut r0v0, mut r1v0) = (vec![0u8; page_size * v_row], vec![0u8; page_size * v_row]);
+    // The V rows landed the same way (layer 1's V overwrote ring V page 0).
+    let mut r0v0 = vec![0u8; page_size * v_row];
     g.dtoh(rt.pool.ring_v_buf(0), 0, &mut r0v0).unwrap();
-    g.dtoh(rt.pool.ring_v_buf(1), 0, &mut r1v0).unwrap();
-    assert_eq!(r0v0, v0, "layer 0's ring V page 0 is not its host V");
-    assert_eq!(r1v0, v1, "layer 1's ring V page 0 is not its own host V");
+    assert_eq!(r0v0, v1, "ring V page 0 should hold layer 1's stream-in");
+}
+
+/// The shared ring's ordering guarantee: layer 0's attention reads the slab, then layer 1's stream-in overwrites it,
+/// and layer 0's output must still be what its own pages say. Layer 0 streams page 0 (decodes to 1.0) and attends
+/// resident page 1 (2.0); layer 1 streams its own page 0 (3.0) over the same ring index; layer 1's attention reads
+/// the overwritten slab. If layer 1's copies landed before layer 0's attention read, layer 0's output would weigh
+/// 3.0 keys — far past the tolerance — so this pins the copy-queue-after-attention ordering the shared slab relies on.
+#[test]
+fn shared_ring_overwrite_keeps_the_earlier_layers_attention() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; v },
+        Err(e) => { unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }; eprintln!("SKIP: no Vulkan device: {e:#}"); return },
+    };
+    let g: &dyn Backend = &vk;
+
+    // 2 KV layers, page_size 4, 3 context pages, 2 pool slots, a 2-page shared ring; 8 query tokens at position 0
+    // attend keys 0..7 (pages 0 and 1), so each layer streams page 0 and attends resident page 1.
+    let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring, nkv, hd) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize, 1usize, 64usize);
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+    // The q8 row of a constant decoded value (hd i8 bytes of `iv` + hd/32 f16 1.0 scales): decodes to `iv` exactly.
+    let row = |iv: u8| -> Vec<u8> {
+        let mut r = vec![iv; hd];
+        for _ in 0..hd / 32 { r.push(0x00); r.push(0x3C); }
+        r
+    };
+    assert_eq!(row(1).len(), k_row);
+    let (r1, r2, r3) = (row(1), row(2), row(3));
+
+    // Layer 0's page 0 decodes to 1.0 and layer 1's page 0 to 3.0; the resident page 1 (both layers' pool slots,
+    // filled by hand) decodes to 2.0.
+    rt.pool.write_host(0, false, 0, &r1).unwrap();
+    rt.pool.write_host(0, true, 0, &r1).unwrap();
+    rt.pool.write_host(1, false, 0, &r3).unwrap();
+    rt.pool.write_host(1, true, 0, &r3).unwrap();
+
+    // Place page 1's cells resident (no victims, no reloads), fill both layers' pool slot with the 2.0 rows.
+    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>()).unwrap();
+    assert!(victims.is_empty() && reloades.is_empty());
+    let slot = rt.stream.slot_of(1);
+    assert!(slot >= 0, "page 1 should be resident after place");
+    let slot = slot as usize;
+    let at = slot * page_size * k_row;
+    for l in 0..n_layers {
+        g.put(&r2, rt.pool.pool_k_buf(l), at).unwrap();
+        g.put(&r2, rt.pool.pool_v_buf(l), at).unwrap();
+    }
+
+    // The real layer-loop interleaving: layer 0's table (its stream-in lands), its attention dispatched, then layer
+    // 1's table (its stream-in is queued after layer 0's compute submit via copy_beside) and its attention. Both
+    // outputs land in their own buffers.
+    let (nt, nh, nr, ext, pos) = (8usize, 1usize, 0usize, 0usize, 0usize);
+    let q_host: Vec<f32> = (0..nt * nh * hd).map(|_| 1.0f32).collect();
+    let sink_host: Vec<f32> = vec![0.0f32; nt * nh];
+    let gate_host: Vec<f32> = vec![0.0f32; nt * nh * hd];
+    let (r_host, bias_host) = (vec![0.0f32; 4], vec![0.0f32; 4]);
+    let (qb, sinkb, gateb, rb, biasb) = (up(g, &q_host), up(g, &sink_host), up(g, &gate_host), up(g, &r_host), up(g, &bias_host));
+    let (out0, out1) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * hd).unwrap());
+
+    let t0 = rt.layer_table(g, 0, &(0..8).collect::<Vec<_>>(), 12).unwrap();
+    assert_eq!(t0, vec![-1i32, 0, i32::MIN], "layer 0's table: {t0:?}");
+    let t0b = up(g, &t0);
+    g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(),
+                             rt.pool.pool_k_buf(0).addr(), rt.pool.pool_v_buf(0).addr(),
+                             rt.pool.ring_k_buf(0).addr(), rt.pool.ring_v_buf(0).addr(),
+                             t0b.addr(), biasb.addr(), out0.addr(),
+                             pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+
+    let t1 = rt.layer_table(g, 1, &(0..8).collect::<Vec<_>>(), 12).unwrap();
+    assert_eq!(t1, vec![-1i32, 0, i32::MIN], "layer 1's table: {t1:?}");
+    let t1b = up(g, &t1);
+    g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(),
+                             rt.pool.pool_k_buf(1).addr(), rt.pool.pool_v_buf(1).addr(),
+                             rt.pool.ring_k_buf(1).addr(), rt.pool.ring_v_buf(1).addr(),
+                             t1b.addr(), biasb.addr(), out1.addr(),
+                             pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+    g.sync().unwrap();
+
+    // The reference per query token: the online softmax over keys 0..pos+t plus the virtual sink (logit 0, value 0),
+    // times the gate-sigmoid; key kp's K and V decode to the page's value.
+    fn reference(kval: impl Fn(usize) -> f32, nt: usize, nh: usize, hd: usize) -> Vec<f32> {
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut want = vec![0.0f32; nt * nh * hd];
+        for t in 0..nt {
+            let mut logits: Vec<f32> = vec![0.0f32];
+            let mut vals: Vec<f32> = vec![0.0f32];
+            for kp in 0..=t {
+                let v = kval(kp);
+                logits.push((hd as f32) * v * scale);
+                vals.push(v);
+            }
+            let m = logits.iter().fold(-3.0e38f32, |a, b| f32::max(a, *b));
+            let ps: Vec<f32> = logits.iter().map(|x| (*x - m).exp()).collect();
+            let l: f32 = ps.iter().sum();
+            let num: f32 = ps.iter().zip(vals.iter()).map(|(p, v)| *p * *v).sum();
+            let o = num / l * 0.5;
+            for d in 0..nh * hd { want[t * nh * hd + d] = o; }
+        }
+        want
+    }
+    // Layer 0's keys 0..3 are its 1.0 page; layer 1's are its 3.0 page; both attend the resident 2.0 page.
+    let (want0, want1) = (reference(|kp| if kp < page_size { 1.0f32 } else { 2.0f32 }, nt, nh, hd),
+                          reference(|kp| if kp < page_size { 3.0f32 } else { 2.0f32 }, nt, nh, hd));
+    let got0 = down::<f32>(g, &out0);
+    let got1 = down::<f32>(g, &out1);
+    let worst0 = got0.iter().zip(&want0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let worst1 = got1.iter().zip(&want1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst0 < 1e-3, "layer 0's attention read the overwritten ring (off by {worst0}): the shared slab's ordering broke");
+    assert!(worst1 < 1e-3, "layer 1's attention is off by {worst1}");
 }
 
 /// f16 bits to f32, the normal case (the q8 block scales ~0.008..0.016 are normal); enough to dequantize the store's

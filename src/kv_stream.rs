@@ -8,7 +8,7 @@
 //! written page needs a slot. A page is written back to the host when evicted and read back if it gets a slot
 //! again.
 //!
-//! The device pool tensors, one ring slot per layer, the copy-engine moves and the
+//! The device pool tensors, the shared ring slab, the copy-engine moves and the
 //! copier/publisher threads land in Phase 2; the paged HIP attention kernels in Phase 3. This module is the
 //! pure host-side bookkeeping those later phases hang off, so it is unit-testable without a GPU.
 
