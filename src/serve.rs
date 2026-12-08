@@ -857,7 +857,7 @@ impl ChatRequest {
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
-#[derive(Clone, Default, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Stats {
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
@@ -890,11 +890,22 @@ pub struct Stats {
     pub experts: Option<(u64, u64)>,
     pub drafts: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
-    #[serde(skip)]
     pub draft_kind: Option<&'static str>,
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
+    /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
+    pub state: &'static str,
+    /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
+    /// excluded), and its engine-measured mean prefill rate; 0.0 while unknown or idle.
+    pub live_prompt: usize,
+    pub live_prompt_read: usize,
+    pub live_prefill_tok_s: f64,
+    /// The engine's processed-token counter when the current prefill started (see `refresh_live`).
+    #[serde(skip)]
+    pub prefill_base: usize,
+    #[serde(skip)]
+    pub prefill_started: Option<std::time::Instant>,
     pub requests: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
@@ -1074,7 +1085,64 @@ mod usage_tests {
     }
 }
 
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
+            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+            prefill_base: 0, prefill_started: None,
+            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
+        }
+    }
+}
+
 impl Stats {
+    /// A request starts prefilling `prompt` tokens: `reading` from now, with the engine's processed-token counter
+    /// (which only counts chunks that reach the model, so prefix-cache hits are already excluded) as the origin.
+    pub fn start_prefill(&mut self, prompt: usize) {
+        self.state = "reading";
+        self.live_prompt = prompt;
+        self.live_prompt_read = 0;
+        self.live_prefill_tok_s = 0.0;
+        self.prefill_base = crate::term::prefilled_count();
+        self.prefill_started = Some(std::time::Instant::now());
+    }
+
+    /// The prompt is done: `processed` tokens reached the model in `secs`, and the reply starts decoding.
+    pub fn finish_prefill(&mut self, processed: usize, secs: f64) {
+        self.state = "generating";
+        self.live_prompt_read = processed.min(self.live_prompt);
+        self.live_prefill_tok_s = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
+        self.prefill_started = None;
+    }
+
+    /// The request loop calls this when a request ends: `busy` reaching zero leaves the server idle and clears the
+    /// per-request fields. With `--parallel` other requests may still be in flight, so they stay (the newest request's
+    /// values are the ones kept; `read` is the server-wide processed count, shared by concurrent prefills).
+    pub fn finish_request(&mut self) {
+        if self.busy != 0 { return; }
+        self.state = "idle";
+        self.live_tokens = 0;
+        self.live_prompt = 0;
+        self.live_prompt_read = 0;
+        self.live_prefill_tok_s = 0.0;
+        self.prefill_started = None;
+    }
+
+    /// Advance the live read count and mean prefill rate from the engine's processed-token counter, for a reader
+    /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
+    /// progress the engine already reports (`term::prefilled`) becomes visible.
+    pub fn refresh_live(&mut self) {
+        let Some(started) = self.prefill_started else { return };
+        if self.state != "reading" { return }
+        let read = crate::term::prefilled_count().saturating_sub(self.prefill_base).min(self.live_prompt);
+        let secs = started.elapsed().as_secs_f64();
+        self.live_prompt_read = read;
+        self.live_prefill_tok_s = if secs > 0.0 { read as f64 / secs } else { 0.0 };
+    }
+
     pub fn record(&mut self, l: Last) {
         self.requests += 1;
         self.prompt_tokens += l.prompt_tokens as u64;
@@ -1125,8 +1193,9 @@ impl Stats {
     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
     pub fn unload(&mut self, model: Option<String>) {
         let recent = std::mem::take(&mut self.recent);
-        *self = Stats { loading: model.is_some(), model, requests: self.requests, prompt_tokens: self.prompt_tokens,
-            cached_tokens: self.cached_tokens, completion_tokens: self.completion_tokens, recent, ..Default::default() };
+        *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
+            requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
+            completion_tokens: self.completion_tokens, recent, ..Default::default() };
     }
 }
 
@@ -1568,6 +1637,64 @@ mod stats_tests {
         let s = Stats::default();
         assert!(s.efforts.is_empty());
         assert!(serde_json::to_value(&s).unwrap().get("efforts").is_none());
+    }
+
+    /// The live fields follow a request: reading while the prompt prefills, generating while it decodes, idle after.
+    #[test]
+    fn live_state_transitions() {
+        let mut s = Stats::default();
+        assert_eq!(s.state, "idle");
+        assert_eq!((s.live_prompt, s.live_prompt_read), (0, 0));
+        s.start_prefill(1500);
+        assert_eq!(s.state, "reading");
+        assert_eq!((s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), (1500, 0, 0.0));
+        s.finish_prefill(1200, 2.0);
+        assert_eq!(s.state, "generating");
+        assert_eq!(s.live_prompt_read, 1200);
+        assert!((s.live_prefill_tok_s - 600.0).abs() < 1e-9);
+        s.busy = 0;
+        s.live_tokens = 120;
+        s.finish_request();
+        assert_eq!((s.state, s.live_tokens, s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), ("idle", 0, 0, 0, 0.0));
+    }
+
+    /// Finishing one request under `--parallel` leaves the newest in-flight request's live fields alone.
+    #[test]
+    fn finish_request_keeps_live_values_while_others_are_busy() {
+        let mut s = Stats::default();
+        s.start_prefill(800);
+        s.finish_prefill(800, 1.0);
+        s.busy = 1;
+        s.finish_request();
+        assert_eq!(s.state, "generating");
+        assert_eq!(s.live_prompt_read, 800);
+        s.busy = 0;
+        s.finish_request();
+        assert_eq!(s.state, "idle");
+    }
+
+    /// `state` and the live fields are in the JSON, and `draft_kind` names the speculative drafter.
+    #[test]
+    fn live_fields_and_draft_kind_serialize() {
+        let mut s = Stats::default();
+        s.draft_kind = Some("mtp");
+        s.start_prefill(2048);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["state"], "reading");
+        assert_eq!(v["live_prompt"], 2048);
+        assert_eq!(v["live_prompt_read"], 0);
+        assert_eq!(v["live_prefill_tok_s"], 0.0);
+        assert_eq!(v["draft_kind"], "mtp");
+    }
+
+    /// A model becoming "loading" shows as `state: "loading"`, and unloading it returns to idle.
+    #[test]
+    fn unload_marks_loading() {
+        let mut s = Stats::default();
+        s.unload(Some("m".into()));
+        assert_eq!((s.state, s.loading), ("loading", true));
+        s.unload(None);
+        assert_eq!((s.state, s.loading), ("idle", false));
     }
 
     /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.

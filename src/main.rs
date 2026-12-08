@@ -3146,11 +3146,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
-                        let (model, loading, slots, unloaded) = { let g = st.lock().unwrap(); (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded) };
+                        let (model, loading, slots, unloaded, name, max_context) = { let g = st.lock().unwrap();
+                            (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded,
+                             g.model.clone().unwrap_or_else(|| g.file.clone()), g.ctx) };
                         let waiting = oc.load(Relaxed) - 1;
                         // A model that `--auto-unload` freed still answers chats (after its load), so it is "ok".
-                        return if unloaded { reply(json!({"status": "ok", "unloaded": true, "waiting": waiting}), "200 OK") }
-                            else if model { reply(json!({"status": "ok", "waiting": waiting, "slots": slots}), "200 OK") }
+                        return if unloaded { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
+                            else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
                     // The page's side panel is answered here, so it stays current while a reply is generated or a
@@ -3163,7 +3165,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
-                        let mut v = json!(*st.lock().unwrap());
+                        let mut g = st.lock().unwrap();
+                        g.refresh_live();
+                        let mut v = json!(*g);
+                        drop(g);
                         (v["system"], v["uptime_s"]) = (serve::system(), t0.elapsed().as_secs().into());
                         return reply(v, "200 OK");
                     }
@@ -5523,6 +5528,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
+        if st.busy == 0 { st.state = "idle"; }
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
@@ -6138,6 +6144,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
+                let live_prompt_len = match &vision_prompt { Some(p) => p.ids.len(), None => ids.len() };
+                s.stats.lock().unwrap().start_prefill(live_prompt_len);
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
@@ -6152,6 +6160,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
+                s.stats.lock().unwrap().finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
                     if anth {
@@ -6193,6 +6202,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }
+                st.finish_request();
                 gpu_stats(r, &mut st);
             }
             let experts = match (h0, hits(r)) {
