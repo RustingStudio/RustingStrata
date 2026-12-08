@@ -295,6 +295,15 @@ Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP r
 |---|---|---|---|
 | 12 GB weight budget (`--vram-margin 8192`), 3851 of 10240 experts in the pool | 1014 | 34.6 | 12.0 GB |
 | `STRATA_MAP_EXPERTS=1`, every expert in place | 1031 | 34.9 | 4.3 GB |
+| the same, with the launch-count fusions of this release | | 39 | |
+| Vulkan backend, same machine and model | 20% below HIP | 44 | |
+
+Decode on this machine is bound by the gaps between launches, not by the kernels. The fused launches cut the launch
+count of a Qwen4 decode token (159 hyper-connection, 80 hc_silu, 30 DeltaNet gate and 40 SwiGLU launches fewer), and
+decode went from 34.9 to 39 tok/s, still behind Vulkan's 44 tok/s. HIP keeps the better prefill (Vulkan's is 20% lower),
+so on Strix Halo use Vulkan where decode speed matters most and HIP for long prompts. Vulkan locks the experts in RAM;
+HIP does not, so the kernel can reclaim their pages under memory pressure and HIP is the friendlier of the two on a
+desktop. Locking the pages alone does not close the gap: `STRATA_MLOCK_EXPERTS=1` on HIP measured no faster.
 
 Perplexity of 6 chunks of 256 tokens: 4.3020 mapped (the same on two runs), 4.3314 with the pool, 4.3236 with every
 expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 with the pool.
