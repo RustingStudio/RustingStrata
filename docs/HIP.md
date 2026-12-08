@@ -274,10 +274,10 @@ An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is
   the expert pool with a message. A registration that fails does the same, and releases the ranges it had registered
   already.
 - Registration does not pin the pages: amdgpu tracks them as a userptr through HMM, and `VmPin` stays at 0 with
-  20.9 GB registered. The kernel may still reclaim or migrate them, and the GPU then waits while the driver
-  restores the mapping. On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
+  20.9 GB registered. The kernel may still reclaim or migrate them; the GPU would then wait while the driver
+  restores the mapping (expected from how HMM works, not measured). On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
   migrations). `STRATA_MLOCK_EXPERTS=1` locks them (raise `ulimit -l` first); it measured no faster there,
-  36.2-36.5 against 36.1-37.0 tok/s.
+  36.5-37.2 against 36.3-37.1 tok/s.
 - Not measured: decode while the host runs short of memory with the pages registered and not locked.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
