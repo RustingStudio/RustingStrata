@@ -6,7 +6,7 @@ use crate::weights::Tensor;
 use std::any::Any;
 
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
-pub const ATT_SPLITS: usize = 32;
+pub const ATT_SPLITS: usize = 128;
 /// Splits of the one-head-per-block decode attention used below ATT_GQA_MIN positions.
 pub const ATT_SPLITS_1: usize = 16;
 /// Positions from which decode attention shares K/V loads across a GQA group (break-even measured near 2K).
