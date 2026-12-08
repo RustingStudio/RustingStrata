@@ -1,5 +1,6 @@
 /target
 /target-win
+/.glsld/
 
 /.omp
 /.nvim
@@ -9,3 +10,4 @@
 /docs/LOOP_LOG.md
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
+__pycache__/
