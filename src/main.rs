@@ -2720,9 +2720,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
             let tpl = template(&g);
-            // The video's vision tokens (one embedding row each), stamps and markers sit in every prompt, so they count against --ctx.
+            // The video's vision tokens (nx * ny a group), stamps and markers sit in every prompt, so they count against --ctx.
             let video_cost = match &video_input {
-                Some(v) => v.embeddings.iter().map(Vec::len).sum::<usize>()
+                Some(v) => v.grids.iter().map(|&(nx, ny)| nx * ny).sum::<usize>()
                     + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
                 None => 0,
             };
