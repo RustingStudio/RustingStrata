@@ -3272,8 +3272,12 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
 /// Run `f` on the pool threads that come for it. `rayon::broadcast` waits until every pool thread has run it, so one
 /// thread without a core (all logical CPUs in the pool, the thread driving the GPU spinning beside them) stalls the
 /// whole layer for a time slice; here the threads that come take the work and a late one finds none left.
+/// A pool with a logical CPU to spare (`--threads` below the CPU count) keeps `broadcast`: it wakes every thread at
+/// once, where the parallel iterator wakes them one steal at a time and a short layer ends on fewer threads.
 fn on_pool(f: impl Fn() + Sync) {
-    (0..rayon::current_num_threads()).into_par_iter().for_each(|_| f());
+    static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
+    let n = rayon::current_num_threads();
+    if n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
 }
 
 /// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up row chunks in
