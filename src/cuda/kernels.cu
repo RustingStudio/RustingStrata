@@ -890,6 +890,21 @@ template <> struct QS<18> : QI<18> {
         lo = apply_signs(s_iq3xxs_grid[qq & 255], sg & 15); hi = apply_signs(s_iq3xxs_grid[qq >> 8], sg >> 4);
     }
 };
+// IQ2_XXS for the GEMV paths, the same shared-memory lookups as IQ2_XS above (Qwen4 UD-IQ2_XXS experts). The prefill
+// GEMM's explicit QS list does not name 16, so it keeps QI<16> and the global tables.
+__shared__ u64 s_iq2xxs_grid[256];
+template <> struct QS<16> : QI<16> {
+    static constexpr bool SH = true;
+    __device__ static void load() { for (int i = threadIdx.x; i < 256; i += blockDim.x) s_iq2xxs_grid[i] = iq2xxs_grid[i]; load_ksigns(); }
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        int ib = sub >> 2, l = sub & 3;
+        u32 aux = ld16(b + 6 + 8 * ib) | (ld16(b + 8 + 8 * ib) << 16);
+        d = ldh(b) * (0.5f + (float)(aux >> 28)) * 0.25f;
+        u64 g = s_iq2xxs_grid[b[2 + 8 * ib + l]];
+        u32 sg = s_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        lo = apply_signs((u32)g, sg & 15); hi = apply_signs((u32)(g >> 32), sg >> 4);
+    }
+};
 
 __shared__ u32 s_iq3s_grid[512];
 template <> struct QS<21> : QI<21> {
