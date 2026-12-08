@@ -4069,7 +4069,9 @@ impl<'a> GpuModel<'a> {
                             g.gemm_dense(alpha, nt, p("h"), ne, g_dst, nv, crate::backend::SAME_X)
                         })?;
                     } else {
-                        mv(qkv, "h", ne, "qkv", channels)?;
+                        // A backend whose batch runs in order (HIP) reads gate in the qkv launch rather than beside conv_silu.
+                        let gate_paired = dense.is_none() && !g.batch_overlaps() && qkv.ty == gate.ty && qkv.cols == gate.cols;
+                        if gate_paired { mv2(qkv, gate, "qkv", "z")?; } else { mv(qkv, "h", ne, "qkv", channels)?; }
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
                         // conv_seq stays out of the batch (see above).
@@ -4082,7 +4084,7 @@ impl<'a> GpuModel<'a> {
                             } else if nt == 1 {
                                 g.conv_silu(p("qkv"), conv[self.cur].addr(), conv_w.ptr, y_dst, channels, c.ssm_conv, nn, eps)?;
                             }
-                            mv(gate, "h", ne, "z", c.ssm_d_inner)?;
+                            if !gate_paired { mv(gate, "h", ne, "z", c.ssm_d_inner)?; }
                             if dense.is_some() {
                                 self.mv(beta, p("h"), ne, b_dst, nv, nt)?;
                                 return self.mv(alpha, p("h"), ne, g_dst, nv, nt);
