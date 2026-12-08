@@ -29,6 +29,8 @@ ap.add_argument("--filler", default="/home/growlith/.claude/cache/changelog.md",
                 help="a large varied text; its tokens are the clutter pool (swap for a book/docs/etc.)")
 ap.add_argument("--model",
                 default="/home/growlith/.local/share/rusting_strata/models/Qwen4-35B-A3B-IQ4_XS/Qwen4-35B-A3B-part-00001-of-00002.gguf")
+ap.add_argument("--ple", default=None, help="pass --ple through to the binary (per-layer n-gram table GGUF)")
+ap.add_argument("--mtp", type=int, default=0, help="pass --mtp N through to the binary (0 = omit / use calibration)")
 ap.add_argument("--bin", default="./rustingstrata", help="the rustingstrata binary (a missing ./rustingstrata falls back to target/release, then target/debug)")
 ap.add_argument("--lengths", default="16384,65536,131072", help="comma-separated haystack token lengths")
 ap.add_argument("--encoding", default="cl100k_base")
@@ -134,6 +136,10 @@ def run_one(hp, key, ctx):
         cmd += ["--vram-margin", str(a.vram_margin)]
     if a.backend:
         cmd += ["--backend", a.backend]
+    if a.ple:
+        cmd += ["--ple", a.ple]
+    if a.mtp > 0:
+        cmd += ["--mtp", str(a.mtp)]
     with open(hp, "r", encoding="utf-8") as stdin:
         proc = subprocess.run(cmd, stdin=stdin, capture_output=True, text=True, env=env,
                               timeout=(a.timeout if a.timeout > 0 else None))
