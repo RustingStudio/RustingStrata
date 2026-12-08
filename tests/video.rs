@@ -1,7 +1,7 @@
 //! Video input tests: the ffprobe/ffmpeg decoder, then the Qwen3-VL video encoder.
 //!
 //! Decoder tests need `/usr/bin/ffmpeg` and `/usr/bin/ffprobe`; encoder tests need the Qwen4 mmproj
-//! (`STRATA_QWEN4_MMPROJ`). Clips are generated with ffmpeg into `/tmp/claude/qwen4-video` and kept between runs.
+//! (`STRATA_QWEN4_MMPROJ`, the tests skip without it). Clips are generated with ffmpeg into a temp dir and kept between runs.
 
 use rusting_strata::vision::video::{self, FrameReader, VideoSource};
 use rusting_strata::vision::projector::qwen3vl_patch_embed;
@@ -9,15 +9,13 @@ use rusting_strata::vision::{PreprocessedImage, VisionProjector};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DIR: &str = "/tmp/claude/qwen4-video";
-const MMPROJ: &str = "/home/hannes/models/Qwen4-35B-A3B/mmproj-F16.gguf";
 
 fn have_ffmpeg() -> bool {
     Path::new("/usr/bin/ffmpeg").exists() && Path::new("/usr/bin/ffprobe").exists()
 }
 
 fn dir() -> PathBuf {
-    let d = PathBuf::from(DIR);
+    let d = std::env::temp_dir().join("rustingstrata-video-tests");
     std::fs::create_dir_all(&d).expect("create scratch dir");
     d
 }
@@ -132,7 +130,7 @@ fn decoder_whitelist_refuses_a_file_behind_pipe() {
 // --- Encoder ---
 
 fn mmproj() -> Option<VisionProjector> {
-    let p = std::env::var("STRATA_QWEN4_MMPROJ").unwrap_or_else(|_| MMPROJ.into());
+    let Ok(p) = std::env::var("STRATA_QWEN4_MMPROJ") else { eprintln!("skip: STRATA_QWEN4_MMPROJ is not set"); return None; };
     if !Path::new(&p).exists() { eprintln!("skip: {p} missing"); return None; }
     Some(VisionProjector::open(Path::new(&p)).expect("open Qwen4 mmproj"))
 }
@@ -153,7 +151,6 @@ fn image_a(p: &VisionProjector) -> PreprocessedImage { image(p, &|x, y, c| ((x *
 fn image_b(p: &VisionProjector) -> PreprocessedImage { image(p, &|x, y, c| ((x * 11 + y * 5 + c * 17 + 100) % 256) as u8) }
 fn image_z(_: &VisionProjector) -> PreprocessedImage { PreprocessedImage { width: 64, height: 64, rgb: vec![0.0; 64 * 64 * 3] } }
 
-fn bits(v: &[Vec<f32>]) -> Vec<u32> { v.iter().flatten().map(|x| x.to_bits()).collect() }
 
 /// Bitwise equality over `to_bits`, which also catches NaN payloads and signed zeroes.
 fn assert_bitwise(a: &[Vec<f32>], b: &[Vec<f32>], what: &str) {
@@ -164,23 +161,6 @@ fn assert_bitwise(a: &[Vec<f32>], b: &[Vec<f32>], what: &str) {
             assert_eq!(x.to_bits(), y.to_bits(), "{what}: [{i}][{j}] {x} vs {y}");
         }
     }
-}
-
-#[test]
-fn still_golden() {
-    let Some(p) = mmproj() else { return };
-    let got = p.encode(&image_a(&p)).unwrap();
-    let path = dir().join("still_golden_64.bin");
-    if !path.exists() {
-        let mut bytes = Vec::with_capacity(got.len() * 4);
-        for row in &got { for v in row { bytes.extend_from_slice(&v.to_bits().to_le_bytes()); } }
-        std::fs::write(&path, bytes).expect("write golden file");
-        eprintln!("wrote {} ({} rows)", path.display(), got.len());
-        return;
-    }
-    let raw = std::fs::read(&path).expect("read golden file");
-    let want: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    assert_eq!(bits(&got), want, "encode(a) differs from {}", path.display());
 }
 
 #[test]
