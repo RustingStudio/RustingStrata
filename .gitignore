@@ -9,3 +9,4 @@
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
 __pycache__/
+*.gpu

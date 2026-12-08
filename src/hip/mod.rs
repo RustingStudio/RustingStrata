@@ -522,6 +522,19 @@ impl Gpu {
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
             if let Some((_, need)) = dyn_shmem_need(&name) {
+                // The HIP prefill kernels stage their matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile
+                // (see attn_prefill_m's math, and the tile depth FA_BK_FOR picks: 16 keys at head_dim 256): the
+                // shared dyn_shmem_need knows only CUDA's tile layout, so the opt-in would sit 10 KiB under the
+                // launch's request and gfx1201 rejects the dispatch with invalid argument.
+                let need = if name.starts_with("attn_prefill_") && !name.starts_with("attn_prefill_gather") {
+                    match name["attn_prefill_".len()..].parse::<usize>() {
+                        Ok(hd) if matches!(hd, 64 | 128 | 256) => {
+                            let bk = if hd == 256 { 16 } else { FA_BK };
+                            attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)
+                        }
+                        _ => need,
+                    }
+                } else { need };
                 let mut want = need.min(max_smem);
                 loop {
                     let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
