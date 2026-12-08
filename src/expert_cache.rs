@@ -553,7 +553,7 @@ mod tests {
             let v = vec![0u32; words.max(1)].into_boxed_slice();
             Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
         }
-        fn kv_words(&self, n: usize) -> usize { n }
+        fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
         fn kv_rows(&self) -> bool { true }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
         fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
