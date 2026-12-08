@@ -1112,6 +1112,32 @@ QTYPES(DEF_DEQUANT)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
+        if constexpr (T == 30 && !P) { /* BF16 only: gemv_cfg_sk is the one source of rpw > 1 here */             \
+            if (rpw > 1) { /* split-K: rpw warps share a row, the block holds blockDim / 32 / rpw rows */        \
+                __shared__ float red[32];                                                                       \
+                int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
+                int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
+                int nsb = cols >> 8, per = (nsb + S - 1) / S, s0 = part * per, s1 = min(nsb, s0 + per);         \
+                const u8* wr = w + (size_t)min(r, rows - 1) * ROWB(cols, SBB);                                  \
+                float acc = 0.0f, v[8];                                                                         \
+                _Pragma("unroll 4")                                                                             \
+                for (int s = s0; s < s1; s++) {                                                                 \
+                    const float4* xs = (const float4*)(x + s * 256 + lane * 8);                                 \
+                    float4 a = xs[0], c = xs[1];                                                                \
+                    deq8<T>(wr + (size_t)s * SBB, lane, v);                                                     \
+                    acc += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; \
+                }                                                                                               \
+                acc = warp_sum(acc);                                                                            \
+                if (lane == 0) red[warp] = acc;                                                                 \
+                __syncthreads();                                                                                \
+                if (lane == 0 && part == 0 && r < rows) {                                                       \
+                    float t = 0.0f;                                                                             \
+                    for (int q = 0; q < S; q++) t += red[rl * S + q];                                           \
+                    y[r] = silu_out ? silu(t * sc) : t * sc;                                                    \
+                }                                                                                               \
+                return;                                                                                         \
+            }                                                                                                   \
+        }                                                                                                       \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc, silu_out); \
@@ -1239,6 +1265,30 @@ ITYPES(DEF_IGEMV)
         }                                                                                                       \
     }
 ITYPES(DEF_IGEMVN)
+
+// gemvr: gemvn over an indexed subset of rows: y[t * rows + i] = W[ids[i]] x[t] for i < rows, t < nt <= 4 (the MTP
+// draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
+#define DEF_IGEMVR(T, NAME, SBB) DEF_IGEMVR_(T, NAME, SBB, false) DEF_IGEMVR_(T, NAME##_p, SBB, true)
+#define DEF_IGEMVR_(T, NAME, SBB, P)                                                                                  \
+    extern "C" __global__ void gemvr_##NAME(const u8* w, const int* ids, const float* x, int xs_, float* y, int rows,  \
+                                            int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
+                                            float sc) {                                                         \
+        extern __shared__ __align__(16) signed char sx[];                                                       \
+        const signed char* xs = xq ? xq : sx;                                                                   \
+        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
+        if (!xq) for (int t = 0; t < nt; t++)                                                                   \
+            quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
+        for (int row = r0; row < r1; row += nw) {                                                               \
+            const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                              \
+            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                         \
+            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                                 \
+        }                                                                                                       \
+    }
+ITYPES(DEF_IGEMVR)
 
 // ---- prefill GEMM: Y[m, n] = sum_k X[m, k] W[n, k] on tensor cores (fp16 inputs, fp32 accumulate) ----
 // Work is a list of tiles of up to GEMM_BM consecutive positions m0 .. m0 + cnt, each with its own weight matrix (so one
@@ -2765,6 +2815,130 @@ extern "C" __global__ void argmax_rows(const int2* part, int n, int* out) {
     float b = __int_as_float(p.x); int bi = p.y;
     amax_reduce(b, bi, n);
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
+}
+
+// Total-order key matching Rust `f32::total_cmp` across all IEEE-754 bit patterns (including NaN and -0.0/+0.0).
+__device__ __forceinline__ unsigned int f32_total_key(float v) {
+    unsigned int b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+
+__device__ __forceinline__ int total_key_to_bits(unsigned int k) {
+    return (int)((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
+}
+
+__device__ __forceinline__ bool topk_better(unsigned int ka, int ia, unsigned int kb, int ib, int n) {
+    if (ia >= n) return false;
+    if (ib >= n) return true;
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+__device__ __forceinline__ void topk_reduce(unsigned int& bk, int& bi, int n) {
+    for (int o = 16; o > 0; o >>= 1) {
+        unsigned int vk = __shfl_xor_sync(0xffffffff, bk, o);
+        int vi = __shfl_xor_sync(0xffffffff, bi, o);
+        if (topk_better(vk, vi, bk, bi, n)) { bk = vk; bi = vi; }
+    }
+    __shared__ unsigned int sk[32]; __shared__ int si[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (lane == 0) { sk[w] = bk; si[w] = bi; }
+    __syncthreads();
+    if (w == 0) {
+        bk = lane < (blockDim.x >> 5) ? sk[lane] : 0u;
+        bi = lane < (blockDim.x >> 5) ? si[lane] : n;
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned int vk = __shfl_xor_sync(0xffffffff, bk, o);
+            int vi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (topk_better(vk, vi, bk, bi, n)) { bk = vk; bi = vi; }
+        }
+    }
+}
+
+// Stage 1 of GPU top-k (1 <= k <= 32): grid = (parts, rows), block = 256.
+// Single coalesced read of each row; maintains per-thread sorted registers (compile-time unrolled, zero local spill)
+// and writes `k` descending (total_key, idx) pairs per block into `part`.
+template<int K>
+__device__ __forceinline__ void topk_part_k(const float* __restrict__ xr, int n, int k, int2* __restrict__ part) {
+    unsigned int lk[K];
+    int li[K];
+    #pragma unroll
+    for (int m = 0; m < K; ++m) { lk[m] = 0u; li[m] = n; }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        unsigned int vk = f32_total_key(xr[i]);
+        if (topk_better(vk, i, lk[K - 1], li[K - 1], n)) {
+            lk[K - 1] = vk;
+            li[K - 1] = i;
+            #pragma unroll
+            for (int m = K - 1; m > 0; --m) {
+                if (topk_better(lk[m], li[m], lk[m - 1], li[m - 1], n)) {
+                    unsigned int tk = lk[m - 1]; lk[m - 1] = lk[m]; lk[m] = tk;
+                    int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                }
+            }
+        }
+    }
+    __shared__ int s_win;
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = lk[0];
+        int bi = li[0];
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            part[(blockIdx.y * gridDim.x + blockIdx.x) * k + j] = make_int2((int)bk, bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n && li[0] == s_win) {
+            #pragma unroll
+            for (int m = 0; m < K - 1; ++m) { lk[m] = lk[m + 1]; li[m] = li[m + 1]; }
+            lk[K - 1] = 0u;
+            li[K - 1] = n;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void topk_part(const float* x, int n, int k, int2* part) {
+    const float* xr = x + (size_t)blockIdx.y * n;
+    if (k <= 16) {
+        topk_part_k<16>(xr, n, k, part);
+    } else {
+        topk_part_k<32>(xr, n, k, part);
+    }
+}
+
+// Stage 2 of GPU top-k: grid = rows, block = 256, parts * k <= 1024.
+// Writes global top-k (val_bits, idx) per row in descending total order (first index on ties).
+extern "C" __global__ void topk_rows(const int2* part, int n, int k, int parts, int2* out) {
+    const int m_tot = parts * k;
+    const int2* row_p = part + (size_t)blockIdx.x * m_tot;
+    __shared__ unsigned int cand_k[1024];
+    __shared__ int cand_i[1024];
+    __shared__ int s_win;
+    for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+        int2 c = row_p[p];
+        cand_k[p] = (unsigned int)c.x;
+        cand_i[p] = c.y;
+    }
+    __syncthreads();
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = 0u; int bi = n;
+        for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+            unsigned int vk = cand_k[p]; int idx = cand_i[p];
+            if (topk_better(vk, idx, bk, bi, n)) { bk = vk; bi = idx; }
+        }
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            out[blockIdx.x * k + j] = make_int2(bi < n ? total_key_to_bits(bk) : (int)0xff800000u, bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n) {
+            for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+                if (cand_i[p] == s_win) { cand_k[p] = 0u; cand_i[p] = n; }
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // grid = rows, in place. Row r is vector r % per of token r / per (tokens `stride` floats apart).
@@ -4571,18 +4745,47 @@ __device__ __forceinline__ float tq_group_sum(float cs, int g) {
     return warp_sum(t);
 }
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active) {
-    int q = tq_nearest<BITS>(x / norm);
-    unsigned nib = (unsigned)q;
-    unsigned pair = nib | (__shfl_xor_sync(0xffffffff, nib, 1) << 4);
+    float qnorm = norm;
+    if constexpr (BITS == 3) {
+        // The 3-bit centroids are calibrated for N(0, 1/128), the coordinates of a unit-L2 128-value WHT group. A
+        // 64-value group has twice that variance, so scale the norm by sqrt(128 / group) before quantizing and store
+        // the corrected norm in the same scaled units. Dequant then needs no width-dependent correction. Other bit
+        // widths keep the unscaled norm, so turbo4/turbo2 store exactly the values they did before this scaling.
+        int gw = hd >= 128 ? 128 : hd;
+        qnorm = norm * sqrtf(128.0f / (float)gw);
+    }
+    int q = tq_nearest<BITS>(x / qnorm);
     int we = e % hd;
     int w = we & 127;   // value within this 128-wide WHT group
     int g = we >> 7;    // WHT group within the head (0 when hd <= 128)
-    unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
-    if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
+    float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
     // The reference stores norm / ||reconstructed centroids||; without it dequant is systematically low.
     // Inactive lanes of a short head width still join the reduction but contribute no centroid energy.
-    float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
-    if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    if constexpr (BITS == 3) {
+        // True 3-bit layout: a 2-bit code plane (4 values per byte) and a 1-bit sign plane (8 per byte),
+        // followed by one fp16 corrected norm per 128 values. 50 B per group instead of 66.
+        unsigned mag = (unsigned)(q & 3), sign = (unsigned)(q >> 2);
+        unsigned char* r = (unsigned char*)c + e / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+        unsigned m4 = mag | (__shfl_xor_sync(0xffffffffu, mag, 1) << 2)
+                          | (__shfl_xor_sync(0xffffffffu, mag, 2) << 4)
+                          | (__shfl_xor_sync(0xffffffffu, mag, 3) << 6);
+        unsigned s8 = sign | (__shfl_xor_sync(0xffffffffu, sign, 1) << 1)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 2) << 2)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 3) << 3)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 4) << 4)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 5) << 5)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 6) << 6)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 7) << 7);
+        if (active && (we & 3) == 0) r[we / 4] = (unsigned char)m4;
+        if (active && (we & 7) == 0) r[hd / 4 + we / 8] = (unsigned char)s8;
+        if (active && w == 0) *(u16*)(r + 3 * hd / 8 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    } else {
+        unsigned nib = (unsigned)q;
+        unsigned pair = nib | (__shfl_xor_sync(0xffffffffu, nib, 1) << 4);
+        unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
+        if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
+        if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    }
 }
 #endif
 __device__ __forceinline__ float warp_min(float v) {
@@ -4811,12 +5014,23 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
     if constexpr (M >= 4) {
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
-        const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
-        float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[we / 2 + i];
-            int q0 = b & 15, q1 = b >> 4;
-            o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+        if constexpr (BITS == 3) {
+            const unsigned char* r = (const unsigned char*)c + off / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (we >> 7)));
+            for (int i = 0; i < PER / 2; i++) {
+                int a = we + 2 * i, b = a + 1;
+                int q0 = ((r[a / 4] >> (2 * (a & 3))) & 3) | (((r[hd / 4 + a / 8] >> (a & 7)) & 1) << 2);
+                int q1 = ((r[b / 4] >> (2 * (b & 3))) & 3) | (((r[hd / 4 + b / 8] >> (b & 7)) & 1) << 2);
+                o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+            }
+        } else {
+            const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
+            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
+            for (int i = 0; i < PER / 2; i++) {
+                unsigned b = r[we / 2 + i];
+                int q0 = b & 15, q1 = b >> 4;
+                o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+            }
         }
     } else if constexpr (M == 3) {
         int w = off % hd;
@@ -4911,11 +5125,18 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
     if constexpr (M >= 4) {
-        const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
-        float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
-        unsigned b = r[w / 2];
-        int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
-        return rh(tq_centroid<BITS>(q) * norm);
+        if constexpr (BITS == 3) {
+            const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
+            int q = ((r[w / 4] >> (2 * (w & 3))) & 3) | (((r[hd / 4 + w / 8] >> (w & 7)) & 1) << 2);
+            return rh(tq_centroid<BITS>(q) * norm);
+        } else {
+            const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
+            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
+            unsigned b = r[w / 2];
+            int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
+            return rh(tq_centroid<BITS>(q) * norm);
+        }
     } else if constexpr (M == 3) {
         const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8);
         unsigned b = r[w / 4];

@@ -59,7 +59,7 @@ fn run(vk: &Vk, s: Shape) -> (Vec<u16>, Vec<u16>, Vec<f32>, Vec<f32>) {
     let (k, v, q, qg, scale) = workload(s);
     let n = (pos0 + t) * nkv * hd;
     let g: &dyn Backend = vk;
-    let (kc, vc) = (g.zeros::<u16>(g.kv_words(n)).unwrap(), g.zeros::<u16>(g.kv_words_v(n)).unwrap());
+    let (kc, vc) = (g.zeros::<u16>(g.kv_words(n, hd)).unwrap(), g.zeros::<u16>(g.kv_words_v(n, hd)).unwrap());
     let zero = up(g, &[0i32]);
     g.kv_store(up(g, &k).addr(), up(g, &v).addr(), kc.addr(), vc.addr(), nkv * hd, pos0 + t, zero.addr(), hd).unwrap();
     let (dq, dg) = (up(g, &q), up(g, &qg));
@@ -79,7 +79,7 @@ fn cu_caches(k: &str, v: &str, s: Shape) -> (Vec<u16>, Vec<u16>) {
     let (kv, vv, _, _, _) = workload(s);
     let n = (s.4 + s.3) * s.1 * s.2;
     let g: &dyn Backend = &g;
-    let (kc, vc) = (g.zeros::<u16>(g.kv_words(n)).unwrap(), g.zeros::<u16>(g.kv_words_v(n)).unwrap());
+    let (kc, vc) = (g.zeros::<u16>(g.kv_words(n, s.2)).unwrap(), g.zeros::<u16>(g.kv_words_v(n, s.2)).unwrap());
     let zero = up(g, &[0i32]);
     g.kv_store(up(g, &kv).addr(), up(g, &vv).addr(), kc.addr(), vc.addr(), s.1 * s.2, s.4 + s.3, zero.addr(), s.2).unwrap();
     (down::<u16>(g, &kc), down::<u16>(g, &vc))
@@ -102,14 +102,14 @@ fn vulkan_split_legacy_and_turbo() {
     // Mixed legacy halves get their own layouts.
     set("q4", "q2");
     let Some(vk) = open_vk() else { return };
-    assert_eq!((vk.kv_words(n), vk.kv_words_v(n)), (n * 9 / 32, n * 3 / 16));
+    assert_eq!((vk.kv_words(n, shape.2), vk.kv_words_v(n, shape.2)), (n * 9 / 32, n * 3 / 16));
     let (kc, vc, _, _) = run(&vk, shape);
     let (ckc, cvc) = cu_caches("q4", "q2", shape);
     assert_eq!((kc, vc), (ckc, cvc), "vulkan K=q4 V=q2 cache bytes differ from CUDA");
     // Turbo4: same cache size as q4, prefill and decode stay consistent.
     set("turbo4", "turbo4");
     let Some(vk) = open_vk() else { return };
-    assert_eq!(vk.kv_words(n), n * 9 / 32);
+    assert_eq!(vk.kv_words(n, shape.2), n * 9 / 32);
     let (_, _, pf, dec) = run(&vk, shape);
     eprintln!("vulkan turbo4 prefill vs decode {:.2e}", rel_l2(&pf, &dec));
     assert!(rel_l2(&pf, &dec) < 5e-4, "vulkan turbo4 prefill vs decode");
@@ -132,10 +132,8 @@ fn vulkan_split_legacy_and_turbo() {
 }
 
 /// Inkling 2 uses head_dim 64, where TurboQuant needs WHT-64 on both store and attention.
-#[test]
-fn vulkan_inkling_turbo_hd64() {
-    let _lock = common::gpu_lock();
-    set("turbo4", "turbo4");
+fn ink_turbo_hd64_check(mode: &str) {
+    set(mode, mode);
     let Some(vk) = open_vk() else { return };
     let (nh, nkv, hd, nt, pos0, ring) = (4usize, 2usize, 64usize, 6usize, 3usize, 16usize);
     let (nr, ext) = (16usize, 8usize);
@@ -147,8 +145,8 @@ fn vulkan_inkling_turbo_hd64() {
     let bias = xs(ext * nr);
     let k_in = xs(nt * nkv * hd);
     let v_in = xs(nt * nkv * hd + 7)[7..].iter().map(|x| 0.5 * x).collect::<Vec<_>>();
-    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring)).unwrap();
-    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring)).unwrap();
+    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring, hd)).unwrap();
+    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring, hd)).unwrap();
     g.ink_clip_n(up(g, &k_in).addr(), 0, hd, nkv, nt, 8.0, 0.0, 1.0, kc.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
     g.ink_clip_n_v(up(g, &v_in).addr(), 0, hd, nkv, nt, 0.0, 1e-6, 1.0, vc.addr(), pos0, ring, 0, 0.0, 1.0).unwrap();
     let (dq, dr, ds, dg, db) = (up(g, &q), up(g, &r), up(g, &sink), up(g, &gate), up(g, &bias));
@@ -166,8 +164,20 @@ fn vulkan_inkling_turbo_hd64() {
         want.extend_from_slice(&down::<f32>(g, &dout));
     }
     let got = down::<f32>(g, &dout_pre);
-    eprintln!("vulkan turbo hd64 prefill vs decode {:.2e}", rel_l2(&got, &want));
-    assert!(rel_l2(&got, &want) < 5e-4, "vulkan turbo hd64 prefill vs decode");
+    eprintln!("vulkan {mode} hd64 prefill vs decode {:.2e}", rel_l2(&got, &want));
+    assert!(rel_l2(&got, &want) < 5e-4, "vulkan {mode} hd64 prefill vs decode");
+}
+
+#[test]
+fn vulkan_inkling_turbo_hd64() {
+    let _lock = common::gpu_lock();
+    ink_turbo_hd64_check("turbo4");
+}
+
+#[test]
+fn vulkan_inkling_turbo3_hd64() {
+    let _lock = common::gpu_lock();
+    ink_turbo_hd64_check("turbo3");
 }
 
 /// Without cooperative matrices (STRATA_VK_NO_COOP) prefill takes attn_prefill_tile, which must rotate the query

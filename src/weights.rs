@@ -548,6 +548,17 @@ pub fn will_need(p: usize, n: usize) {
 /// Bytes of the GGUF files this process has mapped now.
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Cached host RAM budget (total RAM capped by available RAM at first check, read once before model pages load).
+pub(crate) fn ram_budget() -> Option<u64> {
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))))
+}
+
+/// Bytes of the non-PLE GGUF files this process has mapped now.
+pub fn mapped_bytes() -> u64 {
+    MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
@@ -556,11 +567,7 @@ pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => {
-            static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-            let ram = *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))));
-            ram.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t)
-        }
+        None => ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t),
     }
 }
 
@@ -570,6 +577,11 @@ pub fn fits_ram() -> bool {
 /// touched. `STRATA_PRELOAD=1` reads it ahead all the same.
 pub fn net_fs(path: &std::path::Path) -> bool {
     if std::env::var_os("STRATA_PRELOAD").is_some() { return false; }
+    is_net_fs(path)
+}
+
+/// Pure network-filesystem check from `/proc/self/mountinfo`, ignoring `STRATA_PRELOAD`.
+pub fn is_net_fs(path: &std::path::Path) -> bool {
     let (Ok(p), Ok(mounts)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return false };
     net_fs_in(&p, &mounts)
 }

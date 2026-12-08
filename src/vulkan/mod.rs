@@ -1302,6 +1302,8 @@ impl Backend for Vk {
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
+    fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
+
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
         {
@@ -1378,11 +1380,11 @@ impl Backend for Vk {
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
-    fn kv_words(&self, n: usize) -> usize {
-        match self.0.kv_k_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_k_mode, n, hd)
     }
-    fn kv_words_v(&self, n: usize) -> usize {
-        match self.0.kv_v_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_v_mode, n, hd)
     }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {

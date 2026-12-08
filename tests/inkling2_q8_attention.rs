@@ -35,7 +35,8 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
     let stride = match mode {
         "f16" => 2 * hd,
         "q8" => hd + hd / 16,
-        "q4" | "turbo4" | "turbo3" | "turbo2" => hd / 2 + hd / 16,
+        "q4" | "turbo4" | "turbo2" => hd / 2 + hd / 16,
+        "turbo3" => 3 * hd / 8 + 2 * ((hd + 127) / 128),
         "q2" => 3 * hd / 8,
         _ => panic!("unknown cache format"),
     };
@@ -54,9 +55,17 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
                     q.mul_add(half(base + hd / 4 + 2 * (col / 32)),
                         half(base + hd / 4 + hd / 16 + 2 * (col / 32)))
                 }
+                "turbo3" => {
+                    // 3-bit packing: 2-bit code plane at we/4, 1-bit sign plane at hd/4 + we/8, one fp16 norm
+                    // per 128-value group at 3*hd/8. Matches kv_turbo::dequantize3 byte-for-byte.
+                    let mag = (b[base + col / 4] >> (2 * (col % 4))) & 3;
+                    let sign = (b[base + hd / 4 + col / 8] >> (col % 8)) & 1;
+                    let c = rusting_strata::kv_turbo::bits_centroids(3)[(mag | (sign << 2)) as usize];
+                    c * half(base + 3 * hd / 8 + 2 * (col / 128))
+                }
                 _ => {
                     let q = ((b[base + col / 2] >> (4 * (col % 2))) & 15) as usize;
-                    let bits = match mode { "turbo4" => 4, "turbo3" => 3, _ => 2 };
+                    let bits = match mode { "turbo4" => 4, _ => 2 };
                     let c = rusting_strata::kv_turbo::bits_centroids(bits)[q];
                     c * half(base + hd / 2)
                 }
@@ -380,8 +389,8 @@ fn q8_attention_cases() {
         let gate = up(gpu, &gate_cpu);
         let k = up(gpu, &values(rows * nkv * hd, 15));
         let v = up(gpu, &values(rows * nkv * hd, 16));
-        let kc = gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd)).unwrap();
-        let vc = gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd)).unwrap();
+        let kc = gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd, hd)).unwrap();
+        let vc = gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd, hd)).unwrap();
         let step = up(gpu, &[0i32]);
         gpu.kv_store(k.addr(), v.addr(), kc.addr(), vc.addr(), nkv * hd, rows, step.addr(), hd).unwrap();
         let bias = up(gpu, &bias_cpu);

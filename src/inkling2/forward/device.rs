@@ -158,7 +158,7 @@ impl PrefillScratch {
     /// Bytes `alloc` takes (plus a little for the allocator).
     fn bytes(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool) -> usize {
         let (kw, n_slot) = (c.n_head_kv * c.head_dim, c.n_slot());
-        let rb = 2 * be.kv_words(kw).max(be.kv_words_v(kw));
+        let rb = 2 * be.kv_words(kw, c.head_dim).max(be.kv_words_v(kw, c.head_dim));
         let lay = PrefillLayout::at(0, c, rank, max_nt).end as usize;
         let swa = (n_slot * VERIFY_MAX * rb).max(1024);
         let extra = if light { 0 } else {
@@ -176,7 +176,7 @@ impl PrefillScratch {
         let acc_buf = be.alloc(4 * max_nt * c.n_embd)?;
         let kw = c.n_head_kv * c.head_dim;
         // Row bytes of the wider side: the scratch holds K rows or V rows, each at its own stride.
-        let rb = 2 * be.kv_words(kw).max(be.kv_words_v(kw));
+        let rb = 2 * be.kv_words(kw, c.head_dim).max(be.kv_words_v(kw, c.head_dim));
         let kv_bytes = if light { 256 } else { max_nt * rb };
         let (kc_tmp, vc_tmp) = (be.alloc(kv_bytes)?, be.alloc(kv_bytes)?);
         let max_np = max_nt * c.n_used;
@@ -254,7 +254,7 @@ fn room(d: &mut dev::Dev, need: usize) {
 /// being halved to 256 rows (`prefill_rows`).
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-    let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
+    let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
     2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
 }
@@ -353,7 +353,7 @@ impl Device {
                 [l.wq, l.wk, l.wv, l.wo, l.gate, l.rel, l.sink].iter().chain(l.conv_proj.iter().flatten()).all(dense)
             }) { return None; }
             let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else { full }).sum();
-            let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw);
+            let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw, c.head_dim);
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
         }
         let made = (|| -> Result<Self> {
@@ -376,7 +376,7 @@ impl Device {
                 let loops = m.loops.iter().map(|l| {
                     Ok(DLoop { msg_query: up(be, &l.msg_query)?, down: half(&l.down)?, gain: half(&l.gain)?, forget: half(&l.forget)? })
                 }).collect::<Result<Vec<_>>>()?;
-                let (kwk, kwv) = (be.kv_words(kw), be.kv_words_v(kw));
+                let (kwk, kwv) = (be.kv_words(kw, c.head_dim), be.kv_words_v(kw, c.head_dim));
                 let slots = (0..c.n_slot()).map(|il| {
                     let rows = if c.swa[layer_of(c, il)] { c.n_swa } else { full };
                     Ok(DSlot { k: be.alloc(2 * rows * kwk)?, v: be.alloc(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
@@ -412,7 +412,7 @@ impl Device {
                     let kv_rows = std::env::var("STRATA_DS_KV_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(m.max_ctx)
                         .min(m.max_ctx).max(full);
                     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-                    let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
+                    let kv = 4 * n_att * kv_rows * be0.kv_words(kw, c.head_dim) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
@@ -527,7 +527,7 @@ impl Device {
         let be = &*d.parts[0].be;
         let len = hists(c).1;
         let kw = c.n_head_kv * c.head_dim;
-        let (swa_k, swa_v) = (c.n_swa * be.kv_words(kw), c.n_swa * be.kv_words_v(kw));
+        let (swa_k, swa_v) = (c.n_swa * be.kv_words(kw, c.head_dim), c.n_swa * be.kv_words_v(kw, c.head_dim));
         let mut dev_hist = Vec::with_capacity(self.slots.len());
         let mut dev_swa = Vec::with_capacity(self.slots.len());
         for (il, ds) in self.slots.iter().enumerate() {
@@ -572,7 +572,7 @@ impl Device {
         let mut d = dev::get().unwrap().lock().unwrap();
         // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
         let mut rebuild: Option<Vec<usize>> = None;
-        let (kwk, kwv) = (d.parts[0].be.kv_words(kw), d.parts[0].be.kv_words_v(kw));
+        let (kwk, kwv) = (d.parts[0].be.kv_words(kw, c.head_dim), d.parts[0].be.kv_words_v(kw, c.head_dim));
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
         if let Some(cap) = full_cap && need > cap {
             let new_cap = grown(need, m.max_ctx);
@@ -1358,7 +1358,7 @@ impl Device {
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
         let pf = self.pf.as_ref().unwrap();
-        let (rk, rv) = (2 * be.kv_words(kw), 2 * be.kv_words_v(kw));
+        let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
         for (il, ds) in self.slots.iter().enumerate() {
             let ip = layer_of(c, il);
             if m.layers[ip].swa {
@@ -1470,7 +1470,7 @@ impl Device {
             be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
             be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)?;
             let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
-            let (rk, rv) = (2 * be.kv_words(kw), 2 * be.kv_words_v(kw));
+            let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
             be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             if verify_mode {

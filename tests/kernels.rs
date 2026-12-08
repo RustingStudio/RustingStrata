@@ -208,6 +208,19 @@ fn gemvn_matches_gemv() {
                 gpu.gemv_rows(&dt, dx.addr(), dsub.addr(), subset.len(), dys.addr()).unwrap();
                 let sub_want: Vec<f32> = subset.iter().map(|&r| want[r as usize]).collect();
                 assert_eq!(down::<f32>(gpu, &dys), sub_want, "{} {name} gemv_rows", ty.name());
+                // Several inputs (more than 4 run 4 at a time), x quantized in the kernel or pre-quantized by quant_xq.
+                for nt in 1..=6usize {
+                    let n = subset.len();
+                    let nt_want: Vec<f32> = (0..nt).flat_map(|i| subset.iter().map(move |&r| (i, r))).map(|(i, r)| want[i * t.rows + r as usize]).collect();
+                    let dy = gpu.zeros::<f32>(nt * n).unwrap();
+                    gpu.gemv_rows_n(&dt, dx.addr(), t.cols, 0, dsub.addr(), n, dy.addr(), nt).unwrap();
+                    assert_eq!(down::<f32>(gpu, &dy), nt_want, "{} {name} gemv_rows_n nt {nt}", ty.name());
+                    let xq = gpu.zeros::<u8>(nt * t.cols * 9 / 8).unwrap();
+                    gpu.quant_xq(dx.addr(), t.cols, t.cols, nt, xq.addr()).unwrap();
+                    let dy = gpu.zeros::<f32>(nt * n).unwrap();
+                    gpu.gemv_rows_n(&dt, dx.addr(), t.cols, xq.addr(), dsub.addr(), n, dy.addr(), nt).unwrap();
+                    assert_eq!(down::<f32>(gpu, &dy), nt_want, "{} {name} gemv_rows_n quant_xq nt {nt}", ty.name());
+                }
             }
         }
         assert!(seen.len() >= 5 || !common::is_default_model(&p), "types covered: {seen:?}");
@@ -1241,7 +1254,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         assert_eq!(down::<f32>(gpu, &d2), down::<f32>(gpu, &d1), "rms_norm_rope");
         // rms_norm_rope_kv == rms_norm_rope then kv_store of 3 tokens of 2 heads.
         let dv = up(gpu, &x[6 * hd..12 * hd]);
-        let c: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * 2 * hd)).unwrap()).collect();
+        let c: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * 2 * hd, hd)).unwrap()).collect();
         let d3 = gpu.zeros::<f32>(6 * hd).unwrap();
         gpu.kv_store(d2.addr(), dv.addr(), c[0].addr(), c[1].addr(), 2 * hd, 3, step.addr(), hd).unwrap();
         gpu.rms_norm_rope_kv(dx.addr(), 160, dw.addr(), d3.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), 1e7, dv.addr(), c[2].addr(), c[3].addr()).unwrap();
@@ -1250,7 +1263,7 @@ fn norm_rope_and_gate_ops_match_cpu() {
         // rms_norm_rope_qk == rms_norm_rope of 3 tokens of 2 q heads (rows 160 apart), then rms_norm_rope_kv of 1 k head each.
         let dk = up(gpu, &x[12 * hd..15 * hd]);
         let (d4, d5, d6, d7) = (gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap(), gpu.zeros::<f32>(6 * hd).unwrap(), gpu.zeros::<f32>(3 * hd).unwrap());
-        let c2: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * hd)).unwrap()).collect();
+        let c2: Vec<_> = (0..4).map(|_| gpu.zeros::<u16>(gpu.kv_words((pos + 3) * hd, hd)).unwrap()).collect();
         gpu.rms_norm_rope(dx.addr(), 160, dw.addr(), d4.addr(), hd, 6, 1e-6, 2, n_rot, step.addr(), 1e7).unwrap();
         gpu.rms_norm_rope_kv(dk.addr(), hd, dw.addr(), d5.addr(), hd, 3, 1e-6, 1, n_rot, step.addr(), 1e7, dv.addr(), c2[0].addr(), c2[1].addr()).unwrap();
         gpu.rms_norm_rope_qk(dx.addr(), 160, dw.addr(), d6.addr(), 6, 2, dk.addr(), dw.addr(), d7.addr(), 3, 1, hd, 1e-6, n_rot, step.addr(), 1e7,
@@ -2866,7 +2879,7 @@ fn ink_prefill_and_batch_match_decode() {
         let src0 = kv_nt - keep;
         let dst0 = (pos0 + src0) % win;
         let first = keep.min(win - dst0);
-        let rb = 2 * gpu.kv_words(nkv * hd);
+        let rb = 2 * gpu.kv_words(nkv * hd, hd);
         gpu.dtod(&kc_new, src0 * rb, &kc_swab, dst0 * rb, first * rb).unwrap();
         gpu.dtod(&vc_new, src0 * rb, &vc_swab, dst0 * rb, first * rb).unwrap();
         if first < keep {
@@ -3013,5 +3026,85 @@ fn swiglu_q2_matches_two_swiglu_q() {
             assert_eq!(down::<u8>(gpu, &bufs[j].2), down::<u8>(gpu, &bufs[j].3), "{bk} swiglu_q2 set {j}");
         }
         eprintln!("{bk} swiglu_q2 bit-identical");
+    }
+}
+
+#[test]
+fn topk_rows_matches_host() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let check = |rows: usize, n: usize, k: usize, data: &[f32]| {
+            let buf = up(gpu, data);
+            let got = match gpu.topk_rows(buf.addr(), n, rows, k).unwrap() {
+                Some(v) => v,
+                None => {
+                    assert_ne!(bk, "cuda", "{bk} topk_rows returned None for valid ({rows}x{n}, k={k})");
+                    return;
+                }
+            };
+            assert_eq!(got.len(), rows * k, "{bk} topk_rows len");
+            for r in 0..rows {
+                let mut ref_row: Vec<(u32, u32)> = data[r * n..(r + 1) * n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, v.to_bits()))
+                    .collect();
+                ref_row.sort_by(|a, b| f32::from_bits(b.1).total_cmp(&f32::from_bits(a.1)).then_with(|| a.0.cmp(&b.0)));
+                ref_row.truncate(k);
+                let got_row: Vec<(u32, u32)> = got[r * k..(r + 1) * k]
+                    .iter()
+                    .map(|&(i, v)| (i, v.to_bits()))
+                    .collect();
+                assert_eq!(got_row, ref_row, "{bk} topk_rows mismatch on ({rows}x{n}, k={k}) row {r}");
+            }
+            eprintln!("{bk} topk_rows ({rows}x{n}, k={k}): BIT-EXACT");
+        };
+
+        for &(rows, n, k) in &[(4usize, 143_038usize, 16usize), (3, 12, 12), (2, 1024, 16), (2, 4096, 24)] {
+            let mut data = vec![0f32; rows * n];
+            let mut st: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((rows as u64) << 16) ^ (n as u64) ^ (k as u64);
+            for v in &mut data {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                *v = ((st as i32) as f32) * 1e-8;
+            }
+            // Inject exact ties to verify first-index tie-breaking.
+            if n >= 32 {
+                for r in 0..rows {
+                    let base = r * n;
+                    data[base + 7] = 42.5;
+                    data[base + n - 5] = 42.5;
+                    data[base + 13] = 42.5;
+                }
+            }
+            check(rows, n, k, &data);
+        }
+
+        // Edge IEEE-754 bit patterns: +NaN, -NaN, +/-inf, -0.0 vs +0.0 (must match f32::total_cmp).
+        let (rows, n, k) = (2usize, 64usize, 16usize);
+        let mut edge = vec![-1.0f32; rows * n];
+        for r in 0..rows {
+            let b = r * n;
+            edge[b + 1] = f32::NEG_INFINITY;
+            edge[b + 2] = -0.0;
+            edge[b + 3] = 0.0;
+            edge[b + 4] = f32::INFINITY;
+            edge[b + 5] = f32::from_bits(0x7fc0_0001); // +qNaN
+            edge[b + 6] = f32::from_bits(0xffff_ffff); // -qNaN (lowest total_cmp)
+            edge[b + 7] = 0.0;
+            edge[b + 8] = -0.0;
+            edge[b + 9] = f32::from_bits(0x7fc0_0001); // +qNaN tie
+        }
+        check(rows, n, k, &edge);
+        // All -qNaN (lowest total_cmp key 0u) must still beat the sentinel (idx == n).
+        check(1, 16, 16, &[f32::from_bits(0xffff_ffff); 16]);
+
+        // Out-of-bounds shapes must cleanly fall back to None.
+        let small = up(gpu, &[1.0f32; 64]);
+        assert!(gpu.topk_rows(small.addr(), 8, 1, 9).unwrap().is_none(), "{bk} k > n must return None");
+        assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
+        assert!(gpu.topk_rows(small.addr(), 4, 17, 1).unwrap().is_none(), "{bk} rows > 16 must return None");
+        assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
     }
 }
