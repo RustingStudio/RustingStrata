@@ -21,6 +21,6 @@ pub fn register_host_memory(gpu: &Gpu, p: usize, len: usize) -> anyhow::Result<O
         );
         return Ok(None);
     }
-    gpu.pinned.lock().unwrap().push((p, len));
+    gpu.pinned.lock().unwrap().push((p, len, false));
     Ok(Some(dev))
 }

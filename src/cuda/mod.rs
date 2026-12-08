@@ -186,7 +186,7 @@ pub struct Gpu {
     /// `mla_attn`'s split partials, grow-only (not for a graph capture: a grown buffer frees the old one).
     mla_part: std::sync::Mutex<Option<Buf>>,
     /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
-    pinned: std::sync::Mutex<Vec<(usize, usize)>>,
+    pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
 }
 
 const RING: usize = 64 << 20;
@@ -1424,6 +1424,24 @@ impl Backend for Gpu {
         crate::say!("warning: registering {} MB of expert pages failed ({last:?}); their staging goes through the ring", len >> 20);
         Ok(false)
     }
+    /// Portable only: these pages take a device copy into them, so the read-only registration `pin_host` tries first
+    /// would refuse the write. Pages that cannot be registered go through pageable memory, as in `pin_host`.
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> {
+        const PAGE: usize = 4096;
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        if pb <= pa { return Ok(false); }
+        self.ctx.bind_to_thread()?;
+        let mut reg = self.pinned.lock().unwrap();
+        if let Some(&(_, _, ro)) = reg.iter().find(|&&(s, e, _)| s <= pa && pb <= e) { return Ok(!ro); }
+        let r = unsafe { sys::cuMemHostRegister_v2(pa as *mut _, pb - pa, sys::CU_MEMHOSTREGISTER_PORTABLE) };
+        if r == sys::CUresult::CUDA_SUCCESS {
+            reg.push((pa, pb, false));
+            return Ok(true);
+        }
+        crate::say!("warning: registering {} MB of host memory for the prefill host cache failed ({r:?}); its copies go through pageable memory", (pb - pa) >> 20);
+        Ok(false)
+    }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(&self.side) }
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(&self.stream) }
     fn main_waits(&self, side_mark: usize) -> anyhow::Result<()> { self.wait_mark(&self.stream, side_mark) }
@@ -1459,6 +1477,16 @@ impl Backend for Gpu {
             return Err(e.into());
         }
         Ok(Some(Box::new(CudaPrefillRead { input, len: count, _source: src.clone(), completed: Default::default() })))
+    }
+
+    /// Queued, not waited for: the prefill host cache moves many slots a pass and syncs once at its end. Pageable
+    /// destinations still block inside the call, as CUDA documents.
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()),
+            "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        self.ctx.bind_to_thread()?;
+        unsafe { result::memcpy_dtoh_async(dst, src.addr() + off as u64, self.stream.cu_stream()) }?;
+        Ok(())
     }
 
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
@@ -1512,6 +1540,8 @@ impl Backend for Gpu {
     fn beside_overlaps(&self) -> bool { true }
 
     fn batch_overlaps(&self) -> bool { true }
+
+    fn beside_active(&self) -> bool { self.nb.load(Relaxed) != usize::MAX || self.in_copy.load(Relaxed) }
 
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.side.join(&self.stream)?;
@@ -2299,8 +2329,9 @@ impl Backend for Gpu {
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let start = data.as_ptr() as usize;
-        let inside = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
-        self.pinned.lock().unwrap().iter().any(inside) || SHARED_HOST.lock().unwrap().iter().any(inside)
+        let own = |&(p, n, _): &(usize, usize, bool)| start >= p && start + data.len() <= p + n;
+        let shared = |&(p, n): &(usize, usize)| start >= p && start + data.len() <= p + n;
+        self.pinned.lock().unwrap().iter().any(own) || SHARED_HOST.lock().unwrap().iter().any(shared)
             || PINNED_FILE.lock().unwrap().iter().any(|&(s, e)| start >= s && start + data.len() <= e)
     }
 
@@ -3041,7 +3072,7 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let pinned = std::mem::take(&mut *self.pinned.lock().unwrap());
         if !pinned.is_empty() && self.ctx.bind_to_thread().is_ok() {
-            for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
+            for (p, _, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
         }
         // The last `Gpu` unregisters the file pages (portable, so any context can). If its context cannot be bound
         // the ranges stay listed: they are still registered.

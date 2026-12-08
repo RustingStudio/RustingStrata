@@ -188,6 +188,9 @@ pub trait Backend: Send {
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
+    /// Queue the read of `dst` instead of waiting for it, on the queue `beside` uses when there is one: the caller
+    /// syncs before it reads `dst`. Backends without a second queue copy in place, as `dtoh` does.
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> { self.dtoh(src, off, dst) }
     /// Queue a read of immutable prefill activations beside routing, when supported.
     fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
         Ok(None)
@@ -211,6 +214,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
+    /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
+    fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
     fn unpin_host(&self, _data: &[u8]) {}
@@ -255,6 +261,9 @@ pub trait Backend: Send {
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
+    /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
+    /// it does not order against its copies, so a caller that needs every queue to meet must not run inside one.
+    fn beside_active(&self) -> bool { false }
     /// Whether a MoE combine gave up waiting for the CPU worker since the last call (checked after a wait). Its layer
     /// added nothing and the rest of that submission was skipped: the caller waits for the worker and runs the
     /// forward again from that combine. Clears the flag. Backends whose combines never give up return false.
