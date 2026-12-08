@@ -2720,6 +2720,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
             let tpl = template(&g);
+            // The video's vision tokens (one embedding row each), stamps and markers sit in every prompt, so they count against --ctx.
+            let video_cost = match &video_input {
+                Some(v) => v.embeddings.iter().map(Vec::len).sum::<usize>()
+                    + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
+                None => 0,
+            };
+            anyhow::ensure!(video_cost + n.min(engine.ctx / 4).max(1) < engine.ctx,
+                "the video takes {video_cost} tokens of --ctx {}; raise --ctx", engine.ctx);
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
             'turn: loop {
@@ -2730,12 +2738,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if line.trim().is_empty() { continue; }
                 let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));
-                // The video's vision tokens, stamps and markers sit in every prompt, so they count against --ctx.
-                let video_cost = match &video_input {
-                    Some(v) => v.embeddings.iter().map(Vec::len).sum::<usize>()
-                        + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
-                    None => 0,
-                };
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
