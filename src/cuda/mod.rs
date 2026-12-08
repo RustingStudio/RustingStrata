@@ -1111,11 +1111,12 @@ impl Gpu {
 
     /// Split-K for a BF16 matrix of few long rows (qwen4exp's hyper-connection down/inject, 256 + 4 rows of 8192): one
     /// warp a row left 256 warps on a V100's 80 SMs, too few loads in flight. 4 warps share a row (`gemv_bf16` with
-    /// rpw > 1, partial sums through shared memory): 16.2 -> 13.4 us a call. `STRATA_SK=0` turns it off,
-    /// `STRATA_SK=2|8` sets the warps a row. The sum order differs from one warp a row (rounding only).
+    /// rpw > 1, partial sums through shared memory): 16.2 -> 13.4 us a call. Opt-in, because the sum order differs
+    /// from one warp a row (rounding only) and the default output stays bit for bit: `STRATA_SK=1` or `4` takes
+    /// 4 warps a row, `STRATA_SK=2|8` sets them; unset or anything else keeps the one-warp-a-row kernel.
     fn gemv_cfg_sk(ty: GgmlType, rows: usize, cols: usize) -> Option<(LaunchConfig, i32)> {
         if ty != GgmlType::BF16 || rows >= 4096 || cols < 4096 || cols % 256 != 0 { return None; }
-        let s: usize = std::env::var("STRATA_SK").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let s: usize = match std::env::var("STRATA_SK").ok()?.parse().ok()? { 1 => 4, s => s };
         if ![2, 4, 8].contains(&s) { return None; }
         Some((cfg((rows as u32, 1), 32 * s as u32, 0), s as i32))
     }
