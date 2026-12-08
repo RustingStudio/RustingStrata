@@ -208,6 +208,19 @@ fn gemvn_matches_gemv() {
                 gpu.gemv_rows(&dt, dx.addr(), dsub.addr(), subset.len(), dys.addr()).unwrap();
                 let sub_want: Vec<f32> = subset.iter().map(|&r| want[r as usize]).collect();
                 assert_eq!(down::<f32>(gpu, &dys), sub_want, "{} {name} gemv_rows", ty.name());
+                // Several inputs (more than 4 run 4 at a time), x quantized in the kernel or pre-quantized by quant_xq.
+                for nt in 1..=6usize {
+                    let n = subset.len();
+                    let nt_want: Vec<f32> = (0..nt).flat_map(|i| subset.iter().map(move |&r| (i, r))).map(|(i, r)| want[i * t.rows + r as usize]).collect();
+                    let dy = gpu.zeros::<f32>(nt * n).unwrap();
+                    gpu.gemv_rows_n(&dt, dx.addr(), t.cols, 0, dsub.addr(), n, dy.addr(), nt).unwrap();
+                    assert_eq!(down::<f32>(gpu, &dy), nt_want, "{} {name} gemv_rows_n nt {nt}", ty.name());
+                    let xq = gpu.zeros::<u8>(nt * t.cols * 9 / 8).unwrap();
+                    gpu.quant_xq(dx.addr(), t.cols, t.cols, nt, xq.addr()).unwrap();
+                    let dy = gpu.zeros::<f32>(nt * n).unwrap();
+                    gpu.gemv_rows_n(&dt, dx.addr(), t.cols, xq.addr(), dsub.addr(), n, dy.addr(), nt).unwrap();
+                    assert_eq!(down::<f32>(gpu, &dy), nt_want, "{} {name} gemv_rows_n quant_xq nt {nt}", ty.name());
+                }
             }
         }
         assert!(seen.len() >= 5 || !common::is_default_model(&p), "types covered: {seen:?}");
