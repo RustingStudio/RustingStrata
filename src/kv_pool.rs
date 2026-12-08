@@ -1,7 +1,8 @@
-//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, one ring slab shared by all layers (the
-//! layers run one after another in a ubatch, and each layer's stream-in submits only after the previous layer's
-//! attention is submitted and waits for it on the copy queue, so a later layer's streamed pages land only once the
-//! earlier layer's attention has read its own), and the pinned host store that pages stream between, with the async
+//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, two ping-pong ring banks shared by the
+//! layers alternately (even layers stream into bank 0, odd into bank 1, so layer pl+1's DMA writes the bank layer
+//! pl is not reading; a bank's previous reader is two layers back, and each stream-in is queued after the submitted
+//! compute — which includes that read — so the bank is never overwritten under an unread attention), and the pinned
+//! host store that pages stream between, with the async
 //! RAM<->VRAM copies over the backend's copy queue (`Backend::copy_beside`/`htod_side`, `pin_host`). Mirrors the device half of the fork's
 //! `llama_kv_stream` (`achyudh/llama.cpp`, `feature/adaptive-kv-stream-rocm`). The paged HIP attention kernels that
 //! read these buffers land in Phase 2c/3; this module allocates them, addresses them and moves pages between host
@@ -38,11 +39,10 @@ pub struct KvLayout {
     pub pool_k_base: Vec<u64>,
     /// [n_layers] base device address of each layer's V pool tensor.
     pub pool_v_base: Vec<u64>,
-    /// [n_layers] base device address of each layer's K ring pages ‒ every layer's is the one shared slab (the
-    /// layers' attentions run one after another, each stream-in ordered after the previous layer's attention by the
-    /// backend's queue dependencies, so sharing is safe; see `KvPool::new`).
+    /// [n_layers] base device address of each layer's K ring pages ‒ the ping-pong banks: even layers' is bank 0's,
+    /// odd layers' bank 1's (the banks live in the one allocation; a layer's ring indices are within its bank).
     pub ring_k_base: Vec<u64>,
-    /// [n_layers] base device address of each layer's V ring pages ‒ the one shared slab likewise.
+    /// [n_layers] base device address of each layer's V ring pages ‒ the banks likewise.
     pub ring_v_base: Vec<u64>,
     /// [n_layers] byte offset of each layer's K pages in the host store.
     pub host_base: Vec<usize>,
@@ -120,9 +120,9 @@ pub struct KvPool {
     pub layout: KvLayout,
     pool_k: Vec<Buf>,
     pool_v: Vec<Buf>,
-    /// The shared K ring slab (one buffer; `ring_k[l]` is the same handle for every layer).
+    /// The ping-pong ring banks (one K allocation holding both; `ring_k[l]` is the same handle for every layer).
     ring_k: Vec<Buf>,
-    /// The shared V ring slab.
+    /// The V banks likewise.
     ring_v: Vec<Buf>,
     /// The pinned host store: per layer, K pages then V pages, in page order.
     host: Vec<u8>,
@@ -143,19 +143,19 @@ impl KvPool {
             pool_k.push(bk);
             pool_v.push(bv);
         }
-        // One ring slab shared by every layer: a ubatch runs the layers one after another, and each layer's
-        // stream-in (via `Backend::copy_beside`) first submits the pending compute work ‒ including the previous
-        // layer's attention ‒ and queues its copies after it, so layer pl+1's streamed pages land only once layer
-        // pl's attention has read the ring. Each layer's `layer_table` packs its own streamed pages from ring index
-        // 0, so its table resolves within its own stream set; the shared slab keeps the ring's VRAM at one layer's
-        // worth instead of every layer's.
+        // Two ping-pong ring banks shared by the layers alternately: even layers stream into bank 0, odd into bank
+        // 1, so layer pl+1's DMA writes the bank layer pl's attention is not reading (a bank's previous reader is
+        // two layers back). Each layer's `layer_table` packs its own streamed pages from ring index 0 within its
+        // bank. Ordering stays safe on every backend: a stream-in (`Backend::copy_beside`) is queued after the
+        // submitted compute ‒ which includes the bank's previous reader's attention ‒ so a bank is never overwritten
+        // under an unread attention. The banks keep the ring at two layers' worth of VRAM instead of every layer's.
         let mut ring_k = Vec::with_capacity(n_layers);
         let mut ring_v = Vec::with_capacity(n_layers);
-        let rk = gpu.alloc(n_ring * page_size * k_row)?;
-        let rv = gpu.alloc(n_ring * page_size * v_row)?;
+        let rk = gpu.alloc(2 * n_ring * page_size * k_row)?;
+        let rv = gpu.alloc(2 * n_ring * page_size * v_row)?;
         for l in 0..n_layers {
-            layout.ring_k_base[l] = rk.addr();
-            layout.ring_v_base[l] = rv.addr();
+            layout.ring_k_base[l] = rk.addr() + (l % 2) as u64 * (n_ring * page_size * k_row) as u64;
+            layout.ring_v_base[l] = rv.addr() + (l % 2) as u64 * (n_ring * page_size * v_row) as u64;
             ring_k.push(rk.clone());
             ring_v.push(rv.clone());
         }
