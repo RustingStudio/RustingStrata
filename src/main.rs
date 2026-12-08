@@ -2504,6 +2504,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.kv = kv;
             settings.extra = setup.args();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
+            settings.threads_values = threads_to_search(setup.threads, physical_cores());
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -3582,6 +3583,8 @@ struct CalibSettings {
     draft_max: Vec<usize>,
     ngram_n: Vec<usize>,
     mtp_values: Vec<usize>,
+    /// CPU-thread counts the pass after the main search measures (empty: no pass). See [`thread_candidates`].
+    threads_values: Vec<usize>,
 }
 
 impl CalibSettings {
@@ -3591,7 +3594,7 @@ impl CalibSettings {
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
-            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
+            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
     }
 }
@@ -3727,6 +3730,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     ];
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
+    if let Some(t) = knobs.i("threads").filter(|&t| t > 0) { args.extend(["--threads".into(), t.to_string().into()]); }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
@@ -3934,6 +3938,71 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
     Some((chunks.into_iter().map(|c| c as f64).collect(), notes))
 }
 
+/// The CPU-thread counts worth measuring for the expert pool on a machine with `cores` physical cores, ascending; the
+/// largest is the engine's own default. The pool spins while it waits for a layer's request, so each core it takes is
+/// one the CUDA driver and the serving thread cannot use: on a 6-core machine with experts on the CPU, 3 to 5 threads
+/// beat all 6 on decode. Fewer than 3 cores leave nothing to compare.
+fn thread_candidates(cores: Option<usize>) -> Vec<usize> {
+    let Some(p) = cores.filter(|&p| p >= 3) else { return vec![] };
+    let mut v = vec![p, p - 1, p - 2, (p * 3).div_ceil(4), p.div_ceil(2)];
+    v.retain(|&n| (2..=p).contains(&n));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The thread counts `calibrate` searches: none when the user pinned `--threads` (however it was spelled), else
+/// [`thread_candidates`]. A pinned value goes to every measurement through `CalibSetup::args`; there is nothing to search.
+fn threads_to_search(pinned: Option<usize>, cores: Option<usize>) -> Vec<usize> {
+    if pinned.is_some() { vec![] } else { thread_candidates(cores) }
+}
+
+/// The `threads` of a calibration file: this run's winner, or none. A value an earlier run wrote must not outlive a
+/// run that did not search it (pinned `--threads`, fewer than 3 cores, another engine): later runs would read it as
+/// measured.
+fn set_calibrated_threads(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.i("threads") {
+        Some(t) => v["threads"] = json!(t),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("threads"); } }
+    }
+}
+
+/// The thread count the pass after the search picks: the best candidate other than `all` (every physical core, the
+/// engine's own default), when its score beats that of `all` by [`calibrate::MIN_GAIN`]. Else none: all cores stay.
+fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
+    let base = scores.iter().find(|(t, _)| *t == all).map(|(_, v)| *v).filter(|v| *v > 0.0)?;
+    let (t, v) = scores.iter().filter(|(t, _)| *t != all).copied().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (v > base * calibrate::MIN_GAIN).then_some(t)
+}
+
+/// The pass after the search: the winner's chunk, MTP count and short threshold held, each thread candidate is
+/// measured once on the same workloads (all cores too, in the same conditions as the others). Not part of the search:
+/// there the winner is taken as a whole combination, so a thread count riding on a chunk or MTP win would be noise,
+/// and the extra knob would take samples from the three that matter. `candidates` ascend, the last is all cores.
+fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> Option<usize>
+where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
+    let all = *candidates.last().filter(|_| candidates.len() > 1)?;
+    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
+    let mut bases = baseline.to_vec();
+    while bases.len() < workloads.len() { bases.push(fallback.clone()); }
+    say!("threads: measuring {} with the winner's chunk, mtp and short", candidates.iter().rev().map(|t| t.to_string()).collect::<Vec<_>>().join(", "));
+    let mut scores = Vec::new();
+    for &t in candidates.iter().rev() {  // all cores first
+        let mut k = winner.clone();
+        k.set("threads", t as f64);
+        let ms = match measure(&k, workloads) { Ok(ms) if ms.iter().any(|m| m.valid()) => ms, _ => { say!("threads {t}: no valid measurement"); continue } };
+        let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
+        say!("threads {t}: score {score:.3}");
+        scores.push((t, score));
+    }
+    let picked = pick_threads(&scores, all);
+    match picked {
+        Some(t) => say!("threads: {t} beats all {all} cores by more than {:.0}%, writing it", (calibrate::MIN_GAIN - 1.0) * 100.0),
+        None => say!("threads: no count beats all {all} cores by {:.0}%, leaving it unset", (calibrate::MIN_GAIN - 1.0) * 100.0),
+    }
+    picked
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
@@ -4060,7 +4129,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -4077,6 +4146,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["chunk"] = json!(best.knobs.i("chunk").unwrap_or(4096));
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
+    set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -4205,12 +4275,17 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
+    if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
+        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure) {
+            result.best.knobs.set("threads", t as f64);
+        }
+    }
     let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
     println!("{}\nwritten to {}", serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?)?, path.display());
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
         say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
     }
@@ -6799,6 +6874,10 @@ mod calibrate_cli_tests {
         assert!(!main_args.iter().any(|a| a == "--spec-type"));
         let bench = parse(main_args);
         assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+        assert_eq!(bench.threads, None, "no threads knob, no --threads: the engine keeps its own default");
+        main_knobs.set("threads", 4.0);
+        let bench = parse(bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None));
+        assert_eq!(bench.threads, Some(4));
 
         // Spec sweep: mtp, spec_type, draft_max, and ngram_n are indices (distinct from values) and clamp at len - 1.
         let mut spec = CalibSettings::new(PathBuf::from("m.gguf"));
@@ -6899,6 +6978,84 @@ mod calibrate_cli_tests {
         assert_eq!(v["spec"]["prose"]["spec_type"], "ngram-mod");
         assert_eq!(v["gpu"], "RTX");
         assert_eq!(v["bytes"], 1234);
+    }
+
+    #[test]
+    fn thread_candidates_run_from_half_the_cores_to_all_of_them() {
+        assert_eq!(thread_candidates(None), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(2)), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(3)), vec![2, 3]);
+        assert_eq!(thread_candidates(Some(4)), vec![2, 3, 4]);
+        assert_eq!(thread_candidates(Some(6)), vec![3, 4, 5, 6]);
+        assert_eq!(thread_candidates(Some(8)), vec![4, 6, 7, 8]);
+        assert_eq!(thread_candidates(Some(16)), vec![8, 12, 14, 15, 16]);
+    }
+
+    #[test]
+    fn a_pinned_threads_flag_is_not_searched_in_either_spelling() {
+        for flags in [vec!["--threads", "4"], vec!["--threads=4"]] {
+            let argv = ["rustingstrata", "calibrate", "--model", "m.gguf"].into_iter().chain(flags);
+            let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(argv).unwrap().cmd else { panic!("wrong command") };
+            assert_eq!(setup.args(), ["--threads", "4"]);
+            assert!(threads_to_search(setup.threads, Some(6)).is_empty());
+        }
+        let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap().cmd
+            else { panic!("wrong command") };
+        assert_eq!(threads_to_search(setup.threads, Some(6)), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_calibration_file_keeps_threads_only_when_this_run_searched_it() {
+        let mut v = json!({"chunk": 2048, "threads": 4});
+        let mut k = Knobs::default();
+        set_calibrated_threads(&mut v, &k);
+        assert!(v.get("threads").is_none(), "an earlier run's threads must not survive a run that did not search it");
+        assert_eq!(v["chunk"], 2048);
+        k.set("threads", 5.0);
+        set_calibrated_threads(&mut v, &k);
+        assert_eq!(v["threads"], 5);
+    }
+
+    #[test]
+    fn threads_are_not_a_knob_of_the_search() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        s.threads_values = vec![3, 4, 5, 6];
+        let space = build_space("qwen35moe", &s, true);
+        assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short"]);
+        assert_eq!(baseline_knobs(&space, "qwen35moe").i("threads"), None);
+    }
+
+    #[test]
+    fn a_thread_count_is_picked_only_when_it_beats_all_cores_by_min_gain() {
+        let all = 6;
+        assert_eq!(pick_threads(&[(6, 1.00), (5, 1.01), (4, 1.015), (3, 0.9)], all), None, "inside the noise");
+        assert_eq!(pick_threads(&[(6, 1.00), (5, 1.03), (4, 1.08), (3, 1.05)], all), Some(4));
+        assert_eq!(pick_threads(&[(6, 1.00), (4, 1.0201)], all), Some(4));
+        assert_eq!(pick_threads(&[(4, 1.5), (3, 1.4)], all), None, "all cores did not measure: nothing to compare with");
+        assert_eq!(pick_threads(&[(6, 0.0), (4, 1.0)], all), None);
+        assert_eq!(pick_threads(&[(6, 1.0)], all), None);
+    }
+
+    #[test]
+    fn the_thread_pass_holds_the_winners_knobs_and_measures_all_cores_too() {
+        let mut winner = Knobs::default();
+        for (k, v) in [("chunk", 2048.0), ("mtp", 1.0), ("short", 32.0)] { winner.set(k, v); }
+        let wl = vec![Workload::new(128, 16, "prose"), Workload::new(512, 16, "prose")];
+        let base = vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; 2];
+        let seen = std::cell::RefCell::new(Vec::new());
+        // Decode is 20 % faster with 4 threads than with the other counts; prefill does not depend on them.
+        let mut measure = |k: &Knobs, w: &[Workload]| {
+            seen.borrow_mut().push((k.i("threads"), k.i("chunk"), k.i("mtp"), k.i("short")));
+            let d = if k.i("threads") == Some(4) { 24.0 } else { 20.0 };
+            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
+        };
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut measure), Some(4));
+        assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(6), Some(5), Some(4), Some(3)], "all cores first");
+        assert!(seen.borrow().iter().all(|s| (s.1, s.2, s.3) == (Some(2048), Some(1), Some(32))));
+        // Nothing to compare below 2 candidates, and no gain: no value.
+        assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure), None);
+        let mut flat = |_: &Knobs, w: &[Workload]| Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; w.len()]);
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat), None);
     }
 
     #[test]

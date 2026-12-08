@@ -187,7 +187,9 @@ impl CpuWorker {
                         // A verify of more than two tokens reads many experts: queueing all their reads before the
                         // compute threads fault on them reads a cold drive about twice as fast as racing them (the
                         // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
-                        if nt > 2 { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
+                        // Not on Windows: there each PrefetchVirtualMemory call stalls the worker even when the pages
+                        // are in RAM, and MTP 2/3 decode lost 25-30% with it.
+                        if nt > 2 && !cfg!(windows) { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
