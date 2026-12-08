@@ -7,7 +7,7 @@ An AMD card runs on Vulkan or on HIP. Without `--backend`, a machine without CUD
 | Vulkan | `--gpu --backend vulkan` | Vulkan 1.3 driver, subgroup size 32 or a fixed subgroup size 64 |
 | HIP (experimental) | `--gpu --backend hip` | ROCm and an RDNA card. See [HIP.md](HIP.md). |
 
-On an integrated GPU (Strix Halo), use HIP with `STRATA_MAP_EXPERTS=1`. See [Integrated GPUs](HIP.md#integrated-gpus).
+On an integrated GPU (Strix Halo), HIP with `STRATA_MAP_EXPERTS=1` prefills about 25% faster and Vulkan decodes faster (44 against 39 tok/s on Qwen4) but locks the experts in RAM, which HIP does not. See [Integrated GPUs](HIP.md#integrated-gpus).
 
 Vulkan on AMD is known from user reports only: RX 9070 XT on Linux with RADV, and on Windows with AMD's driver. The
 wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect problems. Tested cards are in
@@ -58,6 +58,7 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_NO_COND` | No conditional rendering. |
 | `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |
 | `STRATA_VK_NO_TQ` | No separate transfer queue for expert uploads. |
+| `STRATA_VK_PRIORITY=low` | Runs the compute queue at low priority, so the desktop on the same GPU stays smooth (`medium`, `high` also work). Needs a driver with queue priorities. |
 | `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. |
 | `radv_device_coherent_memory=false` | Undoes the RADV option RustingStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
 

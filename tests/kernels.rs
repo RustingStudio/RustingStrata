@@ -662,7 +662,7 @@ fn attn_prefill_matches_decode() {
                             let &(bk0, volta, ref f) = o.get();
                             if bk == "vulkan" && std::env::var_os("STRATA_VK_NO_COOP").is_some() {
                                 // Without cooperative matrices Vulkan sums in another order.
-                            } else if volta || gpu.volta() {
+                            } else if volta || gpu.volta() || bk == "hip" || bk0 == "hip" {
                                 let e = rel_l2(&got, f);
                                 eprintln!("attn_prefill {bk} vs {bk0} pos {pos0} nh {nh} nkv {nkv} hd {hd}: rel err {e:.2e}");
                                 assert!(e <= 5e-4, "{bk} attn_prefill pos {pos0} nh {nh} nkv {nkv} hd {hd}: rel err {e}");
@@ -951,7 +951,8 @@ fn conv_seq_matches_steps() {
                 let bits: Vec<u32> = d(&y1).iter().map(|x| x.to_bits()).collect();
                 let nd = first.as_ref().map_or(0, |f: &Vec<u32>| bits.iter().zip(f).filter(|(a, b)| a != b).count());
                 eprintln!("op conv_seq {bk} [T {t} ch {ch} kw {kw}]: {nd} of {} differ from the first backend", bits.len());
-                match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk}: conv_seq differs from the first backend") }
+                // HIP's expf comes from ROCm's device library, not the same bits as CUDA's and Vulkan's: compared above only.
+                match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk}: conv_seq differs from the first backend") }
             }
         }
     }
@@ -1134,7 +1135,8 @@ fn ssm_gates_match_across_backends() {
         let wg: Vec<f32> = g.iter().enumerate().map(|(i, x)| { let x = x + dt[i % nv]; (if x > 20.0 { x } else { x.exp().ln_1p() }) * a[i % nv] }).collect();
         assert!(rel_l2(&gb, &wb) < 1e-6 && rel_l2(&gg, &wg) < 1e-6, "{bk}: rel err beta {}, g {}", rel_l2(&gb, &wb), rel_l2(&gg, &wg));
         let bits = (gb.iter().map(|x| x.to_bits()).collect(), gg.iter().map(|x| x.to_bits()).collect());
-        match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk} differs from the first backend") }
+        // HIP's expf and log1pf are ROCm's, not the same bits: the CPU check above only.
+        match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk} differs from the first backend") }
     }
 }
 
@@ -1369,7 +1371,8 @@ fn router_topk_matches_ops_top_k() {
         }
         let nd = first.as_ref().map_or(0, |f: &(Vec<i32>, Vec<u32>)| f.1.iter().zip(&bits.1).filter(|(a, b)| a != b).count());
         eprintln!("op router_topk {bk} [n {n} k {k} t {t}]: max abs {wmax:.2e}, {nd} of {} differ from the first backend", bits.1.len());
-        match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk} differs from the first backend") }
+        // HIP's expf is ROCm's, not the same bits: the ids and the CPU check above only.
+        match &first { None => first = Some(bits), Some(f) => assert!(bk == "hip" || *f == bits, "{bk} differs from the first backend") }
     }
 }
 
@@ -1479,11 +1482,12 @@ fn moe_mailbox_round_trip() {
                 }
             }
         }
-        // A round with no miss raises only the skip flag on CUDA (Vulkan raises the request flag: no gain there, #128).
+        // A round with no miss raises only the skip flag on CUDA and HIP, which run the same kernel (Vulkan raises the
+        // request flag: no gain there, #128).
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
         ops(&step).unwrap();
-        let want = if bk == "cuda" { (4, 3) } else { (0, 4) };
+        let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
         assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
         gpu.put(&table, &dtable, 0).unwrap();
         // #34 R2: `mb = 0` (a fully resident cache) still routes, and writes no mailbox word, even with missed
@@ -2035,6 +2039,40 @@ fn hc_and_ple_kernels_match_reference() {
     }
 }
 
+/// The fused hyper-connection launches (`hc_write_norm`, `hc_mix_q`) give the bits of the unfused pairs they replace.
+#[test]
+fn hc_fused_kernels_match_unfused_bits() {
+    let (n, hc, nt) = (2048, 4, 3);
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let (r0, o, inj) = (xs(nt * hc * n + 1)[1..].to_vec(), xs(nt * n + 5)[5..].to_vec(), xs(nt * hc + 2)[2..].iter().map(|v| 4.0 * v).collect::<Vec<f32>>());
+        let w: Vec<f32> = xs(hc * n + 9)[9..].iter().map(|v| 1.0 + v).collect();
+        let (injb, wb) = (up(gpu, &inj), up(gpu, &w));
+        for clear in [false, true] {
+            let (ra, oa, xa) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
+            gpu.hc_write(ra.addr(), oa.addr(), injb.addr(), n, hc, nt, clear).unwrap();
+            gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, 1e-6).unwrap();
+            let (rb, ob, xb, cnt) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<u32>(nt).unwrap());
+            gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt.addr()).unwrap();
+            assert_eq!(bits(down(gpu, &ra)), bits(down(gpu, &rb)), "{bk} hc_write_norm streams (clear {clear})");
+            assert_eq!(bits(down(gpu, &xa)), bits(down(gpu, &xb)), "{bk} hc_write_norm norm (clear {clear})");
+            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_write_norm out (clear {clear})");
+            assert!(down::<u32>(gpu, &cnt).iter().all(|&c| c == 0), "{bk} hc_write_norm leaves cnt at 0");
+        }
+        let (xn, g) = (xs(nt * hc * n + 7)[7..].to_vec(), xs(nt * hc * n + 3)[3..].iter().map(|v| 120.0 * v).collect::<Vec<f32>>());
+        let (xnb, gb) = (up(gpu, &xn), up(gpu, &g));
+        let q = n + n / 8;
+        let (oa, qa) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+        gpu.hc_mix(xnb.addr(), gb.addr(), oa.addr(), n, hc, nt).unwrap();
+        gpu.quant_xq(oa.addr(), n, n, nt, qa.addr()).unwrap();
+        let (ob, qb) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+        gpu.hc_mix_q(xnb.addr(), gb.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap();
+        assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_mix_q out");
+        assert_eq!(down::<u8>(gpu, &qa), down::<u8>(gpu, &qb), "{bk} hc_mix_q xq");
+    }
+}
+
 /// An F16 weight (InstinctRazor-Qwen3.5-122B has two, `blk.0.attn_gate` and `blk.0.ssm_out`) uploads as F32 and gives
 /// the products of the F16 values through the decode and prefill paths.
 #[test]
@@ -2509,7 +2547,8 @@ fn tensor_scale_applies_to_all_gpu_ops() {
                     1 => (y0 / (1.0 + (-y0).exp())) * v,
                     _ => y0 + v,
                 }).collect();
-                assert!(rel_l2(&got_m, &want_m) <= 5e-4, "{bk} {} gemm_dense act={act} scaled", ty.name());
+                let e = rel_l2(&got_m, &want_m);
+                assert!(e <= 5e-4, "{bk} {} gemm_dense act={act} scaled: rel err {e}", ty.name());
             }
         }
     }
@@ -2865,5 +2904,60 @@ fn lora_rows_matches_host() {
             eprintln!("{bk} quant {quant}: delta rel err {e:.2e}");
             assert!(e < 1e-4, "{bk} quant {quant}: {e}");
         }
+    }
+}
+
+/// `gemvq2_silu` (the single-token pair GEMV with hc_silu fused into the first matrix's store) gives the bits of
+/// `gemvq2` then `hc_silu`, for every quantized type of the test model. Row counts leave the multi-row paths a
+/// remainder; the second matrix is a smaller slice of the same tensor.
+#[test]
+fn gemvq2_silu_matches_gemvq2_then_hc_silu() {
+    let Some(p) = common::model_path() else { return };
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let g = Gguf::open(&p).unwrap();
+        let w = Weights::new(&g).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, info) in &g.tensors {
+            let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+            if info.dims.len() < 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
+            let mut da = gpu.upload(&w.get(name).unwrap()).unwrap();
+            da.rows = da.rows.min(261);
+            let mut db = da.clone();
+            db.rows = 7.min(da.rows);
+            db.ptr += (db.bytes() / db.rows.max(1) * (da.rows - db.rows)) as u64;
+            let dx = up(gpu, &xs(da.cols).iter().map(|v| 8.0 * v).collect::<Vec<f32>>());
+            let (ya, yb, za, zb) = (gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap(), gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap());
+            if !gpu.gemvq2_silu(&da, &db, dx.addr(), za.addr(), zb.addr(), 0.25).unwrap() { continue; }
+            gpu.gemvq2(&da, &db, dx.addr(), da.cols, 0, ya.addr(), yb.addr(), 1).unwrap();
+            gpu.hc_silu(ya.addr(), 0.25, da.rows).unwrap();
+            let bits = |b: &rusting_strata::backend::Buf| down::<f32>(gpu, b).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(&ya), bits(&za), "{bk} {} gemvq2_silu first matrix ({name})", ty.name());
+            assert_eq!(bits(&yb), bits(&zb), "{bk} {} gemvq2_silu second matrix ({name})", ty.name());
+            eprintln!("{bk} {:8} {name}: gemvq2_silu bit-identical over {} + {} rows", ty.name(), da.rows, db.rows);
+        }
+    }
+}
+
+/// `swiglu_q2` gives the bits of two `swiglu_q` launches, for sets of different widths and row counts (one with a
+/// partial last block).
+#[test]
+fn swiglu_q2_matches_two_swiglu_q() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let sets = [(512usize, 8usize), (352, 1)];
+        let bufs: Vec<_> = sets.iter().enumerate().map(|(j, &(n, rows))| {
+            let g: Vec<f32> = xs(n * rows + 3 + j)[3 + j..].iter().map(|v| 6.0 * v).collect();
+            let u: Vec<f32> = xs(n * rows + 11 + j)[11 + j..].iter().map(|v| 3.0 * v).collect();
+            (up(gpu, &g), up(gpu, &u), gpu.zeros::<u8>(rows * (n + n / 8)).unwrap(), gpu.zeros::<u8>(rows * (n + n / 8)).unwrap())
+        }).collect();
+        let arg = |j: usize, q: u64| (bufs[j].0.addr(), bufs[j].1.addr(), sets[j].0, sets[j].1, q);
+        if !gpu.swiglu_q2(arg(0, bufs[0].3.addr()), arg(1, bufs[1].3.addr())).unwrap() { continue; }
+        for j in 0..2 {
+            let r = gpu.swiglu_q(bufs[j].0.addr(), bufs[j].1.addr(), sets[j].0, sets[j].1, bufs[j].2.addr()).unwrap();
+            assert_ne!(r, 0, "{bk} swiglu_q2 on a backend whose swiglu_q does not quantize");
+            assert_eq!(down::<u8>(gpu, &bufs[j].2), down::<u8>(gpu, &bufs[j].3), "{bk} swiglu_q2 set {j}");
+        }
+        eprintln!("{bk} swiglu_q2 bit-identical");
     }
 }
