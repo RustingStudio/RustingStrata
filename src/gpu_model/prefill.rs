@@ -107,67 +107,111 @@ pub(super) struct Scratch {
     staging: Buf,
 }
 
-impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
-        let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, dflash_mean: usize, ints: usize, tiles: usize, staging: usize }
+
+fn plan(m: &Model, chunk: usize) -> Plan {
+    let c = &m.cfg;
+    let mut stage_bytes = 0;
+    let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    for il in 0..max_il {
+        if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+        let mut b = 0;
+        for name in MATS {
+            if let Ok(t) = m.w.layer(il, name) {
+                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
             }
-            stage_bytes = stage_bytes.max(b);
         }
-        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
-        let q = c.n_head * c.head_dim;
-        let hd = c.hc_n.max(1) * ne;
-        let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
-        let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
-        let mix_end = at;
+        stage_bytes = stage_bytes.max(b);
+    }
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-        let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
-        let mut total = at.max(mix_end);
-        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
-        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-        if c.hc_n > 0 {
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
-            total = at;
-        } else if c.mhc_streams > 0 {
-            let md = c.mhc_streams * ne;
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            xn = take(md);
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (hg, mix, mo) = (take(md), take(ne), take(ne));
-            total = at;
-        }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    Plan {
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        total,
+        feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
+        dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
+        dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
+        ints: 4 * chunk * k,
+        tiles: 2 * n_tiles,
+        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+    }
+}
+
+impl Scratch {
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
+    }
+
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        gpu.memset(&slab)?;
+        Scratch::from_plan(gpu, chunk, slab, p)
+    }
+
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(4 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            chunk, lay: p.lay,
+            slab,
+            feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
+            dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
+            dflash_mean: (p.dflash_mean > 0).then(|| gpu.zeros::<f32>(p.dflash_mean)).transpose()?,
+            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            staging: gpu.zeros::<u8>(p.staging)?,
         })
+    }
+
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
+
+    pub fn bytes_for(m: &Model, chunk: usize) -> usize {
+        let p = plan(m, chunk);
+        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints) + 8 * p.tiles + p.staging
+    }
+
+    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
+
+    pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        let (mut lo, mut hi, mut best) = (min, max.max(min), min);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        best
     }
 
     /// Bytes of VRAM this scratch takes.
@@ -175,6 +219,7 @@ impl Scratch {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
             + self.dflash_feat.as_ref().map_or(0, Buf::len)
+            + self.dflash_mean.as_ref().map_or(0, Buf::len)
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
@@ -185,11 +230,11 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let t0 = std::time::Instant::now();
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
                 crate::say!(
@@ -200,7 +245,10 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()))?;
+        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
+        let r = r?;
+        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -214,8 +262,24 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+        }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
+        if let Err(e) = self.pf_grow(tokens.len()) {
+            let now = self.pf.as_ref().map_or(0, |p| p.chunk);
+            crate::say!("prefill buffer: {e:#}; the prompt takes {now} tokens a pass");
+        }
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+            if self.pf_missing() { return short(self); }
+        }
+        let chunk = match self.pf_chunk_min() { 0 => chunk, c => c };
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
@@ -279,6 +343,7 @@ impl GpuModel<'_> {
         let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
         let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
         for part in rest.iter_mut() {
+            if part.hand.iter_mut().any(|b| b.f32s().len() < cap) { part.hand.clear(); }
             // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
             while pinned && part.hand.len() < 2 {
                 let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
@@ -377,6 +442,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
+        let min = self.pf_chunk_min();
+        let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
         if n < 2 { return Ok(0); }
         let segs = crate::backend::mrope_segments(&pos[..n]);
@@ -417,13 +484,13 @@ impl GpuModel<'_> {
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
-    /// expert to place: skip the scan over all its entries (issue #34 R2).
-    fn adapt_experts(&mut self) -> anyhow::Result<()> {
+    pub(super) fn adapt_experts(&mut self) -> anyhow::Result<()> {
         let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
+            let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -444,6 +511,13 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        if r.is_err() { let _ = self.pf_end(); }
+        r
+    }
+
+    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
         self.reset_shortlist();
@@ -463,6 +537,8 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
+        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -617,10 +693,12 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
+        anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
-            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
         }
         // Missed experts are read from the mapped weights in the order the staging copies take them.

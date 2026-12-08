@@ -75,7 +75,7 @@ the model that loads with them: another model keeps its own. Empty takes the def
 to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
-`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
+`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
 `"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
 `pretty` and `graph`.
 
@@ -293,7 +293,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--chunk N` | calibrated, else 4096 | Prefill chunk in tokens (GPU). |
+| `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
@@ -309,8 +309,17 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
 | `--llama-numerics` | off | Matches llama.cpp's numerics for parity runs. Slower. |
 
-- `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With the flag
-  the load fails.
+- `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With a fixed
+  `--chunk N` the load fails. A model that cannot hold the arena loads a fixed 4096 instead (and halves that on the same
+  retry); a `dynamic` load that still runs out of VRAM halves `STRATA_CHUNK_MAX` first, down to `STRATA_CHUNK_MIN`.
+- `--chunk dynamic`: one arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
+  prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
+  prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
+  for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is
+  also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). A fixed chunk reserves its scratch at
+  the load and keeps no host copy. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
+  `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
+  4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
@@ -597,6 +606,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | Variable | What it does |
 |---|---|
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
+| `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |

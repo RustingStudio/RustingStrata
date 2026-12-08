@@ -34,6 +34,25 @@ fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> +
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkArg { Dynamic, Fixed(usize) }
+
+impl std::str::FromStr for ChunkArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("dynamic") { return Ok(ChunkArg::Dynamic); }
+        s.parse::<usize>().map(ChunkArg::Fixed).map_err(|_| format!("`{s}`: expected a token count or `dynamic`"))
+    }
+}
+
+fn auto_min_chunk(ctx: usize) -> usize {
+    std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
+}
+
+fn auto_max_chunk() -> usize {
+    std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
+}
+
 #[derive(Args, Clone)]
 struct Engine {
     /// Render the inline progress panel and live metrics instead of the default timestamped speed logs.
@@ -73,9 +92,10 @@ struct Engine {
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
-    /// Prefill chunk in tokens (GPU; 0 = token by token) [default: calibrated, else 4096].
+    /// Prefill chunk in tokens (GPU; 0 = token by token; `dynamic` = the prompt's own buffer in the expert arena)
+    /// [default: calibrated, else 4096].
     #[arg(long)]
-    chunk: Option<usize>,
+    chunk: Option<ChunkArg>,
     /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
     /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, default_value = "512", value_delimiter = ',')]
@@ -720,7 +740,7 @@ impl Engine {
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
         if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
-        if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        if v["chunk"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dynamic")) { e.chunk = Some(ChunkArg::Dynamic); } else if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
         if let Some(n) = num("threads", 0, 1024)? { e.threads = (n > 0).then_some(n); }
         if let Some(n) = num("parallel", 1, 255)? {
@@ -801,10 +821,14 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
-        let auto_chunk = self.chunk.is_none();
+        let auto_given = self.chunk == Some(ChunkArg::Dynamic);
+        let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        self.chunk.get_or_insert(get("chunk").unwrap_or(4096));
+        self.chunk = Some(match self.chunk {
+            Some(c) => c,
+            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
+        });
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
@@ -839,7 +863,7 @@ impl Engine {
                 Err(_) => e.kv.clone(),
             };
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
@@ -884,20 +908,40 @@ impl Engine {
             None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
         };
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
+            match GpuModel::load_split_auto(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                Err(e) if auto_chunk && self.chunk() > 512 && vram_short(&e) => {
-                    let half = self.chunk() / 2;
-                    say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.chunk());
-                    self.chunk = Some(half);
+                Err(e) if auto_chunk && vram_short(&e) => {
+                    let mut retried = false;
+                    if let Some((min, max)) = auto.as_mut() {
+                        let next = ((*max / 2) / 256 * 256).max(*min);
+                        if next < *max {
+                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it)");
+                            *max = next;
+                            retried = true;
+                        }
+                    }
+                    if !retried && self.load_chunk(m, ns) > 512 {
+                        let half = self.load_chunk(m, ns) / 2;
+                        say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
+                        self.chunk = Some(ChunkArg::Fixed(half));
+                        auto = None;
+                        retried = true;
+                    }
+                    if !retried { break Err(e).context(LOAD_HINT)? }
                     bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
                 }
                 r => break r.context(LOAD_HINT)?,
             }
         };
+        match (auto_given, g.pf_chunk_bounds()) {
+            (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
+            (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
+            _ => {}
+        }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
@@ -938,7 +982,17 @@ impl Engine {
             last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
     }
-    fn chunk(&self) -> usize { self.chunk.unwrap_or(4096) }
+    fn chunk(&self) -> usize {
+        match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }
+    }
+    /// The chunk a load of `m` starts from (see `GpuModel::load_part`): `--chunk dynamic` rests at its minimum when
+    /// the model gets the arena, and loads the fixed chunk the loader substitutes when it does not.
+    fn load_chunk(&self, m: &Model, ns: usize) -> usize {
+        match self.chunk {
+            Some(ChunkArg::Dynamic) if !GpuModel::arena_possible(m, ns) => auto_min_chunk(self.ctx).max(4096.min(self.ctx)),
+            _ => self.chunk(),
+        }
+    }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
@@ -5580,8 +5634,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(),
                     "loaded": l.as_ref().is_some_and(|l| l.path == p) || unloaded, "unloaded": unloaded})
             }).collect();
-            // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
-            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
+            let dynamic_on = match l.as_ref().map(|l| &l.r) {
+                Some(Runner::Gpu(g)) => g.pf_chunk_bounds().is_some(),
+                Some(_) => false,
+                None => e.chunk == Some(ChunkArg::Dynamic),
+            };
+            let shown_chunk = match l.as_ref().map(|l| &l.r) {
+                Some(Runner::Gpu(g)) => Some(g.pf_chunk()),
+                _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
+            };
+            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
@@ -6873,7 +6935,11 @@ mod calibrate_cli_tests {
         let main_args = bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None);
         assert!(!main_args.iter().any(|a| a == "--spec-type"));
         let bench = parse(main_args);
-        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(ChunkArg::Fixed(1024)), Some(513), Some(3)));
+        assert_eq!("dynamic".parse::<ChunkArg>(), Ok(ChunkArg::Dynamic));
+        assert_eq!("Dynamic".parse::<ChunkArg>(), Ok(ChunkArg::Dynamic));
+        assert_eq!("2048".parse::<ChunkArg>(), Ok(ChunkArg::Fixed(2048)));
+        assert!("fast".parse::<ChunkArg>().is_err());
         assert_eq!(bench.threads, None, "no threads knob, no --threads: the engine keeps its own default");
         main_knobs.set("threads", 4.0);
         let bench = parse(bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None));

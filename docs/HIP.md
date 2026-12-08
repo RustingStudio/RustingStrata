@@ -93,7 +93,9 @@ is two runs.
 
 A 128k prompt costs more VRAM in the KV cache than a 16 GB card has left for experts, so most experts stream from
 host memory. A shorter `--ctx` or `--kv q8` gives expert slots back. Token-by-token prefill (`--chunk 0`) does not
-help.
+help. `--chunk dynamic` keeps the slots a prompt's buffer would take: on a 16 GB card with `--ctx 69632` it holds 6180
+expert slots against 6060 with `--chunk 2048`, and its prompts prefill 15-21 % faster once past a few thousand tokens
+(67153 tokens: 59.1 s against 74.0; a 485-token prompt is 6 % slower, its buffer built for the first time).
 
 Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
 activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
