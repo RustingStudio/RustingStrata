@@ -4495,6 +4495,20 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
     Ok(())
 }
 
+/// Finishes OpenAI text deltas. A parsed call keeps its markup held back, but the reasoning splitter
+/// can still be holding text that appeared before it.
+fn finish_openai_text(
+    w: &mut impl Write,
+    chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value,
+    think: &mut Think,
+    rest: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(rest) = rest {
+        send_split(w, chunk, think.feed(rest))?;
+    }
+    send_split(w, chunk, think.finish())
+}
+
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
@@ -5882,13 +5896,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
-                match &calls {
-                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) { write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?; },
-                    // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
-                    None => {
-                        let (r, a) = think.feed(hold.rest());
-                        send_split(&mut w, &chunk, (r, a))?;
-                        send_split(&mut w, &chunk, think.finish())?;
+                // If no call could be parsed, the held text still belongs in the reply.
+                finish_openai_text(&mut w, &chunk, &mut think, calls.is_none().then(|| hold.rest()))?;
+                if let Some(c) = &calls {
+                    for d in call_deltas(&c.1, &mut streamed, i) {
+                        write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
@@ -5905,6 +5917,38 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+    }
+}
+
+#[test]
+fn qwen4_tool_stream_flushes_pending_text() {
+    let tpl = Template::Qwen4 { effort: None };
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let chunk = |delta, _: Option<&str>| delta;
+    for (prefix, open, field) in [("<thin", false, "content"), ("</thin", true, "reasoning_content")] {
+        let mut hold = Hold::new(true, vec![]).tagged(tpl.call_tag());
+        let mut think = Think::new(open);
+        let mut out = Vec::new();
+
+        for piece in [prefix, &call[..4], &call[4..]] {
+            let text = hold.push(piece);
+            if !text.is_empty() {
+                send_split(&mut out, &chunk, think.feed(text)).unwrap();
+            }
+        }
+        let (content, calls) = tpl.parse_calls(&hold.text, &[]).unwrap();
+        assert_eq!(content, prefix);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+        let arguments: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(arguments, json!({"city": "Paris"}));
+        assert_eq!(hold.rest(), call);
+        assert!(out.is_empty());
+
+        finish_openai_text(&mut out, &chunk, &mut think, None).unwrap();
+        let data = String::from_utf8(out).unwrap();
+        let delta: serde_json::Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(delta[field], prefix);
     }
 }
 
