@@ -37,6 +37,7 @@ ap.add_argument("--depth", type=float, default=0.5, help="needle depth (fraction
 ap.add_argument("--n", type=int, default=1024, help="tokens to generate after the prompt")
 ap.add_argument("--kv", default="q8")
 ap.add_argument("--kv-resident-mib", type=int, default=None, help="the paged pool's resident budget (MiB; unset: the binary's STRATA_KV_RESIDENT_MIB or its default)")
+ap.add_argument("--kv-resident-mib-decode", type=int, default=None, help="the decode resident budget (MiB; the pool grows to max(prefill, decode), prefill keeps the smaller active cap; unset: no separate decode budget)")
 ap.add_argument("--no-kv", action="store_true", help="run the contiguous baseline (omit --kv-stream): the A/B for the paged path")
 ap.add_argument("--vram-margin", type=int, default=0, help="--vram-margin for the run (0 = omit)")
 ap.add_argument("--timeout", type=int, default=3600, help="seconds per run before it's killed (0 = no timeout)")
@@ -126,6 +127,8 @@ def run_one(hp, key, ctx):
         cmd.append("--kv-stream")
         if a.kv_resident_mib is not None:
             cmd += ["--kv-resident-mib", str(a.kv_resident_mib)]
+        if a.kv_resident_mib_decode is not None:
+            cmd += ["--kv-resident-mib-decode", str(a.kv_resident_mib_decode)]
     if a.vram_margin > 0:
         cmd += ["--vram-margin", str(a.vram_margin)]
     with open(hp, "r", encoding="utf-8") as stdin:
@@ -140,6 +143,9 @@ def parse(out):
     prompts = re.findall(r"prompt (\d+) tok ([\d.]+) tok/s", out)
     rate = float(prompts[-1][1]) if prompts else None
     n_tok = int(prompts[-1][0]) if prompts else None
+    # The decode rate from the same line's "gen N tok X tok/s" half.
+    gens = re.findall(r"gen (\d+) tok ([\d.]+) tok/s", out)
+    gen_rate = float(gens[-1][1]) if gens else None
     if rate is None:
         pf = re.findall(r"prefill: ([\d.]+) tok/s", out)
         rate = float(pf[-1]) if pf else None
@@ -147,7 +153,7 @@ def parse(out):
     prof = re.findall(r"KVPROF chunk at \d+ \+\d+ tok: stream ([\d.]+) ms, layers ([\d.]+) ms", out)
     stream_ms = sum(float(s) for s, _ in prof) if prof else None
     layers_ms = sum(float(l) for _, l in prof) if prof else None
-    return rate, n_tok, stream_ms, layers_ms, len(prof)
+    return rate, n_tok, stream_ms, layers_ms, len(prof), gen_rate
 
 def main():
     rng = random.Random(a.seed) if a.seed is not None else random.Random()
@@ -181,11 +187,13 @@ def main():
             except Exception as e:
                 recalled, out = False, f"(error: {e})"
                 reason=f"(error: {e})"
-            rate, n_tok, stream_ms, layers_ms, nchunks = parse(out)
-            rows.append((length, rep + 1, key, recalled, rate, n_tok, stream_ms, layers_ms, nchunks))
+            rate, n_tok, stream_ms, layers_ms, nchunks, gen_rate = parse(out)
+            rows.append((length, rep + 1, key, recalled, rate, n_tok, stream_ms, layers_ms, nchunks, gen_rate))
             line = f"   -> recall {'YES' if recalled else f"NO -> {reason}"}"
             if rate:
                 line += f" | prefill {rate:.1f} tok/s" + (f" ({n_tok} tok)" if n_tok else "")
+            if gen_rate:
+                line += f" | decode {gen_rate:.1f} tok/s"
             if stream_ms:
                 line += f" | stream {stream_ms:.0f} ms / layers {layers_ms:.0f} ms over {nchunks} chunks"
             print(line, flush=True)
@@ -194,22 +202,25 @@ def main():
                 print("   output tail: " + " | ".join(l[:120] for l in tail[-3:]), flush=True)
     if rows:
         print("\n=== summary ===")
-        for (length, rep, key, recalled, rate, n_tok, stream_ms, layers_ms, nchunks) in rows:
+        for (length, rep, key, recalled, rate, n_tok, stream_ms, layers_ms, nchunks, gen_rate) in rows:
             rate_s = f"{rate:.1f}" if rate else "-"
             stream_s = f"{stream_ms:.0f}" if stream_ms else "-"
             layers_s = f"{layers_ms:.0f}" if layers_ms else "-"
+            gen_s = f"{gen_rate:.1f}" if gen_rate else "-"
             print(f"L={length:>7} rep{rep}  recall {'YES' if recalled else 'NO':>3}  "
-                  f"prefill {rate_s:>8} tok/s  stream {stream_s:>7} ms  layers {layers_s:>7} ms")
+                  f"prefill {rate_s:>8} tok/s  decode {gen_s:>6} tok/s  stream {stream_s:>7} ms  layers {layers_s:>7} ms")
         print("--- per-length means ---")
         for length in lengths:
             rs = [r for r in rows if r[0] == length]
             rates = [r[4] for r in rs if r[4]]
             streams = [r[6] for r in rs if r[6]]
             layers = [r[7] for r in rs if r[7]]
+            gens = [r[9] for r in rs if r[9]]
             recalls = sum(1 for r in rs if r[3])
             mean = f"{sum(rates) / len(rates):.1f}" if rates else "-"
             sm = f"{sum(streams) / len(streams):.0f}" if streams else "-"
             lm = f"{sum(layers) / len(layers):.0f}" if layers else "-"
-            print(f"L={length:>7}: mean prefill {mean:>8} tok/s | mean stream {sm:>7} ms | mean layers {lm:>7} ms | {recalls}/{len(rs)} recalled")
+            gm = f"{sum(gens) / len(gens):.1f}" if gens else "-"
+            print(f"L={length:>7}: mean prefill {mean:>8} tok/s | mean decode {gm:>6} tok/s | mean stream {sm:>7} ms | mean layers {lm:>7} ms | {recalls}/{len(rs)} recalled")
 
 main()
