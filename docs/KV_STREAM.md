@@ -42,7 +42,13 @@ The budgets trade KV residency against the expert cache: every MiB the pool take
 cache does not get, and decode-time promotion traffic rides the same copy engine the expert stream-ins
 use. The sweet spot depends on the model and the context — the results below are one card's view.
 
-## Results — RX 9070 XT (gfx1201, wave32, 16 GB, ROCm 7.2.3)
+## Results — RX 9070 XT (gfx1201, wave32, 16 GB, ROCm 10.2)
+
+The HIP runs need a `libamdhip64` carrying [ROCm/rocm-systems#16099](https://github.com/ROCm/rocm-systems/pull/16099):
+stock runtime builds of the 10.x line compiled with AVX code allocate the over-aligned `roc::VirtualGPU` with the
+16-byte heap default and take a general protection fault at the process's first stream creation — before any work —
+and the backend creates two streams at startup. The card here runs a patched build (installed 2026-12-08) with that
+fix; the numbers below are with it.
 
 Correctness first: the paged store and the paged attention kernels are bit-exact against the contiguous
 ones on Vulkan; on HIP they match within last-bits FMA-contraction drift (separate kernel
