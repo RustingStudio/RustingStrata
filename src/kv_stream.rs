@@ -6,7 +6,10 @@
 //! pages; pinned host memory holds the pages that left the pool. Pages are assigned to pool slots on demand:
 //! the pages a ubatch writes are always resident, free slots are filled, and the oldest page is evicted when a
 //! written page needs a slot. A page is written back to the host when evicted and read back if it gets a slot
-//! again.
+//! again. Two resident budgets: the prefill cap (small ‒ early eviction keeps prefill's streaming predictable)
+//! and the decode cap (the pool's full size ‒ a decode ubatch promotes its attended cold pages into the extra
+//! slots instead of re-streaming them over PCIe every token); `set_mode` switches between them and
+//! `demote_above` returns the warm-up pages to the host store when a prefill begins again.
 //!
 //! The device pool tensors, the shared ring slab, the copy-engine moves and the
 //! copier/publisher threads land in Phase 2; the paged HIP attention kernels in Phase 3. This module is the
@@ -33,10 +36,14 @@ pub struct Run {
 pub struct KvStream {
     /// Cells per page.
     pub page_size: usize,
-    /// Resident pool slots (the prefill budget).
+    /// Physical pool slots (the allocation: the larger of the two budgets).
     pub n_slots: usize,
-    /// Decode-budget slots (0 = no separate decode budget).
-    pub n_slots_decode: usize,
+    /// Resident slots allowed while prefilling (the smaller budget ‒ early eviction, predictable streaming).
+    pub cap_prefill: usize,
+    /// Resident slots allowed while decoding (the pool's full size ‒ attended cold pages promote into it).
+    pub cap_decode: usize,
+    /// The active resident cap: `cap_prefill` or `cap_decode`, per the current phase (`set_mode`).
+    cap: usize,
     /// Bytes one cell row takes (K or V of one layer), for `slots_for`.
     pub kv_size: usize,
     /// Total pages of the context.
@@ -64,16 +71,22 @@ impl KvStream {
         bytes / (bytes_per_cell * PAGE_SIZE)
     }
 
-    /// New bookkeeping for a context of `n_pages` pages and `n_slots` resident pool slots.
+    /// New bookkeeping for a context of `n_pages` pages: `n_slots` resident slots for prefill, `n_slots_decode`
+    /// for decode (0 = the same budget; the pool is sized to the larger of the two). The active cap starts at the
+    /// prefill budget ‒ a run begins with a prefill.
     pub fn new(page_size: usize, n_pages: usize, n_slots: usize, n_slots_decode: usize, kv_size: usize) -> Self {
+        let physical = n_slots.max(n_slots_decode).max(1);
+        let cap_decode = if n_slots_decode > 0 { n_slots_decode.min(physical) } else { n_slots.max(1) };
         Self {
             page_size,
-            n_slots,
-            n_slots_decode,
+            n_slots: physical,
+            cap_prefill: n_slots.max(1),
+            cap_decode,
+            cap: n_slots.max(1),
             kv_size,
             n_pages,
             page_slot: vec![-1i32; n_pages],
-            slot_page: vec![-1i32; n_slots],
+            slot_page: vec![-1i32; physical],
             dirty: vec![0u8; n_pages],
             saved: vec![0u8; n_pages],
             last_use: vec![0u64; n_pages],
@@ -87,6 +100,56 @@ impl KvStream {
 
     /// Whether a page is resident in the pool.
     pub fn is_resident(&self, page: usize) -> bool { self.page_slot[page] >= 0 }
+
+    /// The active resident cap (the phase's budget).
+    pub fn active_cap(&self) -> usize { self.cap }
+
+    /// How many pages the pool holds resident now.
+    pub fn resident_count(&self) -> usize { self.page_slot.iter().filter(|&&sv| sv >= 0).count() }
+
+    /// Switch the active cap to the phase's budget: prefill's smaller cap, or decode's full-pool cap. The caller
+    /// demotes the pages a decode warm-up left above a shrinking cap with `demote_above` (their write-backs ride
+    /// the returned victims), and a growing cap needs no demotion.
+    pub fn set_mode(&mut self, decode: bool) {
+        self.cap = if decode { self.cap_decode } else { self.cap_prefill };
+        self.layout_id += 1;
+    }
+
+    /// Evict the resident pages sitting in slots at or above `cap` that `keep`'s cells do not write (the decode ->
+    /// prefill demotion: the warm-up's extra slots go back to the free list under the prefill cap, and a dirty
+    /// page's write-back rides the returned `(page, slot)` victims). A page `keep` writes stays ‒ the ubatch
+    /// rewrites its cells anyway, and evicting it would only cost a pointless reload.
+    pub fn demote_above(&mut self, cap: usize, keep: &[usize]) -> Vec<(usize, usize)> {
+        let keep_page: Vec<usize> = keep.iter().map(|&c| self.page_of(c)).collect();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for p in 0..self.n_pages {
+            if !self.is_resident(p) || keep_page.contains(&p) { continue; }
+            let sv = self.page_slot[p] as usize;
+            if sv >= cap { self.evict(p); out.push((p, sv)); }
+        }
+        out
+    }
+
+    /// Promote the cold pages of `pages` into the free pool slots under the active cap (the decode warm-up: an
+    /// attended page the host store holds moves from the ring stream to a pool slot, so later tokens read it
+    /// resident instead of copying it over PCIe). Only pages the host store holds (`saved`: evicted after a write)
+    /// promote ‒ an unknown page has no valid bytes anywhere. Returns the `(page, slot)` pairs whose K/V must load
+    /// back host->pool (captured before `assign` clears `saved`); pages that do not fit stay cold (the caller
+    /// streams them as before).
+    pub fn promote(&mut self, pages: &[usize]) -> Vec<(usize, usize)> {
+        let mut reloades: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        for &p in pages {
+            if p >= self.n_pages || self.is_resident(p) || !self.is_saved(p) { continue; }
+            while cursor < self.cap && self.slot_page[cursor] >= 0 { cursor += 1; }
+            if cursor >= self.cap { break; }
+            reloades.push((p, cursor));
+            self.assign(p, cursor);
+            self.last_use[p] = self.tick;
+            cursor += 1;
+        }
+        reloades
+    }
 
     /// Total pages of the context.
     pub fn n_pages(&self) -> usize { self.n_pages }
@@ -149,7 +212,7 @@ impl KvStream {
             if self.is_resident(page) { continue; }
             // Need a slot: take a free one, else evict the LRU victim.
             let mut slot: Option<usize> = None;
-            for s in 0..self.n_slots {
+            for s in 0..self.cap {
                 if self.slot_page[s] < 0 { slot = Some(s); break; }
             }
             if slot.is_none() {
@@ -359,6 +422,66 @@ mod tests {
         assert_eq!(victims[0].0, 0);
         assert!(kv.saved[0] != 0, "evicting a dirty page marks it saved, so its write-back is queued");
         assert!(kv.is_saved(0));
+    }
+
+    #[test]
+    fn prefill_cap_holds_and_decode_mode_expands() {
+        // Prefill budget 2, decode budget 5: prefilling keeps 2 resident; decode mode lifts the cap to 5.
+        let mut kv = KvStream::new(PAGE_SIZE, 8, 2, 5, 128);
+        assert_eq!(kv.n_slots, 5, "the pool is sized to the larger budget");
+        assert_eq!(kv.active_cap(), 2, "the active cap starts at the prefill budget");
+        for pg in 0..4 { kv.prepare(&[pg * PAGE_SIZE]); }
+        assert_eq!(kv.resident_count(), 2, "prefill never exceeds its cap");
+        kv.set_mode(true);
+        assert_eq!(kv.active_cap(), 5);
+        // The written pages re-place into the extra slots (the evicted ones were saved -> reloads).
+        for pg in 0..4 { kv.prepare(&[pg * PAGE_SIZE]); }
+        assert_eq!(kv.resident_count(), 4, "decode fills up to what it attends + writes");
+        kv.set_mode(false);
+        assert_eq!(kv.active_cap(), 2);
+    }
+
+    #[test]
+    fn demote_above_returns_high_slots_and_keeps_written() {
+        // Fill 5 slots in decode mode, then prefill: the pages in slots >= 2 demote; a page the next ubatch
+        // writes stays (it is rewritten anyway).
+        let mut kv = KvStream::new(PAGE_SIZE, 6, 2, 5, 128);
+        kv.set_mode(true);
+        for pg in 0..5 { kv.prepare(&[pg * PAGE_SIZE]); }
+        assert_eq!(kv.resident_count(), 5);
+        let slots: Vec<usize> = (0..5).map(|pg| kv.slot_of(pg) as usize).collect();
+        // Page 3's cell is written by the coming prefill ubatch; keep it.
+        let victims = kv.demote_above(2, &[3 * PAGE_SIZE]);
+        let demoted: Vec<usize> = victims.iter().map(|&(p, _)| p).collect();
+        assert!(!demoted.contains(&3), "a page the ubatch writes is not demoted");
+        assert_eq!(demoted, vec![2, 4], "the pages beyond the prefill cap (minus the written one) demote");
+        for &p in &demoted { assert!(!kv.is_resident(p)); }
+        assert!(kv.is_resident(3));
+        assert!(victims.iter().all(|&(p, sv)| slots[p] == sv), "the victim carries the slot it held");
+        assert_eq!(kv.resident_count(), 3, "the two low-slot pages + the written page stay");
+    }
+
+    #[test]
+    fn promote_fills_free_slots_under_the_cap() {
+        // Prefill cap 1, decode cap 4: prefilling pages 0..3 one by one leaves page 3 resident and pages 0..2
+        // saved (evicted after a write). Decode promotion loads the saved pages into the free slots under the
+        // cap; a page beyond the cap stays cold, and an unsaved page never promotes.
+        let mut kv = KvStream::new(PAGE_SIZE, 6, 1, 4, 128);
+        for pg in 0..4 { kv.prepare(&[pg * PAGE_SIZE]); }   // each evicts the previous (dirty -> saved)
+        assert!(kv.is_resident(3) && kv.is_saved(0) && kv.is_saved(1) && kv.is_saved(2));
+        kv.set_mode(true);
+        let reloades = kv.promote(&[0, 1, 2, 3]);
+        assert_eq!(reloades.len(), 3, "the three saved pages promote into the free slots under the cap");
+        assert!(kv.is_resident(0) && kv.is_resident(1) && kv.is_resident(2));
+        assert!(!kv.is_saved(0), "assign cleared saved after capturing the reload");
+        // A page beyond the cap stays cold (with a decode cap of 4 the four fit; shrink the cap to exclude one).
+        let mut kv2 = KvStream::new(PAGE_SIZE, 6, 1, 2, 128);
+        for pg in 0..3 { kv2.prepare(&[pg * PAGE_SIZE]); }
+        kv2.set_mode(true);
+        assert_eq!(kv2.promote(&[0, 1, 2]).len(), 1, "only the pages that fit under the cap promote");
+        // An unsaved page does not promote (no valid bytes anywhere to load).
+        let mut kv3 = KvStream::new(PAGE_SIZE, 4, 1, 3, 128);
+        assert!(kv3.promote(&[0]).is_empty(), "an unknown page does not promote");
     }
 
     #[test]

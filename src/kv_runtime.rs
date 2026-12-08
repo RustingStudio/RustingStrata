@@ -16,6 +16,8 @@
 //! evicted pages land after this. The host-side scheduling they drive (`KvBus`/`KvCopier`/`KvStream`) is already here
 //! and unit-tested; this is the device-side driver that puts them on a Backend.
 
+use std::cell::{Cell, RefCell};
+
 use crate::backend::Backend;
 use crate::kv_bus::{KvBus, KvCopier};
 use crate::kv_pool::KvPool;
@@ -32,20 +34,36 @@ pub struct KvRuntime {
     pub copier: KvCopier,
     /// The device pool + the shared ring slab + the pinned host store.
     pub pool: KvPool,
+    /// Whether the current ubatch is a decode ubatch (`place` set it from the ubatch's token count): a decode
+    /// ubatch promotes the previous ubatch's attended pages into the pool's extra resident slots; a prefill keeps
+    /// its smaller active cap and predictable streaming.
+    decode: bool,
+    /// The cells the last ubatch's layers attended (the union across layers, as pages). QSA's selection moves
+    /// slowly between adjacent tokens, so the last token's attended pages predict this token's: `place` promotes
+    /// them into the decode budget's free slots and drains this. A `RefCell` because the layer loop records under
+    /// `&self` (the paged forward runs inside the `&self` graph-recording `forward`).
+    pub prev_attended: RefCell<Vec<usize>>,
+    /// Ring-copy jobs the last `layer_table` queued (0 once the layer's attended pages are all resident ‒ the
+    /// decode warm-up's goal; tests read this). A `Cell`: the layer loop sets it under `&self`.
+    pub last_jobs: Cell<usize>,
+    /// Pages the last `place` promoted into pool slots (host->pool loads).
+    pub last_promotes: usize,
 }
 
 impl KvRuntime {
-    /// New runtime: allocate the device pool over `n_layers` layers ‒ `n_slots` pool pages, `n_ring` ring-slot pages,
+    /// New runtime: allocate the device pool over `n_layers` layers ‒ `n_slots` pool pages for prefill,
+    /// `n_slots_decode` for decode (0 = the same budget; the pool is sized to the larger), `n_ring` shared ring pages,
     /// `page_size` cells per page, `k_row`/`v_row` bytes per K/V cell row, `n_pages` context pages ‒ with the pool
     /// bookkeeping, ring state and copier queue to go with it. `kv_size` is the bytes-per-cell figure `KvStream` keeps
     /// for `slots_for`.
-    pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_ring: usize, page_size: usize,
-               k_row: usize, v_row: usize, n_pages: usize, kv_size: usize) -> anyhow::Result<KvRuntime> {
-        let pool = KvPool::new(gpu, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages)?;
-        let stream = KvStream::new(page_size, n_pages, n_slots, 0, kv_size);
+    pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_slots_decode: usize, n_ring: usize,
+               page_size: usize, k_row: usize, v_row: usize, n_pages: usize, kv_size: usize) -> anyhow::Result<KvRuntime> {
+        let physical = n_slots.max(n_slots_decode).max(1);
+        let pool = KvPool::new(gpu, n_layers, physical, n_ring, page_size, k_row, v_row, n_pages)?;
+        let stream = KvStream::new(page_size, n_pages, n_slots, n_slots_decode, kv_size);
         let bus = KvBus::new(n_pages, n_layers, n_ring);
         let copier = KvCopier::new();
-        Ok(KvRuntime { stream, bus, copier, pool })
+        Ok(KvRuntime { stream, bus, copier, pool, decode: false, prev_attended: RefCell::new(Vec::new()), last_jobs: Cell::new(0), last_promotes: 0 })
     }
 
     /// Before a ubatch that writes `written` cells and attends `attended` (both in `[0, n_kv)`): place the written
@@ -117,9 +135,41 @@ impl KvRuntime {
     /// pool slots hold the same pages for all layers), with no streaming of its own. Returns the `(page, slot)` victims
     /// to write back + the `(page, slot)` saved pages to reload; the caller drives `write_back` + `load_page` right
     /// after (before any layer's stream-in reads the host store). This is `prepare` with the attended set = the written
-    /// set: nothing streams at placement, the layers' selections stream per layer (`layer_table`).
-    pub fn place(&mut self, written: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
-        let (victims, reloades, _) = self.prepare(written, written)?;
+    /// set: nothing streams at placement, the layers' selections stream (or promote) per layer (`layer_table`).
+    ///
+    /// `decode` picks the resident budget: a decode ubatch (up to `DECODE_MAX_TOKENS` tokens) lifts the active cap
+    /// to the decode budget and promotes the previous ubatch's attended cold pages into the extra slots (QSA's
+    /// selection moves slowly, so the last token's attended pages are this token's hot set ‒ a page that does not
+    /// promote streams through the ring as before, so a selection that jumps stays correct); a prefill keeps the
+    /// smaller prefill cap, and the pages a decode warm-up left above it demote here (their write-backs ride the
+    /// returned victims), so prefill's residency and streaming stay predictable.
+    pub fn place(&mut self, written: &[usize], decode: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+        self.decode = decode;
+        let cap = if decode { self.stream.cap_decode } else { self.stream.cap_prefill };
+        self.stream.set_mode(decode);
+        let mut victims = self.stream.demote_above(cap, written);
+        let mut reloades: Vec<(usize, usize)> = Vec::new();
+        self.last_promotes = 0;
+        if decode {
+            // Promote the previous ubatch's attended pages (drained; the layer loop records this ubatch's fresh).
+            let prev = std::mem::take(&mut *self.prev_attended.borrow_mut());
+            let mut cold: Vec<usize> = Vec::new();
+            let n_pages = self.stream.n_pages();
+            for &cell in &prev {
+                let pg = self.stream.page_of(cell);
+                if pg < n_pages && !cold.contains(&pg) { cold.push(pg); }
+            }
+            if !cold.is_empty() {
+                let promoted = self.stream.promote(&cold);
+                self.last_promotes = promoted.len();
+                reloades.extend(promoted);
+            }
+        } else {
+            self.prev_attended.borrow_mut().clear();
+        }
+        let (v2, r2) = self.stream.prepare(written);
+        victims.extend(v2);
+        reloades.extend(r2);
         Ok((victims, reloades))
     }
 
@@ -138,10 +188,13 @@ impl KvRuntime {
     /// the page table that layer's attention reads is returned: a resident page's entry is its pool slot (>= 0), one of
     /// this layer's streamed pages `-1 - ring` (< 0), a page neither `i32::MIN`. The copies queue on the backend's copy
     /// queue and are joined, so the attention dispatched after this reads landed pages. Errors when more pages need to
-    /// stream than the ring slot holds. `n_kv` sizes the table (pages `[0, n_kv)`). Read-only bookkeeping (the placement
-    /// landed in `place`), so the layer loops call it from `&self`.
+    /// stream than the ring slot holds. `n_kv` sizes the table (pages `[0, n_kv)`). Read-only bookkeeping (the
+    /// placement landed in `place`), so the layer loops call it from `&self`; it records the attended cells for
+    /// the next `place`'s decode promotion.
     pub fn layer_table(&self, gpu: &dyn Backend, pl: usize, attended: &[usize], n_kv: usize) -> anyhow::Result<Vec<i32>> {
         let n_pages = (n_kv + self.stream.page_size - 1) / self.stream.page_size;
+        // Record this ubatch's attended cells for the next `place`'s decode promotion (the union across layers).
+        self.prev_attended.borrow_mut().extend_from_slice(attended);
         // The layer's streamed pages at packed ring indices, distinct in first-attended order.
         let mut ring_of: Vec<i32> = vec![-1; n_pages];
         let mut jobs: Vec<(usize, usize)> = Vec::new();
@@ -156,7 +209,8 @@ impl KvRuntime {
         anyhow::ensure!(jobs.len() <= self.pool.layout.n_ring,
             "layer {pl} streams {} pages but the shared ring holds {}: raise --kv-resident-mib or narrow the selection",
             jobs.len(), self.pool.layout.n_ring);
-        self.pool.stream_in(gpu, pl, &jobs)?;
+        self.last_jobs.set(jobs.len());
+        if !jobs.is_empty() { self.pool.stream_in(gpu, pl, &jobs)?; }
         gpu.copy_join()?;
         let mut table: Vec<i32> = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
