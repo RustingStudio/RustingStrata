@@ -1213,7 +1213,9 @@ impl Backend for Gpu {
         let (mut free, mut total) = (0usize, 0usize);
         self.hip.check(unsafe { (self.hip.mem_get_info)(&mut free, &mut total) }, "hipMemGetInfo")?;
         // The driver's figure counts the desktop and other processes, which HIP's does not; it lags our own frees.
-        let drm = drm_free(total, self.pci.as_deref()).map(|d| d + self.freed.sum_at(std::time::Instant::now()));
+        // Our own recent frees are added back only with `--vram-margin`, whose floor needs the figure to be current.
+        let back = if crate::backend::margin_floor() { self.freed.sum_at(std::time::Instant::now()) } else { 0 };
+        let drm = drm_free(total, self.pci.as_deref()).map(|d| d + back);
         Ok((free.min(drm.unwrap_or(usize::MAX)), total))
     }
 

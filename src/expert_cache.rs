@@ -35,7 +35,7 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as 
 /// cut into `margin`, the `--vram-margin`. A failed attempt drops its pools (each `Pool` owns its buffer), which frees
 /// the room it took before the next attempt. The refusal came before hipMalloc, so one retry costs no VRAM work, and a
 /// flat tenth off the old size left up to a tenth of the room unused (0.7 GiB at --vram-margin 1024): each retry now
-/// shrinks by 2%. Using the free figure alone does not work here: after the drop HIP reports roughly the old free
+/// shrinks by 2%, when `--vram-margin` is given (without it the step stays a tenth). Using the free figure alone does not work here: after the drop HIP reports roughly the old free
 /// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
 /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
 /// something to say.
@@ -49,7 +49,8 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
         match r {
             Ok(p) => return Ok(p),
             Err(e) if frac > 0.01 => {
-                frac = retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total);
+                // Without `--vram-margin` the retry is the old flat tenth, so a run without the flag sizes as before.
+                frac = if crate::backend::margin_floor() { retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total) } else { frac * 0.9 };
                 crate::say!("expert slots: {e:#}; trying {:.0} MB", frac * total as f64 / 1048576.0);
             }
             Err(e) => return Err(e),
