@@ -939,7 +939,7 @@ template <> struct QS<12> : QI<12> {
 #endif
 
 template <int T, int SBB, bool P, class Q = QI<T>>
-__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f) {
+__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc = 0.0f;
     auto sb = [&](int s) {
@@ -954,7 +954,8 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
     acc = warp_sum(acc);
-    if (lane == 0) y[row] = acc * sc;
+    // hsc != 0: hc_silu fused into the store, silu(y * hsc) of the stored y (the bits of the two kernels).
+    if (lane == 0) { float v = acc * sc; y[row] = hsc != 0.0f ? silu(v * hsc) : v; }
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
@@ -1015,7 +1016,7 @@ template <> struct QR<13> {
 // on an integrated GPU. Each row sums in the order gemv_row_q does, so the result is the same bit for bit.
 template <int T, int SBB, bool P, class Q, int NR>
 __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
-                                            float* y, int row, int cols, float sc = 1.0f) {
+                                            float* y, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc[NR] = {};
     auto sb = [&](int s) {
@@ -1042,7 +1043,7 @@ __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t row
 #pragma unroll
     for (int r = 0; r < NR; r++) {
         float a = warp_sum(acc[r]);
-        if (lane == 0) y[row + r * nw] = a * sc;
+        if (lane == 0) { float v = a * sc; y[row + r * nw] = hsc != 0.0f ? silu(v * hsc) : v; }
     }
 }
 
@@ -1091,13 +1092,22 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 QTYPES(DEF_DEQUANT)
 
+// HIP's single-token gemv_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
+// keeps its signatures; its float GEMV fuses the silu through `act` instead.
+#if STRATA_HIP
+#define GEMV_ACT_PARAM , float hsc
+#define GEMV_ACT (blockIdx.z ? 0.0f : hsc)
+#else
+#define GEMV_ACT_PARAM
+#define GEMV_ACT 0.0f
+#endif
 // Float types and the trellis types (their codebook is float) read x directly.
 #define DEF_FGEMV(T, NAME, SBB) DEF_FGEMV_(T, NAME, SBB, false) DEF_FGEMV_(T, NAME##_p, SBB, true)
 // The trellis types (is_tq) load the shared codebook, then each warp takes rpw rows (tq_rows; Gpu::gemv_cfg).
 #define DEF_FGEMV_(T, NAME, SBB, P)                                                                                   \
     extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw, \
                                            const signed char* act, long long w2, long long y2, int rows2,       \
-                                           float sc1, float sc2) {                                              \
+                                           float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
@@ -1154,7 +1164,7 @@ FTYPES(DEF_FGEMV)
 #define DEF_IGEMV_(T, NAME, SBB, P)                                                                                   \
     extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw,   \
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
-                                           float sc1, float sc2) {                                              \
+                                           float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         const signed char* xs = xq ? xq : sx;                                                                   \
         const float* xd = (const float*)(xs + cols);                                                       \
@@ -1167,10 +1177,10 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB);                                                                            \
         if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */                \
-            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc); \
-            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc); \
+            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
+            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
         }                                                                                                       \
-        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc);       \
+        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc, GEMV_ACT); \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \

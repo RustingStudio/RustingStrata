@@ -2901,3 +2901,35 @@ fn lora_rows_matches_host() {
         }
     }
 }
+
+/// `gemvq2_silu` (the single-token pair GEMV with hc_silu fused into the first matrix's store) gives the bits of
+/// `gemvq2` then `hc_silu`, for every quantized type of the test model. Row counts leave the multi-row paths a
+/// remainder; the second matrix is a smaller slice of the same tensor.
+#[test]
+fn gemvq2_silu_matches_gemvq2_then_hc_silu() {
+    let Some(p) = common::model_path() else { return };
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let g = Gguf::open(&p).unwrap();
+        let w = Weights::new(&g).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, info) in &g.tensors {
+            let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
+            if info.dims.len() < 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
+            let mut da = gpu.upload(&w.get(name).unwrap()).unwrap();
+            da.rows = da.rows.min(261);
+            let mut db = da.clone();
+            db.rows = 7.min(da.rows);
+            db.ptr += (db.bytes() / db.rows.max(1) * (da.rows - db.rows)) as u64;
+            let dx = up(gpu, &xs(da.cols).iter().map(|v| 8.0 * v).collect::<Vec<f32>>());
+            let (ya, yb, za, zb) = (gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap(), gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap());
+            if !gpu.gemvq2_silu(&da, &db, dx.addr(), za.addr(), zb.addr(), 0.25).unwrap() { continue; }
+            gpu.gemvq2(&da, &db, dx.addr(), da.cols, 0, ya.addr(), yb.addr(), 1).unwrap();
+            gpu.hc_silu(ya.addr(), 0.25, da.rows).unwrap();
+            let bits = |b: &rusting_strata::backend::Buf| down::<f32>(gpu, b).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(&ya), bits(&za), "{bk} {} gemvq2_silu first matrix ({name})", ty.name());
+            assert_eq!(bits(&yb), bits(&zb), "{bk} {} gemvq2_silu second matrix ({name})", ty.name());
+            eprintln!("{bk} {:8} {name}: gemvq2_silu bit-identical over {} + {} rows", ty.name(), da.rows, db.rows);
+        }
+    }
+}
