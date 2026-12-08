@@ -566,8 +566,19 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+                if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
+                    && let (Ok(qkv), Ok(gate)) = (self.w.get(&format!("{prefix}.attn_qkv.weight")), self.w.get(&format!("{prefix}.attn_gate.weight")))
+                    && qkv.rows + gate.rows == e.out_dim
+                {
+                    let split = qkv.rows * e.rank;
+                    self.lora_rt.entry(qkv.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][..split].to_vec() });
+                    self.lora_rt.entry(gate.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][split..].to_vec() });
+                } else {
+                    self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
+                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+                }
             }
         }
         if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }

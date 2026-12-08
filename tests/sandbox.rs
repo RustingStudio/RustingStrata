@@ -80,15 +80,34 @@ fn runs_a_real_container() {
     let n = run(&root, "proj0real", "echo x > sub/.git/hooks/pre-commit; echo $?", None, &|| false).unwrap();
     assert!(n["stdout"] != "0\n" && !real.join("sub/.git/hooks/pre-commit").exists(), "{n}");
     std::fs::remove_dir_all(real.join("sub")).unwrap();
+    #[cfg(windows)]
+    {
+        let target = real.join("link-target");
+        std::fs::create_dir(&target).unwrap();
+        let link = real.join(".git");
+        match std::os::windows::fs::symlink_dir(&target, &link) {
+            Ok(()) => {
+                let e = run(&root, "proj0real", "true", None, &|| false).unwrap_err();
+                assert_eq!(e.1, "this folder's .git is a link, remove it first");
+                std::fs::remove_dir(&link).unwrap();
+                eprintln!("Windows host-created .git symlink was rejected");
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => eprintln!("skip host-created symlink: Windows did not grant symlink creation"),
+            Err(e) => panic!("create test .git symlink: {e}"),
+        }
+    }
     let d = run(&root, "proj0real", "mkdir -p a/b/.git a/.GIT && touch a/b/keep", None, &|| false).unwrap();
     assert!(!real.join("a/.GIT").exists(), "{d}");
     assert!(!real.join("a/b/.git").exists() && real.join("a/b/keep").exists(), "{d}");
     let l = run(&root, "proj0real", "ln -s /etc .git", None, &|| false).unwrap();
     assert!(std::fs::symlink_metadata(real.join(".git")).is_err(), "{l}");
     // A .git link that is there anyway (made on this computer): no command runs.
-    std::os::unix::fs::symlink("/etc", real.join(".git")).unwrap();
-    let e = run(&root, "proj0real", "cat .git/hostname", None, &|| false).unwrap_err();
-    assert_eq!(e.1, "this folder's .git is a link, remove it first");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", real.join(".git")).unwrap();
+        let e = run(&root, "proj0real", "cat .git/hostname", None, &|| false).unwrap_err();
+        assert_eq!(e.1, "this folder's .git is a link, remove it first");
+    }
     // A managed folder may keep a .git it makes.
     let k = run(&root, chat, "mkdir .git", None, &|| false).unwrap();
     assert!(ws.join(".git").is_dir(), "{k}");

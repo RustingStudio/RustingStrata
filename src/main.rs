@@ -5815,6 +5815,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         serve::exit_if_gpu_dead(&err);
                         return sent;
                     }
+                    // A stream that already started ends with an error event, so the client shows the message
+                    // instead of a stream that just stops (as llama-server does).
+                    if req.stream && !gone {
+                        let msg = format!("{err:#}");
+                        let _ = if anth { sse(&mut w, json!({"type": "error", "error": {"type": "api_error", "message": msg}})) }
+                            else { write!(w, "data: {}\n\n", json!({"error": {"message": msg, "type": "server_error"}})).map_err(Into::into) };
+                    }
                     return Err(err);
                 }
             };
