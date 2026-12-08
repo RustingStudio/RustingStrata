@@ -176,12 +176,18 @@ impl CpuWorker {
                     let keep = tail_select(v, kt, k);
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
-                        let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
+                        let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
+                        missed.sort_unstable();
+                        missed.dedup();
                         // Gate and up first: they are read first.
-                        if !missed.is_empty() { pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                        let rs: Vec<_> = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
                             .filter_map(|s| m.w.layer(il, s).ok())
                             .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect()); }
+                            .collect();
+                        // A verify of more than two tokens reads many experts: queueing all their reads before the
+                        // compute threads fault on them reads a cold drive about twice as fast as racing them (the
+                        // calls cost ~1 us per 128 KB when the pages are cached, too much for every decode token).
+                        if nt > 2 { for (p, n) in rs { crate::weights::will_need(p, n) } } else if !rs.is_empty() { pre.send(rs) }
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {

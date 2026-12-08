@@ -7093,59 +7093,155 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #endif
 }
+// Four f32 from shared memory, a load the compiler may not hoist: in attn_prefill_llama it would lift every query
+// load out of the key loop and spill them.
+__device__ __forceinline__ float4 lds4_keep(const float* p) {
+#if STRATA_HIP
+    const volatile float* v = p;
+    return make_float4(v[0], v[1], v[2], v[3]);
+#else
+    float4 v;
+    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+    return v;
+#endif
+}
+// warp_sum's xor tree over the lane partials of a one-warp dot (lane l: q[d] k[d] summed over d = l, l + 32, ..),
+// replayed in one thread for 4 queries (q: rows of 16 queries per dim, 4 adjacent) against one key row. Subtree C0 at
+// level L holds the lanes whose 5-bit reversal is C0 .. C0 + 2^L - 1: level 1 pairs lanes l, l + 16, level 5 is the sum.
+template <int HD, int L, int C0>
+__device__ __forceinline__ void llama_dot_tree(const float* q, const u16* k, float* o) {
+    if constexpr (L == 0) {
+        constexpr int l = (C0 & 1) << 4 | (C0 & 2) << 2 | (C0 & 4) | (C0 & 8) >> 2 | (C0 & 16) >> 4;
+#pragma unroll
+        for (int u = 0; u < 4; u++) o[u] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < HD / 32; i++) {
+            float kv = h2f(k[32 * i + l]);
+            float4 qv = lds4_keep(q + (32 * i + l) * 16);
+            o[0] += qv.x * kv; o[1] += qv.y * kv; o[2] += qv.z * kv; o[3] += qv.w * kv;
+        }
+    } else {
+        float a[4], b[4];
+        llama_dot_tree<HD, L - 1, C0>(q, k, a);
+        llama_dot_tree<HD, L - 1, C0 + (1 << (L - 1))>(q, k, b);
+#pragma unroll
+        for (int u = 0; u < 4; u++) o[u] = a[u] + b[u];
+    }
+}
 // --llama-numerics prefill attention: f32 throughout, like llama.cpp's CPU tiled path (the tensor-core kernel above
-// rounds q and the softmax weights to f16). One query at a time per block; slow, for parity runs only.
+// rounds q and the softmax weights to f16). Every query keeps the float operations of a one-query-at-a-time sweep in
+// their order: per 32-key chunk the score is the lane-strided dot plus warp_sum's xor tree, then the online softmax
+// and the V sum key by key. The block shares each K/V chunk between Q queries and takes each exp once.
 template <int HD>
 __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                    const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                    const float* sink, int win) {
-    constexpr int R = (HD + 127) / 128;
-#if V_MODE >= 4
-    // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
-    __shared__ float tro[2][4][128];
-#endif
+    constexpr int R = (HD + 127) / 128, Q = 16, C = 32, KP = HD + 2;  // KP: odd word stride, lanes read distinct K rows
+    // 2 (Q + 2 C) HD + 4 C + 8 Q C bytes: fits attn_prefill_smem_bk at every head_dim, also bk 16
     extern __shared__ __align__(16) u16 fa_sm[];
-    float *sq = (float*)fa_sm, *sc = sq + HD;
+    float* sq = (float*)fa_sm;           // HD x Q queries
+    float* es = sq + HD * Q;             // Q x C scores
+    float* ex = es + Q * C;              // C x Q their exps
+    u16* ks = (u16*)(ex + C * Q);        // C x KP keys
+    u16* vs = ks + C * KP;               // C x HD values
+    __shared__ float sm_m[Q], sm_mn[Q], sm_l[Q], sm_cs[Q];
+    __shared__ int sm_n[Q];
     int h = blockIdx.y, kvh = h / (nh / nkv), tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    for (int t = blockIdx.x * FA_BQ; t < min(T, blockIdx.x * FA_BQ + FA_BQ); t++) {
-        int p = step[0] + t;
+    int tb1 = min(T, (int)blockIdx.x * FA_BQ + FA_BQ);
+    for (int t0 = blockIdx.x * FA_BQ; t0 < tb1; t0 += Q) {
+        int nq = min(Q, tb1 - t0), pmax = step[0] + t0 + nq - 1;
         __syncthreads();
-        for (int d = tid; d < HD; d += 128) sq[d] = q[(size_t)t * nh * HD + h * HD + d];
-        float acc[R] = {}, m = -INFINITY, l = 0.0f;
-        for (int k0 = 0; k0 <= p; k0 += 32) {
-            int n = min(32, p + 1 - k0);
+        for (int i = tid; i < nq * HD; i += blockDim.x) sq[(i % HD) * Q + i / HD] = q[(size_t)(t0 + i / HD) * nh * HD + h * HD + i % HD];
+        if (tid < Q) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+        float acc[Q][R];
+#pragma unroll
+        for (int qi = 0; qi < Q; qi++)
+#pragma unroll
+            for (int r = 0; r < R; r++) acc[qi][r] = 0.0f;
+        for (int k0 = 0; k0 <= pmax; k0 += C) {
+            int nk = min(C, pmax + 1 - k0);
             __syncthreads();
-            for (int j = w; j < n; j += 4) {
-                const u16* kr = kc + ((size_t)(k0 + j) * nkv + kvh) * HD;
-                float s = 0.0f;
-                for (int d = lane; d < HD; d += 32) s += sq[d] * h2f(kr[d]);
-                s = warp_sum(s);
-                if (lane == 0) sc[j] = (qm && !qsa_bit(qm, mw, t, k0 + j)) || (win > 0 && k0 + j + win <= p) ? -INFINITY : s * scale;
+            for (int i = tid; i < nk * HD / 2; i += blockDim.x) {
+                int j = i / (HD / 2), d = 2 * (i % (HD / 2));
+                size_t o = ((size_t)(k0 + j) * nkv + kvh) * HD + d;
+                *(unsigned*)(ks + j * KP + d) = *(const unsigned*)(kc + o);
+                *(unsigned*)(vs + j * HD + d) = *(const unsigned*)(vc + o);
             }
             __syncthreads();
-            float mn = m;
-            for (int j = 0; j < n; j++) mn = fmaxf(mn, sc[j]);
-            if (mn == -INFINITY) continue;  // every key so far hidden by the QSA mask
-            float cs = expf(m - mn);
-            l *= cs;
-            for (int r = 0; r < R; r++) acc[r] *= cs;
-            for (int j = 0; j < n; j++) {
-                float e = expf(sc[j] - mn);
-                l += e;
-                const u16* vr = vc + ((size_t)(k0 + j) * nkv + kvh) * HD;
-                for (int r = 0; r < R; r++) if (tid + 128 * r < HD) acc[r] += e * h2f(vr[tid + 128 * r]);
+            // Scores: lane j, queries 4 w + u, each key value read once for the 4 (see llama_dot_tree).
+            if (k0 + lane <= step[0] + t0 + min(nq - 1, 4 * w + 3)) {
+                float sc4[4];
+                llama_dot_tree<HD, 5, 0>(sq + 4 * w, ks + lane * KP, sc4);
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    int qi = 4 * w + u, t = t0 + qi, p = step[0] + t, j = lane;
+                    if (qi < nq && k0 + j <= p)
+                        es[qi * C + j] = (qm && !qsa_bit(qm, mw, t, k0 + j)) || (win > 0 && k0 + j + win <= p) ? -INFINITY : sc4[u] * scale;
+                }
             }
-            m = mn;
+            __syncthreads();
+            // Online softmax: lanes take the exps of warp w's queries, then one thread a query sums l key by key.
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int qi = 4 * w + u, n = min(C, step[0] + t0 + qi + 1 - k0);
+                if (qi >= nq || n <= 0) continue;
+                const float* e = es + qi * C;
+                float mn = sm_m[qi];
+                for (int j = 0; j < n; j++) mn = fmaxf(mn, e[j]);
+                if (lane < n) ex[lane * Q + qi] = mn == -INFINITY ? 0.0f : expf(e[lane] - mn);
+                if (lane == 0) sm_mn[qi] = mn;
+            }
+            __syncthreads();
+            if (tid < nq) {
+                int n = min(C, step[0] + t0 + tid + 1 - k0), nn = 0;
+                if (n > 0 && sm_mn[tid] != -INFINITY) {  // else every key so far hidden by the QSA mask
+                    float mn = sm_mn[tid], cs = expf(sm_m[tid] - mn), l = sm_l[tid] * cs;
+                    for (int j = 0; j < n; j++) l += ex[j * Q + tid];
+                    sm_l[tid] = l; sm_cs[tid] = cs; sm_m[tid] = mn; nn = n;
+                }
+                sm_n[tid] = nn;
+            }
+            __syncthreads();
+            int nqk[Q], nmax = 0;
+#pragma unroll
+            for (int qi = 0; qi < Q; qi++) {
+                nqk[qi] = qi < nq ? sm_n[qi] : 0;
+                nmax = max(nmax, nqk[qi]);
+                if (!nqk[qi]) continue;
+#pragma unroll
+                for (int r = 0; r < R; r++) acc[qi][r] *= sm_cs[qi];
+            }
+            for (int j = 0; j < nmax; j++) {  // per query still key by key; each V value serves every query
+                float e[Q];
+#pragma unroll
+                for (int c = 0; c < Q / 4; c++) *(float4*)(e + 4 * c) = *(const float4*)(ex + j * Q + 4 * c);
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (tid + 128 * r >= HD) continue;
+                    float vv = h2f(vs[j * HD + tid + 128 * r]);
+#pragma unroll
+                    for (int qi = 0; qi < Q; qi++)
+                        if (j < nqk[qi]) acc[qi][r] += e[qi] * vv;
+                }
+            }
         }
-        const float* gate = qg ? qg + (size_t)t * nh * 2 * HD + h * 2 * HD + HD : nullptr;
-        float sk = sink ? sink[h] : -INFINITY;
-        float M = fmaxf(m, sk);
-        float sc = m == -INFINITY ? 0.0f : expf(m - M);
-        float den = l * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
-        float inv = den > 0.0f ? sc / den : 0.0f;
-        for (int r = 0; r < R; r++) {
-            int d = tid + 128 * r;
-            if (d < HD) out[(size_t)t * nh * HD + h * HD + d] = acc[r] * inv * (gate ? sigmoid(gate[d]) : 1.0f);
+#pragma unroll
+        for (int qi = 0; qi < Q; qi++) {
+            if (qi >= nq) continue;
+            int t = t0 + qi;
+            float m = sm_m[qi], l = sm_l[qi];
+            const float* gate = qg ? qg + (size_t)t * nh * 2 * HD + h * 2 * HD + HD : nullptr;
+            float sk = sink ? sink[h] : -INFINITY;
+            float M = fmaxf(m, sk);
+            float sc = m == -INFINITY ? 0.0f : expf(m - M);
+            float den = l * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
+            float inv = den > 0.0f ? sc / den : 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int d = tid + 128 * r;
+                if (d < HD) out[(size_t)t * nh * HD + h * HD + d] = acc[qi][r] * inv * (gate ? sigmoid(gate[d]) : 1.0f);
+            }
         }
     }
 }

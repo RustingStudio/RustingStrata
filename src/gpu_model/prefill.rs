@@ -32,6 +32,7 @@ const STAGE: usize = 16;
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
 const STAGE_GROUPS: usize = 3;
@@ -444,6 +445,7 @@ impl GpuModel<'_> {
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
+        self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
@@ -463,6 +465,7 @@ impl GpuModel<'_> {
         let logits = self.prefill_with(&tokens[keep..], between)?;
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        self.reply_base = tokens.to_vec();
         Ok((logits, reused))
     }
 
@@ -471,6 +474,7 @@ impl GpuModel<'_> {
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        self.reply_base.clear();
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
@@ -627,15 +631,25 @@ impl GpuModel<'_> {
             Some(v) => v,
             None => {
                 let hcn = self.m.cfg.hc_n.max(1);
-                let pe = if self.ple_ring.is_some() { toks.iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect() } else { vec![] };
                 // Rows dequantized (and un-rotated) on the rayon pool: one thread took ~300 ms a 4096-token chunk on
                 // the head part, outside its GPU work, and set the whole pipeline's pace.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
+                let pe: Vec<f32> = match self.ple_ring.is_some() {
+                    false => Vec::new(),
+                    true => {
+                        let (d, heads) = (self.m.cfg.n_embd_ple, self.m.cfg.n_embd / self.m.cfg.n_embd_ple);
+                        let rows: Vec<Vec<u64>> = toks.iter().map(|&tk| self.m.ple_rows(&mut self.ple_prev, tk)).collect();
+                        let mut pe = vec![0f32; toks.len() * d * heads];
+                        pe.par_chunks_mut(d * heads).zip(rows.par_iter()).for_each(|(o, rs)| self.m.ple_read(rs, o));
+                        pe
+                    }
+                };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
-                    let x = m.embed(tk);
-                    for h in o.chunks_mut(ne) { h.copy_from_slice(&x); }
+                    let (first, rest) = o.split_at_mut(ne);
+                    m.embed_into(tk, first);
+                    for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                 });
                 owned = (e, pe);
                 (&owned.0, &owned.1)
@@ -709,7 +723,7 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps();
+        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -936,6 +950,9 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
+                    // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
+                    // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
+                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).

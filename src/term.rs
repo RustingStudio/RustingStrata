@@ -975,10 +975,12 @@ fn status_worker() {
                 .wait_timeout(guard, probe)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next;
-            if timed.timed_out()
-                && (last_draw.elapsed() >= interval || terminal_width() != drawn_width)
-                && let Some(snapshot) = guard.as_ref().cloned()
+            // Time the draw by the clock, not by `timed_out`: a wait can wake spuriously (on Windows many times a
+            // second while the expert threads run), and then no line was drawn for the whole reply.
+            if let Some(snapshot) = guard.as_ref().filter(|r| r.active > 0)
+                && (last_draw.elapsed() >= interval || timed.timed_out() && terminal_width() != drawn_width)
             {
+                let snapshot = snapshot.clone();
                 break (snapshot, false);
             }
         };

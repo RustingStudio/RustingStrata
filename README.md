@@ -10,7 +10,7 @@ Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-
 DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
 types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-Version 1.6.1.
+Version 1.7.0.
 
 ## Numbers
 
