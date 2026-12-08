@@ -385,12 +385,13 @@ impl GpuModel<'_> {
         self.kv_need(self.cur, self.pos + n)?;
         let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
         let pe: Vec<f32> = if self.ple_ring.is_some() {
-            // All rows of the chunk first, one page-cache prefetch pass, then the gather: a long prompt asks for
-            // ~16 rows per token and the gather must not fault them in one at a time.
+            // Gather the chunk directly into the PLE buffer. A WILLNEED pass over ~16 rows/token costs more than the
+            // gather itself on a long prompt (and can evict model pages), so let the table faults happen per row.
             let mut rows: Vec<u64> = Vec::with_capacity(n * 16);
             for &tk in &ids[..n] { rows.extend(self.m.ple_rows(&mut self.ple_prev, tk)); }
-            self.m.ple_prefetch(&rows);
-            self.m.ple_gather(&rows)
+            let mut pe = vec![0f32; rows.len() * self.m.cfg.n_embd_ple];
+            self.m.ple_read(&rows, &mut pe);
+            pe
         } else {
             vec![]
         };

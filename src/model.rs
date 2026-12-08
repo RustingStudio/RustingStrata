@@ -863,7 +863,6 @@ impl<'a> Model<'a> {
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
-        self.ple_prefetch(&rows);
         self.ple_gather(&rows)
     }
 
