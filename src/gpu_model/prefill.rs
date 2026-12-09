@@ -2151,9 +2151,9 @@ mod tests {
             assert_eq!(std::fs::read(&file_a).unwrap(), before);
         }
 
-        // Switching to Model B (different ctx/fingerprint) writes its own cache file without touching Model A's.
+        // Switching to Model B (different layout/fingerprint: k=0 vs k=2) writes its own cache file without touching Model A's.
         {
-            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 2).unwrap();
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm_b.short = 1;
             gm_b.cache_ram = 8 << 20;
             gm_b.load_prompt_cache(&file_b).unwrap();
@@ -2172,12 +2172,89 @@ mod tests {
             let (_, reused_a) = gm_a.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
             assert_eq!(reused_a, 5, "Model A must reuse its flushed prompt + reply tokens after Model B ran");
 
-            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 2).unwrap();
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm_b.short = 1;
             gm_b.cache_ram = 8 << 20;
             gm_b.load_prompt_cache(&file_b).unwrap();
             let (_, reused_b) = gm_b.prefill_cached(&[7, 8, 9, 11], 0, 3).unwrap();
             assert_eq!(reused_b, 3, "Model B must reuse its own cached prefix after Model A reloaded");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
+        let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
+        let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
+        let gg_a = Gguf::open(&path_a.0).unwrap();
+        let gg_b = Gguf::open(&path_b.0).unwrap();
+        let m_a = Model::load(&gg_a).unwrap();
+        let m_b = Model::load(&gg_b).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("strata_pc_nobind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unrelated non-STRATAPC file must not be bound or overwritten.
+        let unrelated = dir.join("notes.txt");
+        let sentinel = b"important user notes";
+        std::fs::write(&unrelated, sentinel).unwrap();
+        {
+            let mut gm = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            assert!(gm.load_prompt_cache(&unrelated).is_err());
+            assert!(gm.prompt_cache_path.is_none(), "non-STRATAPC load error must not bind prompt_cache_path");
+            gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&unrelated).unwrap(), sentinel);
+        }
+
+        // 2. Truncated/corrupt STRATAPC file must not be bound or overwritten.
+        let corrupt = dir.join("corrupt.stratapc");
+        let corrupt_bytes = b"STRATAPC\x01\x00\x00\x00";
+        std::fs::write(&corrupt, corrupt_bytes).unwrap();
+        {
+            let mut gm = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            assert!(gm.load_prompt_cache(&corrupt).is_err());
+            assert!(gm.prompt_cache_path.is_none(), "corrupt file load error must not bind prompt_cache_path");
+            gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&corrupt).unwrap(), corrupt_bytes);
+        }
+
+        // 3. Incompatible fingerprint (Model B loading Model A's file) must not bind or clobber Model A's cache.
+        let shared = dir.join("shared.stratapc");
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&shared).unwrap();
+            gm_a.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert!(shared.exists());
+        }
+        let saved_a = std::fs::read(&shared).unwrap();
+        {
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm_b.short = 1;
+            gm_b.cache_ram = 8 << 20;
+            assert!(gm_b.load_prompt_cache(&shared).is_err());
+            assert!(gm_b.prompt_cache_path.is_none(), "fingerprint mismatch must not bind prompt_cache_path");
+            gm_b.prefill_cached(&[7, 8, 9, 10], 0, 3).unwrap();
+            gm_b.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&shared).unwrap(), saved_a, "rejected cache file must remain intact");
+        }
+        // Model A can still reload its intact cache after Model B refused it.
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&shared).unwrap();
+            let (_, reused) = gm_a.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
+            assert_eq!(reused, 3);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

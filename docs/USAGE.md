@@ -523,9 +523,10 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
-  Pass a file for a single model, or a directory (existing, or ending with `/`) to store one `<model>.stratapc`
-  file per model so switching models keeps each model's cache. Each file is only read by the same model layout,
-  `--kv` and device split. With `--cache-ram 0` it parks up to 2048 MB per model.
+  Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
+  `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
+  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Slot save and restore

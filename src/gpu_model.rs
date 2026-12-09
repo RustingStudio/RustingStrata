@@ -2929,11 +2929,12 @@ impl<'a> GpuModel<'a> {
         {
             bail!("{}: parent path {} is not a directory", path.display(), parent.display());
         }
-        self.prompt_cache_path = Some(path.to_path_buf());
         if !path.exists() {
+            self.prompt_cache_path = Some(path.to_path_buf());
             return Ok(());
         }
         let loaded = self.read_states(path)?;
+        self.prompt_cache_path = Some(path.to_path_buf());
         let mut total_toks = 0usize;
         let mut total_bytes = 0usize;
         for pk in loaded.into_iter().rev() {
