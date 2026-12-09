@@ -127,9 +127,17 @@ impl Hadamard {
         let dense = !inverse.is_empty();
         if dense {
             // ponytail: all of a dense file rotated or none (true for the Bonsai files); a per-tensor table if a file
-            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts.
+            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts. The one
+            // exception is the MTP draft block (the last nextn_predict_layers blocks): Ternary Bonsai 2.5's -mtp files
+            // store it plain (Q4_0 beside the ternary trunk), and the forward runs it without the rotation.
             anyhow::ensure!(inverse == ["token_embd.weight"] && want.is_empty(), "unsupported prism.hadamard.inverse_weight_names {inverse:?} (only token_embd.weight of a dense model)");
-            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n)).collect();
+            let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+            let meta_n = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let nextn = meta_n("nextn_predict_layers");
+            let first_draft = if nextn > 0 { meta_n("block_count").saturating_sub(nextn) } else { usize::MAX };
+            let draft = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()?.parse::<usize>().ok()).is_some_and(|b| b >= first_draft);
+            anyhow::ensure!(!named.iter().any(|n| draft(n)), "prism.hadamard.weight_names lists matrices of the MTP draft block: only a plain draft block is supported");
+            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n) && !draft(n)).collect();
         } else {
             anyhow::ensure!(!tied, "prism.hadamard.tied_output needs a rotated token_embd.weight");
         }
@@ -237,6 +245,58 @@ fn hadamard_ssm_out_regroups_the_value_heads() {
     let h = Hadamard { block: 8, signs: vec![vec![1.0; 8]], dense: true, gdn_v_grouped: true };
     assert_eq!(h.ssm_out_perm(8, 2, 4).unwrap(), [0, 1, 4, 5, 2, 3, 6, 7]);
     assert!(h.ssm_out_perm(8, 4, 4).is_none());
+}
+
+/// A dense rotated file with an MTP draft block (Ternary Bonsai 2.5 `-mtp`): the trunk's matrices are listed, the
+/// draft block's are not. Without `nextn_predict_layers` that block is trunk and the list is short; a list that names
+/// the draft block is refused, since the forward runs it plain.
+#[test]
+fn hadamard_dense_draft_block_is_plain() {
+    let mats = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"];
+    let write = |tag: &str, nextn: u32, listed: &[String]| -> std::path::PathBuf {
+        let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+        let st = |v: &str| { let mut p = Vec::new(); s(&mut p, v); p };
+        let strs = |vs: &[String]| { let mut p = 8u32.to_le_bytes().to_vec(); p.extend((vs.len() as u64).to_le_bytes()); for v in vs { s(&mut p, v); } p };
+        let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+        let mut put = |k: &str, t: u32, p: Vec<u8>| { s(&mut kv, k); kv.extend(t.to_le_bytes()); kv.extend(p); n_kv += 1; };
+        put("general.architecture", 8, st("qwen3"));
+        put("qwen3.block_count", 4, 2u32.to_le_bytes().to_vec());
+        put("qwen3.nextn_predict_layers", 4, nextn.to_le_bytes().to_vec());
+        put("prism.hadamard.version", 4, 1u32.to_le_bytes().to_vec());
+        put("prism.hadamard.transform", 8, st("normalized-sylvester-walsh-hadamard"));
+        put("prism.hadamard.axis", 8, st("input-last-dimension"));
+        put("prism.hadamard.block_size", 4, 8u32.to_le_bytes().to_vec());
+        put("prism.hadamard.sign_mode", 8, st("identity"));
+        put("prism.hadamard.weight_names", 9, strs(listed));
+        put("prism.hadamard.inverse_weight_names", 9, strs(&["token_embd.weight".to_string()]));
+        let names: Vec<String> = ["token_embd.weight", "output.weight"].map(String::from).into_iter()
+            .chain((0..2).flat_map(|b| mats.map(|m| format!("blk.{b}.{m}.weight")))).collect();
+        let mut g = b"GGUF".to_vec();
+        g.extend(3u32.to_le_bytes());
+        g.extend((names.len() as u64).to_le_bytes());
+        g.extend(n_kv.to_le_bytes());
+        g.extend(kv);
+        for (i, n) in names.iter().enumerate() {
+            s(&mut g, n);
+            g.extend(2u32.to_le_bytes());
+            for d in [16u64, 16] { g.extend(d.to_le_bytes()); }
+            g.extend(0u32.to_le_bytes());
+            g.extend((i as u64 * 1024).to_le_bytes());
+        }
+        while g.len() % 32 != 0 { g.push(0); }
+        g.resize(g.len() + names.len() * 1024, 0);
+        let p = std::env::temp_dir().join(format!("strata-hadamard-draft-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&p, g).unwrap();
+        p
+    };
+    let check = |p: std::path::PathBuf| { let r = Hadamard::from_gguf(&crate::gguf::Gguf::open(&p).unwrap()).map(|h| h.is_some()); std::fs::remove_file(&p).ok(); r };
+    let trunk: Vec<String> = std::iter::once("output.weight".to_string()).chain(mats.map(|m| format!("blk.0.{m}.weight"))).collect();
+    assert!(check(write("plain", 1, &trunk)).unwrap());
+    let e = check(write("no-nextn", 0, &trunk)).unwrap_err().to_string();
+    assert!(e.contains("lists 8 tensors, the file has 15"), "{e}");
+    let all: Vec<String> = trunk.iter().cloned().chain(mats.map(|m| format!("blk.1.{m}.weight"))).collect();
+    let e = check(write("listed", 1, &all)).unwrap_err().to_string();
+    assert!(e.contains("MTP draft block"), "{e}");
 }
 
 #[derive(Clone, Debug)]

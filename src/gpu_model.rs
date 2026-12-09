@@ -4603,6 +4603,7 @@ impl<'a> GpuModel<'a> {
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        self.dense_head(hp, 1)?; // the shared head of a dense rotated file reads H(s·h)
                         g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
                     }
                 }
@@ -4615,6 +4616,7 @@ impl<'a> GpuModel<'a> {
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
+                        self.dense_head(hp, 1)?; // the shared head of a dense rotated file reads H(s·h)
                         g.gemv(self.output.as_ref().unwrap(), hp, self.logits.addr())?;
                     }
                 }
@@ -4635,7 +4637,8 @@ impl<'a> GpuModel<'a> {
         let rope = self.rope_buf.addr();
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read "h" read its rotation "hr" (and "hq"
         // quantizes "hr"); ssm_beta and ssm_alpha read the plain "h". `rot` rotates n wide rows of `src` into "hr".
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        // The MTP draft block (il = n_layer) is stored plain (`config::Hadamard::from_gguf`).
+        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense && il < c.n_layer);
         let hx = if dense.is_some() { "hr" } else { "h" };
         let rot_h = || -> anyhow::Result<()> {
             let Some((s, r)) = dense else { return Ok(()) };
