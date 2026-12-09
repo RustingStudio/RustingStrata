@@ -82,8 +82,10 @@ float log1p_(float a) {
 float softplus(float x) { return x > 20.0 ? x : log1p_(expf_(x)); }
 
 // Reductions over each logical 32-lane warp, including either half of a 64-lane subgroup.
-uint warp_max_uint(uint v) { for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
-uint warp_min_uint(uint v) { for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
+// Integer extrema do not depend on the order, so the native reduction (one instruction, not five dependent shuffles)
+// gives the same bits; with 64 lanes a warp is half a subgroup, which only the butterfly covers.
+uint warp_max_uint(uint v) { if (!W64) return subgroupMax(v); for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
+uint warp_min_uint(uint v) { if (!W64) return subgroupMin(v); for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
 uint warp_scan(uint v) {
     uint lane = gl_SubgroupInvocationID & 31u, base = gl_SubgroupInvocationID & ~31u;
     for (uint o = 1; o < 32; o <<= 1) { uint x = subgroupShuffle(v, base + (lane >= o ? lane - o : lane)); if (lane >= o) v += x; }

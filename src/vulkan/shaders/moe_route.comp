@@ -12,22 +12,59 @@ layout(push_constant) uniform P { F32 p; I32 table; I32 ids; F32 wts; I32 slots;
 // missed) copied to the host-mapped mailbox, T stored in word 1, word 8 zeroed and the request flag (word 0) raised to step[1].
 // A null mb skips every mailbox store (`Backend::moe_mailbox_optional`: every expert is resident, nothing can miss).
 shared bool miss;
+shared float tk_v[256], tk_m[8], tk_s;
+void route_store(uint t, uint lane, int id, float w, uint kt, bool mbx) {
+    if (lane < p.k) {
+        uint o = t * p.k + lane;
+        int s = p.table.v[id];
+        p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
+        if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }
+        if (s < 0 && mbx) miss = true;
+    }
+}
 void main() {
     uint lane = LANE, kt = p.k * p.T;
     bool mbx = uint64_t(p.mb) != 0;
     if (gl_LocalInvocationID.x == 0) miss = false;
     barrier();
+    if (!W64 && p.T == 1 && p.n <= 256 && p.sigmoid == 0) {
+        // One token, softmax: the 256 invocations each do one expf_ and one fdiv (the subgroup loop does R of each, one lane
+        // each), then subgroup 0 sums and picks as topk does: the sum runs r = 0 .. R - 1 per lane, then the butterfly, so the bits are the same.
+        uint tid = gl_LocalInvocationID.x;
+        float x = tid < p.n ? p.p.v[tid] : -1.0 / 0.0;
+        float mx = subgroupMax(x);
+        if (lane == 0) tk_m[WARP] = mx;
+        barrier();
+        mx = tk_m[0];
+        for (uint i = 1; i < 8; i++) mx = max(mx, tk_m[i]);
+        float e = tid < p.n ? expf_(x - mx) : 0.0;
+        tk_v[tid] = e;
+        barrier();
+        if (WARP == 0) {
+            float s = 0.0;
+            for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) s += tk_v[lane + 32 * r];
+            s = warp_sum(s);
+            if (lane == 0) tk_s = s;
+        }
+        barrier();
+        float q = tid < p.n ? fdiv(e, tk_s) : -1.0 / 0.0;
+        barrier();
+        tk_v[tid] = q;
+        barrier();
+        if (WARP == 0) {
+            float v[R];
+            for (uint r = 0; r < R; r++) v[r] = tk_v[lane + 32 * r];
+            int id;
+            float w;
+            topk_pick(v, p.n, p.k, p.extra_scale, lane, id, w);
+            route_store(0, lane, id, w, kt, mbx);
+        }
+    } else
     for (uint t = WARP; t < p.T; t += ((gl_WorkGroupSize.x + 31u) / 32u)) {
         int id;
         float w;
         topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
-        if (lane < p.k) {
-            uint o = t * p.k + lane;
-            int s = p.table.v[id];
-            p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
-            if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }
-            if (s < 0 && mbx) miss = true;
-        }
+        route_store(t, lane, id, w, kt, mbx);
     }
     barrier();
     if (!mbx) return;

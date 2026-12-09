@@ -863,6 +863,19 @@ impl Inner {
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
                 unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
+                // STRATA_VK_TRACE=file: every dispatch of this flush in order (flush, index, label, microseconds, gap before it).
+                if let Some(path) = std::env::var_os("STRATA_VK_TRACE") {
+                    use std::io::Write;
+                    static FLUSH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let f = FLUSH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        let us = |ticks: u64| ticks as f64 * self.ts_period as f64 / 1000.0;
+                        for (i, n) in names.iter().enumerate() {
+                            let gap = if i > 0 { t[2 * i].saturating_sub(t[2 * i - 1]) } else { 0 };
+                            let _ = writeln!(o, "{f}\t{i}\t{n}\t{:.2}\t{:.2}", us(t[2 * i + 1].saturating_sub(t[2 * i])), us(gap));
+                        }
+                    }
+                }
                 for (i, n) in names.drain(..).enumerate() {
                     let e = tot.entry(n).or_default();
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
@@ -1623,6 +1636,17 @@ impl Backend for Vk {
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
+    }
+    /// All `hc` streams of `nt` tokens in one dispatch (rows t * hc + s; each row sums as the per-stream calls do).
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+        if !tune_flag("STRATA_VK_NORM_STREAMS", true) {
+            for s in 0..hc {
+                let o = 4 * (s * n) as u64;
+                self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
+            }
+            return Ok(());
+        }
+        self.run("rms_norm", &[self.0.llama, 0, 0, 0, 1], [nt * hc, 1, 1], &[&x, &w, &out, &0u64, &(n as u32), &(n as u32), &(n as u32), &eps, &0u64, &0f64, &(hc as u32), &0u32, &0u64, &0u64, &0u64, &0u64, &0u64])
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
