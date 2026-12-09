@@ -2151,6 +2151,43 @@ fn qsa_selection_orders_tied_blocks() {
     }
 }
 
+/// A prefill chunk (16 rows or more) scores with `qsa_score_s`; one row a call (decode) takes `qsa_score`. Both must
+/// give the same bits: every score, and so every cell list the select makes from them. Rows below and past `top`
+/// blocks, and chunks that leave a partial last `qsa_score_s` CTA.
+#[test]
+fn qsa_chunk_kernels_match_per_row_kernels() {
+    let (nbs, top) = (4096usize, 512usize);
+    let sst = 1 + 4 * top + 4;  // as the model sizes it: room for the partial last block of each row
+    let q_all = xs(40 * 512 + 11)[11..].to_vec();
+    let keys = xs(nbs * 128 + 29)[29..].to_vec();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        let pool = up(g, &keys);
+        // The first rows of the low start have `top` blocks or fewer (no selection), the later ones cross it.
+        for (rows, p0) in [(20usize, 4 * top - 8), (24, 4 * nbs - 31), (40, 3 * nbs + 5)] {
+            let q = up(g, &q_all[..rows * 512]);
+            let step = up(g, &[p0 as i32, 0]);
+            let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+            g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0).unwrap();
+            let (s_row, l_row) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+            for i in 0..rows {
+                g.qsa_select(q.addr() + (4 * 512 * i) as u64, pool.addr(), s_row.addr() + (4 * nbs * i) as u64,
+                    l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0).unwrap();
+            }
+            let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
+            let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            assert_eq!(diff, 0, "{bk}: {rows} rows from {p0}: {diff} scores differ in their bits");
+            assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0}: no score was written");
+            let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
+            for r in 0..rows {
+                let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
+                let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
+                assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
+            }
+        }
+    }
+}
+
 /// Decode attention with attention sinks and a sliding window: the sink adds one softmax logit with a zero value,
 /// and the window drops keys before `pos - win + 1`.
 #[test]
