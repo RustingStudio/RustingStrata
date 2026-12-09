@@ -890,6 +890,13 @@ impl Gpu {
         }
         (kn, ck)
     }
+
+    /// The merge kernel for the chunk partials: warp-strided on the fast decode path, the per-thread chunk order
+    /// (CUDA's, and HIP's before the GQA work) under `STRATA_DS_FAST_KERNELS=0` / `STRATA_DS_ATTN_OLD=1` /
+    /// `STRATA_DS_ATTN_G3=0`, which together keep the pre-RDNA3 greedy text.
+    fn ink_attn_merge_kernel(&self) -> &'static str {
+        if self.flags.fast && !self.flags.attn_old && self.flags.attn_g3 { "ink_attn_merge_ws" } else { "ink_attn_merge" }
+    }
 }
 
 /// `flags` for a HIP `Gpu`, from the same variables as CUDA's: `STRATA_DS_FAST_KERNELS` `0`/`1` mean what they do
@@ -1710,7 +1717,8 @@ impl Backend for Gpu {
         } else {
             launch!(self, kn, cfg((nh as u32, chunks), 128, 0), q, r, sink, k, v, bias, sc, rows as i32, at as i32, 1i32, nkv as i32, hd as i32, nr as i32, ext as i32, 0u64);
         }
-        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
+        let mn = self.ink_attn_merge_kernel();
+        launch!(self, mn, cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
         Ok(())
     }
 
@@ -1723,7 +1731,8 @@ impl Backend for Gpu {
         } else {
             launch!(self, kn, cfg((nh as u32, chunks), 128, 0), q, r, sink, k, v, bias, sc, 0i32, 0i32, ring.max(1) as i32, nkv as i32, hd as i32, nr as i32, ext as i32, pos_ptr);
         }
-        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
+        let mn = self.ink_attn_merge_kernel();
+        launch!(self, mn, cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
         Ok(())
     }
 
@@ -3226,7 +3235,7 @@ mod tests {
                 Ok(())
             };
             let merge = || -> anyhow::Result<()> {
-                launch!(&g, "ink_attn_merge", cfg((nh as u32, 1), 128, 0),
+                launch!(&g, "ink_attn_merge_ws", cfg((nh as u32, 1), 128, 0),
                     gsc.addr(), gg.addr(), go.addr(), chunks as i32, hd as i32);
                 Ok(())
             };

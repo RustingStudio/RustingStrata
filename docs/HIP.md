@@ -260,7 +260,10 @@ text can differ from the older kernels and from Vulkan at a near tie. `--fixed-e
 On WMMA cards the prompt attention is `ink_attn_prefill_128_wm` and the decode attention `ink_attn_128_g3`
 (three query heads sharing a KV head in one block). Both run the `q8` cache format on either side, so `--kv` pairs
 like `f16-q8` and `q8` keep the fast kernels: q8 K rows ride through shared memory as packed 8-byte units and are
-expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4.
+expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4. The decode merge sums the
+chunk partials warp-strided (`ink_attn_merge_ws`) with them; `STRATA_DS_ATTN_G3=0` reverts the chunk kernel and the
+merge to the old per-thread summation order, so with `STRATA_DS_ATTN_WM=0` too the greedy text matches the kernels
+before this RDNA3 work.
 
 `bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
 
