@@ -795,14 +795,16 @@ fn add_bias_rows(out: &mut [f32], bias: &Tensor, cols: usize) {
     });
 }
 
-/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind and device. Unset: the CPU.
-static GPU_AT: OnceLock<(Option<String>, usize)> = OnceLock::new();
+/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind, device and the VRAM that device
+/// keeps free (`--vram-margin`, in bytes for that device). Unset: the CPU.
+static GPU_AT: OnceLock<(Option<String>, usize, usize)> = OnceLock::new();
 /// The backend, opened at the first image (`Some(None)`: it did not open). Encodes take turns on it.
 static GPU: Mutex<Option<Option<Box<dyn Backend>>>> = Mutex::new(None);
 
-/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan). `STRATA_VISION_CPU` keeps the CPU.
-pub fn use_gpu(kind: Option<String>, device: usize) {
-    if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device)); }
+/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan), keeping `margin` bytes of its VRAM
+/// free as the rest of the run does (`Backend::set_vram_margin`). `STRATA_VISION_CPU` keeps the CPU.
+pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
+    if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device, margin)); }
 }
 
 /// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
@@ -838,7 +840,7 @@ fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Err
 /// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A non-OOM
 /// failure sets `off` so an unsupported shape/kernel stays on the CPU; transient OOMs can retry once VRAM is free.
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
-    let (kind, device) = GPU_AT.get()?;
+    let (kind, device, margin) = GPU_AT.get()?;
     if off.load(Relaxed) { return None; }
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
@@ -852,6 +854,9 @@ fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>
         }
     }
     let b = g.as_ref()?.as_deref()?;
+    // Every buffer of the encoder keeps the run's `--vram-margin` free, as the rest of the model does. 0 (no margin)
+    // leaves the backend as it was.
+    b.set_vram_margin(*margin);
     f(b).inspect_err(|e| {
         gpu_failure(&mut *g, off, e);
         crate::say!("vision: {e:#}; that part runs on the CPU");

@@ -96,9 +96,10 @@ struct Engine {
     /// [default: calibrated, else 4096].
     #[arg(long)]
     chunk: Option<ChunkArg>,
-    /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
-    /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
-    #[arg(long, default_value = "512", value_delimiter = ',')]
+    /// VRAM left free on each device, in MB [default: 512 for the expert slots]. Given, it is also a floor every later
+    /// allocation keeps; not given, the engine sizes its buffers as before. One value applies to every device; `512,256`
+    /// gives one per device in `--device` order, and `0:512,1:256` gives one per GPU index.
+    #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
     /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; greedy output unchanged, sampling keeps its distribution)
     /// [default: calibrated, else 0].
@@ -132,8 +133,10 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
     #[arg(long)]
     lookup_cache_dynamic: Option<PathBuf>,
-    /// Persistent disk cache file for KV and recurrent prefix states (Warm Start across requests and restarts).
-    #[arg(long)]
+    /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
+    /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
+    /// directory path must end with `/`.
+    #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
@@ -454,8 +457,15 @@ impl Runner<'_> {
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
     fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let keep = if ids.starts_with(h) { h.len() } else { 0 };
-        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else { 0 };
+        let keep = if ids.starts_with(h) { h.len() } else {
+            let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
+            crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
+            0
+        };
+        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else {
+            if keep > 0 { crate::detail!("chat: no system prefix ({} system ids, {keep} history ids)", s.len()); }
+            0
+        };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
@@ -542,10 +552,11 @@ impl Runner<'_> {
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
     }
-    fn finish(&self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let st = self.expert_stats();
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
-            let st = self.expert_stats().expect("Runner::Gpu has expert stats");
+            let st = st.expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
                 term::quality(None, Some(g.drafts));
                 let kind = gpu_draft_kind(g);
@@ -564,6 +575,9 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Err(e) = g.sync_saved_to_prompt_cache() {
+                say!("warning: could not save prompt cache: {e:#}");
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -657,9 +671,24 @@ impl Engine {
         }
     }
 
-    /// Hand `--backend`, `--device`, and `--kv` to the DeepSeek, GLM, Gemma 4 and Inkling 2 paths.
+    /// Whether `--vram-margin` was given (or sent by `/api/load`). The floor and the reserves only apply then; a run
+    /// without it keeps the 512 MB of slot margin and budgets it had before them.
+    fn margin_given(&self) -> bool { !self.vram_margin.is_empty() }
+
+    /// The `--vram-margin` value as the engine reads it: the 512 MB default when the flag was not given.
+    fn margin_spec(&self) -> Vec<String> {
+        if self.margin_given() { self.vram_margin.clone() } else { vec!["512".into()] }
+    }
+
+    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
+    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
     fn ds_env(&self) -> anyhow::Result<()> {
-        if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
+        if self.gpu {
+            // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
+            // backend instance, which nothing else sets the margin on.
+            let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![0] };
+            vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0), mb.first().copied().unwrap_or(0) << 20);
+        }
         // SAFETY: called at the start of a command, before any thread reads these variables.
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
@@ -671,7 +700,7 @@ impl Engine {
         if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
-        Ok(())
+        self.own_margin()
     }
 
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
@@ -680,23 +709,42 @@ impl Engine {
         if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
     }
 
-    /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
-    /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
-    /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
-    /// this and keep the budget their fraction of free VRAM gives. Also sets `--tail-skip`, which Inkling 2's CPU
-    /// worker reads (it answers one request at a time).
-    fn inkling_margin(&self) -> anyhow::Result<()> {
-        let mb = vram_margins(&self.vram_margin, &self.device)?;
+    /// `--vram-margin` for the models that keep their VRAM state in `deepseek::mat` (DeepSeek, GLM, Gemma 4, Hy4,
+    /// Kolibri, GigaChat 4, Raon and Inkling 2). Given: the weight budget leaves that much of every device free and
+    /// every later allocation keeps it free (`Backend::set_vram_margin`). Not given: no margin and no floor, and
+    /// `own_reserve` hands Inkling 2 and GigaChat 4, the two that always took it, the 512 MB default. Before the model
+    /// opens the GPUs, so the budget is computed with it. The main engine's `GpuModel` takes the flag through
+    /// `load_split_margins`. Also sets `--tail-skip`, which Inkling 2's CPU worker reads (it answers one request at a
+    /// time).
+    fn own_margin(&self) -> anyhow::Result<()> {
+        rusting_strata::backend::set_margin_floor(self.margin_given());
+        let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![] };
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
         Ok(())
     }
 
-    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2 and GigaChat 4, None for the others.
-    fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
-        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str())
-            .is_some_and(|a| rusting_strata::inkling2::is_arch(a) || a == rusting_strata::gigachat4::ARCH);
-        Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
+    /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
+    /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
+    /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
+    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
+    /// before its forward opens the GPUs.
+    fn own_reserve(&self, g: &Gguf) {
+        let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            return;
+        }
+        // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
+        // 32768 when the file does not say).
+        let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
+            .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
+        let ctx = rusting_strata::ctx_limit(trained);
+        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -731,7 +779,8 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value.
+    /// `chunk`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
+    /// as before, or the flag's per-device string (`512,256`, `0:512,1:256`).
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
             if v[k].is_null() { return Ok(None); }
@@ -741,7 +790,6 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if v["chunk"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dynamic")) { e.chunk = Some(ChunkArg::Dynamic); } else if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
@@ -756,6 +804,8 @@ impl Engine {
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
                 .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
         }
+        // After `device`: a per-device margin is checked against the devices this load will use.
+        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? { e.vram_margin = spec; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
             e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
@@ -899,7 +949,8 @@ impl Engine {
             }
         }
         for b in &bk { b.preflight(&types, false)?; }
-        let margins = vram_margins(&self.vram_margin, &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
+        rusting_strata::backend::set_margin_floor(self.margin_given());
+        let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
         if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
         } else {
@@ -910,6 +961,7 @@ impl Engine {
             Some(s) => Some(s),
             None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
         };
+        let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
@@ -945,6 +997,13 @@ impl Engine {
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
             _ => {}
         }
+        let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts());
+        if post_capped < g.k {
+            let actual = g.cap_k(post_capped);
+            say!("--mtp: capping default {mtp} to {actual} (partially offloaded MoE; pass --mtp {mtp} to override)");
+            mtp = actual;
+            self.mtp = Some(mtp);
+        }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
@@ -956,8 +1015,9 @@ impl Engine {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }
-            if let Err(e) = g.load_prompt_cache(p) {
-                say!("warning: could not load prompt cache {}: {e:#}", p.display());
+            let path = prompt_cache_path(p, model);
+            if let Err(e) = g.load_prompt_cache(&path) {
+                say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
         Ok(Runner::Gpu(Box::new(g)))
@@ -1084,6 +1144,31 @@ mod status_interval_tests {
         assert_eq!(configured_status_interval(None, Some("1s"), false).unwrap(), Duration::from_secs(1));
         assert_eq!(configured_status_interval(Some(Duration::from_millis(250)), Some("bad"), false).unwrap(), Duration::from_millis(250));
     }
+}
+
+/// `/api/load`'s `vram_margin` option as a `--vram-margin` spec: a number for every device, or one of the flag's
+/// per-device strings (`512,256`, `0:512,1:256`). `None` when absent or null, so the value stays.
+fn load_margin(v: &serde_json::Value, devices: &[usize]) -> anyhow::Result<Option<Vec<String>>> {
+    if v.is_null() { return Ok(None); }
+    let spec = match v {
+        serde_json::Value::Number(n) => {
+            let mb = n.as_u64().context("vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`")?;
+            anyhow::ensure!(mb <= 1 << 20, "vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`");
+            vec![mb.to_string()]
+        }
+        serde_json::Value::String(s) => {
+            let parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+            // An empty entry (`512,,256`, `512,`) is a typo; dropping it would load with other margins than were sent.
+            anyhow::ensure!(parts.iter().all(|p| !p.is_empty()), "vram_margin `{s}` has an empty entry");
+            parts
+        }
+        _ => anyhow::bail!("vram_margin must be a whole number of MB, or a string like `512,256` or `0:512,1:256`"),
+    };
+    anyhow::ensure!(!spec.is_empty(), "vram_margin: no value");
+    // The same parser the flag uses, against the server's devices, so a bad value is refused when it is sent rather
+    // than when the model loads.
+    vram_margins(&spec, devices)?;
+    Ok(Some(spec))
 }
 
 /// Per-device VRAM margins in MB from `--vram-margin`: one value for every device, one per device like `512,256`,
@@ -1454,6 +1539,15 @@ fn vram_short(e: &anyhow::Error) -> bool {
 }
 const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM)";
 
+/// Default speculative draft cap when routed MoE experts are partially offloaded: verifying 4 tokens (1 + 3 drafts)
+/// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
+/// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
+const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
+
+fn cap_default_mtp(mtp: usize, mtp_given: bool, mtp_cal: bool, offloaded_moe: bool) -> usize {
+    if !mtp_given && !mtp_cal && offloaded_moe { mtp.min(PARTIAL_MOE_DEFAULT_MTP) } else { mtp }
+}
+
 /// Settle the flag combinations that cannot all take effect: an invalid request (`--parallel` outside 1..=255) is an
 /// error; a feature that cannot run is turned off with one message naming the flag and the reason. `parallel` 0 means
 /// "not set" (commands other than `serve`), treated as one slot. Returns the notices, the slots in effect and the MTP
@@ -1486,6 +1580,53 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn sanitize_cache_stem(raw: &str) -> String {
+    const MAX_BYTES: usize = 120;
+    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            '_'
+        } else {
+            ch
+        };
+        if out.len() + safe.len_utf8() > MAX_BYTES {
+            break;
+        }
+        out.push(safe);
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
+/// `<model>-<hash>.stratapc` file per model path (issue #327); any other path stays a single file.
+fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
+    let is_dir = cache.is_dir() || {
+        let bytes = cache.as_os_str().as_encoded_bytes();
+        bytes.ends_with(b"/") || (cfg!(windows) && bytes.ends_with(b"\\"))
+    };
+    if !is_dir {
+        return cache.to_path_buf();
+    }
+    let safe = sanitize_cache_stem(&stem(model));
+    let id_path = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let hash = fnv1a64(id_path.as_os_str().as_encoded_bytes());
+    cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
@@ -1802,8 +1943,8 @@ enum Cmd {
         /// GPU context length used while measuring and assumed for the results.
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
-        /// VRAM left free per device, as `--vram-margin`.
-        #[arg(long, default_value = "512", value_delimiter = ',')]
+        /// VRAM left free per device, as `--vram-margin` (not given: not passed on to the runs).
+        #[arg(long, value_delimiter = ',')]
         vram_margin: Vec<String>,
         #[arg(long)]
         backend: Option<String>,
@@ -1989,7 +2130,7 @@ enum CalibrateSub {
         device: Vec<usize>,
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
-        #[arg(long, default_value = "512")]
+        #[arg(long, value_delimiter = ',')]
         vram_margin: Vec<String>,
         #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"], default_value = "f16")]
         kv: String,
@@ -2343,6 +2484,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
                 engine.ds_env()?;
+                engine.own_reserve(&g);
                 chat::gpu_defaults();
                 let mut m = Fwd::new(&g)?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
@@ -2387,6 +2529,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
@@ -2443,7 +2586,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
-                engine.inkling_margin()?;
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let max_ctx = 0;
@@ -2528,7 +2670,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
-                engine.inkling_margin()?;
+                engine.own_reserve(&g);
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2585,7 +2727,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
-                    return if arch == "deepseek41" {
+                    // After the context is final: the reserve is sized from the `--ctx` this run really uses.
+                    engine.own_reserve(&g);
+                    let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
@@ -2602,6 +2746,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     } else {
                         bench_glm(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     };
+                    // What the weight budget holds at the end: the VRAM peak less the desktop and this is what the
+                    // engine allocated outside the budget, the reserve `deepseek::mat::reserve_for` has to leave.
+                    if let Some((_, slots, bytes)) = rusting_strata::deepseek::mat::dev_info() {
+                        say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
+                            rusting_strata::deepseek::mat::budget_left() >> 20);
+                    }
+                    return r;
                 }
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -2808,6 +2959,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
@@ -2861,7 +3013,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
-                engine.inkling_margin()?;
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -3384,7 +3535,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     (engine.chunk, engine.mtp) = (None, None);
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
-                    vram_margins(&engine.vram_margin, &engine.device)
+                    // A margin the page never set stays unset in the measurements too.
+                    vram_margins(&engine.margin_spec(), &engine.device)
+                        .map(|mb| if engine.margin_given() { mb } else { vec![] })
                         .and_then(|mb| {
                             let _ = split_arg(engine.split.as_deref(), engine.device.len())?;
                             if engine.split.is_some() {
@@ -3663,7 +3816,6 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     rusting_strata::inkling2::chat::gpu_defaults();
-    engine.inkling_margin()?;
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -3817,7 +3969,7 @@ struct CalibSettings {
 impl CalibSettings {
     fn new(model: PathBuf) -> Self {
         Self {
-            model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
+            model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
@@ -4077,6 +4229,25 @@ fn pick_mtp_head(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
         None if found.len() == 1 => found.pop(),
         None => None,
     }
+}
+
+/// The prefill chunk an own-forward model runs with: its own `STRATA_*_CHUNK` variable (a calibration sets it), else
+/// the default its forward falls back to. `Engine::own_reserve` sizes the room that chunk's prompt scratch needs.
+fn own_chunk(arch: &str) -> usize {
+    own_chunk_with(arch, |k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+}
+
+fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
+        else if arch == "gemma4" { "STRATA_G4_CHUNK" }
+        else { "STRATA_DS_CHUNK" };
+    if let Some(n) = var(key) { return n; }
+    // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
+    // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
+    if arch == "gemma4" || arch == rusting_strata::raon::ARCH { 256 }
+    else if arch == "glm5-next" || arch == "deepseek41" { 512 }
+    else if rusting_strata::inkling2::is_arch(arch) { 2048 }
+    else { 1024 }  // Hy4, Kolibri, GigaChat 4
 }
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
@@ -5306,10 +5477,19 @@ impl Serving {
                 let lim = g.batch_cap().max(1);
                 let fits = |c: &Job| matches!(c, Job::Chat { ids, .. } if ids.len() <= g.ctx());
                 let mut adm: Vec<(usize, Job)> = vec![];
-                // An image prompt runs alone, in the least recently used free slot.
-                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. }))
-                    && let Some(sl) = (0..n).filter(|&i| !s.held[i]).min_by_key(|&i| s.freed[i]) {
-                    adm.push((sl, s.chats.remove(j).unwrap()));
+                // An image prompt runs alone, in the free slot whose saved state its cache keys extend the furthest
+                // (the keys `prefill_image_with` matches), else the least recently used one. Taking the least
+                // recently used slot outright sent every turn of a conversation that holds an image to another slot
+                // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
+                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
+                    let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
+                    let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
+                    let keys = p.cache_keys(hashes);
+                    let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
+                        let (sv, o) = g.slot_saved(i);
+                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                    });
+                    if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
@@ -5558,10 +5738,11 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
-    // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
-    let margin_mb = engine.own_margin(&g)?;
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
+    // `/api/load` can change `--vram-margin` for this model; `ds_env` set the one the server started with.
+    engine.own_margin()?;
+    engine.own_reserve(&g);
+    // Declared before the model, so it is dropped after it.
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -5643,10 +5824,9 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
 struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
-    /// Called before a model of its own forward opens the GPUs: `margin` is the Inkling 2 `--vram-margin` (None for
-    /// the other architectures, which keep the budget their fraction of free VRAM gives).
-    fn new(margin: Option<&[usize]>) -> OwnState {
-        if let Some(mb) = margin { rusting_strata::deepseek::mat::dev_set_margin_mb(mb) }
+    /// Called before a model of its own forward opens the GPUs (`Engine::own_margin` has set its `--vram-margin`);
+    /// remembers the environment to restore on drop.
+    fn new() -> OwnState {
         OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
@@ -5866,6 +6046,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(),
                     "loaded": l.as_ref().is_some_and(|l| l.path == p) || unloaded, "unloaded": unloaded})
             }).collect();
+            // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
             let dynamic_on = match l.as_ref().map(|l| &l.r) {
                 Some(Runner::Gpu(g)) => g.pf_chunk_bounds().is_some(),
                 Some(_) => false,
@@ -5875,7 +6056,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Some(Runner::Gpu(g)) => Some(g.pf_chunk()),
                 _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
             };
-            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
+            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
@@ -6695,6 +6876,23 @@ mod flag_tests {
         assert_eq!(mcp, Some(std::path::PathBuf::from("/tmp/m.json")));
     }
 
+    /// The floor and the reserves follow the flag: unset, the engine reads the 512 MB default and nothing else changes;
+    /// `/api/load` and an explicit `0` both count as given.
+    #[test]
+    fn an_unset_vram_margin_stays_unset() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+        assert!(!e.margin_given());
+        assert_eq!(e.margin_spec(), ["512"]);
+        // A load that does not mention the margin leaves it unset; one that does, sets it.
+        assert!(!e.with(&serde_json::json!({"ctx": 8192})).unwrap().margin_given());
+        assert!(e.with(&serde_json::json!({"vram_margin": 0})).unwrap().margin_given());
+        let given = <T as clap::Parser>::parse_from(["t", "--vram-margin", "0"]).e;
+        assert!(given.margin_given());
+        assert_eq!(given.margin_spec(), ["0"]);
+    }
+
     #[test]
     fn load_options_apply_and_validate() {
         #[derive(clap::Parser)]
@@ -6702,6 +6900,16 @@ mod flag_tests {
         let e = <T as clap::Parser>::parse_from(["t"]).e;
         let n = e.with(&serde_json::json!({"ctx": 8192, "kv": "q8", "mtp": 2, "vram_margin": 256})).unwrap();
         assert_eq!((n.ctx, n.kv.as_str(), n.mtp, n.vram_margin, n.cache_ram), (8192, "q8", Some(2), vec!["256".to_string()], e.cache_ram));
+        // The flag's per-device forms, as a string or a number (the default server has one device).
+        for (v, want) in [(serde_json::json!("1024"), vec!["1024"]), (serde_json::json!("0: 768"), vec!["0: 768"]),
+                          (serde_json::json!(0), vec!["0"])] {
+            assert_eq!(e.with(&serde_json::json!({"vram_margin": v})).unwrap().vram_margin, want, "{v}");
+        }
+        assert_eq!(e.with(&serde_json::json!({"vram_margin": null})).unwrap().vram_margin, e.vram_margin);
+        // A per-device margin is read against the `device` of the same body.
+        let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
+        assert_eq!((&two.device[..], two.vram_margin), (&[0, 1][..], vec!["0:512".to_string(), "1:256".to_string()]));
+        assert!(e.with(&serde_json::json!({"device": "0", "vram_margin": "512,256"})).is_err());
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
@@ -6714,6 +6922,8 @@ mod flag_tests {
         assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().threads, Some(4));
         assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().with(&serde_json::json!({"threads": 0})).unwrap().threads, None);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
+            serde_json::json!({"vram_margin": -1}), serde_json::json!({"vram_margin": 1 << 21}), serde_json::json!({"vram_margin": "big"}),
+            serde_json::json!({"vram_margin": "x:512"}), serde_json::json!({"vram_margin": ""}), serde_json::json!({"vram_margin": true}),
             serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
             serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
@@ -6747,6 +6957,28 @@ mod flag_tests {
             assert!(e.clone().set_aux(&bad, &b).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_margin_parses_the_flag_forms() {
+        let spec = |v: serde_json::Value| super::load_margin(&v, &[0, 1]);
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(spec(serde_json::json!(512)).unwrap(), Some(strs(&["512"])));
+        assert_eq!(spec(serde_json::json!("512,256")).unwrap(), Some(strs(&["512", "256"])));
+        assert_eq!(spec(serde_json::json!("0:512,1:256")).unwrap(), Some(strs(&["0:512", "1:256"])));
+        assert_eq!(spec(serde_json::Value::Null).unwrap(), None);
+        assert!(spec(serde_json::json!("512.5")).is_err());
+        assert!(spec(serde_json::json!("512,big")).is_err());
+        assert!(spec(serde_json::json!("512,256,128")).is_err(), "one value per device of the two");
+        assert!(spec(serde_json::json!("0:512,0:256")).is_err());
+        assert!(spec(serde_json::json!(",")).is_err());
+        assert!(spec(serde_json::json!("512,,256")).is_err());
+        assert!(spec(serde_json::json!("512,")).is_err());
+        assert!(spec(serde_json::json!("")).is_err());
+        assert_eq!(spec(serde_json::json!(" 512 , 256 ")).unwrap(), Some(strs(&["512", "256"])));
+        assert!(spec(serde_json::json!([512, 256])).is_err());
+        // Per-GPU indices are checked against the server's devices too.
+        assert!(super::load_margin(&serde_json::json!("2:512"), &[0, 1]).is_err());
     }
 
     #[test]
@@ -7033,7 +7265,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new(None);
+        let st = super::OwnState::new();
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -7540,6 +7772,22 @@ mod calibrate_cli_tests {
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
+    /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is
+    /// set. Process-wide env, so the test drives `own_chunk_with` instead of setting the variables.
+    #[test]
+    fn own_chunk_follows_each_forward_default_and_its_variable() {
+        let unset = |_: &str| None;
+        assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop"]
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048]);
+        // The variable each architecture reads, and only that one.
+        let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
+                                |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),
+                                |k: &str| (k == "STRATA_DS_CHUNK").then_some(2048));
+        assert_eq!([own_chunk_with("gemma4", gemma), own_chunk_with("glm5-next", gemma), own_chunk_with("hy_v4_flash", gemma)], [128, 512, 1024]);
+        assert_eq!([own_chunk_with("glm5-next", glm), own_chunk_with("gemma4", glm), own_chunk_with("kolibri1", glm)], [768, 256, 1024]);
+        assert_eq!([own_chunk_with("hy_v4_flash", ds), own_chunk_with("gemma4", ds), own_chunk_with("glm5-next", ds)], [2048, 256, 512]);
+    }
+
     /// Sampling flags take the ranges `serve` checks per request: out of them every reply would end in NaN logits.
     #[test]
     fn sampling_flags_are_range_checked() {
@@ -7729,5 +7977,122 @@ mod effort_levels_tests {
         assert!(c.get(4).is_none());
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
+    }
+
+    #[test]
+    fn default_mtp_caps_partially_offloaded_moe_only_when_unset() {
+        assert_eq!(cap_default_mtp(7, false, false, true), 3);
+        assert_eq!(cap_default_mtp(4, false, false, true), 3);
+        assert_eq!(cap_default_mtp(2, false, false, true), 2);
+        assert_eq!(cap_default_mtp(7, true, false, true), 7);
+        assert_eq!(cap_default_mtp(7, false, true, true), 7);
+        assert_eq!(cap_default_mtp(7, false, false, false), 7);
+    }
+}
+
+#[cfg(test)]
+mod prompt_cache_path_tests {
+    use super::{Cli, Cmd, prompt_cache_path};
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    fn assert_hashed_stratapc(path: &Path, dir: &Path, prefix: &str) {
+        assert_eq!(path.parent(), Some(dir));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let rest = name
+            .strip_prefix(&format!("{prefix}-"))
+            .and_then(|s| s.strip_suffix(".stratapc"))
+            .unwrap_or_else(|| panic!("unexpected cache filename: {name}"));
+        assert_eq!(rest.len(), 16, "expected 16-hex hash in {name}");
+        assert!(rest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "bad hash in {name}");
+    }
+
+    #[test]
+    fn existing_directory_resolves_per_model_stratapc_files() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf"));
+        assert_hashed_stratapc(&p1, &dir, "Qwen3-8B-Q4_K_M");
+        assert_eq!(p1, prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")));
+        // Split-shard model strips -00001-of-00002 to match the server's model name.
+        let p2 = prompt_cache_path(&dir, Path::new("/models/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf"));
+        assert_hashed_stratapc(&p2, &dir, "Qwen4-35B-A3B-Q6_K");
+        // Empty / dot stems fall back safely instead of writing dotfiles or parent traversals.
+        let p3 = prompt_cache_path(&dir, Path::new("/models/.gguf"));
+        assert_hashed_stratapc(&p3, &dir, "model");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_separator_selects_directory_mode_before_dir_exists() {
+        let non_existent = PathBuf::from(format!("/tmp/strata-nonexistent-pc-{}/", std::process::id()));
+        let resolved = prompt_cache_path(&non_existent, Path::new("/models/Gemma4-26B-Q6_K.gguf"));
+        assert_hashed_stratapc(&resolved, &non_existent, "Gemma4-26B-Q6_K");
+    }
+
+    #[test]
+    fn file_path_without_trailing_separator_stays_single_file() {
+        let file = PathBuf::from(format!("/tmp/strata-single-pc-{}.stratapc", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&file, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            file
+        );
+        let no_ext = PathBuf::from(format!("/tmp/strata-single-pc-{}", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&no_ext, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            no_ext
+        );
+    }
+
+    #[test]
+    fn serve_cli_accepts_prompt_cache_directory() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn directory_mode_disambiguates_same_stem_across_directories_and_sanitizes_names() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_disambig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_a = dir.join("q4");
+        let dir_b = dir.join("q6");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Same stem in different directories must not collide (plain and split-shard).
+        let a = prompt_cache_path(&dir, Path::new("/models/a/Qwen.gguf"));
+        let b = prompt_cache_path(&dir, Path::new("/models/b/Qwen.gguf"));
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with("Qwen-"));
+        assert!(a.file_name().unwrap().to_str().unwrap().ends_with(".stratapc"));
+
+        let s1 = prompt_cache_path(&dir, Path::new("/models/q4/Qwen4-00001-of-00002.gguf"));
+        let s2 = prompt_cache_path(&dir, Path::new("/models/q6/Qwen4-00001-of-00002.gguf"));
+        assert_ne!(s1, s2);
+        assert!(s1.file_name().unwrap().to_str().unwrap().starts_with("Qwen4-"));
+
+        // Equivalent paths to the same existing file resolve to the same cache file.
+        let real_model = dir_a.join("Qwen.gguf");
+        std::fs::write(&real_model, b"").unwrap();
+        let via_dotdot = dir_b.join("..").join("q4").join("Qwen.gguf");
+        assert_eq!(prompt_cache_path(&dir, &real_model), prompt_cache_path(&dir, &via_dotdot));
+
+        // Windows-invalid characters and long / multi-byte stems produce safe, bounded file names.
+        let weird = prompt_cache_path(&dir, Path::new("/models/bad:name*with?chars<1>2|3\"4.gguf"));
+        let weird_name = weird.file_name().unwrap().to_str().unwrap();
+        assert!(!weird_name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')));
+        assert!(weird_name.ends_with(".stratapc"));
+
+        let long_model = PathBuf::from(format!("/models/{}.gguf", "模型a".repeat(80)));
+        let long_path = prompt_cache_path(&dir, &long_model);
+        let long_name = long_path.file_name().unwrap().to_str().unwrap();
+        assert!(long_name.len() + ".tmp".len() <= 200, "filename too long: {} bytes", long_name.len());
+        assert!(long_name.ends_with(".stratapc"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

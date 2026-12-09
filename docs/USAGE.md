@@ -177,7 +177,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | Flag | Default | What it does |
 |---|---|---|
 | `--ctx N` | 4096 | KV cache size in tokens. |
-| `--vram-margin MB` | 512 | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. |
+| `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
@@ -185,8 +185,13 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
-- `--vram-margin 256` keeps more experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of
-  memory.
+- `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
+  also a floor for every later allocation on the device (CUDA, HIP and Vulkan, every model, the vision encoder): an
+  allocation of 1 MiB or more that would leave less free fails as out of memory, and the caller's fallback (a CPU path,
+  a smaller expert pool) runs. Gemma 4, Kolibri and Raon
+  then also keep a reserve for their K/V cache and prompt scratch, and Inkling 2's pool leaves the margin on top of its
+  K/V room, so a given margin loads fewer experts than the same run without the flag. `--vram-margin 256` keeps more
+  experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of memory. The floor is untested on CUDA.
 - `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
 - `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
   is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
@@ -355,7 +360,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
-| `--slot-save-path DIR`, `--prompt-cache FILE` | none | See [Prompt caching](#prompt-caching). |
+| `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -522,9 +527,11 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
-- `--prompt-cache FILE` keeps the last conversation and the newest 4 parked ones over a restart. The file is only read
-  by the same model, `--kv` and device split, so give each model its own file. With `--cache-ram 0` it parks up to
-  2048 MB.
+- `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
+  Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
+  `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
+  by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
+  With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Slot save and restore

@@ -169,6 +169,16 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
+/// as it was before the floor existed. The command line turns it off when the flag is not given, so a run that never
+/// asked for a margin loads the slots and budgets it always did; a margin the user gave is held everywhere.
+pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+/// See `set_margin_floor`.
+pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -180,6 +190,10 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
+    /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
+    /// default, sets no floor. Backends that do not check it ignore it.
+    fn set_vram_margin(&self, _bytes: usize) {}
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }

@@ -101,6 +101,9 @@ pub(crate) mod dev {
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
     /// when no caller gave one.
     static MARGIN: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(vec![]));
+    /// VRAM each device keeps free beyond the weight budget and the margin for the buffers the budget does not cover
+    /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
+    static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
     pub fn get() -> Option<&'static Mutex<Dev>> {
@@ -112,21 +115,27 @@ pub(crate) mod dev {
         }
         on.unwrap().then(|| &*DEV)
     }
-    /// Keep `margins[i]` bytes of the i-th device free beyond the weight budget (`--vram-margin`; the Inkling 2
-    /// commands pass it, the other model families leave it empty and keep the budget their fraction of free VRAM
-    /// gives). Set before the GPUs open, as `open` applies it to the budget it computes; afterwards only the forwards
-    /// that read it (the expert pool) see it. Empty or a zero entry: no cap.
+    /// Keep `margins[i]` bytes of the i-th device free beyond the weight budget (`--vram-margin`, set by
+    /// `Engine::own_margin` for every model on this path). Set before the GPUs open: `open` caps the budget with it and
+    /// hands it to the backend (`Backend::set_vram_margin`), which keeps it free for every later allocation. Empty or a
+    /// zero entry: no cap.
     pub fn set_margin(margins: &[usize]) {
         *MARGIN.lock().unwrap() = margins.to_vec();
     }
     /// The i-th device's margin, 0 when none was given.
     fn margin_of(i: usize) -> usize { MARGIN.lock().unwrap().get(i).copied().unwrap_or(0) }
+    /// The reserve every device leaves free beyond the margin, 0 when none was set.
+    fn reserve() -> usize { *RESERVE.lock().unwrap() }
     /// The largest of the margins: what a buffer allocated after the weights (the expert pool) leaves free on GPU 0.
     pub fn max_margin() -> usize { MARGIN.lock().unwrap().iter().copied().max().unwrap_or(0) }
-    /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin` bytes stay
-    /// free.
-    fn capped_budget(budget: usize, free: usize, margin: usize) -> usize {
-        budget.min(free.saturating_sub(margin))
+    /// Keep `bytes` free on every device beyond the weight budget and the margin, for the buffers allocated after the
+    /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
+    /// default) leaves the budget as the fraction alone sizes it.
+    pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
+    /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
+    /// bytes stay free for everything allocated after the weights.
+    fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
+        budget.min(free.saturating_sub(margin).saturating_sub(reserve))
     }
     /// Frees the GPUs and everything uploaded to them; the next `get` opens them again from the environment. For a
     /// server that changes models: call it once the model that used them is dropped.
@@ -136,6 +145,7 @@ pub(crate) mod dev {
         *on = None;
         // A load that never sets one (before the architecture is known) keeps the other families' old budget.
         MARGIN.lock().unwrap().clear();
+        *RESERVE.lock().unwrap() = 0;
     }
     /// The share of `free` bytes of VRAM that `STRATA_DS_GPU_FRACTION` gives to the weights: one value, or
     /// `small,large` with `small` for a card that has less than 8 GB free.
@@ -201,18 +211,56 @@ pub(crate) mod dev {
         assert!(plain_first_enabled_from(Some("1")));
     }
     /// `--vram-margin` caps each part's weight budget at `free - margin`; without one the fraction's budget stands
-    /// (the other model families keep theirs).
+    /// (the other model families keep theirs). An architecture's reserve comes off first, so the buffers allocated
+    /// after the budget keep their room too.
     #[test]
     fn budget_leaves_the_vram_margin_free() {
         let mib = 1 << 20;
         // The fraction's budget when it already leaves the margin free.
-        assert_eq!(capped_budget(6 << 30, 8 << 30, 512 * mib), 6 << 30);
+        assert_eq!(capped_budget(6 << 30, 8 << 30, 512 * mib, 0), 6 << 30);
         // Capped by the margin: free less 512 MB, as `--vram-margin 512` should.
-        assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib), (8 << 30) - 512 * mib);
+        assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, 0), (8 << 30) - 512 * mib);
         // No margin given: the budget stands.
-        assert_eq!(capped_budget(8 << 30, 8 << 30, 0), 8 << 30);
+        assert_eq!(capped_budget(8 << 30, 8 << 30, 0, 0), 8 << 30);
         // A card with less free VRAM than the margin: no weight budget rather than a negative one.
-        assert_eq!(capped_budget(1 << 30, 256 * mib, 512 * mib), 0);
+        assert_eq!(capped_budget(1 << 30, 256 * mib, 512 * mib, 0), 0);
+        // The reserve comes off on top of the margin, whether the fraction's budget or the cap binds.
+        assert_eq!(capped_budget(5 << 30, 8 << 30, 512 * mib, 1 << 30), 5 << 30);
+        assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, 1 << 30), (8 << 30) - 512 * mib - (1 << 30));
+        assert_eq!(capped_budget(8 << 30, 8 << 30, 0, 1 << 30), 7 << 30);
+        // A reserve and margin larger than free VRAM: no weight budget, not a wrapped one.
+        assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
+    }
+    /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
+    /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
+    #[test]
+    fn measured_reserves_cover_the_measured_points() {
+        let mib = 1usize << 20;
+        // (arch, ctx, chunk, MiB measured outside the budget): each estimate must cover its measurement.
+        for (arch, ctx, chunk, got) in [("gemma4", 8192, 256, 83), ("gemma4", 16384, 1024, 134), ("gemma4", 32768, 256, 83),
+            (crate::kolibri::ARCH, 8192, 1024, 332), (crate::kolibri::ARCH, 16384, 1024, 370),
+            (crate::raon::ARCH, 8192, 256, 104), (crate::raon::ARCH, 16384, 1024, 174)] {
+            let est = super::reserve_for(arch, ctx, chunk);
+            assert!(est >= got * mib && est <= 2 * got * mib, "{arch} ctx {ctx} chunk {chunk}: {} MiB for {got}", est / mib);
+        }
+        // Not measured yet: 0, the fraction's room alone.
+        for arch in ["glm5-next", "deepseek41", crate::hy4::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH] {
+            assert_eq!(super::reserve_for(arch, 65536, 4096), 0, "{arch}");
+        }
+        // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
+        assert_eq!(super::reserve_for("", 0, 0), 0);
+    }
+    /// The public setter `Engine::own_reserve` calls reaches the same value `open` reads into `capped_budget`, and
+    /// a run that never sets one keeps 0.
+    #[test]
+    fn dev_set_reserve_reaches_the_budget() {
+        let mib = 1 << 20;
+        assert_eq!(reserve(), 0);
+        super::dev_set_reserve(768 * mib);
+        assert_eq!(reserve(), 768 * mib);
+        assert_eq!(capped_budget(8 << 30, 8 << 30, 512 * mib, reserve()), (8 << 30) - 512 * mib - 768 * mib);
+        super::dev_set_reserve(0);
+        assert_eq!(reserve(), 0);
     }
     #[test]
     fn expert_group_is_consumed_on_a_cache_hit() {
@@ -288,6 +336,9 @@ pub(crate) mod dev {
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
         let total: usize = free.iter().sum();
         let parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
+            // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
+            // that much free. State, K/V and prompt scratch come later and live outside the budget.
+            if crate::backend::margin_floor() { be.set_vram_margin(margin_of(i)); }
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
             let budget = match gb {
@@ -295,7 +346,10 @@ pub(crate) mod dev {
                 None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
             };
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
-            let budget = capped_budget(budget, f, margin_of(i));
+            // The architecture's reserve (K/V, state, prompt scratch) stays free on top of it.
+            let budget = capped_budget(budget, f, margin_of(i), reserve());
+            crate::say!("GPU {i}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
+                f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, reserve() as f64 / 1048576.0);
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
             // `STRATA_DS_ROOM_GB` sets that room by hand (DeepSeek keeps a layer's plain weights on one GPU, so this
             // splits the layers between the cards).
@@ -1600,12 +1654,41 @@ pub fn dev_free() { dev::free() }
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in
 /// `--device` order).
 pub fn dev_set_margin(margins: &[usize]) { dev::set_margin(margins) }
-/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for the models whose forward keeps its own
-/// VRAM state outside the budget (Inkling 2).
+/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for every model on the `deepseek::mat` path.
 pub fn dev_set_margin_mb(margins: &[usize]) { dev::set_margin(&margins.iter().map(|mb| mb << 20).collect::<Vec<_>>()) }
 /// The largest per-device `--vram-margin`, for the buffers a forward allocates after the weight budget (Inkling 2's
 /// expert pool leaves that much free on GPU 0).
 pub fn dev_margin() -> usize { dev::max_margin() }
+/// `dev::set_reserve`: VRAM in bytes each device keeps free beyond the weight budget and the margin, for the buffers
+/// allocated after the budget fills (K/V, state, prompt scratch). Set before the GPUs open; 0 (the default) leaves
+/// the budget as the fraction alone sizes it.
+pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
+/// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
+/// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
+/// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.
+pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
+    // Measured as the process's own VRAM (DRM fdinfo) less a full weight budget, on Vulkan, with about a quarter on
+    // top. The other architectures have no model to measure on yet and keep 0, which is the
+    // fraction's room alone.
+    const KIB: usize = 1 << 10;
+    const MIB: usize = 1 << 20;
+    let (fixed, per_chunk_token, per_ctx_token): (usize, usize, usize) = match arch {
+        // 83 MiB at chunk 256, 134 MiB at chunk 1024; the same at 2k, 8k and 16k tokens (K/V lives on the host).
+        "gemma4" => (80 * MIB, 80 * KIB, 0),
+        "glm5-next" => (0, 0, 0),
+        "deepseek41" => (0, 0, 0),
+        crate::hy4::ARCH => (0, 0, 0),
+        // 332 MiB at --ctx 8192, 370 MiB at --ctx 16384, both at its default chunk of 1024. A larger chunk used less
+        // VRAM (a step moved to the CPU), so no chunk term is measured: the fixed part covers the default chunk.
+        crate::kolibri::ARCH => (370 * MIB, 0, 6 * KIB),
+        crate::gigachat4::ARCH => (0, 0, 0),
+        // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
+        crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
+        _ => (0, 0, 0),
+    };
+    fixed + per_chunk_token * chunk + per_ctx_token * ctx
+}
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
     dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })

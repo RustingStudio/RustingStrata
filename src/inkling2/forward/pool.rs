@@ -20,13 +20,22 @@ const LONG_KEEP: f32 = 0.9999;
 /// Slots past each pool's own for a prompt chunk's experts that are not in it (`stage`).
 pub(super) const STAGE: usize = 32;
 
-/// Bytes the pool keeps free on GPU 0 after its own allocations: at least 512 MB (`--vram-margin`'s default, which
-/// the maintainer measured: the CUDA graph of the core layers needs that much), at least what this call allocated for
+/// Bytes the pool keeps free on GPU 0 after its own allocations: `--vram-margin`, which the backend refuses to
+/// allocate into, plus the room the forward still allocates after the pool. That room is at least 512 MB (the
+/// maintainer measured that the CUDA graph of the core layers needs that much), at least what this call allocated for
 /// the LUT and gate/bias slabs plus 64 MB, and at least what the K/V growth to the context and the decode and prefill
-/// buffers still need (`state`). The pool fills first and those buffers come after it, so the floor is where that room
-/// comes from: a larger `--vram-margin` raises it, a smaller one cannot go below it.
+/// buffers still need (`state`). The pool fills first and those buffers come after it, so without the room on top of
+/// the margin the first prompt scratch is refused.
 pub(super) fn pool_floor(f_res: usize, margin: usize, state: usize) -> usize {
-    margin.max(512 << 20).max(f_res + (64 << 20)).max(state)
+    pool_floor_with(crate::backend::margin_floor(), f_res, margin, state)
+}
+
+/// `pool_floor` for a given switch (`backend::margin_floor`). Off, `--vram-margin` was not given: the margin and the
+/// room are the larger of the two, as the pool always sized them. On, the backend refuses what would cut into the
+/// margin, so the room comes on top of it.
+fn pool_floor_with(floor: bool, f_res: usize, margin: usize, state: usize) -> usize {
+    let room = (512usize << 20).max(f_res + (64 << 20)).max(state);
+    if floor { margin + room } else { margin.max(room) }
 }
 
 #[cfg(test)]
@@ -37,14 +46,17 @@ mod tests {
     fn pool_floor_follows_the_vram_margin_and_the_state() {
         let (f_res, mib) = (384 << 20, 1 << 20);
         let state = 1200 * mib;
-        // No margin given: the 512 MB default stands (the maintainer's fix), above the pool's own 448 MB.
-        assert_eq!(pool_floor(f_res, 0, 300 * mib), 512 * mib);
-        assert_eq!(pool_floor(f_res, 0, state), state);
-        // A larger margin wins; a smaller one does not go below the 512 MB default.
-        assert_eq!(pool_floor(f_res, 2048 * mib, state), 2048 * mib);
-        assert_eq!(pool_floor(f_res, 128 * mib, 300 * mib), 512 * mib);
-        // A 16k context needs its K/V rows whether the margin says so or not (the prefill OOM when it was dropped).
-        assert!(pool_floor(f_res, 512 * mib, 1800 * mib) > 512 * mib);
+        // The margin was not given: the larger of the margin and the room, as the pool sized it before the floor.
+        assert_eq!(pool_floor_with(false, f_res, 0, 300 * mib), 512 * mib);
+        assert_eq!(pool_floor_with(false, f_res, 0, state), state);
+        assert_eq!(pool_floor_with(false, f_res, 2048 * mib, state), 2048 * mib);
+        assert_eq!(pool_floor_with(false, f_res, 128 * mib, 300 * mib), 512 * mib);
+        assert_eq!(pool_floor_with(false, f_res, 512 * mib, 1800 * mib), 1800 * mib);
+        // The margin was given: it comes on top of the room, because the backend refuses to allocate into it.
+        assert_eq!(pool_floor_with(true, f_res, 0, 300 * mib), 512 * mib);
+        assert_eq!(pool_floor_with(true, f_res, 2048 * mib, state), 2048 * mib + state);
+        assert_eq!(pool_floor_with(true, f_res, 128 * mib, 300 * mib), 640 * mib);
+        assert_eq!(pool_floor_with(true, f_res, 512 * mib, 1800 * mib), 2312 * mib);
     }
 }
 

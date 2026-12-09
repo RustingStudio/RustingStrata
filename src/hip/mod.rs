@@ -63,6 +63,10 @@ pub struct Gpu {
     pci: Option<String>,
     /// Opt-in shared memory per block on this device (64 KiB on RDNA).
     max_smem: usize,
+    /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
+    margin: std::sync::atomic::AtomicUsize,
+    /// What `alloc`'s buffers gave back lately, which the driver's counter still shows as used (`mem_info`).
+    freed: Arc<RecentFrees>,
     /// Compute units (or workgroup processors), for key splits in kernels that loop over a query's keys.
     sms: usize,
     /// Kernels that only exist on the matrix cores, fixed at creation with the source they were compiled from:
@@ -192,6 +196,20 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
 }
 
 impl Gpu {
+    /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
+    /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
+    /// other processes hold. Allocations under 1 MiB are not checked: they are short-lived scratch, and a check costs
+    /// a `hipMemGetInfo` and a sysfs read. Shared by `Backend::alloc` and the lazily grown scratch buffers.
+    fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
+        if margin > 0 && bytes >= 1 << 20 {
+            let (free, _) = self.mem_info()?;
+            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
+                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+        }
+        Ok(())
+    }
+
 
     fn blas_buf(&self, cell: &std::cell::RefCell<Option<Buf>>, bytes: usize) -> anyhow::Result<u64> {
         let mut b = cell.borrow_mut();
@@ -512,7 +530,7 @@ impl Gpu {
             fns.insert(name, f);
         }
         // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
-        let am_buf = alloc_raw(&hip, 64 * AMAX_PARTS * 8)?;
+        let am_buf = alloc_raw(&hip, None, 64 * AMAX_PARTS * 8)?;
         // Pinned ring for large host-to-device copies.
         let mut host: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
@@ -523,13 +541,13 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
-        let q8 = alloc_raw(&hip, 1)?;
+        let q8 = alloc_raw(&hip, None, 1)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
@@ -696,7 +714,7 @@ impl Gpu {
             fr.1.push((base, n_rot));
             return Ok(0);
         }
-        let buf = alloc_raw(&self.hip, 8 * (n_rot / 2).max(1))?;
+        let buf = alloc_raw(&self.hip, None, 8 * (n_rot / 2).max(1))?;
         let p = buf.addr();
         let (bs, nr) = (base, n_rot as i32);
         launch!(self, "rope_freq", cfg((1, 1), 256, 0), p, bs, nr);
@@ -800,7 +818,10 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need { q8.0 = alloc_raw(&self.hip, need)?; }
+        if q8.0.len() < need {
+            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -937,18 +958,43 @@ static MOE_STATS: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_MOE_ST
 static MOE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RING_MIN: usize = 256 << 10;
 
-fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
+/// VRAM this device's allocations gave back in the last `RecentFrees::WINDOW`. The driver's `mem_info_vram_used`
+/// counts a freed buffer for up to half a second more (measured on gfx1201: 6 GiB freed, sysfs caught up between 0
+/// and 0.5 s, while the process's own `fdinfo` count dropped at once). `mem_info` adds these back, so a caller that
+/// frees and allocates again (a pool that retries a smaller size) does not see its own memory as taken.
+#[derive(Default)]
+pub(crate) struct RecentFrees(Mutex<VecDeque<(std::time::Instant, usize)>>);
+
+impl RecentFrees {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    /// Only frees of this size or more are kept: small scratch cannot move the margin.
+    const MIN: usize = 1 << 20;
+    pub(crate) fn note(&self, bytes: usize) {
+        if bytes >= Self::MIN { self.0.lock().unwrap().push_back((std::time::Instant::now(), bytes)); }
+    }
+    /// Bytes freed within the window before `now`; older entries are dropped.
+    pub(crate) fn sum_at(&self, now: std::time::Instant) -> usize {
+        let mut q = self.0.lock().unwrap();
+        while q.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW) { q.pop_front(); }
+        q.iter().map(|&(_, b)| b).sum()
+    }
+}
+
+fn alloc_raw(hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize) -> anyhow::Result<Buf> {
     let mut p: *mut c_void = std::ptr::null_mut();
     hip.check(unsafe { (hip.malloc)(&mut p, bytes.max(1)) }, "hipMalloc")?;
     // The Buf owns the allocation through its address; the free happens when the owner (the backend or the tensor)
     // drops, so the owner is a small RAII handle.
-    struct DevAlloc { hip: Arc<ffi::Hip>, p: *mut c_void }
+    struct DevAlloc { hip: Arc<ffi::Hip>, p: *mut c_void, bytes: usize, freed: Option<Arc<RecentFrees>> }
     unsafe impl Send for DevAlloc {}
     unsafe impl Sync for DevAlloc {}
     impl Drop for DevAlloc {
-        fn drop(&mut self) { unsafe { (self.hip.free)(self.p) }; }
+        fn drop(&mut self) {
+            unsafe { (self.hip.free)(self.p) };
+            if let Some(f) = &self.freed { f.note(self.bytes) }
+        }
     }
-    Ok(Buf::new(p as u64, bytes.max(1), DevAlloc { hip: hip.clone(), p }))
+    Ok(Buf::new(p as u64, bytes.max(1), DevAlloc { hip: hip.clone(), p, bytes: bytes.max(1), freed: freed.cloned() }))
 }
 
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
@@ -1081,10 +1127,13 @@ impl Backend for Gpu {
     fn device(&self) -> String { self.hip.device_name(self.device as i32) }
 
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
-        let b = alloc_raw(&self.hip, bytes)?;
+        self.check_floor(bytes)?;
+        let b = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
         self.memset(&b)?;
         Ok(b)
     }
+
+    fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
     /// `STRATA_KV_HOST` on HIP: the K/V cache in anonymous host memory, pinned and mapped into the device address
     /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
@@ -1184,7 +1233,11 @@ impl Backend for Gpu {
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         let (mut free, mut total) = (0usize, 0usize);
         self.hip.check(unsafe { (self.hip.mem_get_info)(&mut free, &mut total) }, "hipMemGetInfo")?;
-        Ok((free.min(drm_free(total, self.pci.as_deref()).unwrap_or(usize::MAX)), total))
+        // The driver's figure counts the desktop and other processes, which HIP's does not; it lags our own frees.
+        // Our own recent frees are added back only with `--vram-margin`, whose floor needs the figure to be current.
+        let back = if crate::backend::margin_floor() { self.freed.sum_at(std::time::Instant::now()) } else { 0 };
+        let drm = drm_free(total, self.pci.as_deref()).map(|d| d + back);
+        Ok((free.min(drm.unwrap_or(usize::MAX)), total))
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
@@ -2633,6 +2686,18 @@ mod tests {
 
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM
     /// size when no card has the address.
+    #[test]
+    fn recent_frees_count_a_second_back() {
+        let f = RecentFrees::default();
+        f.note(100);  // under the minimum: not kept
+        f.note(2 << 20);
+        f.note(3 << 20);
+        let now = std::time::Instant::now();
+        assert_eq!(f.sum_at(now), 5 << 20);
+        assert_eq!(f.sum_at(now + std::time::Duration::from_millis(1500)), 0, "older than the window: dropped");
+        assert_eq!(f.sum_at(now), 0, "dropped for good");
+    }
+
     #[test]
     fn drm_free_finds_the_device_by_its_pci_address() {
         let g = match Gpu::new(0) {
