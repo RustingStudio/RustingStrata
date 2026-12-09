@@ -35,7 +35,8 @@ const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 ||
 // On RDNA 3/3.5 (COOP_K 16), 16x16x16 coopmat consumes KS = 16 directly without padding (PW = 20).
 const uint PX = 20, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
 const uint WS = PW == 20 ? 4 : 8;
-// X and W are double buffered: step kb + 1 is stored while step kb's products run, so one barrier per step.
+// With cooperative matrices X and W are double buffered: step kb + 1 is stored while step kb's products run,
+// so one barrier per step. Without them the buffers are single-buffered (two barriers, higher occupancy).
 #if COOP
 shared uint xq[2 * XM * PX], wq[2 * 64 * PW];
 shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][64][4], wmn[2][64][4];
