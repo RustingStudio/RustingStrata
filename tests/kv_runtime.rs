@@ -8,6 +8,16 @@ use common::{down, up};
 use rusting_strata::backend::Backend;
 use rusting_strata::kv_runtime::KvRuntime;
 
+/// Force the q8 KV mode around `paged_backend_new` (the backend reads `STRATA_KV_K`/`STRATA_KV_V` at
+/// construction), removing them again whichever way it goes — an early SKIP must not leak the vars into the
+/// later tests of the process. Call under `gpu_lock` (the env race the kv_paged tests hit; see memory #100).
+fn q8_paged_backend() -> anyhow::Result<Box<dyn Backend>> {
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let r = common::paged_backend_new();
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    r
+}
+
 #[test]
 fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
@@ -16,12 +26,10 @@ fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     }
     // Serialize + force the q8 KV mode around Vk::new (the env race the kv_paged tests hit; see memory #100).
     let _gpu = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::paged_backend_new() {
+    let vk = match q8_paged_backend() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;
 
     // One layer, 2 pool slots, a 4-page ring slot, page_size 4, hd 64, nkv 1, nh 1, a 2-page (8-cell) context. Page 0
@@ -138,12 +146,10 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     // write-back landing before the stream-in reads the host store, the ring would get zeroed bytes. Small buffers,
     // q8 K / q8 V (the paged cache's target mode), serialized around Vk::new like the test above.
     let _gpu = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::paged_backend_new() {
+    let vk = match q8_paged_backend() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;
 
     // One layer, a single pool slot (so writing a second page evicts the first), a 4-page ring slot, page_size 4, hd 64,
@@ -225,12 +231,10 @@ fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
     // effect is observable (a stale row that happened to equel the restored one would not detect its absence). Small
     // buffers, q8 K / q8 V, serialized around Vk::new like the tests above.
     let _gpu = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let vk = match common::paged_backend_new() {
+    let vk = match q8_paged_backend() {
         Ok(v) => v,
         Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
     };
-    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*vk;
 
     // One layer, a single pool slot (so writing a second page evicts the first), a 4-page ring slot, page_size 4, hd 64,
@@ -434,12 +438,10 @@ fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
 #[test]
 fn kv_runtime_all_layers_at_once_keep_their_own_ring_bank() {
     let _gpu = common::gpu_lock();
-    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
-    let be = match common::paged_backend_new() {
+    let be = match q8_paged_backend() {
         Ok(b) => b,
         Err(e) => { eprintln!("SKIP: no device: {e:#}"); return; }
     };
-    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
     let g: &dyn Backend = &*be;
 
     let (n_layers, n_slots, n_ring, page_size, n_pages, hd, nkv, nh) =
