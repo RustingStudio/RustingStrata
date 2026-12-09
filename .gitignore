@@ -1,6 +1,7 @@
 /target
 
 /.omp
+/.nvim
 /.claude/
 /AGENTS.md
 /CLAUDE.md

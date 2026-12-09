@@ -161,12 +161,11 @@ impl Gguf {
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
                 let missing = !p.exists();
-                // A sibling that holds the n-gram table alone and is not a shard of this model (no `split.no`, or another
-                // one) is the table: loaded as one, as long as `--ple` and an earlier file have not given it.
-                if !missing && ple.is_none() && !g.tensors.contains_key(PLE_TENSOR)
-                    && Self::head(&p).is_ok_and(|h| Self::is_ple_only(&h.tensors) && h.meta.get("split.no").and_then(Value::as_u64) != Some(i as u64)) {
-                    let s = Self::open_one(&p, g.files.len(), false, MoeOptions::default())?;
-                    g.take_ple(s, &p)?;
+                // No `--ple` and the last shard is not there: it is not opened. A table it held is then looked up like
+                // one that a `-noPLE` file lacks (`add_ple`: a "PLE" file next to the model), else that fails.
+                if missing && ple.is_none() && i + 1 == n && !g.tensors.contains_key(PLE_TENSOR)
+                    && g.meta.get("general.architecture").and_then(Value::as_str).is_some_and(|a| g.meta.contains_key(&format!("{a}.ple.heads_per_ngram"))) {
+                    crate::say!("shard {} of {n} is missing, skipped", i + 1);
                     continue;
                 }
                 // If `--ple` is given and this sibling shard holds only the n-gram table (and no later shard is
@@ -235,7 +234,7 @@ impl Gguf {
 
     /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
-    /// llama.cpp's `--ple` and Strata load it (issue #127), else its second shard (`shard_ple`).
+    /// llama.cpp's `--ple` and Strata load it (issue #127).
     fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
         // Not a file that was already taken as a shard.
@@ -252,10 +251,7 @@ impl Gguf {
                     .collect();
                 found.sort();
                 match found.len() {
-                    0 => match Self::shard_ple(path)? {
-                        Some(p) => p,
-                        None => bail!("{}: this file has no n-gram table ({PLE_TENSOR}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
-                    },
+                    0 => bail!("{}: this file has no n-gram table ({PLE_TENSOR}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
                     1 => found.pop().unwrap(),
                     _ => bail!("{}: several n-gram table files next to the model ({}); choose one with --ple", path.display(),
                         found.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(", ")),
@@ -264,27 +260,6 @@ impl Gguf {
         };
         let s = Self::open_one(&file, self.files.len(), false, MoeOptions::default())?;
         self.take_ple(s, &file)
-    }
-
-    /// The second shard of a split model next to `path` (`name-00002-of-0000N.gguf`) when it holds the n-gram table: a
-    /// model file whose own header does not list its shards (`-noPLE`) still finds the table kept there. A file is a
-    /// shard only with `split.count` and `split.no` in its header, which a standalone n-gram file has not; and when
-    /// `path` is itself a shard, the name before `-00002` must be its own.
-    fn shard_ple(path: &Path) -> anyhow::Result<Option<PathBuf>> {
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let own = path.file_name().and_then(|n| n.to_str()).and_then(crate::serve::shard_parts).map(|x| x.0);
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
-            .filter(|p| p.file_name() != path.file_name()
-                && p.file_name().and_then(|n| n.to_str()).and_then(crate::serve::shard_parts).is_some_and(|(stem, i, _)| i == 2 && own.is_none_or(|o| o == stem))
-                && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(PLE_TENSOR)
-                    && g.meta.get("split.count").and_then(Value::as_u64).is_some_and(|n| n > 1) && g.meta.contains_key("split.no")))
-            .collect();
-        found.sort();
-        match found.len() {
-            0 | 1 => Ok(found.pop()),
-            _ => bail!("{}: several second shards with an n-gram table next to the model ({}); choose one with --ple", path.display(),
-                found.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(", ")),
-        }
     }
 
     /// Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
@@ -1298,98 +1273,6 @@ mod tests {
         if crate::weights::fits_ram() {
             assert_eq!(s1, s0 + 1);
         }
-        drop(g);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A Qwen3.8-style file (architecture with an n-gram table) holding one F32 tensor of 16 bytes; with `split_no`
-    /// also the `split.count` (2) and `split.no` of a shard.
-    fn write_ple_arch(path: &Path, tensor: &str, split_no: Option<u16>) {
-        let mut b = Vec::new();
-        b.extend(b"GGUF");
-        b.extend(3u32.to_le_bytes());
-        b.extend(1u64.to_le_bytes());
-        b.extend((2 + 2 * split_no.is_some() as u64).to_le_bytes());
-        push_gguf_str(&mut b, "general.architecture");
-        b.extend(8u32.to_le_bytes());
-        push_gguf_str(&mut b, "x");
-        push_gguf_str(&mut b, "x.ple.heads_per_ngram");
-        b.extend(4u32.to_le_bytes());
-        b.extend(1u32.to_le_bytes());
-        if let Some(no) = split_no {
-            push_gguf_str(&mut b, "split.count");
-            b.extend(2u32.to_le_bytes());
-            b.extend(2u16.to_le_bytes());
-            push_gguf_str(&mut b, "split.no");
-            b.extend(2u32.to_le_bytes());
-            b.extend(no.to_le_bytes());
-        }
-        push_gguf_str(&mut b, tensor);
-        b.extend(1u32.to_le_bytes());
-        b.extend(4u64.to_le_bytes());
-        b.extend(GGML_TYPE_F32.to_le_bytes());
-        b.extend(0u64.to_le_bytes());
-        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
-        b.resize(b.len() + 16, 0);
-        std::fs::write(path, &b).unwrap();
-    }
-
-    /// A file with no n-gram table takes it from the `-00002-of-` file beside it only when that file is a shard (it has
-    /// `split.count` and `split.no`) of the model's own name; a file that only holds the table is not taken.
-    #[test]
-    fn missing_ple_table_comes_from_the_second_shard_beside_the_model() {
-        let _env = PleEnvGuard::set(None);
-        let d = std::env::temp_dir().join(format!("strata-{}-ple-second-shard", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p1 = d.join("m-00001-of-00002.gguf");
-        let p2 = d.join("m-00002-of-00002.gguf");
-        write_ple_arch(&p1, "blk.0.attn_norm.weight", None);
-        let open = |p: &Path| Gguf::open_with_ple(p, MoeOptions::default(), None);
-        // Holds the table but is no shard: no split keys.
-        write_gguf(&p2, &[(PLE_TENSOR, 16)]);
-        let err = open(&p1).err().expect("not a shard").to_string();
-        assert!(err.contains("no n-gram table"), "{err}");
-        // A shard without the table.
-        write_ple_arch(&p2, "blk.0.ffn_up.weight", Some(1));
-        assert!(open(&p1).is_err());
-        // A shard with the table.
-        write_ple_arch(&p2, PLE_TENSOR, Some(1));
-        let g = open(&p1).unwrap();
-        assert!(g.tensors.contains_key(PLE_TENSOR));
-        assert_eq!(g.files.len(), 2);
-        assert_eq!(g.files[1].0.1, p2);
-        drop(g);
-        // A model with another name does not take it: the shard is not its own.
-        let other = d.join("z-00001-of-00002.gguf");
-        write_ple_arch(&other, "blk.0.attn_norm.weight", None);
-        assert!(open(&other).is_err());
-        // A model that is not a shard by name takes the one second shard beside it.
-        let plain = d.join("plain.gguf");
-        write_ple_arch(&plain, "blk.0.attn_norm.weight", None);
-        assert_eq!(open(&plain).unwrap().files[1].0.1, p2);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A file beside a split model's first shard that is named as a later shard but holds only the n-gram table and
-    /// has no `split.no` is the table, not a shard: it is loaded as the table (not mapped, not counted), unless `--ple`
-    /// is given.
-    #[test]
-    fn a_sibling_that_is_not_a_shard_is_loaded_as_the_table() {
-        let _env = PleEnvGuard::set(None);
-        let d = std::env::temp_dir().join(format!("strata-{}-ple-not-a-shard", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (p1, p2, own) = (d.join("m-00001-of-00002.gguf"), d.join("m-00002-of-00002.gguf"), d.join("own.gguf"));
-        write_ple_arch(&p1, "blk.0.attn_norm.weight", Some(0));
-        write_gguf(&p2, &[(PLE_TENSOR, 16)]);
-        write_gguf(&own, &[(PLE_TENSOR, 16)]);
-        let g = Gguf::open_with_ple(&p1, MoeOptions::default(), None).unwrap();
-        assert!(g.tensors.contains_key(PLE_TENSOR));
-        assert_eq!(g.files.len(), 2);
-        assert_eq!(g.files[1].0.1, p2);
-        assert!(g.files[0].0.2 && !g.files[1].0.2, "the table is not mapped RAM");
-        drop(g);
-        let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(own.clone())).unwrap();
-        assert_eq!(g.files[1].0.1, own, "--ple wins over the sibling");
         drop(g);
         let _ = std::fs::remove_dir_all(&d);
     }

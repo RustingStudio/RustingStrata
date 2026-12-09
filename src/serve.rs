@@ -685,7 +685,7 @@ pub fn shard(n: &str) -> Option<(&str, u32)> {
     shard_parts(n).map(|(stem, i, _)| (stem, i))
 }
 
-pub(crate) fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
+fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
     let (head, total) = n.strip_suffix(".gguf")?.rsplit_once("-of-")?;
     let (stem, i) = head.rsplit_once('-')?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());

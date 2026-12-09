@@ -392,6 +392,37 @@ fn ple_keeps_non_ple_sibling_shard_and_overrides_only_table() {
     assert_eq!(f32::from_le_bytes(g.bytes(&g.tensors["per_layer_token_embd.weight"])[12..16].try_into().unwrap()), 9.5);
 }
 
+/// Without `--ple`, a missing last shard is not opened: the n-gram table comes from the "PLE" file next to the model,
+/// and without one the error is about the table, not about the shard file.
+#[test]
+fn missing_last_shard_is_not_opened_without_ple() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-missing-last", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p1 = d.join("m-00001-of-00002.gguf");
+    let mut b1 = Vec::new();
+    b1.extend(b"GGUF");
+    b1.extend(3u32.to_le_bytes());
+    b1.extend(1u64.to_le_bytes());
+    b1.extend(4u64.to_le_bytes());
+    w_str(&mut b1, "general.architecture"); b1.extend(8u32.to_le_bytes()); w_str(&mut b1, "qwen4");
+    w_str(&mut b1, "qwen4.ple.heads_per_ngram"); b1.extend(4u32.to_le_bytes()); b1.extend(2u32.to_le_bytes());
+    w_str(&mut b1, "split.count"); b1.extend(2u32.to_le_bytes()); b1.extend(2u16.to_le_bytes());
+    w_str(&mut b1, "split.no"); b1.extend(2u32.to_le_bytes()); b1.extend(0u16.to_le_bytes());
+    w_str(&mut b1, "a"); b1.extend(1u32.to_le_bytes()); b1.extend(4u64.to_le_bytes()); b1.extend(0u32.to_le_bytes()); b1.extend(0u64.to_le_bytes());
+    while b1.len() % 32 != 0 { b1.push(0); }
+    for _ in 0..4 { b1.extend(1.5f32.to_le_bytes()); }
+    std::fs::write(&p1, &b1).unwrap();
+
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    let ple = d.join("m-ple-q8.gguf");
+    std::fs::write(&ple, shard_meta("per_layer_token_embd.weight", 9.5, None, Some(0))).unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), None).unwrap();
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("no n-gram table"), "{e:#}");
+    assert_eq!(g.tensors.len(), 2);
+    assert_eq!(g.file_of(&g.tensors["per_layer_token_embd.weight"]).0, ple.as_path());
+}
+
 /// If a later shard is missing, `--ple` is reserved for that missing shard instead of replacing an earlier sibling.
 #[test]
 fn ple_is_reserved_for_later_missing_shard() {

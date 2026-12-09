@@ -198,11 +198,8 @@ struct Engine {
     tail_skip: usize,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
-    /// it whose name has "PLE" in it (`STRATA_PLE`), else the second shard next to it (`name-00002-of-0000N.gguf`, with
-    /// `split.count` and `split.no` in its header, so not a file that only holds the table) when that holds the table.
-    /// A shard-named file next to a split model that holds only the table and is no shard of it (no `split.no`) is
-    /// loaded as the table. Also the shard of a split model that is in another folder. With a table from `--ple`, one
-    /// missing shard of a split model (the one that held the old table) is skipped.
+    /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
+    /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
