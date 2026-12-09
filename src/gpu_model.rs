@@ -11,8 +11,16 @@ pub fn step_rows_max() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
     *N
 }
-/// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them.
-const LAZY_SCRATCH: usize = 32 << 20;
+/// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
+const LAZY_FIXED: usize = 32 << 20;
+
+/// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
+/// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
+/// (a Qwen4-35B-A3B part reaches 8192 columns: 44 MiB at a 4096-token chunk), and as much again for the MoE gate's copy.
+fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    let cols = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
+    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) * 2
+}
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
@@ -1375,10 +1383,9 @@ impl<'a> GpuModel<'a> {
                 // The buffers that follow the slots have no budget: without their room the slots end at the margin
                 // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
                 // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
-                // scratch lazily after the slots (the int8 activation buffer of `q8_x`: 2.8 MB at the first prefill of
-                // Qwen4-35B-A3B, up to about 12 MB at a 4096-token chunk), and the floor refuses it when the slots took
-                // free minus margin to the byte.
-                None => free1.saturating_sub(vram_margin + if floor_on { LAZY_SCRATCH } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
+                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
+                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
+                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
