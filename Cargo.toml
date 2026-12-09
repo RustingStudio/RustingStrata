@@ -46,5 +46,13 @@ debug = 1
 codegen-units = 1
 lto = "thin"
 
+# Quick builds for experiments (cargo build --profile fast): no LTO, parallel codegen, incremental.
+[profile.fast]
+inherits = "release"
+debug = 0
+codegen-units = 16
+lto = false
+incremental = true
+
 [profile.test]
 opt-level = 3
