@@ -388,6 +388,9 @@ impl Gguf {
         // not count toward the model's size in RAM and is not preloaded into the page cache: with it, a model whose
         // weights fit was taken for one that does not (or had its experts pushed out of the page cache by the table),
         // so a later miss on an expert read it from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
+        // The budget is read once; read it before the preload or `--arena` fill RAM with this file, or a later check
+        // (`STRATA_PRELOAD_PLE` with `STRATA_PRELOAD=1`, which skips `fits_ram`) counts the model twice.
+        if read { crate::weights::ram_budget(); }
         if !Self::is_ple_only(&tensors) {
             crate::weights::preload(&mmap.0, read && !crate::weights::net_fs(path));
             mmap.2 = true;
