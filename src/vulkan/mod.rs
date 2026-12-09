@@ -218,6 +218,8 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
+    /// warp_sum uses the native subgroup add (spec constant FAST_SUM; default Intel, STRATA_VK_FAST_SUM overrides).
+    fast_sum: bool,
     /// deltanet: 4-float chunks of a state row per lane (4 by default; STRATA_VK_DELTA_NC overrides: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -633,6 +635,7 @@ impl Vk {
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = tune_flag("STRATA_VK_RCP_D", dev_props.vendor_id == 0x1002);
+        let fast_sum = tune_flag("STRATA_VK_FAST_SUM", dev_props.vendor_id == 0x8086);
         let prefetch = tune_flag("STRATA_VK_PREFETCH", !gfx11 && !igpu);
         let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if dev_props.vendor_id == 0x8086 { 128 } else { 0 });
         let mb_spins = std::env::var("STRATA_VK_MB_SPINS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(1 << 19);
@@ -644,7 +647,7 @@ impl Vk {
         let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, fuse_down, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, fast_sum, delta_nc, mm, fuse_down, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1002,8 +1005,9 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(16).offset(4 * n + 4).size(4),
                     vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n + 8).size(4),
                     vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(12).offset(4 * n + 16).size(4)]).collect();
-        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &self.mb_spins]).flat_map(|v| v.to_le_bytes()).collect();
+                    vk::SpecializationMapEntry::default().constant_id(12).offset(4 * n + 16).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 20).size(4)]).collect();
+        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &self.mb_spins, &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);

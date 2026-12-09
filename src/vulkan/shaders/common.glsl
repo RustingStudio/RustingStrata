@@ -10,6 +10,9 @@
 layout(constant_id = 14) const bool W64 = false;
 // 1 on AMD devices (including wave32 RADV) so quantizer reciprocals use exact double division.
 layout(constant_id = 13) const bool RCP_D = false;
+// 1 where the native subgroup reduction beats the shuffle butterfly (Intel: every subgroupShuffleXor is an indirect register read, about
+// 12 instructions): warp_sum then adds in the device's own order, a few ulp off the CUDA butterfly (KLD against llama.cpp unchanged).
+layout(constant_id = 17) const bool FAST_SUM = false;
 #define LANE (W64 ? (gl_SubgroupInvocationID & 31u) : gl_SubgroupInvocationID)
 #define WARP (W64 ? (gl_SubgroupID * (gl_SubgroupSize / 32u) + gl_SubgroupInvocationID / 32u) : gl_SubgroupID)
 #define NWARPS ((gl_WorkGroupSize.x + 31u) / 32u)
@@ -93,7 +96,7 @@ uint warp_scan(uint v) {
 }
 
 // Sums, maxima and minima over a subgroup of 32 in the butterfly order of CUDA warp_sum / warp_max.
-float warp_sum(float v) { for (uint o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
+float warp_sum(float v) { if (FAST_SUM && !W64) return subgroupAdd(v); for (uint o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
 float warp_max(float v) { for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
 float warp_min(float v) { for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
 
