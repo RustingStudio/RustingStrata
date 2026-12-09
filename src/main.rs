@@ -4774,6 +4774,9 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
+    // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
+    // must start again from the request/server temperature, not the last phase temperature.
+    smp.temp = base_temp;
     Ok((out, stopped))
 }
 
