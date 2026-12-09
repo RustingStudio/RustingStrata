@@ -562,8 +562,10 @@ impl GpuModel<'_> {
         crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
             tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
-        // The longest parked state this prompt continues, if it beats the saved one and the stash.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
+        // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
+        // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
+        // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
