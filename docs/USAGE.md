@@ -355,7 +355,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
-| `--slot-save-path DIR`, `--prompt-cache FILE` | none | See [Prompt caching](#prompt-caching). |
+| `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -522,9 +522,10 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
-- `--prompt-cache FILE` keeps the last conversation and the newest 4 parked ones over a restart. The file is only read
-  by the same model, `--kv` and device split, so give each model its own file. With `--cache-ram 0` it parks up to
-  2048 MB.
+- `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
+  Pass a file for a single model, or a directory (existing, or ending with `/`) to store one `<model>.stratapc`
+  file per model so switching models keeps each model's cache. Each file is only read by the same model layout,
+  `--kv` and device split. With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Slot save and restore

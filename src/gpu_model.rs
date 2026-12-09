@@ -2788,7 +2788,7 @@ impl<'a> GpuModel<'a> {
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids.
-        if n == 0 || self.windowed(self.cur) { return Ok(None) }
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) { return Ok(None) }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
@@ -2831,8 +2831,15 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
-    pub(crate) fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
-        if self.prompt_cache_path.is_none() { return Ok(()) }
+    pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        if self.tail().drafts_off.is_some() { return Ok(()) }
+        if !self.saved_ids.is_empty()
+            && path.exists()
+            && self.parked.first().is_some_and(|pk| pk.owner == self.saved_owner && pk.ids == self.saved_ids)
+        {
+            return Ok(());
+        }
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
             self.save_prompt_cache()?;
@@ -2874,7 +2881,9 @@ impl<'a> GpuModel<'a> {
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         w.write_all(b"STRATAPC")?;
@@ -2911,6 +2920,15 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
+        ensure!(!path.is_dir(), "{}: is a directory", path.display());
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+            && !parent.is_dir()
+        {
+            bail!("{}: parent path {} is not a directory", path.display(), parent.display());
+        }
         self.prompt_cache_path = Some(path.to_path_buf());
         if !path.exists() {
             return Ok(());

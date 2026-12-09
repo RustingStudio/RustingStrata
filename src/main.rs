@@ -132,8 +132,10 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
     #[arg(long)]
     lookup_cache_dynamic: Option<PathBuf>,
-    /// Persistent disk cache file for KV and recurrent prefix states (Warm Start across requests and restarts).
-    #[arg(long)]
+    /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
+    /// model switches and restarts). A directory stores one `<model>.stratapc` file per model; a non-existent
+    /// directory path must end with `/`.
+    #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
@@ -539,10 +541,11 @@ impl Runner<'_> {
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
     }
-    fn finish(&self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let st = self.expert_stats();
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
-            let st = self.expert_stats().expect("Runner::Gpu has expert stats");
+            let st = st.expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
                 term::quality(None, Some(g.drafts));
                 let kind = gpu_draft_kind(g);
@@ -561,6 +564,9 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Err(e) = g.sync_saved_to_prompt_cache() {
+                say!("warning: could not save prompt cache: {e:#}");
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -953,8 +959,9 @@ impl Engine {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }
-            if let Err(e) = g.load_prompt_cache(p) {
-                say!("warning: could not load prompt cache {}: {e:#}", p.display());
+            let path = prompt_cache_path(p, model);
+            if let Err(e) = g.load_prompt_cache(&path) {
+                say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
         Ok(Runner::Gpu(Box::new(g)))
@@ -1483,6 +1490,25 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+}
+
+/// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
+/// `<model>.stratapc` file per model (issue #327); any other path stays a single file.
+fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
+    let is_dir = cache.is_dir() || {
+        let bytes = cache.as_os_str().as_encoded_bytes();
+        bytes.ends_with(b"/") || (cfg!(windows) && bytes.ends_with(b"\\"))
+    };
+    if !is_dir {
+        return cache.to_path_buf();
+    }
+    let name = stem(model);
+    let safe = if name.is_empty() || name == "." || name == ".." {
+        "model"
+    } else {
+        &name
+    };
+    cache.join(format!("{safe}.stratapc"))
 }
 
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
@@ -7383,5 +7409,63 @@ mod effort_levels_tests {
         assert!(c.get(4).is_none());
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
+    }
+}
+
+#[cfg(test)]
+mod prompt_cache_path_tests {
+    use super::{Cli, Cmd, prompt_cache_path};
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn existing_directory_resolves_per_model_stratapc_files() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            dir.join("Qwen3-8B-Q4_K_M.stratapc")
+        );
+        // Split-shard model strips -00001-of-00002 to match the server's model name.
+        assert_eq!(
+            prompt_cache_path(&dir, Path::new("/models/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf")),
+            dir.join("Qwen4-35B-A3B-Q6_K.stratapc")
+        );
+        // Empty / dot stems fall back safely instead of writing dotfiles or parent traversals.
+        assert_eq!(prompt_cache_path(&dir, Path::new("/models/.gguf")), dir.join("model.stratapc"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_separator_selects_directory_mode_before_dir_exists() {
+        let non_existent = PathBuf::from(format!("/tmp/strata-nonexistent-pc-{}/", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&non_existent, Path::new("/models/Gemma4-26B-Q6_K.gguf")),
+            non_existent.join("Gemma4-26B-Q6_K.stratapc")
+        );
+    }
+
+    #[test]
+    fn file_path_without_trailing_separator_stays_single_file() {
+        let file = PathBuf::from(format!("/tmp/strata-single-pc-{}.stratapc", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&file, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            file
+        );
+        let no_ext = PathBuf::from(format!("/tmp/strata-single-pc-{}", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&no_ext, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            no_ext
+        );
+    }
+
+    #[test]
+    fn serve_cli_accepts_prompt_cache_directory() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
     }
 }
