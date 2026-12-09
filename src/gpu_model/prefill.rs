@@ -553,10 +553,15 @@ impl GpuModel<'_> {
         self.reply_base.clear();
         self.reply_mark = 0;
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
-        if self.windowed(self.cur) { self.reset()?; }
+        let win = self.windowed(self.cur);
+        if win { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
+        // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
+            self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues, if it beats the saved one and the stash.
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
@@ -581,6 +586,7 @@ impl GpuModel<'_> {
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }
 

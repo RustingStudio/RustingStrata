@@ -1658,6 +1658,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
@@ -1781,9 +1782,13 @@ impl<'a> GpuModel<'a> {
         }
         self.tail_mut().ext_draft_pend.clear();
         // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head { self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: an image prompt takes the drafters aside ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.forget_saved();
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
         if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
         let keys = p.cache_keys(hashes);
         let reused = self.cache_begin(&keys, keep)?;
@@ -1806,7 +1811,11 @@ impl<'a> GpuModel<'a> {
         let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
         let head = mtp.is_some() || dflash.is_some();
         // Back to the start size first, which the head's KV cache kept.
-        if head { self.reset()?; self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: taking the drafters back after an image prompt ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.reset()?;
+            self.forget_saved();
+        }
         let t = self.tail_mut();
         (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
         Ok(())
@@ -2750,6 +2759,7 @@ impl<'a> GpuModel<'a> {
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
         if self.windowed(self.cur) {
+            crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
             let mut p = Some(&mut *self);
             while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
             return Ok(());
@@ -2788,14 +2798,20 @@ impl<'a> GpuModel<'a> {
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids.
-        if n == 0 || self.windowed(self.cur) { return Ok(None) }
+        if n == 0 || self.windowed(self.cur) {
+            crate::detail!("park: nothing to park ({} saved ids, windowed {})", n, self.windowed(self.cur));
+            return Ok(None)
+        }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
             size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
-        if size > cap { return Ok(None) }
+        if size > cap {
+            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
+            return Ok(None)
+        }
         let mut parts = vec![];
         let mut p = Some(self);
         while let Some(q) = p {
@@ -2813,7 +2829,11 @@ impl<'a> GpuModel<'a> {
         pk.sys |= self.parked.iter().any(|old| old.sys && old.owner == pk.owner && old.ids == pk.ids);
         self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
+        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        while total > self.cache_ram {
+            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+        }
+        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
