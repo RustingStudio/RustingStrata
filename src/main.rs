@@ -195,8 +195,11 @@ struct Engine {
     tail_skip: usize,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
-    /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
-    /// a table from `--ple`, one missing shard of a split model (the one that held the old table) is skipped.
+    /// it whose name has "PLE" in it (`STRATA_PLE`), else the second shard next to it (`name-00002-of-0000N.gguf`, with
+    /// `split.count` and `split.no` in its header, so not a file that only holds the table) when that holds the table.
+    /// A shard-named file next to a split model that holds only the table and is no shard of it (no `split.no`) is
+    /// loaded as the table. Also the shard of a split model that is in another folder. With a table from `--ple`, one
+    /// missing shard of a split model (the one that held the old table) is skipped.
     #[arg(long)]
     ple: Option<PathBuf>,
     /// Host RAM left free for the OS, in MB. The cap is `total RAM - margin` and bounds memory the process owns
@@ -1748,6 +1751,15 @@ enum Cmd {
         /// %LOCALAPPDATA%\rusting_strata\models on Windows, else ~/.local/share/rusting_strata/models].
         #[arg(long)]
         models_dir: Option<PathBuf>,
+        /// Serve the models of FILE, one loaded at a time: the `name = value` lines above the first section are flags for
+        /// the server and every model (as `--preset`), each `[name]` section is a model, `model = PATH` (relative to FILE's
+        /// folder) or a Hugging Face `owner/repo/file.gguf` or `owner/repo:Q4_K_M` (downloaded into the models folder at
+        /// startup), and the model flags that replace the shared ones for it. A chat request whose `model` is a section
+        /// name loads that model; the models folder is offered too. Flags given here win over the file. A sampling flag
+        /// (`temp`, `top_k`, ...) set in the file or here also wins over the same field of a chat request, for the models
+        /// of the file.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["model", "alias"])]
+        router: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
         /// Open the chat page in the browser (if the address is taken, open it and exit: strata already runs there).
@@ -2032,6 +2044,31 @@ fn no_power_throttling() {}
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
 
+/// A `[name]` section of `serve --router FILE`: its alias, its `model` value, and the engine of the command line,
+/// the section and the lines above the first section, in that order of precedence.
+#[derive(Clone)]
+struct RouterEntry { alias: String, model: String, engine: Engine, ctx_given: bool, forced: Vec<String> }
+
+/// `serve --router FILE`: the file and its model sections (`expand_router`).
+static ROUTER: std::sync::OnceLock<(PathBuf, Vec<RouterEntry>)> = std::sync::OnceLock::new();
+
+/// The flag `--k` of `c`, by its long name or an alias.
+fn find_flag(c: &clap::Command, k: &str) -> Option<clap::Arg> {
+    c.get_arguments().find(|a| a.get_long() == Some(k) || a.get_all_aliases().is_some_and(|v| v.contains(&k))).cloned()
+}
+
+/// The ids of the flags of `c` that `args` give as `--name` or `--name=value`.
+fn given_flags(c: &clap::Command, args: &[String]) -> Vec<clap::Id> {
+    args.iter().filter_map(|a| a.strip_prefix("--")).filter_map(|a| find_flag(c, a.split('=').next().unwrap_or(a))).map(|a| a.get_id().clone()).collect()
+}
+
+/// A preset line as flags of `a`: `--key=value` per value for a flag that takes values, `--key` for `true`, none for
+/// `false`; None when a switch has another value.
+fn preset_flag(a: &clap::Arg, key: &str, vals: &[String]) -> Option<Vec<std::ffi::OsString>> {
+    if a.get_action().takes_values() { return Some(vals.iter().map(|v| format!("--{key}={v}").into()).collect()) }
+    match vals { [v] if v == "true" => Some(vec![format!("--{key}").into()]), [v] if v == "false" => Some(vec![]), _ => None }
+}
+
 /// `--preset FILE`: the preset's flags, put before the command line's own, which win over them. A preset has
 /// `name = value` lines with the names of the flags (`ctx = 32768`, `kv = "q8"`, `fixed_experts = true`,
 /// `device = [0, 1]`) and `#` comments. A key that is a flag of another command is skipped, so one preset serves
@@ -2043,30 +2080,83 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
     let root = <Cli as clap::CommandFactory>::command();
     let sub = s.get(1).and_then(|n| root.find_subcommand(n))
         .with_context(|| format!("--preset goes after a command, as in `rustingstrata serve --preset {}`", path.display()))?;
-    let find = |c: &clap::Command, k: &str| c.get_arguments().find(|a| a.get_long() == Some(k) || a.get_all_aliases().is_some_and(|v| v.contains(&k))).cloned();
-    let given: Vec<clap::Id> = s[2..].iter().filter_map(|a| a.strip_prefix("--"))
-        .filter_map(|a| find(sub, a.split('=').next().unwrap_or(a))).map(|a| a.get_id().clone()).collect();
+    let given = given_flags(sub, &s[2..]);
     let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
     let (mut out, mut set) = (args[..2].to_vec(), vec![]);
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
-        let Some(a) = find(sub, &key) else {
-            anyhow::ensure!(root.get_subcommands().any(|c| find(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
+        let Some(a) = find_flag(sub, &key) else {
+            anyhow::ensure!(root.get_subcommands().any(|c| find_flag(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
             continue
         };
         if given.contains(a.get_id()) { continue }
-        if a.get_action().takes_values() {
-            out.extend(vals.iter().map(|v| format!("--{key}={v}").into()));
-        } else if vals == ["true"] {
-            out.push(format!("--{key}").into());
-        } else {
-            anyhow::ensure!(vals == ["false"], "{}:{n}: `{k}` is true or false", path.display());
-        }
+        out.extend(preset_flag(&a, &key, &vals).with_context(|| format!("{}:{n}: `{k}` is true or false", path.display()))?);
         set.push(key);
     }
     out.extend_from_slice(&args[2..]);
     let _ = PRESET.set((path, set));
     Ok(out)
+}
+
+/// `serve --router FILE`: the command line with the flags above the first section put before its own (which win), and
+/// each model section's engine, parsed from the command line, the section and those flags (in that order of precedence).
+fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<(PathBuf, Vec<RouterEntry>)>)> {
+    let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if s.get(1).map(String::as_str) != Some("serve") { return Ok((args, None)) }
+    let Some(i) = s.iter().position(|a| a == "--router" || a.starts_with("--router=")) else { return Ok((args, None)) };
+    let path = PathBuf::from(match s[i].strip_prefix("--router=") { Some(p) => p, None => s.get(i + 1).context("--router needs a file")? });
+    anyhow::ensure!(!s.iter().any(|a| a == "--preset" || a.starts_with("--preset=")), "--router holds the flags of every model above its first section: give it without --preset");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("--router {}", path.display()))?;
+    let (top, sections) = parse_router(&text).with_context(|| path.display().to_string())?;
+    anyhow::ensure!(!sections.is_empty(), "{}: no [name] section with a model", path.display());
+    let root = <Cli as clap::CommandFactory>::command();
+    let serve = root.find_subcommand("serve").expect("serve is a command");
+    let engine_flags = <Engine as clap::Args>::augment_args(clap::Command::new("engine"));
+    let given = given_flags(serve, &s[2..]);
+    let at = |n: usize| format!("{}:{n}", path.display());
+    // Above the first section: flags of serve, for the server and every model.
+    let mut star: Vec<(clap::Id, Vec<std::ffi::OsString>)> = vec![];
+    for (n, k, vals) in &top {
+        let key = k.replace('_', "-");
+        anyhow::ensure!(!["model", "alias", "router", "ple", "draft-model", "mtp-model", "mmproj", "lora"].contains(&key.as_str()), "{}: `{k}` cannot go above the first [name]: it belongs to one model, and each [name] section is a model and its alias", at(*n));
+        let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
+        star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
+    }
+    let mut out = args[..2].to_vec();
+    out.extend(star.iter().filter(|(id, _)| !given.contains(id)).flat_map(|x| x.1.iter().cloned()));
+    out.extend_from_slice(&args[2..]);
+    let mut entries = vec![];
+    for (line, alias, lines) in &sections {
+        let (mut model, mut own) = (None, Vec::<(clap::Id, Vec<std::ffi::OsString>)>::new());
+        for (n, k, vals) in lines {
+            let key = k.replace('_', "-");
+            if key == "model" {
+                anyhow::ensure!(model.is_none() && vals.len() == 1, "{}: one `model` per section", at(*n));
+                model = Some(vals[0].clone());
+                continue;
+            }
+            // Model flags only: the status panel, the GPU, backend, pinning and VRAM margin are the server's, with the
+            // rest of serve's flags, and are set above the first section.
+            let Some(a) = find_flag(&engine_flags, &key).filter(|_| !["pretty", "status-interval", "graph", "gpu", "backend", "pin", "vram-margin"].contains(&key.as_str())) else {
+                anyhow::ensure!(find_flag(serve, &key).is_none(), "{}: `{k}` is a flag of the server: put it above the first [name]", at(*n));
+                anyhow::bail!("{}: `{k}` is not a flag of serve", at(*n));
+            };
+            own.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
+        }
+        let model = model.with_context(|| format!("{}: [{alias}] needs `model = PATH` or a Hugging Face `owner/repo/file.gguf`", at(*line)))?;
+        let mut argv = args[..2].to_vec();
+        argv.extend(star.iter().filter(|(id, _)| !given.contains(id) && !own.iter().any(|o| &o.0 == id)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend(own.iter().filter(|(id, _)| !given.contains(id)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend_from_slice(&args[2..]);
+        let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
+        let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
+        // The sampling flags that the command line, `[name]` or the lines above it set win over a request's own fields.
+        let forced = ["temp", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "penalty_last_n", "dry_multiplier", "dry_base", "dry_allowed_length"]
+            .into_iter().filter(|k| m.subcommand_matches("serve").is_some_and(|sm| sm.value_source(k) == Some(clap::parser::ValueSource::CommandLine))).map(String::from).collect();
+        let Some(Cmd::Serve { engine, .. }) = <Cli as clap::FromArgMatches>::from_arg_matches(&m)?.cmd else { unreachable!("the arguments start with serve") };
+        entries.push(RouterEntry { alias: alias.clone(), model, engine, ctx_given, forced });
+    }
+    Ok((out, Some((path, entries))))
 }
 
 /// The lines of a preset: (line number, name, values). A value is a number, `true`/`false`, a word, a string in `"`
@@ -2075,13 +2165,43 @@ fn parse_preset(text: &str) -> anyhow::Result<Vec<(usize, String, Vec<String>)>>
     let mut out = vec![];
     for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         if l.is_empty() || l.starts_with('#') { continue }
-        let (k, v) = l.split_once('=').with_context(|| format!("line {n}: `name = value`, not {l:?}"))?;
-        let k = k.trim();
-        anyhow::ensure!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)), "line {n}: bad name {k:?}");
-        let vals = preset_values(v.trim()).with_context(|| format!("line {n}: bad value {:?}", v.trim()))?;
-        out.push((n, k.to_string(), vals));
+        out.push(preset_line(n, l)?);
     }
     Ok(out)
+}
+
+/// One `name = value` line `l` (trimmed, line number `n`) of a preset.
+fn preset_line(n: usize, l: &str) -> anyhow::Result<(usize, String, Vec<String>)> {
+    let (k, v) = l.split_once('=').with_context(|| format!("line {n}: `name = value`, not {l:?}"))?;
+    let k = k.trim();
+    anyhow::ensure!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)), "line {n}: bad name {k:?}");
+    let vals = preset_values(v.trim()).with_context(|| format!("line {n}: bad value {:?}", v.trim()))?;
+    Ok((n, k.to_string(), vals))
+}
+
+/// The lines of a `--router` file: those above the first section, and the sections as (header line, name, its lines).
+/// A line is as `parse_preset` gives it. A header is `[name]` or `["name"]`/`['name']`, optionally followed by a `#`
+/// comment.
+fn parse_router(text: &str) -> anyhow::Result<(Vec<(usize, String, Vec<String>)>, Vec<(usize, String, Vec<(usize, String, Vec<String>)>)>)> {
+    let (mut top, mut out): (Vec<_>, Vec<(usize, String, Vec<(usize, String, Vec<String>)>)>) = (vec![], vec![]);
+    for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
+        if l.is_empty() || l.starts_with('#') { continue }
+        if l.starts_with('[') && !l.contains('=') {
+            let bad = || anyhow::anyhow!("line {n}: `[name]`, not {l:?}");
+            let (name, rest) = l[1..].split_once(']').ok_or_else(bad)?;
+            let rest = rest.trim();
+            anyhow::ensure!(rest.is_empty() || rest.starts_with('#'), "line {n}: `[name]`, not {l:?}");
+            let name = name.trim();
+            let name = ['"', '\''].iter().find_map(|q| name.strip_prefix(*q).and_then(|x| x.strip_suffix(*q))).unwrap_or(name);
+            anyhow::ensure!(!name.is_empty() && !name.chars().any(char::is_control), "line {n}: bad section name {name:?}");
+            anyhow::ensure!(!out.iter().any(|x| x.1 == name), "line {n}: [{name}] is given twice");
+            out.push((n, name.to_string(), vec![]));
+            continue;
+        }
+        let line = preset_line(n, l)?;
+        match out.last_mut() { Some(s) => s.2.push(line), None => top.push(line) }
+    }
+    Ok((top, out))
 }
 
 fn preset_values(v: &str) -> Option<Vec<String>> {
@@ -2138,7 +2258,9 @@ fn cli_command() -> clap::Command {
 }
 
 fn start() -> anyhow::Result<()> {
-    let m = cli_command().get_matches_from(expand_preset(std::env::args_os().collect())?);
+    let (args, router) = expand_router(std::env::args_os().collect())?;
+    if let Some(r) = router { let _ = ROUTER.set(r); }
+    let m = cli_command().get_matches_from(expand_preset(args)?);
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -2151,9 +2273,9 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
+        let Some(Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
-        let r = run(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine });
+        let r = run(Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, engine });
         if let Err(e) = &r {
             say!("error: {e:#}\npress Enter to close");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -2864,16 +2986,33 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             r.finish()?;
         }
-        Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
+        Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
+            // What `ds_env` set, so a `--router` load can start from it again.
+            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
+            let dir = models_dir.unwrap_or_else(models_dir_default);
+            // `--router`: find each model's file, downloading what is not on disk, before the server listens.
+            let mut routed = Vec::new();
+            if router.is_some() && let Some((file, entries)) = ROUTER.get() {
+                for r in entries {
+                    let mut e = r.engine.clone();
+                    e.parallel = host.parallel;
+                    let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
+                    let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
+                    if let Some(o) = routed.iter().find(|o: &&Routed| o.path == path) { anyhow::bail!("{}: [{}] and [{}] both load {}: one section per model file", file.display(), o.alias, r.alias, path.display()); }
+                    say!("router: {} = {}", r.alias, path.display());
+                    routed.push(Routed { alias: r.alias.clone(), path, engine: e, ctx_given: r.ctx_given, forced: r.forced.clone() });
+                }
+            }
+            let routed = std::sync::Arc::new(routed);
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
@@ -2919,8 +3058,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
-            let (dir, extra) = (models_dir.unwrap_or_else(models_dir_default), std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default());
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone()));
+            let extra = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -3116,8 +3255,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
                             if who.as_ref().is_some_and(|w| w.admin) {
                                 let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
-                                for (_, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap()) {
-                                    let id = stem(&p);
+                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
+                                    let id = if offer.3.iter().any(|r| r.path == p) { id } else { stem(&p) };
                                     if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
                                 }
                             }
@@ -3162,13 +3301,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path };
+                slot_dir: host.slot_save_path, routed };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
+            // `--router`: the flags of the command line and the file's shared flags, for the models without a section, and `--ctx` as given.
+            let base = engine.clone();
+            let ctx0 = rusting_strata::CTX.load(Relaxed);
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
@@ -3187,6 +3329,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         _ => return Ok(()),
                     },
                 };
+                // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
+                // a model without a section; this load's options from the page go on top. The page's projector choices stay.
+                if !s.routed.is_empty() {
+                    let r = s.routed.iter().find(|r| r.path == p);
+                    let aux = std::mem::take(&mut engine.aux);
+                    engine = r.map_or_else(|| base.clone(), |r| r.engine.clone());
+                    engine.aux = aux;
+                    // SAFETY: between loads, as `set_kv_env_for` below; no model thread runs.
+                    for (k, v) in &env0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
+                    engine.ds_env()?;
+                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                    rusting_strata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
+                }
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
                 let (old, old_ctx) = (engine.clone(), rusting_strata::CTX.load(Relaxed));
                 let o = s.opts.lock().unwrap().take();
@@ -3201,7 +3356,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The n-gram table the page chose for this model, else `--ple`. `Gguf::open` and calibrate's runs read it.
                 let aux = engine.set_aux(&o, &p);
                 // SAFETY: as `set_kv_env_for` above, between loads.
-                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
+                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(engine.ple.as_deref().map(|p| p.as_os_str())).or(ple0.as_deref()) {
                     Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                     None => unsafe { std::env::remove_var("STRATA_PLE") },
                 }
@@ -4719,6 +4874,9 @@ fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim
 /// A model `serve` has loaded.
 struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
 
+/// A model of `serve --router`, its file found (`resolve_model`).
+struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, forced: Vec<String> }
+
 /// What `serve` keeps across model loads.
 struct Serving {
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
@@ -4738,6 +4896,8 @@ struct Serving {
     model: Option<PathBuf>,
     /// GGUF files outside the models folder that `/api/load` was given as `path`, offered until the server stops.
     extra: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// `--router`: its models in file order (empty without it).
+    routed: std::sync::Arc<Vec<Routed>>,
     /// The Hugging Face download running on its own thread, or the last one.
     dl: std::sync::Arc<std::sync::Mutex<hf::Progress>>,
     stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
@@ -4835,9 +4995,12 @@ impl Serving {
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
     fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load(Relaxed) == 0 }
-    /// The model's name in `/v1/models` and the replies: `--alias`, else the file name without `.gguf`.
-    fn name(&self, p: &Path) -> String { self.alias.clone().unwrap_or_else(|| stem(p)) }
-    fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap()) }
+    /// The model's name in `/v1/models` and the replies: its `--router` alias, else `--alias`, else the file name without
+    /// `.gguf`.
+    fn name(&self, p: &Path) -> String {
+        self.routed.iter().find(|r| r.path == p).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(p))
+    }
+    fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
     /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
@@ -5284,14 +5447,72 @@ fn model_name(file: &str) -> String {
 }
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
-/// files `/api/load` was given by path, if they are elsewhere.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
+/// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
+/// their aliases.
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, PathBuf, u64)> {
     let mut v = serve::list_models(dir);
     for m in serve::cached_models() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
         if !v.iter().any(|x| &x.1 == p) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
     }
+    for r in routed.iter().rev() {
+        let n = match v.iter().position(|x| x.1 == r.path) { Some(i) => v.remove(i).2, None => std::fs::metadata(&r.path).map_or(0, |m| m.len()) };
+        v.insert(0, (r.alias.clone(), r.path.clone(), n));
+    }
     v
+}
+
+/// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
+/// Face model, `owner/repo/file.gguf` or `owner/repo:TAG` (the one model file whose name holds TAG, in any case), from
+/// the hub cache or the models folder `dir`, else downloaded into `dir` as the page's downloads are.
+fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let p = base.join(model);
+    if p.is_file() { return Ok(p); }
+    let (repo, file, tag) = match model.split_once(':') {
+        Some((repo, tag)) => (repo, None, tag),
+        None => match model.match_indices('/').nth(1) { Some((i, _)) => (&model[..i], Some(&model[i + 1..]), ""), None => (model, None, "") },
+    };
+    anyhow::ensure!(hf::valid_repo(repo) && (file.is_some_and(|f| f.ends_with(".gguf")) || !tag.is_empty()),
+        "{model}: no such file ({}), and not a Hugging Face model (owner/repo/file.gguf or owner/repo:Q4_K_M)", p.display());
+    let hub = serve::cached_models();
+    let (prefix, owner) = (format!("hf/{repo}/"), repo.split('/').next().unwrap_or_default());
+    let local = |f: &str| hub.iter().find(|m| m.0.strip_prefix(&prefix) == Some(f)).map(|m| m.1.clone())
+        .or_else(|| { let n = hf::local_name(f)?; [dir.join(owner).join(n), dir.join(n)].into_iter().find(|p| p.is_file()) });
+    let file = match file {
+        Some(f) => f.to_string(),
+        None => {
+            let t = tag.to_ascii_lowercase();
+            let has = |f: &str| f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase().contains(&t);
+            // Offline first: the repo's one file with the tag in the hub cache.
+            let cached: Vec<&str> = hub.iter().filter_map(|m| m.0.strip_prefix(&prefix)).filter(|f| has(f)).collect();
+            if let [f] = cached[..] { f.to_string() } else {
+                let all = hf::list(repo)?;
+                let hits: Vec<&str> = all.iter().map(|x| x.0.as_str()).filter(|f| has(f)).collect();
+                match hits[..] {
+                    [f] => f.to_string(),
+                    [] => anyhow::bail!("{repo} has no model file with {tag:?} in its name: {}", all.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")),
+                    _ => anyhow::bail!("{tag:?} is in several file names of {repo} ({}): give owner/repo/file.gguf", hits.join(", ")),
+                }
+            }
+        }
+    };
+    if let Some(p) = local(&file) { return Ok(p); }
+    say!("downloading {file} of {repo} into {}", dir.display());
+    let progress = std::sync::Mutex::new(hf::Progress::default());
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| hf::download(repo, &file, dir, &progress));
+        let mut last = Instant::now();
+        while !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(200));
+            if last.elapsed() >= Duration::from_secs(10) {
+                last = Instant::now();
+                let g = progress.lock().unwrap();
+                say!("downloading {file}: {} of {} MiB", g.done >> 20, g.total >> 20);
+            }
+        }
+        h.join().expect("download thread")
+    })?;
+    local(&file).with_context(|| format!("{repo} {file}: downloaded, but not in {}", dir.display()))
 }
 
 fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
@@ -5800,6 +6021,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
             req.think = think;
             if e.force_sampling { req.drop_sampling(); }
+            else if let Some(r) = s.routed.iter().find(|r| r.path == l.path) { req.drop_sampling_of(&r.forced); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str, drafts: &str| {
@@ -6263,6 +6485,76 @@ mod name_tests {
 
 #[cfg(test)]
 mod preset_tests {
+    #[test]
+    fn router_file_has_sections() {
+        let (top, v) = super::parse_router("# x\nctx = 4096\n\n[\"fast one\"] # note\nmodel = \"a.gguf\"\n[big]\nmodel = 'b.gguf'\ndevice = [0, 1]\n").unwrap();
+        let top: Vec<_> = top.into_iter().map(|(_, k, v)| (k, v.join(","))).collect();
+        let v: Vec<_> = v.into_iter().map(|(_, name, l)| (name, l.into_iter().map(|(_, k, v)| (k, v.join(","))).collect::<Vec<_>>())).collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(top, [(s("ctx"), s("4096"))]);
+        assert_eq!(v, [(s("fast one"), vec![(s("model"), s("a.gguf"))]),
+            (s("big"), vec![(s("model"), s("b.gguf")), (s("device"), s("0,1"))])]);
+        for bad in ["[a]\nctx\n", "[a]\n[a]\n", "[]\n", "[a\n", "[a] x\n"] { assert!(super::parse_router(bad).is_err(), "{bad}"); }
+    }
+    #[test]
+    fn router_sections_override_shared_flags_and_the_command_line_overrides_both() {
+        let p = std::env::temp_dir().join(format!("strata-router-{}.toml", std::process::id()));
+        std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\naddr = \"127.0.0.1:9000\"\ngpu = true\nvram-margin = 1024\n\n[small]\nmodel = \"s.gguf\"\nctx = 16384\nkv = \"q4\"\ntemp = 0.3\n\n[big]\nmodel = \"b.gguf\"\ndevice = [0, 1]\n").unwrap();
+        let f = p.to_str().unwrap();
+        let args = |extra: &[&str]| ["rustingstrata", "serve", "--router", f].iter().chain(extra).map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let (out, r) = super::expand_router(args(&["--kv", "f16"])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--addr=127.0.0.1:9000", "--gpu", "--vram-margin=1024", "--router", f, "--kv", "f16"]);
+        let (file, e) = r.unwrap();
+        assert_eq!(file, p);
+        let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
+        assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
+        assert_eq!((e[0].engine.temp, e[1].engine.temp), (0.3, 0.0), "a section's sampling flag reaches its model only");
+        assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
+        let mut req = super::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"temperature":1.0,"top_p":0.5}"#).unwrap();
+        req.drop_sampling_of(&e[0].forced);
+        assert_eq!((req.temperature, req.top_p), (None, Some(0.5)), "a forced flag drops the request's value and no other");
+        assert!(e.iter().all(|e| e.engine.gpu && e.engine.vram_margin == ["1024"]), "the server's flags above the sections reach every model");
+        for (text, msg) in [
+            ("[a]\nmodel = \"a.gguf\"\naddr = \"x:1\"\n", "`addr` is a flag of the server"),
+            ("[a]\nctx = 1\n", "needs `model"),
+            ("model = \"a.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "cannot go above the first [name]"),
+            ("ple = \"t.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`ple` cannot go above the first [name]"),
+            ("draft-model = \"d.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`draft-model` cannot go above the first [name]"),
+            ("mtp-model = \"d.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`mtp-model` cannot go above the first [name]"),
+            ("mmproj = \"none\"\n[a]\nmodel = \"a.gguf\"\n", "`mmproj` cannot go above the first [name]"),
+            ("lora = \"l.gguf:1\"\n[a]\nmodel = \"a.gguf\"\n", "`lora` cannot go above the first [name]"),
+            ("ctx = 1\n", "no [name] section"),
+            ("[a]\nmodel = \"a.gguf\"\nctxx = 1\n", "`ctxx` is not a flag of serve"),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let err = super::expand_router(args(&[])).err().expect(text);
+            assert!(format!("{err:#}").contains(msg), "{text}: {err:#}");
+        }
+        for line in ["gpu = true", "backend = \"vulkan\"", "pin = true", "vram-margin = 512", "addr = \"x:1\""] {
+            std::fs::write(&p, format!("[a]\nmodel = \"a.gguf\"\n{line}\n")).unwrap();
+            let err = super::expand_router(args(&[])).err().expect(line);
+            assert!(format!("{err:#}").contains("is a flag of the server: put it above the first [name]"), "{line}: {err:#}");
+        }
+        assert!(super::expand_router(args(&["--preset", "x.toml"])).is_err());
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--router", f, "--model", "m.gguf"]).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+    #[test]
+    fn router_models_resolve_and_are_listed_by_alias() {
+        let d = std::env::temp_dir().join(format!("strata-router-models-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("owner")).unwrap();
+        for f in ["a.gguf", "b.gguf", "owner/x-Q4_K_M.gguf"] { std::fs::write(d.join(f), b"GGUF").unwrap(); }
+        assert_eq!(super::resolve_model("a.gguf", &d, std::path::Path::new("/nonexistent")).unwrap(), d.join("a.gguf"));
+        assert_eq!(super::resolve_model("owner/repo/x-Q4_K_M.gguf", std::path::Path::new(""), &d).unwrap(), d.join("owner/x-Q4_K_M.gguf"));
+        let err = super::resolve_model("missing.gguf", &d, &d).unwrap_err();
+        assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, forced: vec![] }];
+        let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
+        assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn parses_values() {
         let v = super::parse_preset("# x\nctx = 4096\nkv = \"q8\" # note\nmodel = 'C:\\m.gguf'\ndevice = [0, 1]\nx_y = true\n").unwrap();

@@ -685,7 +685,7 @@ pub fn shard(n: &str) -> Option<(&str, u32)> {
     shard_parts(n).map(|(stem, i, _)| (stem, i))
 }
 
-fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
+pub(crate) fn shard_parts(n: &str) -> Option<(&str, u32, u32)> {
     let (head, total) = n.strip_suffix(".gguf")?.rsplit_once("-of-")?;
     let (stem, i) = head.rsplit_once('-')?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
@@ -852,6 +852,26 @@ impl ChatRequest {
     pub fn drop_sampling(&mut self) {
         (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
             self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+    }
+
+    /// `serve --router`: forget the request's sampling fields for the flags (`temp`, `top_k`, ...) the router file set.
+    pub fn drop_sampling_of(&mut self, flags: &[String]) {
+        for f in flags {
+            match f.as_str() {
+                "temp" => self.temperature = None,
+                "top_k" => self.top_k = None,
+                "top_p" => self.top_p = None,
+                "min_p" => self.min_p = None,
+                "presence_penalty" => self.presence_penalty = None,
+                "frequency_penalty" => self.frequency_penalty = None,
+                "repeat_penalty" => self.repeat_penalty = None,
+                "penalty_last_n" => self.penalty_last_n = None,
+                "dry_multiplier" => self.dry_multiplier = None,
+                "dry_base" => self.dry_base = None,
+                "dry_allowed_length" => self.dry_allowed_length = None,
+                _ => {}
+            }
+        }
     }
 }
 
