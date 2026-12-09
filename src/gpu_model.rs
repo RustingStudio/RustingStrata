@@ -257,8 +257,9 @@ impl Parked {
     }
 }
 
-fn prompt_cache_key(pk: &Parked) -> u64 {
+fn prompt_cache_key(pk: &Parked, fingerprint: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint.hash(&mut h);
     pk.owner.hash(&mut h);
     pk.ids.hash(&mut h);
     pk.sys.hash(&mut h);
@@ -3164,13 +3165,26 @@ impl<'a> GpuModel<'a> {
     /// are shared by `Arc`, so this documents no GB-sized duplication and never blocks the request on disk.
     pub fn save_prompt_cache(&mut self) -> anyhow::Result<()> {
         let Some(path) = self.prompt_cache_path.clone() else { return Ok(()) };
-        if self.parked.is_empty() || !self.prompt_cache_dir { return Ok(()) }
+        if self.parked.is_empty() { return Ok(()) }
+        let fingerprint = self.prompt_cache_fingerprint();
+        if !self.prompt_cache_dir {
+            // Preserve the legacy single-file format for users who passed a file path.
+            let mut entries: Vec<&Parked> = Vec::new();
+            let mut bytes = 0u64;
+            for pk in &self.parked {
+                let n = pk.bytes() as u64;
+                if entries.len() >= self.prompt_cache_max_entries || bytes.saturating_add(n) > self.prompt_cache_max_bytes { break; }
+                bytes += n;
+                entries.push(&**pk);
+            }
+            return self.write_states(&path, &entries);
+        }
         let Some(tx) = self.prompt_cache_tx.as_ref() else { return Ok(()) };
         // A bounded writer queue is the backpressure: if the writer is still streaming a prior state, the next
         // request skips persistence instead of piling another GB into memory or disk.
         let states: Vec<_> = self.parked.iter().cloned().collect();
         for pk in states {
-            let key = prompt_cache_key(&pk);
+            let key = prompt_cache_key(&pk, fingerprint);
             let file = prompt_cache_file(&path, key);
             if file.exists() { continue; }
             let bytes = pk.bytes() as u64;
@@ -3178,7 +3192,7 @@ impl<'a> GpuModel<'a> {
             let job = PromptCacheJob {
                 path: file.clone(),
                 state: Arc::clone(&pk),
-                fingerprint: self.prompt_cache_fingerprint(),
+                fingerprint,
                 bytes_per_sec: self.prompt_cache_bytes_per_sec,
                 max_bytes: self.prompt_cache_max_bytes,
                 max_entries: self.prompt_cache_max_entries,
@@ -3204,6 +3218,12 @@ impl<'a> GpuModel<'a> {
 
     fn load_prompt_cache_dir(&mut self, path: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(path)?;
+        // A .tmp file is a writer or process that did not finish; it is not a cache state.
+        for e in std::fs::read_dir(path)? {
+            let p = e?.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("tmp") { let _ = std::fs::remove_file(p); }
+        }
+        evict_prompt_cache(path, self.prompt_cache_max_bytes, self.prompt_cache_max_entries)?;
         let mut files = vec![];
         for e in std::fs::read_dir(path)? {
             let e = e?;
@@ -3252,7 +3272,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
-    /// New caches are directories of per-state files; a legacy single file is loaded read-only and never rewritten.
+    /// New caches are directories of per-state files; a legacy single file is loaded and still rewritten as one file.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         self.prompt_cache_path = Some(path.to_path_buf());
         self.prompt_cache_max_bytes = env_usize("STRATA_PROMPT_CACHE_MAX_MB").unwrap_or(2048) as u64 * 1048576;
