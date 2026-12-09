@@ -1073,11 +1073,8 @@ fn status_worker() {
             if r.mode == Mode::Inference {
                 if let Some(line) = speed_line(
                     p_total,
-                    d_total,
                     dp,
-                    dd,
                     now.duration_since(r.started).as_secs_f64(),
-                    secs,
                 ) {
                     crate::say!("{line}");
                 }
@@ -1181,15 +1178,7 @@ fn format_duration(d: Duration) -> String {
 /// The prefill speed line from the tokens of this run (`dp`), those since the last line (`np`), and the seconds the
 /// prompt tokens took. None when nothing ran. Decode progress is not logged; the completed request reports its
 /// decode speed once.
-fn speed_line(
-    dp: usize,
-    dd: usize,
-    np: usize,
-    nd: usize,
-    prefill_s: f64,
-    window_s: f64,
-) -> Option<String> {
-    let _ = (dd, nd, window_s);
+fn speed_line(dp: usize, np: usize, prefill_s: f64) -> Option<String> {
     (np > 0).then(|| {
         format!(
             "prefill: {:.1} tok/s, {dp} tok",
@@ -1613,15 +1602,14 @@ mod tests {
             c.len() == 10 && c.starts_with('[') && c.ends_with(']') && c.as_bytes()[3] == b':',
             "{c}"
         );
-        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0), None);
+        assert_eq!(speed_line(0, 0, 0.0), None);
         assert_eq!(
-            speed_line(1000, 0, 500, 0, 4.0, 2.0).as_deref(),
+            speed_line(1000, 500, 4.0).as_deref(),
             Some("prefill: 250.0 tok/s, 1000 tok")
         );
         // A prompt chunk still running: no new prompt tokens, no line.
-        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0), None);
+        assert_eq!(speed_line(1000, 0, 4.0), None);
         // Decode progress is not logged.
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0), None);
         assert_eq!(server_average_status(0, "PREFILL", 0, 0.0), "");
         assert!(server_average_status(1, "PREFILL", 24, 2.0).contains("AVG PREFILL · 12.0 tok/s"));
         assert!(server_last_status("DECODE", 8, 2.0).contains("LAST 8 tokens · 4.0 tok/s · 2.00s"));
