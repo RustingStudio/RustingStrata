@@ -137,3 +137,59 @@ fn speculative_ngram_and_dspark_match_greedy() {
     assert!(m.drafts.0 > 0, "DSpark proposed no drafts");
     same_up_to_tie("DSpark", &got, &want, &logits);
 }
+
+/// Inkling 2's own paged KV streaming driver end to end: with `STRATA_KV_STREAM=1` the full-attention layers
+/// run through the pool (`paged_kvrt`) — per-layer stream-ins + page tables via `layer_table`, plus eviction
+/// with write-back + reload under a resident budget too small to hold the prompt. The greedy continuation
+/// must match the contiguous caches' run of the same tokens (up to a tie): this is the coverage that was
+/// missing when the ring-bank collision shipped — no test drove Inkling 2 with --kv-stream. Needs
+/// `STRATA_INKLING2_MODEL` + `STRATA_DS_GPU=1`; runs on Vulkan or HIP (`STRATA_DS_BACKEND`).
+#[test]
+fn paged_kv_stream_matches_contiguous() {
+    let Some(g) = open() else { return };
+    if std::env::var("STRATA_DS_GPU").as_deref() != Ok("1") {
+        eprintln!("SKIP: STRATA_DS_GPU is not 1 (the paged pool lives on the device)");
+        return;
+    }
+    let _lock = common::gpu_lock();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    // A short prompt + few steps: the 9.9 GB model won't fit twice in a 16 GB card with other processes
+    // running, so drop each model before loading the next. The resident budget (8 MiB) is small enough
+    // that even a 100-token prompt evicts + streams.
+    let toks = tok.encode(&format!("{HEAD}{}<|end_message|>", "The capital of France is Paris.".repeat(8))).unwrap();
+    const STEPS: usize = 2;
+    let argmax = |logits: &[f32]| rusting_strata::ops::argmax(logits) as u32;
+
+    // The contiguous reference: the greedy tokens + their logits at every step.
+    let (mut want, mut want_logits) = (vec![], vec![]);
+    {
+        let mut m = Inkling2Model::new_with_ctx(&g, 512).unwrap();
+        let mut logits = m.prefill(&toks);
+        for s in 0..=STEPS {
+            want.push(argmax(&logits));
+            want_logits.push(logits.clone());
+            if s < STEPS { logits = m.step(want[s]); }
+        }
+        drop(m);  // Free the GPU before loading the paged model.
+    }
+
+    // The paged run: the pool with a small resident budget, the same tokens fed, the same record.
+    let (mut got, mut got_logits) = (vec![], vec![]);
+    {
+        unsafe { std::env::set_var("STRATA_KV_STREAM", "1"); std::env::set_var("STRATA_KV_RESIDENT_MIB", "8"); }
+        let r = (|| -> anyhow::Result<()> {
+            let mut m = Inkling2Model::new_with_ctx(&g, 512)?;
+            let mut logits = m.prefill(&toks);
+            for s in 0..=STEPS {
+                got.push(argmax(&logits));
+                got_logits.push(logits.clone());
+                if s < STEPS { logits = m.step(want[s]); }
+            }
+            Ok(())
+        })();
+        unsafe { std::env::remove_var("STRATA_KV_STREAM"); std::env::remove_var("STRATA_KV_RESIDENT_MIB"); }
+        r.unwrap();
+    }
+
+    same_up_to_tie("paged kv-stream", &got, &want, &got_logits);
+}
