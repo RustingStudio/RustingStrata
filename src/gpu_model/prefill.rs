@@ -1186,7 +1186,11 @@ impl GpuModel<'_> {
                             attended.extend(0..n_kv);
                         }
                         attended.extend(self.pos..self.pos + t);
-                        if win > 0 { attended.extend((n_kv - win)..n_kv); }
+                        // The window's tail. `win` can exceed the context so far (the first chunk of a layer whose
+                        // window is wider than the prompt): subtracting naively underflows usize — a panic in a debug
+                        // build, and a wrapped start that yields an empty range in release, silently dropping the tail.
+                        // Saturating gives the window's intended meaning there: it covers everything so far.
+                        if win > 0 { attended.extend((n_kv.saturating_sub(win))..n_kv); }
                         self.paged_table_for(pl, &attended, n_kv)?;
                         g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
                             at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
