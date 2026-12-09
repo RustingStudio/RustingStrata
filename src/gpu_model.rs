@@ -3177,6 +3177,7 @@ impl<'a> GpuModel<'a> {
                 bytes += n;
                 entries.push(&**pk);
             }
+            if entries.is_empty() { return Ok(()) }
             return self.write_states(&path, &entries);
         }
         let Some(tx) = self.prompt_cache_tx.as_ref() else { return Ok(()) };
