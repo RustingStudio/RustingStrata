@@ -355,15 +355,21 @@ fn evict_prompt_cache(dir: &Path, max_bytes: u64, max_entries: usize) -> anyhow:
 }
 
 fn write_prompt_cache_job(job: PromptCacheJob) -> anyhow::Result<()> {
-    if job.state.bytes() as u64 > job.max_bytes { return Ok(()); }
+    if job.state.bytes() as u64 > job.max_bytes {
+        crate::say!("warning: prompt cache state is {} B, over the {} B limit; not cached", job.state.bytes(), job.max_bytes);
+        return Ok(());
+    }
     let dir = job.path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = job.path.with_extension("tmp");
     let run = (|| -> anyhow::Result<()> {
         let f = std::fs::File::create(&tmp)?;
-        let mut w = GuardedWriter::new(f, job.bytes_per_sec);
+        let raw = GuardedWriter::new(f, job.bytes_per_sec);
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, raw);
         write_states_to(&mut w, job.fingerprint, &[&job.state])?;
-        w.finish()?;
+        w.flush()?;
+        let raw = w.into_inner().map_err(|e| e.into_error())?;
+        raw.finish()?;
         std::fs::rename(&tmp, &job.path)?;
         evict_prompt_cache(dir, job.max_bytes, job.max_entries)
     })();
@@ -3188,10 +3194,11 @@ impl<'a> GpuModel<'a> {
     fn start_prompt_cache_writer(&mut self) {
         if self.prompt_cache_tx.is_some() { return; }
         let (tx, rx) = sync_channel(1);
-        if std::thread::Builder::new().name("prompt-cache-writer".into())
-            .spawn(move || prompt_cache_writer(rx)).is_ok()
+        match std::thread::Builder::new().name("prompt-cache-writer".into())
+            .spawn(move || prompt_cache_writer(rx))
         {
-            self.prompt_cache_tx = Some(tx);
+            Ok(_) => self.prompt_cache_tx = Some(tx),
+            Err(e) => crate::say!("warning: could not start prompt-cache writer: {e:#}"),
         }
     }
 
