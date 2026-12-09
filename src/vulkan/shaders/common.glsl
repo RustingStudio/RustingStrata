@@ -33,7 +33,12 @@ float fdiv(float a, float b) {
 }
 // Quantizer reciprocals on wave64 and AMD wave32: a correctly rounded double division keeps values on a
 // roundEven() tie from moving by one int8 step. Non-AMD wave32 keeps the fdiv path that its kernels were tuned with.
+#ifdef NO_FP64
+// Built with -DNO_FP64 for devices without shaderFloat64 (Intel Arc): no double anywhere, so the division is fdiv.
+float rcp_d(float a, float b) { return fdiv(a, b); }
+#else
 float rcp_d(float a, float b) { return (W64 || RCP_D) ? float(double(a) / double(b)) : fdiv(a, b); }
+#endif
 float sqrt_(float x) { float s = sqrt(x); precise float r = fma(fma(-s, s, x), fdiv(0.5, s), s); return x > 0.0 && !isinf(x) ? r : s; }
 
 // expf as CUDA compiles it (its PTX): x = j ln2 + r with j from a rounded-down fma, then ex2.approx(r) * 2^j.
@@ -230,6 +235,61 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
     return uvec2(packFloat2x16(a), packFloat2x16(z));
 }
 
+#ifdef NO_FP64
+// The same sin and cos without double, for devices without shaderFloat64: float-float ("double-float") arithmetic, a pair
+// (hi, lo) of floats holding about 48 bits, built from fma-exact products. `precise` keeps the compiler from
+// reassociating the error terms away. The push constant `ts` is that pair (the host splits the f64 into hi and lo).
+#define POS_T float
+#define TS_T vec2
+#define TS_OF_F32(x) vec2((x), 0.0)
+vec2 df_fast_sum(float a, float b) { precise float s = a + b; precise float e = b - (s - a); return vec2(s, e); }  // |a| >= |b|
+vec2 df_two_sum(float a, float b) {
+    precise float s = a + b; precise float v = s - a; precise float e = (a - (s - v)) + (b - v);
+    return vec2(s, e);
+}
+// No fma anywhere in here: it is a GLSL.std.450 extended instruction, which `precise` (SPIR-V NoContraction, arithmetic
+// instructions only) cannot cover, and Mesa's optimizer merges two fmas sharing a factor into one (a.y * b + (a.x * b - p)
+// becomes (a.y + a.x) * b - p), which drops the low part. The exact product error is Dekker's, from Veltkamp splits.
+vec2 df_split(float a) { precise float t = 4097.0 * a; precise float hi = t - (t - a); precise float lo = a - hi; return vec2(hi, lo); }
+vec2 df_two_prod(float a, float b) {
+    precise float p = a * b;
+    vec2 sa = df_split(a), sb = df_split(b);
+    precise float e = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
+    return vec2(p, e);
+}
+vec2 df_add(vec2 a, vec2 b) { vec2 s = df_two_sum(a.x, b.x); precise float e = s.y + (a.y + b.y); return df_fast_sum(s.x, e); }
+vec2 df_mul(vec2 a, vec2 b) {
+    vec2 p = df_two_prod(a.x, b.x); precise float e = p.y + (a.x * b.y + a.y * b.x);
+    return df_fast_sum(p.x, e);
+}
+vec2 df_mulf(vec2 a, float b) { vec2 p = df_two_prod(a.x, b); precise float e = p.y + a.y * b; return df_fast_sum(p.x, e); }
+// pi / 2 as three floats (about 72 bits) and the Taylor coefficients 1 / (2j (2j + 1)) and 1 / ((2j - 1) 2j), j = 1..8.
+const float PIO2_1 = 1.57079637, PIO2_2 = -4.37113883e-08, PIO2_3 = -1.71512451e-15;
+const vec2 ROPE_S[8] = vec2[8](vec2(0.166666672, -4.96705388e-09), vec2(0.0500000007, -7.45058071e-10), vec2(0.0238095243, -4.43486942e-10), vec2(0.013888889, -1.03480287e-10), vec2(0.0090909088, 2.87863344e-10), vec2(0.00641025649, -8.3580233e-11), vec2(0.00476190494, -1.81829649e-10), vec2(0.0036764706, -1.36959203e-11));
+const vec2 ROPE_C[8] = vec2[8](vec2(0.5, 0.0), vec2(0.0833333358, -2.48352694e-09), vec2(0.0333333351, -1.73846881e-09), vec2(0.0178571437, -7.982765e-10), vec2(0.0111111114, -2.69048755e-10), vec2(0.0075757578, -2.25775176e-10), vec2(0.00549450563, -1.38163245e-10), vec2(0.00416666688, -2.17308602e-10));
+void rope_cs(float pos, vec2 ts, uint i, out float sn, out float cs) {
+    vec2 f = vec2(1.0, 0.0), b = ts;
+    for (uint e = i; e > 0; e >>= 1, b = df_mul(b, b)) if ((e & 1) != 0) f = df_mul(f, b);
+    vec2 theta = df_mulf(f, pos);
+    float k = roundEven(theta.x * 0.63661977236758134);  // 2 / pi; pos < 2^24, so k is exact
+    vec2 y = df_add(theta, -df_two_prod(k, PIO2_1));
+    y = df_add(y, -df_two_prod(k, PIO2_2));
+    precise float k3 = -k * PIO2_3;
+    y = df_add(y, vec2(k3, 0.0));
+    vec2 y2 = df_mul(y, y);
+    vec2 s = vec2(1.0, 0.0), c = vec2(1.0, 0.0);  // Taylor to y^17 and y^16 on |y| <= pi / 4
+    for (int j = 8; j >= 1; j--) {
+        s = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_S[j - 1]), s));
+        c = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_C[j - 1]), c));
+    }
+    s = df_mul(s, y);
+    int q = int(k) & 3;
+    sn = q == 0 ? s.x : q == 1 ? c.x : q == 2 ? -s.x : -c.x; cs = q == 0 ? c.x : q == 1 ? -s.x : q == 2 ? -c.x : s.x;
+}
+#else
+#define POS_T double
+#define TS_T double
+#define TS_OF_F32(x) double(x)
 // sin and cos of theta = pos * ts^i (ts = base^(-2 / n_rot) from the host) in f64, as the CPU and CUDA take them
 // (GLSL has no f64 pow, sin or cos).
 void rope_cs(double pos, double ts, uint i, out float sn, out float cs) {
@@ -245,6 +305,8 @@ void rope_cs(double pos, double ts, uint i, out float sn, out float cs) {
     int q = int(k) & 3;
     sn = float(q == 0 ? s : q == 1 ? c : q == 2 ? -s : -c); cs = float(q == 0 ? c : q == 1 ? -s : q == 2 ? -c : s);
 }
+
+#endif
 
 // Quantize x[0, n) (times sc * w[i] when w is not null, or silu(x) * u when u is not null) to int8 at q (as words, from word qo) with per-32 scales at
 // d[do_]; the whole workgroup takes part. As quant_x in kernels.cu; reading x, not an output just written, needs no
