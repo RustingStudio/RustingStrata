@@ -65,9 +65,9 @@ if not os.path.exists(a.bin):
 enc = tiktoken.get_encoding(a.encoding)
 # --filler and --model have no defaults baked in (they are machine-specific): take $STRATA_FILLER /
 # $STRATA_MODEL, or pass them. Both are required.
-if not a.filler:
-    sys.exit("no --filler and no $STRATA_FILLER: pass a large varied text whose tokens become the clutter pool")
-if not a.model or not os.path.exists(a.model):
+if not a.filler or not os.path.isfile(a.filler):
+    sys.exit(f"no --filler (or $STRATA_FILLER): {a.filler!r} is not a readable file — pass a large varied text whose tokens become the clutter pool")
+if not a.model or not os.path.isfile(a.model):
     sys.exit(f"no --model (or $STRATA_MODEL): {a.model!r} is not a readable GGUF")
 with open(a.filler, "r", encoding="utf-8") as f:
     filler = f.read()

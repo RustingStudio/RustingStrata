@@ -48,10 +48,11 @@ impl KvBus {
         let mut out: Vec<usize> = Vec::new();
         for &cell in attended {
             let page = pool.page_of(cell);
-            if !pool.is_resident(page) && !seen[page] {
-                seen[page] = true;
-                out.push(page);
-            }
+            // An attended cell past the context cannot name a page; dropping it keeps the bitmap in bounds rather
+            // than panicking on a caller that passed a cell beyond `ctx`.
+            if page >= pool.n_pages() || pool.is_resident(page) || seen[page] { continue; }
+            seen[page] = true;
+            out.push(page);
         }
         out
     }
@@ -85,6 +86,9 @@ impl KvBus {
     /// -1 - ring index of streamed ones". A page that is neither (not attended and not resident) gets `i32::MIN`.
     pub fn page_table(&self, pool: &KvStream, n_kv: usize) -> Vec<i32> {
         let n_pages = (n_kv + pool.page_size - 1) / pool.page_size;
+        // The table never describes a page the pool does not have: a `n_kv` past the context would otherwise index
+        // `is_resident`/`slot_of`/`page_ring` past their length.
+        let n_pages = n_pages.min(pool.n_pages());
         let mut out: Vec<i32> = Vec::with_capacity(n_pages);
         for p in 0..n_pages {
             if pool.is_resident(p) {
