@@ -798,8 +798,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let reasoning_effort = match raw_effort {
         Value::Null => None,
-        // "off" is Qwen4's name for "none"; the other families know only "none".
-        Value::String(s) => Some(match s.trim() { "off" => "none", t => t }.to_string()),
+        // "off" is Qwen4's name for "none" (some agents send "false" or "disabled"); the other families know only "none".
+        Value::String(s) => Some(match s.trim() { "off" | "false" | "disabled" => "none", t => t }.to_string()),
         Value::Number(n) => {
             let f = n.as_f64().context("reasoning_effort must be a finite number")?;
             Some(if f == 0.0 { "0".into() } else { format!("{f}") })
