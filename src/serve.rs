@@ -1582,3 +1582,14 @@ mod stats_tests {
         assert!(s.efforts.is_empty());
     }
 }
+
+#[cfg(test)]
+mod phase_request_tests {
+    #[test]
+    fn chat_request_parses_phase_temperatures() {
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"think_temperature":0.9,"answer_temperature":0.6}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
+    }
+}
