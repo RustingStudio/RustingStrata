@@ -55,19 +55,24 @@ void main() {
             svv[i + 2u] = float16_t(ok ? vb.x : 0.0); svv[i + 3u] = float16_t(ok ? vb.y : 0.0);
         }
         barrier();
-        if (live) for (uint r = 0; r < BK; r++) {
+        // Subgroup ops must run in uniform control flow. All four eight-lane groups in the subgroup execute every
+        // key iteration; a task that does not see this key masks its own softmax update.
+        for (uint r = 0; r < BK; r++) {
             uint k = k0 + r;
-            if (k > last_q || (p.win > 0 && k + uint(p.win) <= last_q) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
+            bool use = live && k <= last_q && !(p.win > 0 && k + uint(p.win) <= last_q)
+                && (uint64_t(p.qm) == 0 || qsa_bit(p.qm, p.mw, p.q_off + q, k));
             float s = 0.0;
             [[unroll]] for (uint j = 0; j < DP; j++) s += qv[j] * float(skv[r * HD + col0 + j]);
             s += subgroupShuffleXor(s, 1u);
             s += subgroupShuffleXor(s, 2u);
             s += subgroupShuffleXor(s, 4u);
-            float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
-            l = first ? e : fma(l, c, e);
-            first = false;
-            [[unroll]] for (uint j = 0; j < DP; j++) acc[j] = fma(e, float(svv[r * HD + col0 + j]), acc[j] * c);
-            m = mn;
+            if (use) {
+                float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
+                l = first ? e : fma(l, c, e);
+                first = false;
+                [[unroll]] for (uint j = 0; j < DP; j++) acc[j] = fma(e, float(svv[r * HD + col0 + j]), acc[j] * c);
+                m = mn;
+            }
         }
     }
     if (!live) return;
