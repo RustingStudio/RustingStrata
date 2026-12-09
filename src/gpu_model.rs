@@ -211,6 +211,23 @@ struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+
+    /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
+    /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
+    /// their lengths compare directly; a KV copy holds one row per token of its own state, so what must match is the
+    /// per-row width (the two states may hold different numbers of tokens).
+    fn same_shape(&self, other: &Parked) -> bool {
+        // A state with no tokens holds no rows, so a copy length says nothing about its width.
+        if self.ids.is_empty() || other.ids.is_empty() { return false }
+        self.parts.len() == other.parts.len()
+            && self.parts.iter().zip(&other.parts).all(|(x, y)| {
+                x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
+                    && x.kv.len() == y.kv.len()
+                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % self.ids.len() == 0
+                        && n.len() % other.ids.len() == 0
+                        && m.len() / self.ids.len() == n.len() / other.ids.len())
+            })
+    }
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -1658,6 +1675,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
@@ -1781,9 +1799,13 @@ impl<'a> GpuModel<'a> {
         }
         self.tail_mut().ext_draft_pend.clear();
         // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head { self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: an image prompt takes the drafters aside ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.forget_saved();
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
         if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
         let keys = p.cache_keys(hashes);
         let reused = self.cache_begin(&keys, keep)?;
@@ -1806,19 +1828,42 @@ impl<'a> GpuModel<'a> {
         let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
         let head = mtp.is_some() || dflash.is_some();
         // Back to the start size first, which the head's KV cache kept.
-        if head { self.reset()?; self.forget_saved(); }
+        if head {
+            crate::detail!("forget_saved: taking the drafters back after an image prompt ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
+            self.reset()?;
+            self.forget_saved();
+        }
         let t = self.tail_mut();
         (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
         Ok(())
     }
 
-    /// Drop the saved, parked and stashed states.
+    /// Drop the saved state and the stashes whose buffers an image prompt is about to change, so nothing is taken
+    /// back that no longer fits (`unstash` copies by position). The parked states stay: an image prompt takes the
+    /// draft head aside, which changes its own buffers, but a parked state belongs to whichever conversation parked
+    /// it, and `parked_fits` skips one whose buffers do not match rather than letting `unpark` fail the request.
     fn forget_saved(&mut self) {
         self.saved_ids.clear();
-        self.parked.clear();
         let mut p = Some(&mut *self);
         while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
     }
+
+    /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
+    /// anything; the selection asks it first, so a state that does not fit is skipped and left parked for a prompt
+    /// whose shape does fit, instead of being chosen and failing the whole request.
+    fn parts_fit(&self, parts: &[PartCopy], n: usize) -> bool {
+        if parts.len() != self.parts().count() { return false }
+        let mut q = self.parts();
+        parts.iter().all(|c| {
+            let Some(m) = q.next() else { return false };
+            let (slot, kv) = (m.slot(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+        })
+    }
+
+    /// `parts_fit` for a parked state.
+    fn parked_fits(&self, p: &Parked) -> bool { self.parts_fit(&p.parts, p.ids.len()) }
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
     fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
@@ -2460,6 +2505,11 @@ impl<'a> GpuModel<'a> {
 
     /// Number of prefix rows `prefill_image_with` would reuse from the saved, stashed or parked states for `tokens`
     /// and `keep`, without mutating any state. Lets callers skip encoding images whose rows are already cached.
+    ///
+    /// A lower bound, never an over-estimate: `image_reuse_keys` asks nothing of a prompt with the draft head
+    /// present, and a windowed slot's rows are not positions, so both report nothing here while `cache_begin` (which
+    /// takes the head aside, and resets a window) may still find a state. Encoding an image this misses is wasteful,
+    /// skipping one it claims is not: the fit predicate below is the same one `cache_begin` selects with.
     pub fn cached_image_prefix(&self, tokens: &[u32], keep: usize) -> usize {
         let t = self.tail();
         let keys = image_reuse_keys(tokens, keep, t.mtp.is_some() || t.dflash.is_some());
@@ -2469,7 +2519,7 @@ impl<'a> GpuModel<'a> {
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids))
+        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids) && self.parked_fits(p))
             .map(|p| p.ids.len()).max()
             .filter(|&n| n > stashed && !(extends && n <= hit));
         if let Some(n) = best { n } else if extends { hit } else { stashed }
@@ -2750,6 +2800,7 @@ impl<'a> GpuModel<'a> {
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
         if self.windowed(self.cur) {
+            crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
             let mut p = Some(&mut *self);
             while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
             return Ok(());
@@ -2788,14 +2839,20 @@ impl<'a> GpuModel<'a> {
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids.
-        if n == 0 || self.windowed(self.cur) { return Ok(None) }
+        if n == 0 || self.windowed(self.cur) {
+            crate::detail!("park: nothing to park ({} saved ids, windowed {})", n, self.windowed(self.cur));
+            return Ok(None)
+        }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
             size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
-        if size > cap { return Ok(None) }
+        if size > cap {
+            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
+            return Ok(None)
+        }
         let mut parts = vec![];
         let mut p = Some(self);
         while let Some(q) = p {
@@ -2809,11 +2866,18 @@ impl<'a> GpuModel<'a> {
     }
 
     fn insert_parked(&mut self, mut pk: Parked) {
-        // A system-prompt state stays when a longer conversation that starts with it is parked.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.owner == pk.owner && old.ids == pk.ids);
-        self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
+        // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
+        // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
+        // with it, which a later text prompt can still use.
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
+            && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
+        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        while total > self.cache_ram {
+            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+        }
+        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
@@ -3079,16 +3143,7 @@ impl<'a> GpuModel<'a> {
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
         // A state read from a file must fit the buffers it goes to.
-        ensure!(p.parts.len() == self.parts().count(), "saved state does not fit this model's buffers");
-        let mut q = Some(&*self);
-        for c in &p.parts {
-            let Some(m) = q else { break };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            ensure!(slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * p.ids.len()),
-                "saved state does not fit this model's buffers");
-            q = m.next.as_deref();
-        }
+        ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
         let mut q = Some(&mut *self);
         for c in p.parts {
             let Some(m) = q else { break };
@@ -5100,6 +5155,28 @@ mod tests {
         let ids = [4, 5, 6];
         assert!(!super::image_reuse_keys(&ids, 2, true).starts_with(&ids[..2]));
         assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
+    }
+
+    /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its
+    /// own state, so the same layout parked at two lengths is one shape. A draft head set aside drops KV buffers, and
+    /// a different row width or slot buffer length is another shape.
+    #[test]
+    fn parked_shape_is_the_buffers_not_the_token_count() {
+        // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false,
+            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
+                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+        let base = parked(10, &[4], &[80]);
+        assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[160])), "a wider KV row is another shape");
+        assert!(!base.same_shape(&parked(10, &[8], &[80])), "a longer slot buffer is another shape");
+        assert!(!base.same_shape(&parked(20, &[4], &[85])), "a copy that is not a whole row has no width");
+        assert!(!base.same_shape(&parked(0, &[4], &[])), "a state with no tokens is not a shape");
+        assert!(!base.same_shape(&parked(0, &[], &[])), "neither is one compared with an empty other");
+        // The widths are compared by dividing, so no product of two lengths can wrap into a false equality. Both
+        // lengths are real allocations, so a wrap would need an allocation no machine has; the division is what keeps
+        // that from being the reason the check holds.
     }
 
     #[test]
