@@ -1630,7 +1630,7 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
                     int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
                     if (r >= tl.cnt) continue;
                     float* yr = y + (size_t)(tl.m0 + r) * y_stride;
-                    float v = accw[mt * NTW + nt][i];
+                    float v = accw[mt * NTW + nt][i] * sc;
                     yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
                 }
             }
