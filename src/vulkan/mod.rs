@@ -233,6 +233,9 @@ fn tune_flag(name: &str, auto: bool) -> bool {
     match std::env::var(name).ok().as_deref() { Some("0") => false, Some(_) => true, None => auto }
 }
 
+/// STRATA_VK_HOSTTIME: (last fence done, seconds waiting for fences, seconds of host work between them, count) of the flushes that wait > 5 ms.
+static HOSTTIME: std::sync::Mutex<(Option<std::time::Instant>, f64, f64, usize)> = std::sync::Mutex::new((None, 0.0, 0.0, 0));
+
 /// How long a waiting submit polls its fence before it sleeps in the driver.
 const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 /// How long the host waits for a submission before it tells MoE combines still waiting for the CPU worker to give up
@@ -591,6 +594,10 @@ impl Drop for Range {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+            let h = HOSTTIME.lock().unwrap();
+            if h.3 > 1 { eprintln!("hosttime: {} long flushes, waiting for the GPU {:.2} ms each, host work between flushes {:.2} ms each", h.3, 1e3 * h.1 / h.3 as f64, 1e3 * h.2 / (h.3 - 1) as f64); }
+        }
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
@@ -1223,6 +1230,7 @@ impl Inner {
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
+        let t_sub = std::time::Instant::now();
         submit_signal(&mut st.cval, |signal| {
             let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
             let n = (st.twait > 0) as usize;
@@ -1251,6 +1259,16 @@ impl Inner {
                 }
             }
             if !e.is_null() { unsafe { e.add(2).write_volatile(0) } }
+            if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+                let now = std::time::Instant::now();
+                let waited = now.duration_since(t_sub).as_secs_f64();
+                let mut h = HOSTTIME.lock().unwrap();
+                if waited > 0.005 {
+                    if let Some(prev) = h.0 { h.2 += t_sub.duration_since(prev).as_secs_f64(); }
+                    h.1 += waited; h.3 += 1;
+                }
+                h.0 = Some(now);
+            }
             unsafe {
                 self.dev.reset_fences(&[st.fence])?;
                 self.dev.reset_command_pool(st.pool, vk::CommandPoolResetFlags::empty())?;
@@ -1267,6 +1285,23 @@ impl Inner {
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
                 unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
+                // STRATA_VK_TRACE=file: every dispatch of this flush in order (flush, index, label, microseconds, gap before it).
+                if let Some(path) = std::env::var_os("STRATA_VK_TRACE") {
+                    use std::io::Write;
+                    static FLUSH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let f = FLUSH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        let us = |ticks: u64| ticks as f64 * self.ts_period as f64 / 1000.0;
+                        // One line per flush: host wall clock (microseconds) when the results were read, and the GPU span of the flush.
+                        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+                        let n_last = names.len() - 1;
+                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(t[2 * n_last + 1].saturating_sub(t[0])), names.len());
+                        for (i, n) in names.iter().enumerate() {
+                            let gap = if i > 0 { t[2 * i].saturating_sub(t[2 * i - 1]) } else { 0 };
+                            let _ = writeln!(o, "{f}\t{i}\t{n}\t{:.2}\t{:.2}", us(t[2 * i + 1].saturating_sub(t[2 * i])), us(gap));
+                        }
+                    }
+                }
                 for (i, n) in names.drain(..).enumerate() {
                     let e = tot.entry(n).or_default();
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
