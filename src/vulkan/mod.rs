@@ -219,6 +219,8 @@ struct Inner {
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
+    /// Down experts and their combine in one dispatch (moe_down_combine): not on Intel, where moe_gemv_q + moe_combine is faster (STRATA_VK_FUSE_DOWN).
+    fuse_down: bool,
     /// Subgroup size of gemmi_mm (STRATA_VK_MM_SG: 8, 16 or 32; it uses no subgroup operation).
     mm_sg: u32,
     /// deltanet subgroup size (32, 16 or 8; STRATA_VK_DELTA_SG overrides; the kernel needs dk / (4 NC) lanes at most).
@@ -627,6 +629,7 @@ impl Vk {
         let prefetch = tune_flag("STRATA_VK_PREFETCH", !gfx11 && !igpu);
         let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if dev_props.vendor_id == 0x8086 { 128 } else { 0 });
         let mb_spins = std::env::var("STRATA_VK_MB_SPINS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(1 << 19);
+        let fuse_down = tune_flag("STRATA_VK_FUSE_DOWN", dev_props.vendor_id != 0x8086);
         let mm = tune_flag("STRATA_VK_MM", dev_props.vendor_id == 0x8086) && limits.max_compute_work_group_invocations >= 512;
         let mm_sg = std::env::var("STRATA_VK_MM_SG").ok().and_then(|v| v.parse::<u32>().ok())
             .filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n))
@@ -634,7 +637,7 @@ impl Vk {
         let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, fuse_down, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1092,6 +1095,10 @@ impl Vk {
                 ("gemv_q", Some(14)) => "gemv_q:Q6_K",
                 ("gemv_q", Some(8)) => "gemv_q:Q8_0",
                 ("gemv_q", Some(18)) => "gemv_q:IQ3_XXS",
+                ("moe_gemv_q", Some(i)) | ("moe_down_combine", Some(i)) => {
+                    let n = GgmlType::from_u32(i).map_or(String::from("?"), |t| t.name().to_string());
+                    Box::leak(format!("{name}:{n}").into_boxed_str())
+                }
                 ("moe_gemv_q", Some(18)) => "moe_gemv_q:IQ3_XXS",
                 ("moe_gemv_q", Some(11)) => "moe_gemv_q:Q3_K",
                 ("moe_down_combine", Some(18)) => "moe_down_combine:IQ3_XXS",
@@ -1997,7 +2004,7 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
