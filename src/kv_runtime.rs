@@ -80,7 +80,7 @@ impl KvRuntime {
     /// streams. Mirrors `llama_kv_stream::prepare`'s placement + job queue.
     pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, bool)> {
         let (victims, reloades) = self.stream.prepare(written);
-        let stream_pages = self.bus.stream_pages(&self.stream, attended);
+        let stream_pages = self.bus.stream_pages(&self.stream, attended)?;
         let jobs = self.bus.assign_ring(&stream_pages)?;
         let streamed = !jobs.is_empty();
         if streamed {
