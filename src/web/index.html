@@ -727,7 +727,7 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); margin-top: 10
       <div><label for="ecache">chat cache in RAM, MB</label><input id="ecache" type="number" min="0" step="256"></div>
     </div>
     <div class="row">
-      <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="number" min="0" step="64"></div>
+      <div><label for="emargin">VRAM left free, MB</label><input id="emargin" type="text" placeholder="512 or 512,256" autocomplete="off" spellcheck="false"></div>
       <div><label for="echunk">prefill chunk, tokens</label><input id="echunk" type="number" min="0" step="256"></div>
       <div><label for="ethreads">CPU threads (0: default)</label><input id="ethreads" type="number" min="0" max="1024" step="1"></div>
     </div>
@@ -2544,12 +2544,12 @@ drop($('files'), o => { const f = hfFiles.find(f => f.file === o.value); return 
 // Server load options (/api/load `options`): only the fields changed here are sent, the server keeps the rest.
 // The projector and n-gram table are kept per model: they go with the model that loads next, "" for the default.
 const EO = { ectx: 'ctx', emtp: 'mtp', ekv: 'kv', ecache: 'cache_ram', emargin: 'vram_margin', echunk: 'chunk', eparallel: 'parallel', edevice: 'device', eunload: 'auto_unload', ethreads: 'threads', emmproj: 'mmproj', eple: 'ple' };
-const EO_TEXT = ['ekv', 'edevice', 'emmproj', 'eple'];
+const EO_TEXT = ['ekv', 'emargin', 'edevice', 'emmproj', 'eple'];
 drop($('ekv'));
 for (const id in EO) for (const ev of ['input', 'change']) $(id).addEventListener(ev, () => { $(id).dataset.dirty = 1; setv(id, $(id).value); });
 function engineOpts() {
   const o = {};
-  for (const id in EO) if ($(id).dataset.dirty && ($(id).value !== '' || id === 'emmproj' || id === 'eple'))
+  for (const id in EO) if ($(id).dataset.dirty && ($(id).value.trim() !== '' || id === 'emmproj' || id === 'eple'))
     o[EO[id]] = EO_TEXT.includes(id) ? $(id).value.trim().replace(/^"(.*)"$/, '$1') : Number($(id).value);
   return o;
 }
@@ -2949,12 +2949,14 @@ function selftest() {
     ['autocompact threshold', () => !autoDue(null, true, 80) && !autoDue({ pct: 79.9 }, true, 80) && autoDue({ pct: 80 }, true, 80) && !autoDue({ pct: 95 }, false, 80)
       && ctxUse({ nodes: [{ nid: 1, used: 500 }], leaf: 1 }, 1000).pct === 50 && ctxUse({ nodes: [{ nid: 1 }], leaf: 1 }, 1000) === null],
     ['load options', () => {
-      const ids = ['emmproj', 'eple', 'ecache'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
+      const ids = ['emmproj', 'eple', 'ecache', 'emargin'], was = ids.map(i => [$(i).value, $(i).dataset.dirty]);
       try {
-        $('emmproj').value = ' "/m/mmproj.gguf" '; $('eple').value = ''; $('ecache').value = '';
+        setv('emargin', '512,256');
+        const shown = $('emargin').type === 'text' && $('emargin').value === '512,256';
+        $('emmproj').value = ' "/m/mmproj.gguf" '; $('eple').value = ''; $('ecache').value = ''; $('emargin').value = ' 0:512,1:256 ';
         for (const i of ids) $(i).dataset.dirty = 1;
         const o = engineOpts();
-        return o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o);
+        return shown && o.mmproj === '/m/mmproj.gguf' && o.ple === '' && !('cache_ram' in o) && o.vram_margin === '0:512,1:256';
       } finally { ids.forEach((i, k) => { $(i).value = was[k][0]; if (was[k][1]) $(i).dataset.dirty = was[k][1]; else delete $(i).dataset.dirty; }); }
     }],
     ['max tokens cut notice', () => {
