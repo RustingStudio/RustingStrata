@@ -1733,7 +1733,7 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !self.0.coop {
-                if self.0.dp_tile {
+                if self.0.dp_tile && !self.0.wave64 && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
                     let g = nh / nkv;
