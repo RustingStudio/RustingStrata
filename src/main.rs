@@ -914,6 +914,7 @@ impl Engine {
             Some(s) => Some(s),
             None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
         };
+        let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
@@ -948,6 +949,13 @@ impl Engine {
             (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
             _ => {}
+        }
+        let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts());
+        if post_capped < g.k {
+            let actual = g.cap_k(post_capped);
+            say!("--mtp: capping default {mtp} to {actual} (partially offloaded MoE; pass --mtp {mtp} to override)");
+            mtp = actual;
+            self.mtp = Some(mtp);
         }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
@@ -1457,6 +1465,15 @@ fn vram_short(e: &anyhow::Error) -> bool {
     ["out_of_memory", "out of memory", "outofmemory", "out_of_device_memory", "of vram free, under the"].iter().any(|k| s.contains(k))
 }
 const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM)";
+
+/// Default speculative draft cap when routed MoE experts are partially offloaded: verifying 4 tokens (1 + 3 drafts)
+/// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
+/// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
+const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
+
+fn cap_default_mtp(mtp: usize, mtp_given: bool, mtp_cal: bool, offloaded_moe: bool) -> usize {
+    if !mtp_given && !mtp_cal && offloaded_moe { mtp.min(PARTIAL_MOE_DEFAULT_MTP) } else { mtp }
+}
 
 /// Settle the flag combinations that cannot all take effect: an invalid request (`--parallel` outside 1..=255) is an
 /// error; a feature that cannot run is turned off with one message naming the flag and the reason. `parallel` 0 means
@@ -7399,5 +7416,15 @@ mod effort_levels_tests {
         assert!(c.get(4).is_none());
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
+    }
+
+    #[test]
+    fn default_mtp_caps_partially_offloaded_moe_only_when_unset() {
+        assert_eq!(cap_default_mtp(7, false, false, true), 3);
+        assert_eq!(cap_default_mtp(4, false, false, true), 3);
+        assert_eq!(cap_default_mtp(2, false, false, true), 2);
+        assert_eq!(cap_default_mtp(7, true, false, true), 7);
+        assert_eq!(cap_default_mtp(7, false, true, true), 7);
+        assert_eq!(cap_default_mtp(7, false, false, false), 7);
     }
 }
