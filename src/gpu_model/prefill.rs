@@ -577,14 +577,20 @@ impl GpuModel<'_> {
             self.restore_state()?;
             hit
         } else if stashed > 0 {
-            self.park()?;
+            // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
+            // from the history before it, so the reply state is not worth a host copy of its KV.
+            if !self.reply_on_stash() { self.park()?; }
             self.unstash()?;
             stashed
         } else {
+            // Park the history before a kept reply rather than the reply: a later prompt that returns to that
+            // conversation renders the reply as its history does, not as it was decoded.
+            if self.reply_on_stash() { self.unstash()?; }
             self.park()?;
             self.reset()?;
             0
         };
+        self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
