@@ -262,6 +262,15 @@ fn prompt_cache_key(pk: &Parked) -> u64 {
     pk.owner.hash(&mut h);
     pk.ids.hash(&mut h);
     pk.sys.hash(&mut h);
+    pk.parts.len().hash(&mut h);
+    for part in &pk.parts {
+        part.slot.len().hash(&mut h);
+        for b in &part.slot { b.len().hash(&mut h); }
+        part.kv.len().hash(&mut h);
+        for b in &part.kv {
+            (if pk.ids.is_empty() { 0 } else { b.len() / pk.ids.len() }).hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -286,13 +295,15 @@ impl GuardedWriter {
 
     fn pressure_gate() {
         #[cfg(target_os = "linux")]
+        let started = Instant::now();
+        #[cfg(target_os = "linux")]
         loop {
             let full = std::fs::read_to_string("/proc/pressure/io").ok().and_then(|s| {
                 s.lines().find_map(|l| l.strip_prefix("full ")).and_then(|f| {
                     f.split_whitespace().find_map(|x| x.strip_prefix("avg10=")).and_then(|v| v.parse::<f32>().ok())
                 })
             });
-            if full.is_none_or(|v| v < 5.0) { break; }
+            if full.is_none_or(|v| v < 5.0) || started.elapsed() > Duration::from_secs(10) { break; }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
@@ -348,12 +359,16 @@ fn write_prompt_cache_job(job: PromptCacheJob) -> anyhow::Result<()> {
     let dir = job.path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = job.path.with_extension("tmp");
-    let f = std::fs::File::create(&tmp)?;
-    let mut w = GuardedWriter::new(f, job.bytes_per_sec);
-    write_states_to(&mut w, job.fingerprint, &[&job.state])?;
-    w.finish()?;
-    std::fs::rename(&tmp, &job.path)?;
-    evict_prompt_cache(dir, job.max_bytes, job.max_entries)
+    let run = (|| -> anyhow::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = GuardedWriter::new(f, job.bytes_per_sec);
+        write_states_to(&mut w, job.fingerprint, &[&job.state])?;
+        w.finish()?;
+        std::fs::rename(&tmp, &job.path)?;
+        evict_prompt_cache(dir, job.max_bytes, job.max_entries)
+    })();
+    if run.is_err() { let _ = std::fs::remove_file(&tmp); }
+    run
 }
 
 fn prompt_cache_writer(rx: Receiver<PromptCacheJob>) {
@@ -850,7 +865,6 @@ pub struct GpuModel<'a> {
     /// True when `prompt_cache_path` is a directory with one file per state; false for a legacy single file.
     prompt_cache_dir: bool,
     /// State file paths already queued/written, by state key. A missing file is retried.
-    prompt_cache_seen: HashMap<u64, PathBuf>,
     prompt_cache_max_bytes: u64,
     prompt_cache_max_entries: usize,
     prompt_cache_bytes_per_sec: u64,
@@ -1848,7 +1862,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_dir: false, prompt_cache_seen: HashMap::new(), prompt_cache_max_bytes: 2 << 30, prompt_cache_max_entries: 4, prompt_cache_bytes_per_sec: 64 << 20, prompt_cache_tx: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_dir: false,  prompt_cache_max_bytes: 2 << 30, prompt_cache_max_entries: 4, prompt_cache_bytes_per_sec: 64 << 20, prompt_cache_tx: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3152,7 +3166,7 @@ impl<'a> GpuModel<'a> {
         for pk in states {
             let key = prompt_cache_key(&pk);
             let file = prompt_cache_file(&path, key);
-            if self.prompt_cache_seen.contains_key(&key) { continue; }
+            if file.exists() { continue; }
             let bytes = pk.bytes() as u64;
             if bytes > self.prompt_cache_max_bytes { continue; }
             let job = PromptCacheJob {
@@ -3164,7 +3178,7 @@ impl<'a> GpuModel<'a> {
                 max_entries: self.prompt_cache_max_entries,
             };
             match tx.try_send(job) {
-                Ok(()) => { self.prompt_cache_seen.insert(key, file); }
+                Ok(()) => {}
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => break,
             }
         }
@@ -3203,11 +3217,6 @@ impl<'a> GpuModel<'a> {
             }
         }
         evict_prompt_cache(path, self.prompt_cache_max_bytes, self.prompt_cache_max_entries)?;
-        for pk in &self.parked {
-            let key = prompt_cache_key(pk);
-            let file = prompt_cache_file(path, key);
-            if file.exists() { self.prompt_cache_seen.insert(key, file); }
-        }
         self.start_prompt_cache_writer();
         if !self.parked.is_empty() {
             crate::say!(
@@ -3242,7 +3251,6 @@ impl<'a> GpuModel<'a> {
         self.prompt_cache_max_bytes = env_usize("STRATA_PROMPT_CACHE_MAX_MB").unwrap_or(2048) as u64 * 1048576;
         self.prompt_cache_max_entries = env_usize("STRATA_PROMPT_CACHE_MAX_ENTRIES").unwrap_or(4).max(1);
         self.prompt_cache_bytes_per_sec = env_usize("STRATA_PROMPT_CACHE_MBPS").unwrap_or(64).max(1) as u64 * 1048576;
-        self.prompt_cache_seen.clear();
         if path.is_file() {
             self.prompt_cache_dir = false;
             let loaded = self.read_states(path)?;
