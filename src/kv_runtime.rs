@@ -56,10 +56,13 @@ impl KvRuntime {
     /// `page_size` cells per page, `k_row`/`v_row` bytes per K/V cell row, `n_pages` context pages ‒ with the pool
     /// bookkeeping, ring state and copier queue to go with it. `kv_size` is the bytes-per-cell figure `KvStream` keeps
     /// for `slots_for`.
+    /// for `slots_for`. `n_banks` is the number of ring banks the layers share: 2 (the ping-pong) is correct only for
+    /// a caller that streams a layer immediately before that layer's attention, so one that queues every layer's
+    /// stream-ins at once (`stream_copies`) passes `n_layers` and gives each layer its own bank.
     pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_slots_decode: usize, n_ring: usize,
-               page_size: usize, k_row: usize, v_row: usize, n_pages: usize, kv_size: usize) -> anyhow::Result<KvRuntime> {
+                n_banks: usize, page_size: usize, k_row: usize, v_row: usize, n_pages: usize, kv_size: usize) -> anyhow::Result<KvRuntime> {
         let physical = n_slots.max(n_slots_decode).max(1);
-        let pool = KvPool::new(gpu, n_layers, physical, n_ring, page_size, k_row, v_row, n_pages)?;
+        let pool = KvPool::new(gpu, n_layers, physical, n_ring, n_banks.max(1), page_size, k_row, v_row, n_pages)?;
         let stream = KvStream::new(page_size, n_pages, n_slots, n_slots_decode, kv_size);
         let bus = KvBus::new(n_pages, n_layers, n_ring);
         let copier = KvCopier::new();
