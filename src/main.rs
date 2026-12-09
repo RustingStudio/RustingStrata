@@ -132,8 +132,10 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
     #[arg(long)]
     lookup_cache_dynamic: Option<PathBuf>,
-    /// Persistent disk cache file for KV and recurrent prefix states (Warm Start across requests and restarts).
-    #[arg(long)]
+    /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
+    /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
+    /// directory path must end with `/`.
+    #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
@@ -546,10 +548,11 @@ impl Runner<'_> {
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
     }
-    fn finish(&self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let st = self.expert_stats();
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
-            let st = self.expert_stats().expect("Runner::Gpu has expert stats");
+            let st = st.expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
                 term::quality(None, Some(g.drafts));
                 let kind = gpu_draft_kind(g);
@@ -568,6 +571,9 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Err(e) = g.sync_saved_to_prompt_cache() {
+                say!("warning: could not save prompt cache: {e:#}");
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -968,8 +974,9 @@ impl Engine {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }
-            if let Err(e) = g.load_prompt_cache(p) {
-                say!("warning: could not load prompt cache {}: {e:#}", p.display());
+            let path = prompt_cache_path(p, model);
+            if let Err(e) = g.load_prompt_cache(&path) {
+                say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
         Ok(Runner::Gpu(Box::new(g)))
@@ -1507,6 +1514,53 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn sanitize_cache_stem(raw: &str) -> String {
+    const MAX_BYTES: usize = 120;
+    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            '_'
+        } else {
+            ch
+        };
+        if out.len() + safe.len_utf8() > MAX_BYTES {
+            break;
+        }
+        out.push(safe);
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
+/// `<model>-<hash>.stratapc` file per model path (issue #327); any other path stays a single file.
+fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
+    let is_dir = cache.is_dir() || {
+        let bytes = cache.as_os_str().as_encoded_bytes();
+        bytes.ends_with(b"/") || (cfg!(windows) && bytes.ends_with(b"\\"))
+    };
+    if !is_dir {
+        return cache.to_path_buf();
+    }
+    let safe = sanitize_cache_stem(&stem(model));
+    let id_path = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let hash = fnv1a64(id_path.as_os_str().as_encoded_bytes());
+    cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
@@ -7426,5 +7480,112 @@ mod effort_levels_tests {
         assert_eq!(cap_default_mtp(7, true, false, true), 7);
         assert_eq!(cap_default_mtp(7, false, true, true), 7);
         assert_eq!(cap_default_mtp(7, false, false, false), 7);
+    }
+}
+
+#[cfg(test)]
+mod prompt_cache_path_tests {
+    use super::{Cli, Cmd, prompt_cache_path};
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    fn assert_hashed_stratapc(path: &Path, dir: &Path, prefix: &str) {
+        assert_eq!(path.parent(), Some(dir));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let rest = name
+            .strip_prefix(&format!("{prefix}-"))
+            .and_then(|s| s.strip_suffix(".stratapc"))
+            .unwrap_or_else(|| panic!("unexpected cache filename: {name}"));
+        assert_eq!(rest.len(), 16, "expected 16-hex hash in {name}");
+        assert!(rest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "bad hash in {name}");
+    }
+
+    #[test]
+    fn existing_directory_resolves_per_model_stratapc_files() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf"));
+        assert_hashed_stratapc(&p1, &dir, "Qwen3-8B-Q4_K_M");
+        assert_eq!(p1, prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")));
+        // Split-shard model strips -00001-of-00002 to match the server's model name.
+        let p2 = prompt_cache_path(&dir, Path::new("/models/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf"));
+        assert_hashed_stratapc(&p2, &dir, "Qwen4-35B-A3B-Q6_K");
+        // Empty / dot stems fall back safely instead of writing dotfiles or parent traversals.
+        let p3 = prompt_cache_path(&dir, Path::new("/models/.gguf"));
+        assert_hashed_stratapc(&p3, &dir, "model");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailing_separator_selects_directory_mode_before_dir_exists() {
+        let non_existent = PathBuf::from(format!("/tmp/strata-nonexistent-pc-{}/", std::process::id()));
+        let resolved = prompt_cache_path(&non_existent, Path::new("/models/Gemma4-26B-Q6_K.gguf"));
+        assert_hashed_stratapc(&resolved, &non_existent, "Gemma4-26B-Q6_K");
+    }
+
+    #[test]
+    fn file_path_without_trailing_separator_stays_single_file() {
+        let file = PathBuf::from(format!("/tmp/strata-single-pc-{}.stratapc", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&file, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            file
+        );
+        let no_ext = PathBuf::from(format!("/tmp/strata-single-pc-{}", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&no_ext, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            no_ext
+        );
+    }
+
+    #[test]
+    fn serve_cli_accepts_prompt_cache_directory() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn directory_mode_disambiguates_same_stem_across_directories_and_sanitizes_names() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_disambig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_a = dir.join("q4");
+        let dir_b = dir.join("q6");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Same stem in different directories must not collide (plain and split-shard).
+        let a = prompt_cache_path(&dir, Path::new("/models/a/Qwen.gguf"));
+        let b = prompt_cache_path(&dir, Path::new("/models/b/Qwen.gguf"));
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with("Qwen-"));
+        assert!(a.file_name().unwrap().to_str().unwrap().ends_with(".stratapc"));
+
+        let s1 = prompt_cache_path(&dir, Path::new("/models/q4/Qwen4-00001-of-00002.gguf"));
+        let s2 = prompt_cache_path(&dir, Path::new("/models/q6/Qwen4-00001-of-00002.gguf"));
+        assert_ne!(s1, s2);
+        assert!(s1.file_name().unwrap().to_str().unwrap().starts_with("Qwen4-"));
+
+        // Equivalent paths to the same existing file resolve to the same cache file.
+        let real_model = dir_a.join("Qwen.gguf");
+        std::fs::write(&real_model, b"").unwrap();
+        let via_dotdot = dir_b.join("..").join("q4").join("Qwen.gguf");
+        assert_eq!(prompt_cache_path(&dir, &real_model), prompt_cache_path(&dir, &via_dotdot));
+
+        // Windows-invalid characters and long / multi-byte stems produce safe, bounded file names.
+        let weird = prompt_cache_path(&dir, Path::new("/models/bad:name*with?chars<1>2|3\"4.gguf"));
+        let weird_name = weird.file_name().unwrap().to_str().unwrap();
+        assert!(!weird_name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')));
+        assert!(weird_name.ends_with(".stratapc"));
+
+        let long_model = PathBuf::from(format!("/models/{}.gguf", "模型a".repeat(80)));
+        let long_path = prompt_cache_path(&dir, &long_model);
+        let long_name = long_path.file_name().unwrap().to_str().unwrap();
+        assert!(long_name.len() + ".tmp".len() <= 200, "filename too long: {} bytes", long_name.len());
+        assert!(long_name.ends_with(".stratapc"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
