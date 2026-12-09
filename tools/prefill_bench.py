@@ -17,7 +17,7 @@
 #   python3 tools/prefill_bench.py --gen-only          # write the haystacks + keys, don't run
 import argparse
 import random
-import subprocess
+import subprocess  # nosec B404
 import sys
 import os
 import pathlib
@@ -150,7 +150,7 @@ def run_one(hp, key, ctx):
     if a.mtp is not None:
         cmd += ["--mtp", str(a.mtp)]
     with open(hp, "r", encoding="utf-8") as stdin:
-        proc = subprocess.run(cmd, stdin=stdin, capture_output=True, text=True, env=env,
+        proc = subprocess.run(cmd, stdin=stdin, capture_output=True, text=True, env=env,  # nosec B603
                               timeout=(a.timeout if a.timeout > 0 else None))
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     return key in out, out
@@ -174,7 +174,7 @@ def parse(out):
     return rate, n_tok, stream_ms, layers_ms, len(prof), gen_rate
 
 def main():
-    rng = random.Random(a.seed) if a.seed is not None else random.Random()
+    rng = random.Random(a.seed) if a.seed is not None else random.Random()  # nosec B311: filler-text sampling, not crypto
     pathlib.Path(a.out).mkdir(parents=True, exist_ok=True)
     lengths = [int(x) for x in a.lengths.split(",")]
     rows = []
