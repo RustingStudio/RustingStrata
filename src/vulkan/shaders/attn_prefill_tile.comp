@@ -11,6 +11,14 @@ const uint BK = 8192u / HD;                   // keys per tile: 128, 64 or 32
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
 shared float16_t skv[8192], svv[8192];
 
+// ldkv4 has no f16 branch: read four f16 cache values directly for KV_MODE 0.
+uvec2 tile_kv4(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 0u) {
+        return uvec2(uint(c.v[off]) | (uint(c.v[off + 1u]) << 16),
+                     uint(c.v[off + 2u]) | (uint(c.v[off + 3u]) << 16));
+    }
+    return ldkv4(c, off, hd, mode);
+}
 void main() {
     uint tid = gl_LocalInvocationID.x, warp = WARP, lane = LANE, grp = lane >> 3u, dl = lane & 7u;
     uint g = p.nh / p.nkv;                     // query heads per KV head
@@ -38,7 +46,7 @@ void main() {
             uint r = i / HD, c = i % HD, k = k0 + r;
             bool ok = k <= last_max;
             uint off = ok ? k * kvd + kvo + c : 0;
-            uvec2 kk = ldkv4_k(p.kc, off, HD), vv = ldkv4_v(p.vc, off, HD);
+            uvec2 kk = tile_kv4(p.kc, off, HD, KV_MODE), vv = tile_kv4(p.vc, off, HD, VKV_MODE);
             vec2 ka = unpackFloat2x16(kk.x), kb = unpackFloat2x16(kk.y);
             vec2 va = unpackFloat2x16(vv.x), vb = unpackFloat2x16(vv.y);
             skv[i] = float16_t(ok ? ka.x : 0.0); skv[i + 1u] = float16_t(ok ? ka.y : 0.0);
