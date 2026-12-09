@@ -550,6 +550,118 @@ fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
     sumf
 }
 
+/// SSSE3 versions of `dot_q4k`, `dot_q5k` and `dot_q6k` for builds without AVX2 (x86-64 CPUs from before Haswell),
+/// with `N` activations per row: each block is decoded once for all of them. pmaddubsw/pmaddwd sums are exact
+/// integers, and the float steps are those of the scalar kernels in their order, so every result has their bits.
+/// Picked where those kernels would be (`STRATA_SCALAR` in a build without AVX2). Tests build it wherever SSSE3 is
+/// enabled: `target-cpu=native` on such a CPU, and x86-64-v2 or later (so x86-64-v3 builds too).
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3", any(test, not(target_feature = "avx2"))))]
+mod ssse3 {
+    use super::{d16, Q8K};
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn ld(b: &[u8], o: usize) -> __m128i { unsafe { _mm_loadu_si128(b[o..o + 16].as_ptr() as *const __m128i) } }
+    #[inline(always)]
+    unsafe fn q8(y: &Q8K, o: usize) -> __m128i { unsafe { _mm_loadu_si128(y.qs[o..o + 16].as_ptr() as *const __m128i) } }
+    #[inline(always)]
+    unsafe fn hsum(v: __m128i) -> i32 { unsafe {
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+        _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01)))
+    } }
+    /// 16 unsigned codes (at most 63) times 16 activations, times `sc` (i16 lanes): four i32 lanes. The pair sums of
+    /// pmaddubsw stay below 2 * 63 * 128, so they never saturate.
+    #[inline(always)]
+    unsafe fn udot16(w: __m128i, q: __m128i, sc: __m128i) -> __m128i { unsafe { _mm_madd_epi16(_mm_maddubs_epi16(w, q), sc) } }
+    /// Bits k (and k + 1 when `mask` is 3) of each byte of `qh`, moved to bit 4.
+    #[inline(always)]
+    unsafe fn high(qh: __m128i, k: i32, mask: __m128i) -> __m128i { unsafe {
+        _mm_slli_epi16(_mm_and_si128(_mm_srl_epi16(qh, _mm_cvtsi32_si128(k)), mask), 4)
+    } }
+
+    /// Q4_K (`HIGH` false) and Q5_K (`HIGH` true): 144 or 176 bytes a block.
+    #[inline(always)]
+    fn dotn_q45k<const N: usize, const HIGH: bool>(row: &[u8], xs: [&[Q8K]; N]) -> [f32; N] {
+        let (bb, qs) = if HIGH { (176, 48) } else { (144, 16) };
+        let mut sumf = [0.0f32; N];
+        unsafe {
+            let (m4, one) = (_mm_set1_epi8(0xF), _mm_set1_epi8(1));
+            for (i, b) in row.chunks_exact(bb).enumerate() {
+                let sm: [(u8, u8); 8] = std::array::from_fn(|j| crate::quant::scale_min_k4(j, &b[4..16]));
+                let qh = if HIGH { [ld(b, 16), ld(b, 32)] } else { [_mm_setzero_si128(); 2] };
+                let mut acc = [_mm_setzero_si128(); N];
+                for j in 0..4 {
+                    let (s0, s1) = (_mm_set1_epi16(sm[2 * j].0 as i16), _mm_set1_epi16(sm[2 * j + 1].0 as i16));
+                    for h in 0..2 {
+                        let bits = ld(b, qs + 32 * j + 16 * h);
+                        let mut lo = _mm_and_si128(bits, m4);
+                        let mut hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4);
+                        if HIGH {
+                            lo = _mm_or_si128(lo, high(qh[h], 2 * j as i32, one));
+                            hi = _mm_or_si128(hi, high(qh[h], 2 * j as i32 + 1, one));
+                        }
+                        for (a, x) in acc.iter_mut().zip(xs) {
+                            *a = _mm_add_epi32(*a, udot16(lo, q8(&x[i], 64 * j + 16 * h), s0));
+                            *a = _mm_add_epi32(*a, udot16(hi, q8(&x[i], 64 * j + 32 + 16 * h), s1));
+                        }
+                    }
+                }
+                for ((f, a), x) in sumf.iter_mut().zip(acc).zip(xs) {
+                    let y = &x[i];
+                    let s = hsum(a);
+                    let m: i32 = (0..8).map(|j| sm[j].1 as i32 * (y.bs[2 * j] + y.bs[2 * j + 1]) as i32).sum();
+                    *f += d16(b) * y.d * s as f32 - d16(&b[2..]) * y.d * m as f32;
+                }
+            }
+        }
+        sumf
+    }
+
+    #[inline(always)]
+    fn dotn_q6k<const N: usize>(row: &[u8], xs: [&[Q8K]; N]) -> [f32; N] {
+        let mut sumf = [0.0f32; N];
+        unsafe {
+            let (m4, m2) = (_mm_set1_epi8(0xF), _mm_set1_epi8(3));
+            for (i, b) in row.chunks_exact(210).enumerate() {
+                let mut acc = [_mm_setzero_si128(); N];
+                let mut off = [0i32; N];
+                for n in 0..2 {
+                    for h in 0..2 {
+                        let (l0, l1, qh) = (ld(b, 64 * n + 16 * h), ld(b, 64 * n + 32 + 16 * h), ld(b, 128 + 32 * n + 16 * h));
+                        // Codes 0..63 (the scalar kernel's value + 32) of values 128 n + 32 k + 16 h ..+16.
+                        let w = [
+                            _mm_or_si128(_mm_and_si128(l0, m4), high(qh, 0, m2)),
+                            _mm_or_si128(_mm_and_si128(l1, m4), high(qh, 2, m2)),
+                            _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l0, 4), m4), high(qh, 4, m2)),
+                            _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l1, 4), m4), high(qh, 6, m2)),
+                        ];
+                        for (k, w) in w.into_iter().enumerate() {
+                            let e = 128 * n + 32 * k + 16 * h;
+                            let sc = b[192 + e / 16] as i8 as i16;
+                            let scv = _mm_set1_epi16(sc);
+                            for ((a, o), x) in acc.iter_mut().zip(off.iter_mut()).zip(xs) {
+                                *a = _mm_add_epi32(*a, udot16(w, q8(&x[i], e), scv));
+                                *o += 32 * sc as i32 * x[i].bs[e / 16] as i32;
+                            }
+                        }
+                    }
+                }
+                for (((f, a), o), x) in sumf.iter_mut().zip(acc).zip(off).zip(xs) {
+                    *f += d16(&b[208..]) * x[i].d * (hsum(a) - o) as f32;
+                }
+            }
+        }
+        sumf
+    }
+
+    pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 { dotn_q45k::<1, false>(row, [xq])[0] }
+    pub fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 { dotn_q45k::<1, true>(row, [xq])[0] }
+    pub fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 { dotn_q6k::<1>(row, [xq])[0] }
+    pub fn dot4_q4k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q45k::<4, false>(row, xq) }
+    pub fn dot4_q5k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q45k::<4, true>(row, xq) }
+    pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q6k::<4>(row, xq) }
+}
+
 /// AVX2 versions of the kernels above (llama.cpp `arch/x86/quants.c`).
 #[cfg(target_feature = "avx2")]
 mod avx2 {
@@ -2844,6 +2956,12 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     if std::env::var_os("STRATA_SCALAR").is_none() {
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
+    // A build without AVX2 gets here with STRATA_SCALAR: the SSSE3 kernels have the bits of the scalar ones below.
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
+    match ty {
+        GgmlType::Q4K => return Some(ssse3::dot_q4k), GgmlType::Q5K => return Some(ssse3::dot_q5k),
+        GgmlType::Q6K => return Some(ssse3::dot_q6k), _ => {}
+    }
     match ty { GgmlType::IQ2XS => Some(dot_iq2xs), GgmlType::IQ3XXS => Some(dot_iq3xxs), GgmlType::IQ4XS => Some(dot_iq4xs), GgmlType::IQ4NL => Some(dot_iq4nl), GgmlType::IQ3S => Some(dot_iq3s), GgmlType::Q6K => Some(dot_q6k), GgmlType::Q5K => Some(dot_q5k), GgmlType::Q8_0 => Some(dot_q8_0), GgmlType::IQ2XXS => Some(dot_iq2xxs), GgmlType::IQ2S => Some(dot_iq2s), GgmlType::IQ1S => Some(dot_iq1s), GgmlType::IQ1M => Some(dot_iq1m), GgmlType::Q2K => Some(dot_q2k), GgmlType::Q3K => Some(dot_q3k), GgmlType::Q4K => Some(dot_q4k), GgmlType::Q2_0 => Some(dot_q2_0), GgmlType::TQ1_0 => Some(dot_tq1_0), GgmlType::NVFP4 => Some(dot_nvfp4), GgmlType::Q4_0 => Some(dot_q4::<2>), GgmlType::Q4_1 => Some(dot_q4::<3>), GgmlType::Q5_0 => Some(dot_q4::<6>), GgmlType::Q5_1 => Some(dot_q4::<7>), _ => affine_dot1::<false>(ty) }
 }
 
@@ -2893,6 +3011,11 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() {
         return default_affine4::<true>(ty);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", not(target_feature = "avx2")))]
+    match ty {
+        GgmlType::Q4K => return Some(ssse3::dot4_q4k), GgmlType::Q5K => return Some(ssse3::dot4_q5k),
+        GgmlType::Q6K => return Some(ssse3::dot4_q6k), _ => {}
     }
     default_affine4::<false>(ty)
 }
@@ -3605,6 +3728,40 @@ pub fn expert_rows_two_pass(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SSSE3 K-quant kernels give the scalar kernels' bits, for one and for four activations (9 and 72 blocks).
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[test]
+    fn ssse3_k_quants_match_scalar() {
+        let cases: [(GgmlType, &[usize], fn(&[u8], &[Q8K]) -> f32, fn(&[u8], &[Q8K]) -> f32, fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]); 3] = [
+            (GgmlType::Q4K, &[0, 2], dot_q4k, ssse3::dot_q4k, ssse3::dot4_q4k),
+            (GgmlType::Q5K, &[0, 2], dot_q5k, ssse3::dot_q5k, ssse3::dot4_q5k),
+            (GgmlType::Q6K, &[208], dot_q6k, ssse3::dot_q6k, ssse3::dot4_q6k)];
+        for (ty, scales, scalar, one, four) in cases {
+            for cols in [2304usize, 18432] {
+                let rb = ty.row_bytes(cols as u64);
+                let mut r = 0x9E37_79B9_7F4A_7C15u64 ^ cols as u64;
+                for rep in 0..8 {
+                    let mut row: Vec<u8> = (0..rb).map(|_| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 }).collect();
+                    // Every byte random except the f16 scales: in range, of both signs.
+                    for (i, b) in row.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                        for &o in scales { b[o..o + 2].copy_from_slice(&[(i * 7) as u8, 0x2C + (i % 8) as u8 + if (i + rep) % 3 == 0 { 0x80 } else { 0 }]); }
+                    }
+                    let xq: Vec<_> = (0..4).map(|t| quantize_q8k(&(0..cols).map(|i| {
+                        r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+                        // Extremes too: -127 and 127 after quantizing.
+                        if (i + t) % 61 == 0 { if t % 2 == 0 { 40.0 } else { -40.0 } } else { (r % 2001) as f32 * 0.01 - 10.0 }
+                    }).collect::<Vec<_>>())).collect();
+                    let got4 = four(&row, [&xq[0], &xq[1], &xq[2], &xq[3]]);
+                    for (t, x) in xq.iter().enumerate() {
+                        let want = scalar(&row, x).to_bits();
+                        assert_eq!(one(&row, x).to_bits(), want, "{ty:?} {cols} rep {rep}");
+                        assert_eq!(got4[t].to_bits(), want, "{ty:?} {cols} rep {rep} activation {t}");
+                    }
+                }
+            }
+        }
+    }
 
     /// A 4-activation kernel must give the bits of the single kernel (72 blocks, and 9: an odd count).
     #[test]
