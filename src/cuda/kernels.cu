@@ -6029,6 +6029,87 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
         ink_attn_prefill_t<HD / 32>(q, r, sink, gate, kc, vc, kc_new, vc_new, bias, outp, pos, nt, nh, nkv, nr, ext, ring, win, blockIdx.x * 4); \
     }
 DEF_INK_PREFILL(32) DEF_INK_PREFILL(64) DEF_INK_PREFILL(128)
+
+// The u16 words one cache row of `hd` values occupies in mode `m` — the row stride `paged_kv_row` steps between
+// physical rows by (mirrors `cuda::kv_mode_words` on the host; q8's row is hd + hd / 16 bytes).
+__device__ __forceinline__ int kv_row_bytes(int m, int hd) {
+    switch (m) {
+        case 1: return 2 * (hd * 17 / 32);
+        case 2: case 4: case 6: return 2 * (hd * 9 / 32);
+        case 3: return 2 * (hd * 3 / 16);
+        case 5: return 2 * (3 * hd / 16 + (hd + 127) / 128);
+        default: return 2 * hd;
+    }
+}
+
+// Paged Inkling 2 causal prefill attention: `ink_attn_prefill_t` with each key's K/V row resolved through the page
+// table instead of read from a contiguous cache, and no sliding window (a paged layer is a full-attention one — the
+// host keeps the SWA layers on the contiguous caches, so `kc_new`/`vc_new` have nothing to stage here). Query token
+// t sits at position `pos + t` and attends to keys 0 .. pos + t. The online softmax starts from the virtual sink
+// logit 0 / value 0, the rel-pos bias (distance < `ext`) and the gate-sigmoid output are `ink_attn_prefill_t`'s, so
+// over the same bytes the two agree bit for bit. `page_table[key / page_size]` is >= 0 a pool slot, < 0 `-1 - ring`
+// a ring-slot page (see `paged_kv_row`). Non-turbo: the host gate rejects mode >= 4, as `ink_attn_paged` does — the
+// rotated halves' Q rotation and inverse-rotated output are not in here yet.
+template <int PER>
+__device__ void ink_attn_prefill_paged_t(const float* q, const float* r, const float* sink, const float* gate,
+                                         const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v,
+                                         const int* page_table, const float* bias, float* outp,
+                                         int pos, int nt, int nh, int nkv, int nr, int ext, int page_size, int tbase) {
+    int t = tbase + (threadIdx.x >> 5), h = blockIdx.y, lane = threadIdx.x & 31;
+    if (t >= nt) return;
+    constexpr int HD = 32 * PER;
+    int kh = h / (nh / nkv);
+    int q_pos = pos + t;
+    float scale = 1.f / sqrtf((float)HD);
+    // A non-turbo half indexes its row the legacy strided way, as `ink_attn_prefill_t` does.
+    auto kidx = [&](int j) { return lane + 32 * j; };
+    float qv[PER], acc[PER];
+    for (int j = 0; j < PER; j++) {
+        qv[j] = q[((size_t)t * nh + h) * HD + kidx(j)] * scale;
+        acc[j] = 0.f;
+    }
+    float sink_val = sink[(size_t)t * nh + h];
+    float r_reg = (nr <= 32 && lane < nr) ? r[((size_t)t * nh + h) * nr + lane] : 0.f;
+    int k_row = kv_row_bytes(K_MODE, HD), v_row = kv_row_bytes(V_MODE, HD);
+    float mx = 0.f, l = 1.f;
+    for (int kp = 0; kp <= q_pos; kp++) {
+        const u16* krow = paged_kv_row(pool_k, ring_k, page_table, kp, kh, nkv, page_size, k_row);
+        const u16* vrow = paged_kv_row(pool_v, ring_v, page_table, kp, kh, nkv, page_size, v_row);
+        float s = 0.f;
+        for (int j = 0; j < PER; j++) s += qv[j] * ldkv1<K_MODE, TQ_KBITS>(krow, kidx(j), HD);
+        s = warp_sum(s);
+        int dist = q_pos - kp;
+        float b = 0.f;
+        if (dist < ext) {
+            if (nr <= 32) {
+                b = lane < nr ? r_reg * bias[dist * nr + lane] : 0.f;
+            } else {
+                for (int c = lane; c < nr; c += 32) b += r[((size_t)t * nh + h) * nr + c] * bias[dist * nr + c];
+            }
+            b = warp_sum(b);
+        }
+        float logit = s + b - sink_val;
+        float mn = fmaxf(mx, logit), rc = expf(mx - mn), e = expf(logit - mn);
+        l = l * rc + e;
+        for (int j = 0; j < PER; j++) acc[j] = e * ldkv1<V_MODE, TQ_VBITS>(vrow, kidx(j), HD) + acc[j] * rc;
+        mx = mn;
+    }
+    float inv = 1.f / l;
+    for (int j = 0; j < PER; j++) {
+        size_t idx = ((size_t)t * nh + h) * HD + kidx(j);
+        outp[idx] = acc[j] * inv * sigmoid(gate[idx]);
+    }
+}
+#define DEF_INK_PREFILL_PAGED(HD) \
+    extern "C" __global__ void __launch_bounds__(128) ink_attn_prefill_paged_##HD( \
+            const float* q, const float* r, const float* sink, const float* gate, \
+            const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v, const int* page_table, \
+            const float* bias, float* outp, \
+            int pos, int nt, int nh, int nkv, int nr, int ext, int page_size) { \
+        ink_attn_prefill_paged_t<HD / 32>(q, r, sink, gate, pool_k, pool_v, ring_k, ring_v, page_table, bias, outp, \
+                                          pos, nt, nh, nkv, nr, ext, page_size, blockIdx.x * 4); \
+    }
+DEF_INK_PREFILL_PAGED(32) DEF_INK_PREFILL_PAGED(64) DEF_INK_PREFILL_PAGED(128)
 #if KV_MODE == 0
 // Key-parallel prefill attention for hd = 128 and an f16 cache, QPB queries a warp. The old kernel gave a warp one
 // (query, head) and walked the keys one at a time: two warp reductions and a dozen shuffles per key. Here the block's

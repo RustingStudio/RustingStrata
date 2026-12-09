@@ -274,10 +274,12 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 layers' KV cache into a VRAM-resident pool backed by pinned host RAM: 256-token pages move between the
 two over the copy engine on a side queue that overlaps compute, and the two budgets size the pool for
 prefill and for decode. f16/q8/q4/q2 caches, QSA models and `--mtp` compose; the turbo modes are not
-paged yet, and a run that cannot use the pool says so and keeps the contiguous caches. On an RX 9070
+paged yet, and a run that cannot use the pool says so and keeps the contiguous caches. Both model
+families page: `gpu_model`'s dense/MoE layers and Inkling 2's full-attention layers (whose clip, decode and
+prefill kernels exist on Vulkan, HIP and CUDA). On an RX 9070
 XT (gfx1201), prefill beats the Vulkan backend at 64K and 128K contexts by +17–55% and +40–56%
 respectively, and a long-running serve decodes 51% faster than the stock path. The mechanism, the
-fallbacks and every measured number: [KV_STREAM.md](KV_STREAM.md).
+fallbacks, what is not paged and every measured number: [KV_STREAM.md](KV_STREAM.md).
 
 ### Sampling
 

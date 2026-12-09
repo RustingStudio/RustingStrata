@@ -1855,6 +1855,26 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// Paged causal prefill attention over the paged KV pool: `ink_attn_prefill`'s online softmax, rel-pos bias and
+    /// gate-sigmoid output, with each key's K/V row resolved through `page_table` instead of a contiguous cache. The
+    /// host keeps the SWA layers on the contiguous caches, so there is no `kc_new`/`vc_new` staging and no window;
+    /// the turbo modes are not in the paged kernel (as in `ink_attn_paged`).
+    fn ink_attn_prefill_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64,
+                              ring_v: u64, page_table: u64, bias: u64, out: u64, pos: usize, nt: usize, nh: usize,
+                              nkv: usize, hd: usize, nr: usize, ext: usize, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill_paged: unsupported hd={hd}");
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "ink_attn_prefill_paged: the turbo KV modes are not implemented");
+        let kn = match hd {
+            32 => "ink_attn_prefill_paged_32",
+            64 => "ink_attn_prefill_paged_64",
+            _ => "ink_attn_prefill_paged_128",
+        };
+        launch!(self, kn, cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
+            q, r, sink, gate, pool_k, pool_v, ring_k, ring_v, page_table, bias, out,
+            pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, page_size as i32);
+        Ok(())
+    }
+
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {
         launch!(self, "ink_ffn_sum", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), acc, d, wts, ne as i32, n as i32, cpu);
         Ok(())
@@ -2384,6 +2404,96 @@ mod tests {
         let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-3,
             "paged partials off by {worst} (mx {mx}, z {z}, wsum {wsum}): got {:?}, want {:?}", &got, &want);
+    }
+
+    /// `ink_attn_prefill_paged` reads the pool and the ring through the page table, and its online softmax matches
+    /// `ink_attn_prefill_t`'s. Same hand-built cache as the decode test above (2 pages of page_size 4, nkv 1, hd 64:
+    /// logical positions 0..3 hold K = V = 1.0 in pool slot 0, 4..7 hold 2.0 in ring page 0), but here `nt` query
+    /// tokens sit at positions 0..nt - 1 and each attends the keys 0..its own position, writing the final gated output
+    /// rather than partials. The reference replays the kernel's recurrence (the virtual sink at logit 0 / value 0,
+    /// the rescale `c`, the running max) in f32, so a page read from the wrong address shifts a logit by 8 and moves
+    /// the weights by O(1) — far past the tolerance. q8 is forced, as the decode test does.
+    #[test]
+    fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
+        unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+        let made = Gpu::new(0);
+        unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+        let gpu = match made {
+            Ok(g) => g,
+            Err(e) => { eprintln!("skipping: HIP unavailable: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+
+        let (page_size, nkv, hd, nh, nt, pos) = (4usize, 1usize, 64usize, 1usize, 8usize, 0usize);
+        let (nr, ext) = (0usize, 0usize);
+        // The q8 row of a constant decoded value: hd i8 bytes, then hd/32 block scales of f16 1.0 (0x00 0x3C).
+        let mut row_1: Vec<u8> = vec![1u8; hd];
+        let mut row_2: Vec<u8> = vec![2u8; hd];
+        for _ in 0..hd / 32 { row_1.push(0x00); row_1.push(0x3C); row_2.push(0x00); row_2.push(0x3C); }
+        assert_eq!(row_1.len(), hd + hd / 16);
+
+        let (n_rows, n_pool, n_ring) = (page_size * nkv, 1usize, 1usize);
+        let pool_k_host: Vec<u8> = (0..n_pool * n_rows).flat_map(|_| row_1.iter().map(|x| *x)).collect();
+        let ring_k_host: Vec<u8> = (0..n_ring * n_rows).flat_map(|_| row_2.iter().map(|x| *x)).collect();
+        let pool_v_host = pool_k_host.clone();
+        let ring_v_host = ring_k_host.clone();
+        // page 0 -> pool slot 0 (resident); page 1 -> ring page 0, encoded -1 - 0 = -1 (streamed).
+        let table_host: Vec<i32> = [0i32, -1i32].iter().map(|x| *x).collect();
+        let n_out = nt * nh * hd;
+        let q_host: Vec<f32> = vec![1.0f32; n_out];
+        let sink_host: Vec<f32> = vec![0.0f32; nt * nh];
+        let gate_host: Vec<f32> = vec![0.0f32; n_out];   // sigmoid(0) = 0.5, a known constant factor
+        let r_host: Vec<f32> = vec![0.0f32; 4];          // dummies: nr = 0 and ext = 0, so neither is read
+        let bias_host: Vec<f32> = vec![0.0f32; 4];
+
+        let (pool_k, pool_v, ring_k, ring_v) = (
+            g.alloc(pool_k_host.len()).unwrap(), g.alloc(pool_v_host.len()).unwrap(),
+            g.alloc(ring_k_host.len()).unwrap(), g.alloc(ring_v_host.len()).unwrap());
+        let (table, qb, sinkb, rb, biasb, gateb, out) = (
+            g.alloc(table_host.len() * 4).unwrap(), g.alloc(q_host.len() * 4).unwrap(),
+            g.alloc(sink_host.len() * 4).unwrap(), g.alloc(r_host.len() * 4).unwrap(),
+            g.alloc(bias_host.len() * 4).unwrap(), g.alloc(gate_host.len() * 4).unwrap(),
+            g.alloc(n_out * 4).unwrap());
+        g.put(&pool_k_host, &pool_k, 0).unwrap();
+        g.put(&pool_v_host, &pool_v, 0).unwrap();
+        g.put(&ring_k_host, &ring_k, 0).unwrap();
+        g.put(&ring_v_host, &ring_v, 0).unwrap();
+        g.put(&table_host, &table, 0).unwrap();
+        g.put(&q_host, &qb, 0).unwrap();
+        g.put(&sink_host, &sinkb, 0).unwrap();
+        g.put(&gate_host, &gateb, 0).unwrap();
+        g.put(&r_host, &rb, 0).unwrap();
+        g.put(&bias_host, &biasb, 0).unwrap();
+
+        g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(), pool_k.addr(), pool_v.addr(),
+                                 ring_k.addr(), ring_v.addr(), table.addr(), biasb.addr(), out.addr(),
+                                 pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+        g.sync().unwrap();
+        let got: Vec<f32> = g.get(&out, 0, n_out).unwrap();
+
+        // The reference: query token t at position t attends keys 0..t; key i's K and V are 1.0 for i < page_size and
+        // 2.0 after (which page it came from is what the addressing must get right). q is all ones, so the logit is
+        // hd * kval / sqrt(hd). The softmax starts from the virtual sink (m = 0, l = 1, acc = 0) as the kernel does.
+        let kval = |i: usize| if i < page_size { 1.0f32 } else { 2.0f32 };
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut want: Vec<f32> = vec![0.0f32; n_out];
+        for t in 0..nt {
+            let (mut m, mut l, mut acc) = (0.0f32, 1.0f32, 0.0f32);
+            for i in 0..=(pos + t) {
+                let logit = (hd as f32) * kval(i) * scale;
+                let mn = m.max(logit);
+                let c = (m - mn).exp();
+                let e = (logit - mn).exp();
+                l = l * c + e;
+                acc = e * kval(i) + acc * c;
+                m = mn;
+            }
+            want[t * nh * hd..(t + 1) * nh * hd].fill(acc / l * 0.5);
+        }
+
+        let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4,
+            "paged prefill output off by {worst}: got {:?}, want {:?} (nt {nt}, page_size {page_size})", &got, &want);
     }
 
     /// `norm_gate` with the quantize-to-int8 epilogue: the first kernel of the qwen35 attention layer, and the one

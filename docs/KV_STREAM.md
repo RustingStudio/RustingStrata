@@ -5,8 +5,9 @@ layers' KV lives in a VRAM-resident pool backed by a pinned host-RAM store: page
 between the two over the copy engine while compute runs, so a context far larger than VRAM runs
 without OOM. Off by default — with it off, nothing about the output or the memory layout changes.
 
-It works on the Vulkan and the HIP backend ([HIP.md](HIP.md)). The CUDA backend compiles the paged
-kernels but has no launchers yet.
+It works on the Vulkan and the HIP backend ([HIP.md](HIP.md)). The CUDA backend has the launchers for all six paged
+ops (the pool store, the decode and prefill attention, and Inkling 2's clip, decode and prefill) and compiles the paged
+kernels; they have not been run on an NVIDIA card yet — this repository's development box has no CUDA device.
 
 ## How it works
 
@@ -15,6 +16,11 @@ kernels but has no launchers yet.
   default — `--mtp` composes with `--kv-stream`, and the graphed head decodes faster at 450K+ context —
   but `--kv-stream-mtp` pages it into the pool as one more logical layer, saving its full-context cache
   (~512 MB at ctx 524288 q8 hd 256) for the expert cache.
+- **Two model families.** `gpu_model` (the dense/MoE Qwen family) and Inkling 2 both drive the pool. Inkling 2's
+  full-attention layers page on all three backends: its clip + store, decode and prefill attention. A paged
+  Inkling 2 layer runs outside the execution graphs — paging the decode inside them (`ink_attn_paged_pos`) is a
+  perf follow-on — and the sliding-window (SWA) layers stay contiguous, since their `kc_new`/`vc_new` staging has
+  no place in the pool.
 - **Stream-ins ride the copy engine.** A page the context needs but VRAM does not hold is DMA'd
   host→device into a ring slot on a side queue, ordered against compute with GPU-side event waits, so
   the transfer overlaps the kernels instead of stopping them. Two ping-pong ring banks are shared by
@@ -27,7 +33,8 @@ kernels but has no launchers yet.
   comes back with its cells, not zeros.
 - **QSA models qualify.** Each layer streams its selected pages into the ring slot just before its
   attention; the selection masks and the page tables drive the same kernels.
-- **KV formats.** f16, q8, q4 and q2 (`--kv`); the turbo modes are not paged yet.
+- **KV formats.** f16, q8, q4 and q2 (`--kv`); the turbo modes are not paged yet — the paged store has no
+  WHT rotation on CUDA/HIP, and Vulkan's turbo is refused outright (see below).
 - **Fallbacks are loud.** With `--parallel` slots, a draft model without an MTP head, host-KV layers or
   a turbo mode — or a pool that does not fit — the run says so and uses the contiguous caches. The
   per-run memory line prints the KV total and both resident caps, so the accounting is visible.
@@ -82,3 +89,16 @@ Live, the paged path serving this repository's own assistant (Qwen4-35B-A3B-GSQ-
 `--mtp 2 --ple --kv-stream --kv-resident-mib 512 --kv-resident-mib-decode 2048 --vram-margin 1024
 --chunk 2048`) decoded 47 tok/s against 31 tok/s stock — +51% — with the long-session decay curve
 flattening instead of steepening.
+## Not paged yet
+
+- **TurboQuant** (`--kv turbo4`/`turbo3`/`turbo2`). The paged store keeps K/V WHT-rotated and the attention
+  inverse-rotates its output; CUDA/HIP's `kv_store_paged` has no rotation, and Vulkan's turbo path is refused
+  outright (`STRATA_VK_TURBO=1` opens it for tests) because it gave wrong text on Qwen3-4B and its hd 128
+  prefill wants 64000 B of shared memory. `gpu_model` therefore falls back to the contiguous caches under a
+  turbo mode, and says so.
+- **DeepSeek MLA.** `src/deepseek` drives absorbed `mla_attn` over contiguous f16 latent rows; there is no pool
+  layout or paged kernel for it.
+- **Inkling 2's SWA layers and graphed decode.** Sliding-window layers keep their contiguous caches, and a paged
+  layer runs outside the execution graphs.
+- **llama numerics** and the tiled non-coop prefill kernel (Vulkan's `attn_prefill_dp`) reject the paged path.
+- **Shapes**: multi-slot decode (`step_rows`), image/batch-row prefill, DFlash and an external draft model.
