@@ -5132,10 +5132,19 @@ impl Serving {
                 let lim = g.batch_cap().max(1);
                 let fits = |c: &Job| matches!(c, Job::Chat { ids, .. } if ids.len() <= g.ctx());
                 let mut adm: Vec<(usize, Job)> = vec![];
-                // An image prompt runs alone, in the least recently used free slot.
-                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. }))
-                    && let Some(sl) = (0..n).filter(|&i| !s.held[i]).min_by_key(|&i| s.freed[i]) {
-                    adm.push((sl, s.chats.remove(j).unwrap()));
+                // An image prompt runs alone, in the free slot whose saved state its cache keys extend the furthest
+                // (the keys `prefill_image_with` matches), else the least recently used one. Taking the least
+                // recently used slot outright sent every turn of a conversation that holds an image to another slot
+                // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
+                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
+                    let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
+                    let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
+                    let keys = p.cache_keys(hashes);
+                    let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
+                        let (sv, o) = g.slot_saved(i);
+                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                    });
+                    if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
