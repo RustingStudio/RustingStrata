@@ -786,7 +786,7 @@ pub struct GpuModel<'a> {
     drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
     /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
-    hada: Option<[Buf; 2]>,
+    hada: Option<[Buf; 3]>,
     graph_tag: u64,
     /// Speculative N-gram / lookup cache drafter (standalone or combined with `mtp`/`dflash` via `hybrid_spec_step`).
     pub ngram: Option<crate::ngram::NgramDrafter>,
@@ -1414,16 +1414,20 @@ impl<'a> GpuModel<'a> {
                         anyhow::bail!("{name}: a rotated (prism.hadamard) expert matrix of type {} runs only on the CPU", GgmlType::from_u32(info.ty)?.name());
                     }
                 }
-                sizes.push(("hr", c.n_embd));
                 let up = |n: usize| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(n)?; gpu.put(r.signs(n), &b, 0)?; Ok(b) };
                 if r.dense {
-                    // A dense file rotates the inputs of its mixer and FFN matrices; the rotation of the attention and
-                    // ssm_out inputs goes through "hr" with the n_embd signs.
-                    anyhow::ensure!(c.n_head * c.head_dim == c.n_embd && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
-                        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
-                    Some([up(c.n_embd)?, up(c.n_ff)?])
+                    // A dense file rotates the inputs of its mixer and FFN matrices; the attention and ssm_out inputs go
+                    // through "hr" at their own width: n_embd (signs 0) or one other width for both (signs 2; Ternary
+                    // Bonsai 2.5 27B: 6144 against an n_embd of 5120).
+                    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter().filter(|&w| w != 0 && w != c.n_embd).collect();
+                    anyhow::ensure!(wide.iter().all(|&w| w == wide[0]),
+                        "a rotated (prism.hadamard) dense file runs on the GPU with at most one attention and ssm_out width besides n_embd");
+                    let w = wide.first().copied().unwrap_or(c.n_embd);
+                    sizes.push(("hr", w.max(c.n_embd)));
+                    Some([up(c.n_embd)?, up(c.n_ff)?, up(w)?])
                 } else {
-                    Some([up(c.n_embd)?, up(c.n_ff_exp)?])
+                    sizes.push(("hr", c.n_embd));
+                    Some([up(c.n_embd)?, up(c.n_ff_exp)?, up(c.n_embd)?]) // signs 2 unused: no attention rotation
                 }
             }
             None => None,
@@ -4647,7 +4651,7 @@ impl<'a> GpuModel<'a> {
         };
         let rot = |src: &'static str, n: usize, perm: u64| -> anyhow::Result<&'static str> {
             let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(p(src), 0, s[0].addr(), perm, p("hr"), n, r.block, nt)?;
+            g.hadamard(p(src), 0, s[if n == ne { 0 } else { 2 }].addr(), perm, p("hr"), n, r.block, nt)?;
             Ok("hr")
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
