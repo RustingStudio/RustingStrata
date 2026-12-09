@@ -174,9 +174,18 @@ fn paged_kv_stream_matches_contiguous() {
     }
 
     // The paged run: the pool with a small resident budget, the same tokens fed, the same record.
+    // RAII guard so a panic (e.g. OOM in the paged path) doesn't leak the env vars to later tests.
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("STRATA_KV_STREAM"); std::env::remove_var("STRATA_KV_RESIDENT_MIB"); }
+        }
+    }
+    let _env = EnvGuard;
+    unsafe { std::env::set_var("STRATA_KV_STREAM", "1"); std::env::set_var("STRATA_KV_RESIDENT_MIB", "8"); }
+
     let (mut got, mut got_logits) = (vec![], vec![]);
     {
-        unsafe { std::env::set_var("STRATA_KV_STREAM", "1"); std::env::set_var("STRATA_KV_RESIDENT_MIB", "8"); }
         let r = (|| -> anyhow::Result<()> {
             let mut m = Inkling2Model::new_with_ctx(&g, 512)?;
             let mut logits = m.prefill(&toks);
@@ -187,9 +196,10 @@ fn paged_kv_stream_matches_contiguous() {
             }
             Ok(())
         })();
-        unsafe { std::env::remove_var("STRATA_KV_STREAM"); std::env::remove_var("STRATA_KV_RESIDENT_MIB"); }
         r.unwrap();
     }
 
-    same_up_to_tie("paged kv-stream", &got, &want, &got_logits);
+    // Compare the paged run's tokens against the reference; tie excuses use the reference's logits (the
+    // baseline the paged run is being checked against).
+    same_up_to_tie("paged kv-stream", &got, &want, &want_logits);
 }

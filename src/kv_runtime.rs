@@ -79,6 +79,13 @@ impl KvRuntime {
     /// already holds (re-promoted pages whose prior K/V must be loaded back, via `load_page`), + whether this ubatch
     /// streams. Mirrors `llama_kv_stream::prepare`'s placement + job queue.
     pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, bool)> {
+        // Validate `attended` before mutating pool state: a cell past the context would error in stream_pages, but
+        // prepare() already evicted/placed pages, leaving the runtime in an inconsistent state if we bail then.
+        let n_pages = self.stream.n_pages();
+        for &cell in attended {
+            anyhow::ensure!(self.stream.page_of(cell) < n_pages,
+                "attended cell {cell} is past the context ({} pages): the ubatch cannot be prepared", n_pages);
+        }
         let (victims, reloades) = self.stream.prepare(written);
         let stream_pages = self.bus.stream_pages(&self.stream, attended)?;
         let jobs = self.bus.assign_ring(&stream_pages)?;
