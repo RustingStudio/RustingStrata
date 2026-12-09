@@ -1681,6 +1681,7 @@ impl<'a> GpuModel<'a> {
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
+        self.reply_kept = false;
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -3165,6 +3166,7 @@ impl<'a> GpuModel<'a> {
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
+        self.reply_kept = false;
         self.restore_state()
     }
 
@@ -3177,6 +3179,7 @@ impl<'a> GpuModel<'a> {
             (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
             p = q.next.as_deref_mut();
         }
+        self.reply_kept = false;
         self.restore_state()
     }
 
