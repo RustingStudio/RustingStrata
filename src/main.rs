@@ -4639,6 +4639,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut saw_close, mut tail) = (false, String::new());
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
+    // Restore the request/base temperature even if any error path returns from the body.
+    let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
     let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
     smp.temp = smp.phase_temp(in_think, base_temp);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
@@ -4774,10 +4776,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
+    Ok((out, stopped))
+    })();
     // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
     // must start again from the request/server temperature, not the last phase temperature.
     smp.temp = base_temp;
-    Ok((out, stopped))
+    result
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
