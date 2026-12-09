@@ -2154,7 +2154,8 @@ fn qsa_selection_orders_tied_blocks() {
 /// The QSA tile skip (CUDA): with a sparse mask the masked prefill loads and walks only the key tiles some row of the
 /// 64-query block can see. The warps skip every other tile anyway, so the output must be the full sweep's to the bit
 /// (`STRATA_QSA_TILE_SKIP=0`). Deep and shallow starts, a chunk that is not a multiple of 64 (padding rows), rows that
-/// see a few scattered blocks, rows that see whole words, and rows that see nothing but their own block.
+/// see a few scattered blocks, rows that see whole words, rows that see nothing but their own block, and a block of
+/// rows that sees nothing. Only CUDA has the skip; on another backend both runs take the full sweep.
 #[test]
 fn attn_prefill_qsa_tile_skip_matches_full_sweep() {
     for (bk, gpu) in common::backends() {
@@ -2174,7 +2175,10 @@ fn attn_prefill_qsa_tile_skip_matches_full_sweep() {
             // Rows past `t` (padding) get bits too: the kernel reads them, so the tile list must include them.
             let mut pat = vec![0u32; rows * mw];
             let mut h = 0x9e37_79b9u32;
-            for r in 0..rows {
+            // The first 64-row block of the t = 130 case sees no tile at all (an all-zero mask): the block loads
+            // nothing and must still write what the full sweep writes.
+            let blank = if t > 128 { 64 } else { 0 };
+            for r in blank..rows {
                 let p = pos0 + r.min(t - 1);
                 let blocks = p / 4 + 1;
                 pat[r * mw + p / 128] |= 1 << ((p / 4) & 31);  // its own block
