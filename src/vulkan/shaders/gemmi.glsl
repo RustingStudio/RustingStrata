@@ -109,7 +109,7 @@ void main() {
     const uint IX = XM * PX;
     for (uint i = tid; i < 256; i += 256) { xq[IX + i] = i / 16; xq[IX + 256 + i] = i % 16; }
 #endif
-    if (PW == 36) for (uint i = tid; i < wq.length(); i += 256) wq[i] = 0;
+    if (PW == 36) for (uint i = tid; i < uint(wq.length()); i += 256) wq[i] = 0;
     load_tables();
     barrier();
     // Subgroup w multiplies rows bm .. bm + 31 by columns bn .. bn + 31 of the tile, or with sm (at most 32 positions,
