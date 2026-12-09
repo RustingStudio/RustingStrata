@@ -42,19 +42,21 @@ impl KvBus {
     /// The attended pages that are not resident in `pool`: these stream in this ubatch (the fork's "attended pages
     /// that are not resident stream in every ubatch"). Distinct, in first-attended order. A `seen` bitmap of
     /// `n_pages` keeps the distinct check O(1) per page; an `out.contains` scan was O(n_streamed^2) when most of a
-    /// large context is non-resident.
-    pub fn stream_pages(&self, pool: &KvStream, attended: &[usize]) -> Vec<usize> {
+    /// large context is non-resident. Errors on an attended cell past the context: it cannot name a page, and
+    /// silently skipping it would leave the attention reading stale pool rows under that page's table entry.
+    pub fn stream_pages(&self, pool: &KvStream, attended: &[usize]) -> anyhow::Result<Vec<usize>> {
         let mut seen = vec![false; pool.n_pages()];
         let mut out: Vec<usize> = Vec::new();
         for &cell in attended {
             let page = pool.page_of(cell);
-            // An attended cell past the context cannot name a page; dropping it keeps the bitmap in bounds rather
-            // than panicking on a caller that passed a cell beyond `ctx`.
-            if page >= pool.n_pages() || pool.is_resident(page) || seen[page] { continue; }
+            anyhow::ensure!(page < pool.n_pages(),
+                "attended cell {cell} is past the context ({} pages of {} cells): the caller attended a cell that was never written",
+                pool.n_pages(), pool.n_pages() * pool.page_size);
+            if pool.is_resident(page) || seen[page] { continue; }
             seen[page] = true;
             out.push(page);
         }
-        out
+        Ok(out)
     }
 
     /// Assign packed ring indices to `stream` pages (the fork packs streamed pages at the start of the slot) and
@@ -226,10 +228,21 @@ mod tests {
         pool.prepare(&[PAGE_SIZE]);
         let bus = KvBus::new(4, 1, 8);
         // attend pages 0 (resident), 2 (not), 3 (not), 2 again (distinct)
-        let stream = bus.stream_pages(&pool, &[0, 2 * PAGE_SIZE, 3 * PAGE_SIZE, 2 * PAGE_SIZE]);
+        let stream = bus.stream_pages(&pool, &[0, 2 * PAGE_SIZE, 3 * PAGE_SIZE, 2 * PAGE_SIZE]).unwrap();
         assert_eq!(stream.len(), 2);
         assert_eq!(stream[0], 2);
         assert_eq!(stream[1], 3);
+    }
+
+    #[test]
+    fn stream_pages_errors_on_a_cell_past_the_context() {
+        // An attended cell past the context cannot name a page: failing loudly beats silently skipping it (the
+        // attention would read stale pool rows under that page's table entry).
+        let mut pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
+        pool.prepare(&[0]);
+        let bus = KvBus::new(4, 1, 8);
+        let err = bus.stream_pages(&pool, &[4 * PAGE_SIZE]).unwrap_err();
+        assert!(err.to_string().contains("past the context"), "unexpected error: {err:#}");
     }
 
     #[test]
