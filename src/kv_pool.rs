@@ -144,11 +144,12 @@ impl KvPool {
             pool_v.push(bv);
         }
         // The ring banks the layers stream into, `n_banks` of them: layer `l` uses bank `l % n_banks`. Two banks
-        // ping-pong and are correct only for a caller that streams a layer immediately before that layer's attention
-        // (`gpu_model`'s `paged_table_for`) — a bank's next writer is two layers back, and each stream-in is queued
-        // after the submitted compute that includes that read. A caller that queues every layer's stream-ins at once
-        // (Inkling 2's `stream_copies`, whose attentions all run afterwards) would have same-parity layers overwrite
-        // each other's pages, so it passes `n_layers` and gives every layer its own bank.
+        // ping-pong and are correct for a caller that streams a layer immediately before that layer's attention
+        // (`gpu_model`'s `paged_table_for`, Inkling 2's per-layer `layer_table`) — a bank's next writer is two layers
+        // back, and each stream-in is queued after the submitted compute that includes that read. A caller that
+        // queues every layer's stream-ins at once (the bulk `stream_copies` mode, whose attentions all run afterwards)
+        // would have same-parity layers overwrite each other's pages, so it passes `n_layers` and gives every layer
+        // its own bank.
         let banks = n_banks.max(1);
         let mut ring_k = Vec::with_capacity(n_layers);
         let mut ring_v = Vec::with_capacity(n_layers);
