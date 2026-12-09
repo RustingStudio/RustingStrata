@@ -109,7 +109,8 @@ fn source(kv_q8: bool) -> String {
          __device__ const unsigned char ksigns_iq2xs[128] = {{{}}};\n\
          __device__ const signed char kvalues_iq4nl[16] = {{{}}};\n\
          __device__ const float tq_lut[4096] = {{{}}};\n\
-         #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
+         #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n\
+         #define TQ_KBITS 4\n#define TQ_VBITS 4\n#define GEMM_TC 0\n#define GEMM_WMMA (STRATA_WMMA && {})\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS 1\n#define GEMV_LOADW {}\n\
          #define FA_BQ {}\n#define FA_BK {}\n{}",
         include_str!("compat.h"),
@@ -123,6 +124,13 @@ fn source(kv_q8: bool) -> String {
         join(KVALUES_IQ4NL.iter().map(|v| v.to_string()).collect()),
         join(crate::quant::TQ_LUT.iter().flatten().map(|v| format!("{v:e}f")).collect()),
         crate::cuda::llama_numerics() as u8,
+        kv_q8 as u8,
+        // K_MODE/V_MODE: the CUDA path split KV_MODE into a K and a V half and this
+        // preamble never caught up, so kernels.cu referenced both undeclared and hiprtc
+        // refused the whole unit. `kv_q8` is the only value they can take here: the
+        // guard in `open` holds the HIP backend to kv_mode() <= 1, where tq_bits() is 4
+        // for either mode, so TQ_KBITS/TQ_VBITS are the constant 4 rather than arguments.
+        kv_q8 as u8,
         kv_q8 as u8,
         // `STRATA_HIP_WMMA=0` falls back to the CUDA-core multiplications (A/B comparison, and a workaround if a
         // card's matrix cores misbehave).
