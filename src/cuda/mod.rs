@@ -1280,8 +1280,7 @@ impl Gpu {
         let margin = self.margin.load(Relaxed);
         if margin > 0 && bytes >= 1 << 20 {
             let (free, _) = self.mem_info()?;
-            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
-                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+            crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(())
     }

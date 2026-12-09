@@ -1167,8 +1167,7 @@ impl Backend for Vk {
         let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
         if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
             let (free, _) = self.mem_info()?;
-            ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into the \
-                {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+            crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(self.buf(bytes, DEVICE)?.0)
     }
