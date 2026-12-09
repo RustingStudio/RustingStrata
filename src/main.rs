@@ -1760,6 +1760,10 @@ enum Cmd {
         /// of the file.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["model", "alias"])]
         router: Option<PathBuf>,
+        /// With `--router`: the section NAME of FILE (or a model file, as `model` in a section) that the server loads at
+        /// startup, instead of loading none until a chat request names one. Above the first section it is `default-model = NAME`.
+        #[arg(long, value_name = "NAME", requires = "router")]
+        default_model: Option<String>,
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
         /// Open the chat page in the browser (if the address is taken, open it and exit: strata already runs there).
@@ -2050,7 +2054,10 @@ static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock
 struct RouterEntry { alias: String, model: String, engine: Engine, ctx_given: bool, forced: Vec<String> }
 
 /// `serve --router FILE`: the file and its model sections (`expand_router`).
-static ROUTER: std::sync::OnceLock<(PathBuf, Vec<RouterEntry>)> = std::sync::OnceLock::new();
+struct RouterFile { path: PathBuf, entries: Vec<RouterEntry> }
+
+/// The `--router` file `start` read.
+static ROUTER: std::sync::OnceLock<RouterFile> = std::sync::OnceLock::new();
 
 /// The flag `--k` of `c`, by its long name or an alias.
 fn find_flag(c: &clap::Command, k: &str) -> Option<clap::Arg> {
@@ -2101,7 +2108,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
 
 /// `serve --router FILE`: the command line with the flags above the first section put before its own (which win), and
 /// each model section's engine, parsed from the command line, the section and those flags (in that order of precedence).
-fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<(PathBuf, Vec<RouterEntry>)>)> {
+fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<RouterFile>)> {
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     if s.get(1).map(String::as_str) != Some("serve") { return Ok((args, None)) }
     let Some(i) = s.iter().position(|a| a == "--router" || a.starts_with("--router=")) else { return Ok((args, None)) };
@@ -2159,7 +2166,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let Some(Cmd::Serve { engine, .. }) = <Cli as clap::FromArgMatches>::from_arg_matches(&m)?.cmd else { unreachable!("the arguments start with serve") };
         entries.push(RouterEntry { alias: alias.clone(), model, engine, ctx_given, forced });
     }
-    Ok((out, Some((path, entries))))
+    Ok((out, Some(RouterFile { path, entries })))
 }
 
 /// The lines of a preset: (line number, name, values). A value is a number, `true`/`false`, a word, a string in `"`
@@ -2277,9 +2284,9 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
+        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
-        let r = run(Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, engine });
+        let r = run(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, engine });
         if let Err(e) = &r {
             say!("error: {e:#}\npress Enter to close");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -2990,7 +2997,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             r.finish()?;
         }
-        Cmd::Serve { model, models_dir, router, addr, api_key, mcp, open, host, mut engine } => {
+        Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
@@ -3005,7 +3012,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let dir = models_dir.unwrap_or_else(models_dir_default);
             // `--router`: find each model's file, downloading what is not on disk, before the server listens.
             let mut routed = Vec::new();
-            if router.is_some() && let Some((file, entries)) = ROUTER.get() {
+            let mut load = None;
+            if router.is_some() && let Some(RouterFile { path: file, entries }) = ROUTER.get() {
                 for r in entries {
                     let mut e = r.engine.clone();
                     e.parallel = host.parallel;
@@ -3014,6 +3022,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Some(o) = routed.iter().find(|o: &&Routed| o.path == path) { anyhow::bail!("{}: [{}] and [{}] both load {}: one section per model file", file.display(), o.alias, r.alias, path.display()); }
                     say!("router: {} = {}", r.alias, path.display());
                     routed.push(Routed { alias: r.alias.clone(), path, engine: e, ctx_given: r.ctx_given, forced: r.forced.clone() });
+                }
+                if let Some(m) = &default_model {
+                    let p = default_model_path(m, &routed, file.parent().unwrap_or(Path::new("")), &dir)
+                        .with_context(|| format!("{}: default-model = {m}", file.display()))?;
+                    say!("router: default-model = {}", p.display());
+                    load = Some(p);
                 }
             }
             let routed = std::sync::Arc::new(routed);
@@ -3062,7 +3076,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
-            let extra = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
+            let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|p| !routed.iter().any(|r| &r.path == *p)).cloned().collect::<Vec<PathBuf>>()));
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
@@ -3307,7 +3321,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
-            let mut next = model.map(|p| (p, None));
+            let mut next = model.or(load).map(|p| (p, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
@@ -5519,6 +5533,15 @@ fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf
     local(&file).with_context(|| format!("{repo} {file}: downloaded, but not in {}", dir.display()))
 }
 
+/// `default-model` of a `--router` file: the model of the section named `m`, else `m` as `resolve_model` finds it (a path
+/// relative to `base`, the router file's folder, or a Hugging Face model, downloaded into `dir` if missing).
+fn default_model_path(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    match routed.iter().find(|r| r.alias == m) {
+        Some(r) => Ok(r.path.clone()),
+        None => resolve_model(m, base, dir),
+    }
+}
+
 fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
     say!("loading {}", model.display());
     let name = s.name(model);
@@ -6512,8 +6535,9 @@ mod preset_tests {
         let (out, r) = super::expand_router(args(&["--kv", "f16"])).unwrap();
         let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--addr=127.0.0.1:9000", "--gpu", "--vram-margin=1024", "--router", f, "--kv", "f16"]);
-        let (file, e) = r.unwrap();
-        assert_eq!(file, p);
+        let rf = r.unwrap();
+        assert_eq!(rf.path, p);
+        let e = &rf.entries;
         let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
         assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
         assert_eq!((e[0].engine.temp, e[1].engine.temp), (0.3, 0.0), "a section's sampling flag reaches its model only");
@@ -6522,6 +6546,14 @@ mod preset_tests {
         req.drop_sampling_of(&e[0].forced);
         assert_eq!((req.temperature, req.top_p), (None, Some(0.5)), "a forced flag drops the request's value and no other");
         assert!(e.iter().all(|e| e.engine.gpu && e.engine.vram_margin == ["1024"]), "the server's flags above the sections reach every model");
+        std::fs::write(&p, "default_model = \"small\"\nctx = 4096\n[small]\nmodel = \"s.gguf\"\n").unwrap();
+        let (out, _) = super::expand_router(args(&[])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--default-model=small", "--ctx=4096", "--router", f], "`default-model` is a flag of serve, forwarded as one");
+        let (out, _) = super::expand_router(args(&["--default-model", "other"])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--router", f, "--default-model", "other"], "the command line's `--default-model` wins");
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--default-model", "small"]).is_err(), "`--default-model` needs `--router`");
         for (text, msg) in [
             ("[a]\nmodel = \"a.gguf\"\naddr = \"x:1\"\n", "`addr` is a flag of the server"),
             ("[a]\nctx = 1\n", "needs `model"),
@@ -6534,6 +6566,9 @@ mod preset_tests {
             ("ctx = 1\n", "no [name] section"),
             ("preset = \"p.toml\"\n[a]\nmodel = \"a.gguf\"\n", "`preset` cannot go in a --router file"),
             ("[a]\nmodel = \"a.gguf\"\npreset = \"p.toml\"\n", "`preset` cannot go in a --router file"),
+            ("[a]\nmodel = \"a.gguf\"\ndefault-model = \"a\"\n", "`default-model` is a flag of the server: put it above the first [name]"),
+            ("default-model = \"a\"\ndefault-model = \"a\"\n[a]\nmodel = \"a.gguf\"\n", "--default-model"),
+            ("default-model = [\"a\", \"b\"]\n[a]\nmodel = \"a.gguf\"\n", "--default-model"),
             ("[a]\nmodel = \"a.gguf\"\nctxx = 1\n", "`ctxx` is not a flag of serve"),
         ] {
             std::fs::write(&p, text).unwrap();
@@ -6560,6 +6595,10 @@ mod preset_tests {
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, forced: vec![] }];
+        assert_eq!(super::default_model_path("fast", &routed, &d, &d).unwrap(), d.join("a.gguf"));
+        assert_eq!(super::default_model_path("b.gguf", &routed, &d, &d).unwrap(), d.join("b.gguf"));
+        let err = super::default_model_path("missing.gguf", &routed, &d, &d).unwrap_err();
+        assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
         let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         let _ = std::fs::remove_dir_all(&d);
