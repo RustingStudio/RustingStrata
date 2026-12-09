@@ -1707,6 +1707,20 @@ impl<'a> GpuModel<'a> {
 
     pub fn has_dflash(&self) -> bool { self.tail().dflash.is_some() }
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
+    /// Whether any pipeline part has an expert cache that is not fully resident in VRAM.
+    pub fn has_offloaded_experts(&self) -> bool {
+        self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
+    }
+    /// Lower the speculative draft count uniformly across every part (never raises past the loaded cap).
+    pub fn cap_k(&mut self, max_k: usize) -> usize {
+        let eff = self.parts().fold(max_k, |k, p| k.min(p.k));
+        let mut p = Some(self);
+        while let Some(q) = p {
+            q.k = eff;
+            p = q.next.as_deref_mut();
+        }
+        eff
+    }
 
     fn verify_gemm(&self, nt: usize) -> bool {
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
