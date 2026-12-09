@@ -7677,6 +7677,10 @@ extern "C" __global__ void qsa_pool(const float* ik, float* ring, float* pool, c
         for (int p = max(p0, p0 + t - 32); p < p0 + t; p++) ring[(p & 31) * QSA_D + d] = ik[(size_t)(p - p0) * QSA_D + d];
 }
 
+// Lane `lane`'s share of a QSA dot product: dims 4 * lane .. + 3, in this order and with this contraction. qsa_score and
+// qsa_score_s both call it, so both compile it to the same instructions and their scores agree bit for bit.
+__device__ __forceinline__ float qsa_dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+
 // grid = (64, ceil(rows / 8)), block = 256: warp w of CTA (x, y) scores blocks x * 8 + w, + 512, ... for query rows
 // 8y .. 8y + 7 (row r at position step[0] + r0 + r, QSA_H normed and roped heads of QSA_D at q + r * QSA_H * QSA_D)
 // into score[r * nbs + b]; the 8 rows share each pool read.
@@ -7696,9 +7700,50 @@ extern "C" __global__ void qsa_score(const float* q, const float* pool, float* s
             float s = 0.0f;
             for (int h = 0; h < QSA_H; h++) {
                 float4 qv = sq[(j * QSA_H + h) * (QSA_D / 4) + lane];
-                s += fmaxf(warp_sum(qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w), 0.0f);
+                s += fmaxf(warp_sum(qsa_dot4(qv, k)), 0.0f);
             }
             if (lane == 0) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
+        }
+    }
+}
+
+// qsa_score for prefill chunks, with the same arithmetic: every score is bit-identical to qsa_score's. grid =
+// (64, ceil(rows / R)), block = 256, R * QSA_H * QSA_D floats of dynamic shared memory (R a multiple of 32 / QSA_H).
+// Two changes, neither touching the arithmetic of a score:
+// - R rows a CTA instead of 8: each pooled key is read once for R rows.
+// - The lane partials (qsa_dot4, the same lane -> dims mapping) of 32 / QSA_H rows x QSA_H heads are summed by one
+//   warp_sum_scatter: 31 shuffles for 32 sums instead of 5 each. It pairs lanes by the same xor offsets in the same
+//   order (16, 8, .., 1) as warp_sum, and a float add is commutative, so each sum is warp_sum's to the bit. The relu,
+//   the head sum (heads 0 .. QSA_H - 1 in order, from 0.0f) and the final division are qsa_score's.
+extern "C" __global__ void __launch_bounds__(256) qsa_score_s(const float* q, const float* pool, float* score, const int* step, int r0,
+                                                              int rows, int nbs, int top, int R) {
+    constexpr int G = 32 / QSA_H;  // rows a scatter
+    extern __shared__ float4 sqs[];
+    int r1 = blockIdx.y * R, n = min(R, rows - r1), p0 = step[0] + r0 + r1, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int nbm = (p0 + n) / 4;  // blocks of the tile's last row
+    if (nbm <= top) return;
+    for (int i = threadIdx.x; i < n * QSA_H * QSA_D / 4; i += blockDim.x) sqs[i] = ((const float4*)(q + (size_t)r1 * QSA_H * QSA_D))[i];
+    __syncthreads();
+    int jo = lane / QSA_H, h0 = lane & ~(QSA_H - 1);  // the sum lane `lane` ends with: row g + jo, head lane - h0
+    for (int b = blockIdx.x * 8 + w; b < nbm; b += gridDim.x * 8) {
+        float4 k = *(const float4*)(pool + (size_t)b * QSA_D + 4 * lane);
+        for (int g = 0; g < n; g += G) {
+            // Row j scores blocks below nb_j = (p0 + j + 1) / 4 once nb_j > top (qsa_score's skips). nb_j grows with j,
+            // so when the group's last row skips block b, every row does; the test is the same for the whole warp.
+            int nl = (p0 + min(g + G, n)) / 4;
+            if (nl <= top || b >= nl) continue;
+            float p[32];
+#pragma unroll
+            for (int i = 0; i < 32; i++) {
+                int j = g + i / QSA_H;
+                p[i] = j < n ? qsa_dot4(sqs[(j * QSA_H + i % QSA_H) * (QSA_D / 4) + lane], k) : 0.0f;
+            }
+            float r = fmaxf(warp_sum_scatter<32>(p), 0.0f);
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) s += __shfl_sync(0xffffffff, r, h0 + h);
+            int j = g + jo, nb = (p0 + j + 1) / 4;
+            if (lane == h0 && j < n && nb > top && b < nb) score[(size_t)(r1 + j) * nbs + b] = s / sqrtf((float)QSA_D);
         }
     }
 }
