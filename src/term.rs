@@ -1074,7 +1074,7 @@ fn status_worker() {
                 if let Some(line) = speed_line(
                     p_total,
                     dp,
-                    dd > 0,
+                    r.decode,
                     now.duration_since(r.started).as_secs_f64(),
                 ) {
                     crate::say!("{line}");
