@@ -196,7 +196,7 @@ fn kv_runtime_layer_table_streams_per_layer() {
 
     // 2 KV layers, page_size 4, 3 context pages (12 cells), 2 pool slots, 2 ring pages per layer.
     let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize);
-    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Known per-layer patterns in the host store: layer 0's page 0 is 0xAA, layer 1's page 0 is 0xBB, and layer 0's
     // page 2 is 0xCC (its V rows double the fill).
@@ -275,7 +275,7 @@ fn pingpong_banks_keep_the_earlier_layers_attention() {
     // 3 KV layers, page_size 4, 3 context pages, 2 pool slots, a 2-page ring per bank; 8 query tokens at position 0
     // attend keys 0..7 (pages 0 and 1), so each layer streams page 0 and attends resident page 1.
     let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring, nkv, hd) = (3usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize, 1usize, 64usize);
-    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // The banks: layers 0 and 2 share bank 0, layer 1 has bank 1.
     let bank_k = (n_ring * page_size * k_row) as u64;

@@ -130,7 +130,7 @@ pub struct KvPool {
 
 impl KvPool {
     /// Allocate the pool + ring-slot buffers and the host store on `gpu`, and fill the layout's base addresses.
-    pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_ring: usize, page_size: usize,
+    pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_ring: usize, n_banks: usize, page_size: usize,
                k_row: usize, v_row: usize, n_pages: usize) -> anyhow::Result<KvPool> {
         let mut layout = KvLayout::new(n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages);
         let mut pool_k = Vec::with_capacity(n_layers);
@@ -143,19 +143,20 @@ impl KvPool {
             pool_k.push(bk);
             pool_v.push(bv);
         }
-        // Two ping-pong ring banks shared by the layers alternately: even layers stream into bank 0, odd into bank
-        // 1, so layer pl+1's DMA writes the bank layer pl's attention is not reading (a bank's previous reader is
-        // two layers back). Each layer's `layer_table` packs its own streamed pages from ring index 0 within its
-        // bank. Ordering stays safe on every backend: a stream-in (`Backend::copy_beside`) is queued after the
-        // submitted compute ‒ which includes the bank's previous reader's attention ‒ so a bank is never overwritten
-        // under an unread attention. The banks keep the ring at two layers' worth of VRAM instead of every layer's.
+        // The ring banks the layers stream into, `n_banks` of them: layer `l` uses bank `l % n_banks`. Two banks
+        // ping-pong and are correct only for a caller that streams a layer immediately before that layer's attention
+        // (`gpu_model`'s `paged_table_for`) — a bank's next writer is two layers back, and each stream-in is queued
+        // after the submitted compute that includes that read. A caller that queues every layer's stream-ins at once
+        // (Inkling 2's `stream_copies`, whose attentions all run afterwards) would have same-parity layers overwrite
+        // each other's pages, so it passes `n_layers` and gives every layer its own bank.
+        let banks = n_banks.max(1);
         let mut ring_k = Vec::with_capacity(n_layers);
         let mut ring_v = Vec::with_capacity(n_layers);
-        let rk = gpu.alloc(2 * n_ring * page_size * k_row)?;
-        let rv = gpu.alloc(2 * n_ring * page_size * v_row)?;
+        let rk = gpu.alloc(banks * n_ring * page_size * k_row)?;
+        let rv = gpu.alloc(banks * n_ring * page_size * v_row)?;
         for l in 0..n_layers {
-            layout.ring_k_base[l] = rk.addr() + (l % 2) as u64 * (n_ring * page_size * k_row) as u64;
-            layout.ring_v_base[l] = rv.addr() + (l % 2) as u64 * (n_ring * page_size * v_row) as u64;
+            layout.ring_k_base[l] = rk.addr() + (l % banks) as u64 * (n_ring * page_size * k_row) as u64;
+            layout.ring_v_base[l] = rv.addr() + (l % banks) as u64 * (n_ring * page_size * v_row) as u64;
             ring_k.push(rk.clone());
             ring_v.push(rv.clone());
         }

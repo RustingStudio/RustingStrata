@@ -292,7 +292,9 @@ fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<cr
     // The ring slots hold the attended non-resident pages a ubatch streams. 256 pages is room for a decode ubatch's (a
     // page or two) + a prefill chunk's; the lifecycle refines it against the decode/prefill budgets.
     let n_ring = 256usize;
-    match crate::kv_runtime::KvRuntime::new(be, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+    // One ring bank per layer: `stream_copies` queues every layer's stream-ins at once and all of the attentions run
+    // afterwards, so two ping-pong banks would let same-parity layers overwrite each other's pages.
+    match crate::kv_runtime::KvRuntime::new(be, n_layers, n_slots, 0, n_ring, n_layers, page_size, k_row, v_row, n_pages, k_row + v_row) {
         Ok(rt) => Some(rt),
         Err(e) => { crate::say!("inkling2: paged KV pool not allocated ({e:#}); the contiguous caches are used"); None }
     }

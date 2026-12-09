@@ -1164,7 +1164,7 @@ impl<'a> GpuModel<'a> {
                 // 90K tokens — so the slot defaults to the whole context), tunable (STRATA_KV_RING_PAGES); each extra
                 // page costs page_size * (k_row + v_row) bytes per layer. The 4096 cap is a full 1M-token context.
                 let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(n_pages.min(4096));
-                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_lay, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_lay, n_slots, n_slots_decode, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row) {
                     Ok(rt) => Some(rt),
                     Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
                 }

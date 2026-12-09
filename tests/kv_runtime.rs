@@ -48,7 +48,7 @@ fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     assert_eq!(page_1.len(), page_size * k_row);
 
     // The runtime + the device pool.
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Stage page 1 in the host store (K then V), the page that will stream in.
     rt.pool.write_host(0, false, 1, &page_1).unwrap();
@@ -161,7 +161,7 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     let page_0: Vec<u8> = (0..page_size).flat_map(|_| row_1.iter().map(|x| *x)).collect();
     assert_eq!(page_0.len(), page_size * k_row);
 
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Ub 1: write page 0 (it becomes resident in the single slot) + attend page 0. No eviction (one written page, one
     // slot). Then fill the pool slot (K and V) with page_0's pattern, where the write-back will read it from.
@@ -252,7 +252,7 @@ fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
     assert_eq!(row_1.len(), k_row);
     let page_3: Vec<u8> = (0..page_size).flat_map(|_| row_3.iter().map(|x| *x)).collect();   // the stale occupant's page
 
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
 
     // Ub 1: write page 0's cell 0 (it becomes resident in the single slot) + attend it. No eviction, no reload (page 0
     // is first-time, not saved). Then put the 1.0 pattern into the slot's cell 0 (K + V), where the paged store writes
@@ -332,7 +332,7 @@ fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
     let k_row = hd + hd / 16;
     let v_row = k_row;
     let n_kv = n_pages * page_size;
-    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_slots_decode, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_slots_decode, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
     assert_eq!(rt.stream.n_slots, 4, "the pool is sized to the larger budget");
     assert_eq!(rt.stream.active_cap(), 1, "the active cap starts at the prefill budget");
 
@@ -416,4 +416,124 @@ fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
     // The freed slots are usable again: another prefill placement evicts nothing and leaks nothing.
     let (victims4, _) = rt.place(&written, false).unwrap();
     assert!(victims4.is_empty(), "the written page is resident: no eviction, no leak");
+}
+
+/// The bank collision the PR's scan bot flagged: Inkling 2 queues every layer's stream-ins in one pass (`stream_copies`)
+/// and releases the ring slots only after all of its attentions, so same-parity layers overwrite each other. The banks
+/// ping-pong by layer parity (`ring_k_base[pl]` is bank `pl % 2`) and every layer streams the same pages at the same
+/// ring indices, so L0 and L2 write the same slot with different bytes — the host store is per layer. `gpu_model` is
+/// unaffected: its `paged_table_for` streams a layer immediately before that layer's attention.
+///
+/// Four full-attention layers, ONE pool slot (placing two written pages evicts one, so the eviction is real and its
+/// victim streams back), three pages, every layer attending the whole context. Each layer's KV decodes to a distinct
+/// constant (layer 0 -> 1.0, 1 -> 2.0, 2 -> 3.0, 3 -> 4.0) in its own pool slot AND in the host store, so a layer that
+/// reads its own pages produces that constant's output and one reading a neighbour's produces the neighbour's.
+/// Vulkan and HIP (`ink_attn_prefill_paged` exists on both).
+#[test]
+fn kv_runtime_all_layers_at_once_keep_their_own_ring_bank() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let be = match common::paged_backend_new() {
+        Ok(b) => b,
+        Err(e) => { eprintln!("SKIP: no device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &*be;
+
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd, nkv, nh) =
+        (4usize, 1usize, 2usize, 4usize, 3usize, 64usize, 1usize, 1usize);
+    let (nt, nr, ext) = (1usize, 0usize, 0usize);
+    let n_kv = n_pages * page_size;             // 12
+    let pos = n_kv - 1;                         // the one query token sees all 12 keys
+    let k_row = hd + hd / 16;                   // the q8 row at hd 64: 68 bytes
+
+    // The q8 row of a constant decoded value: hd i8 bytes of `iv` + hd/32 f16 1.0 scales (0x00 0x3C).
+    let row = |iv: u8| -> Vec<u8> {
+        let mut r = vec![iv; hd];
+        for _ in 0..hd / 32 { r.push(0x00); r.push(0x3C); }
+        assert_eq!(r.len(), k_row);
+        r
+    };
+    let page_of_value = |v: &[u8]| -> Vec<u8> { (0..page_size).flat_map(|_| v.iter().map(|x| *x)).collect() };
+    let val = |l: usize| (l + 1) as f32;        // layer l's KV decodes to l + 1
+
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, 0, n_ring, n_layers, page_size, k_row, k_row, n_pages, k_row + k_row).unwrap();
+
+    // Every page of every layer sits in the host store carrying that layer's value: a streamed page resolves to the
+    // layer that streamed it, and to a neighbour's only if the banks collide.
+    for l in 0..n_layers {
+        let p = page_of_value(&row((l + 1) as u8));
+        for pg in 0..n_pages {
+            rt.pool.write_host(l, false, pg, &p).unwrap();
+            rt.pool.write_host(l, true, pg, &p).unwrap();
+        }
+    }
+
+    // The ubatch writes pages 0 and 1's cells into ONE pool slot: placing both evicts one, so the eviction is real.
+    let written: Vec<usize> = (0..page_size).collect();
+    let attended: Vec<usize> = (0..n_kv).collect();
+    let (victims, reloades, _streamed) = rt.prepare(&written, &attended).unwrap();
+
+    // Inkling 2's order: write the victims back, reload what came back, then stream every layer at once.
+    rt.write_back(g, &victims).unwrap();
+    rt.load_page(g, &reloades).unwrap();
+    rt.stream_copies(g).unwrap();
+    g.sync().unwrap();
+
+    // Each layer's resident page carries its own value too, in its own pool slot.
+    for l in 0..n_layers {
+        let p = page_of_value(&row((l + 1) as u8));
+        for pg in 0..n_pages {
+            let slot = rt.stream.slot_of(pg);
+            if slot >= 0 {
+                let at = slot as usize * page_size * k_row;
+                g.put(&p, rt.pool.pool_k_buf(l), at).unwrap();
+                g.put(&p, rt.pool.pool_v_buf(l), at).unwrap();
+            }
+        }
+    }
+
+    // One page table for all layers, as Inkling 2 builds it.
+    let table_host = rt.page_table(n_kv);
+    assert_eq!(table_host.len(), n_pages);
+    let q_host: Vec<f32> = (0..nt * nh * hd).map(|_| 1.0f32).collect();
+    let sink_host: Vec<f32> = vec![0.0f32; nt * nh];
+    let gate_host: Vec<f32> = vec![0.0f32; nt * nh * hd];   // sigmoid(0) = 1/2
+    let dummies: Vec<f32> = vec![0.0f32; 4];                // nr = 0 and ext = 0: neither is read
+    let (table, qb, sinkb, gateb, rb, biasb) =
+        (up(g, &table_host), up(g, &q_host), up(g, &sink_host), up(g, &gate_host), up(g, &dummies), up(g, &dummies));
+    let out = g.zeros::<f32>(nt * nh * hd).unwrap();
+
+    for l in 0..n_layers {
+        g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(),
+                                 rt.pool.pool_k_buf(l).addr(), rt.pool.pool_v_buf(l).addr(),
+                                 rt.pool.ring_k_buf(l).addr(), rt.pool.ring_v_buf(l).addr(),
+                                 table.addr(), biasb.addr(), out.addr(),
+                                 pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+        g.sync().unwrap();
+        let got = down::<f32>(g, &out);
+
+        // The reference: every key of layer l decodes to val(l) — its own resident page or its own streamed page — so
+        // the online softmax over the 12 keys plus the virtual sink (logit 0, value 0) weights them evenly and the
+        // output is val(l) through the gate. A layer reading a neighbour's bank gets that neighbour's value instead.
+        let v = val(l);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let logit = (hd as f32) * v * scale;
+        let (mut mx, mut sum, mut acc) = (0.0f32, 1.0f32, 0.0f32);
+        for _ in 0..n_kv {
+            let mn = mx.max(logit);
+            let c = (mx - mn).exp();
+            let e = (logit - mn).exp();
+            sum = sum * c + e;
+            acc = e * v + acc * c;
+            mx = mn;
+        }
+        let want = acc / sum * 0.5;
+        let worst = got.iter().fold(0.0f32, |a, &x| a.max((x - want).abs()));
+        // The reference is f64-free f32 arithmetic; the kernel contracts differently, so it drifts by ~3e-4 here.
+        // A bank collision is not drift: layer 0 reading layer 2's bank was off by 1.000 — 3000x this tolerance.
+        assert!(worst < 5e-3,
+            "layer {l} read the wrong KV: off by {worst} (want {want:.4} for its own value {v}; got {:?})",
+            got.iter().take(2).copied().collect::<Vec<f32>>());
+    }
 }
