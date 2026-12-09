@@ -418,11 +418,13 @@ fn decode_budget_promotes_warms_the_pool_then_prefill_demotes() {
     assert!(victims4.is_empty(), "the written page is resident: no eviction, no leak");
 }
 
-/// The bank collision the PR's scan bot flagged: Inkling 2 queues every layer's stream-ins in one pass (`stream_copies`)
-/// and releases the ring slots only after all of its attentions, so same-parity layers overwrite each other. The banks
-/// ping-pong by layer parity (`ring_k_base[pl]` is bank `pl % 2`) and every layer streams the same pages at the same
-/// ring indices, so L0 and L2 write the same slot with different bytes — the host store is per layer. `gpu_model` is
-/// unaffected: its `paged_table_for` streams a layer immediately before that layer's attention.
+/// The bank collision the PR's scan bot flagged, in the bulk mode (`stream_copies` queues every layer's stream-ins in
+/// one pass and the attentions run afterwards): same-parity layers overwrite each other. The banks ping-pong by layer
+/// parity (`ring_k_base[pl]` is bank `pl % n_banks`) and every layer streams the same pages at the same ring indices,
+/// so L0 and L2 write the same slot with different bytes — the host store is per layer. The production callers
+/// (`gpu_model`, Inkling 2) interleave instead — each layer streams just before its own attention (`layer_table`) —
+/// so they run on the ping-pong pair; this test guards the `n_banks` machinery for bulk callers, which must pass
+/// `n_layers`.
 ///
 /// Four full-attention layers, ONE pool slot (placing two written pages evicts one, so the eviction is real and its
 /// victim streams back), three pages, every layer attending the whole context. Each layer's KV decodes to a distinct
@@ -474,7 +476,7 @@ fn kv_runtime_all_layers_at_once_keep_their_own_ring_bank() {
     let attended: Vec<usize> = (0..n_kv).collect();
     let (victims, reloades, _streamed) = rt.prepare(&written, &attended).unwrap();
 
-    // Inkling 2's order: write the victims back, reload what came back, then stream every layer at once.
+    // The bulk order: write the victims back, reload what came back, then stream every layer at once.
     rt.write_back(g, &victims).unwrap();
     rt.load_page(g, &reloades).unwrap();
     rt.stream_copies(g).unwrap();
@@ -493,7 +495,7 @@ fn kv_runtime_all_layers_at_once_keep_their_own_ring_bank() {
         }
     }
 
-    // One page table for all layers, as Inkling 2 builds it.
+    // One page table for all layers, as the bulk mode builds it.
     let table_host = rt.page_table(n_kv);
     assert_eq!(table_host.len(), n_pages);
     let q_host: Vec<f32> = (0..nt * nh * hd).map(|_| 1.0f32).collect();

@@ -56,9 +56,11 @@ impl KvRuntime {
     /// `page_size` cells per page, `k_row`/`v_row` bytes per K/V cell row, `n_pages` context pages ‒ with the pool
     /// bookkeeping, ring state and copier queue to go with it. `kv_size` is the bytes-per-cell figure `KvStream` keeps
     /// for `slots_for`.
-    /// for `slots_for`. `n_banks` is the number of ring banks the layers share: 2 (the ping-pong) is correct only for
-    /// a caller that streams a layer immediately before that layer's attention, so one that queues every layer's
-    /// stream-ins at once (`stream_copies`) passes `n_layers` and gives each layer its own bank.
+    /// for `slots_for`. `n_banks` is the number of ring banks the layers share: 2 (the ping-pong) is what the
+    /// interleaved callers use (`gpu_model`, Inkling 2) — each layer streams its pages just before its own attention,
+    /// so a bank's next writer is two layers back, queued after that read. A caller that queues every layer's
+    /// stream-ins at once (`stream_copies`) must pass `n_layers` and give each layer its own bank, or same-parity
+    /// layers overwrite each other's pages.
     pub fn new(gpu: &dyn Backend, n_layers: usize, n_slots: usize, n_slots_decode: usize, n_ring: usize,
                 n_banks: usize, page_size: usize, k_row: usize, v_row: usize, n_pages: usize, kv_size: usize) -> anyhow::Result<KvRuntime> {
         let physical = n_slots.max(n_slots_decode).max(1);
@@ -119,6 +121,11 @@ impl KvRuntime {
     /// Mirrors the fork's copier (queue each layer's copies once its slot is released) + publisher (set ready once the
     /// copies land), driven here from the calling thread. Call after `prepare` and before the attention; `release` each
     /// layer after the attention reads its slot.
+    ///
+    /// The bulk mode: every layer's stream-ins queue at once and the attentions run afterwards, so it overwrites
+    /// same-parity layers' pages unless the runtime was built with one bank per layer (`n_layers`). The production
+    /// paths (`gpu_model`, Inkling 2) interleave instead — `place` + per-layer `layer_table` with the ping-pong pair —
+    /// and this remains for callers that queue whole-ubatch streams up front.
     pub fn stream_copies(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
         while let Some(job) = self.copier.next_job() {
             let n_layers = self.bus.n_layers();
