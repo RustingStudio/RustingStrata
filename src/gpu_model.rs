@@ -4163,7 +4163,7 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
-        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_some_and(|v| v != "0");
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
