@@ -1677,6 +1677,18 @@ impl Backend for Vk {
         }
         self.run("rms_norm", &[self.0.llama, 0, 0, 0, 1], [nt * hc, 1, 1], &[&x, &w, &out, &0u64, &(n as u32), &(n as u32), &(n as u32), &eps, &0u64, &0f64, &(hc as u32), &0u32, &0u64, &0u64, &0u64, &0u64, &0u64])
     }
+    /// The streams norm with the quantization of its output for the next `gemvq` in the same dispatch (the scratch
+    /// `self.1`, where `gemv` would quantize): one dispatch fewer per hyper-connection read.
+    fn rms_norm_streams_xq(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<Option<u64>> {
+        let d = hc * n;
+        if !tune_flag("STRATA_VK_NORM_STREAMS", true) || !tune_flag("STRATA_VK_NORM_XQ", true) || nt != 1 || n % 256 != 0 || nt * d * 9 / 8 > XQ {
+            self.rms_norm_streams(x, w, out, n, hc, nt, eps)?;
+            return Ok(None);
+        }
+        let xq = self.1.addr();
+        self.run("rms_norm", &[self.0.llama, 0, 0, 0, 1], [nt * hc, 1, 1], &[&x, &w, &out, &xq, &(n as u32), &(n as u32), &(n as u32), &eps, &0u64, &0f64, &(hc as u32), &0u32, &0u64, &0u64, &0u64, &0u64, &0u64])?;
+        Ok(Some(xq))
+    }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }

@@ -3538,8 +3538,10 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+        let mut xnq: Option<u64> = None;
         match pre {
             Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
+            None if nt == 1 && hr.inject.is_none() && !a.gemm => xnq = g.rms_norm_streams_xq(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?,
             None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
         }
         let mut silu_done = false;
@@ -3550,6 +3552,7 @@ impl<'a> GpuModel<'a> {
             }
             Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
             Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
+            None if xnq.is_some() => g.gemvq(&hr.down, a.xn, 0, xnq.unwrap(), a.lo, 0, 1)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }

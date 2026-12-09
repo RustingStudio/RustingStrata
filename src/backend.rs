@@ -414,6 +414,12 @@ pub trait Backend: Send {
         }
         Ok(())
     }
+    /// `rms_norm_streams` that may also quantize `out` (nt rows of hc * n) as `quant_xq` does, into the backend's own
+    /// scratch for `gemvq`: returns its address, or None when it only normed (the caller then lets `gemv` quantize).
+    fn rms_norm_streams_xq(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<Option<u64>> {
+        self.rms_norm_streams(x, w, out, n, hc, nt, eps)?;
+        Ok(None)
+    }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
