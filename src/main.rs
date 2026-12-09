@@ -2085,6 +2085,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
     let (mut out, mut set) = (args[..2].to_vec(), vec![]);
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
+        anyhow::ensure!(key != "router", "{}:{n}: `router` cannot go in a preset: give --router on the command line", path.display());
         let Some(a) = find_flag(sub, &key) else {
             anyhow::ensure!(root.get_subcommands().any(|c| find_flag(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
             continue
@@ -2118,6 +2119,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
     let mut star: Vec<(clap::Id, Vec<std::ffi::OsString>)> = vec![];
     for (n, k, vals) in &top {
         let key = k.replace('_', "-");
+        anyhow::ensure!(key != "preset", "{}: `preset` cannot go in a --router file: it holds the flags itself", at(*n));
         anyhow::ensure!(!["model", "alias", "router", "ple", "draft-model", "mtp-model", "mmproj", "lora"].contains(&key.as_str()), "{}: `{k}` cannot go above the first [name]: it belongs to one model, and each [name] section is a model and its alias", at(*n));
         let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
         star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
@@ -2130,6 +2132,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let (mut model, mut own) = (None, Vec::<(clap::Id, Vec<std::ffi::OsString>)>::new());
         for (n, k, vals) in lines {
             let key = k.replace('_', "-");
+            anyhow::ensure!(key != "preset", "{}: `preset` cannot go in a --router file: it holds the flags itself", at(*n));
             if key == "model" {
                 anyhow::ensure!(model.is_none() && vals.len() == 1, "{}: one `model` per section", at(*n));
                 model = Some(vals[0].clone());
@@ -2186,7 +2189,8 @@ fn parse_router(text: &str) -> anyhow::Result<(Vec<(usize, String, Vec<String>)>
     let (mut top, mut out): (Vec<_>, Vec<(usize, String, Vec<(usize, String, Vec<String>)>)>) = (vec![], vec![]);
     for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         if l.is_empty() || l.starts_with('#') { continue }
-        if l.starts_with('[') && !l.contains('=') {
+        // A key never starts with `[`, so a line that does is a header, even with `=` in its name or comment.
+        if l.starts_with('[') {
             let bad = || anyhow::anyhow!("line {n}: `[name]`, not {l:?}");
             let (name, rest) = l[1..].split_once(']').ok_or_else(bad)?;
             let rest = rest.trim();
@@ -6495,6 +6499,9 @@ mod preset_tests {
         assert_eq!(v, [(s("fast one"), vec![(s("model"), s("a.gguf"))]),
             (s("big"), vec![(s("model"), s("b.gguf")), (s("device"), s("0,1"))])]);
         for bad in ["[a]\nctx\n", "[a]\n[a]\n", "[]\n", "[a\n", "[a] x\n"] { assert!(super::parse_router(bad).is_err(), "{bad}"); }
+        // `=` in a header's name or comment does not make it a key line.
+        let (_, v) = super::parse_router("[fast] # use temp=0.8\nmodel = \"a.gguf\"\n[\"a=b\"]\nmodel = \"b.gguf\"\n").unwrap();
+        assert_eq!(v.iter().map(|x| (x.1.as_str(), x.2.len())).collect::<Vec<_>>(), [("fast", 1), ("a=b", 1)]);
     }
     #[test]
     fn router_sections_override_shared_flags_and_the_command_line_overrides_both() {
@@ -6525,6 +6532,8 @@ mod preset_tests {
             ("mmproj = \"none\"\n[a]\nmodel = \"a.gguf\"\n", "`mmproj` cannot go above the first [name]"),
             ("lora = \"l.gguf:1\"\n[a]\nmodel = \"a.gguf\"\n", "`lora` cannot go above the first [name]"),
             ("ctx = 1\n", "no [name] section"),
+            ("preset = \"p.toml\"\n[a]\nmodel = \"a.gguf\"\n", "`preset` cannot go in a --router file"),
+            ("[a]\nmodel = \"a.gguf\"\npreset = \"p.toml\"\n", "`preset` cannot go in a --router file"),
             ("[a]\nmodel = \"a.gguf\"\nctxx = 1\n", "`ctxx` is not a flag of serve"),
         ] {
             std::fs::write(&p, text).unwrap();
@@ -6578,6 +6587,12 @@ mod preset_tests {
         std::fs::write(&p, "ctxx = 1\n").unwrap();
         let err = super::expand_preset(["rustingstrata", "chat", "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
         assert!(format!("{err:#}").contains("`ctxx` is not a flag"), "{err:#}");
+        // A preset does not name a router, for `serve` or for the commands that would skip the key.
+        std::fs::write(&p, "router = \"r.toml\"\n").unwrap();
+        for cmd in ["serve", "chat"] {
+            let err = super::expand_preset(["rustingstrata", cmd, "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
+            assert!(format!("{err:#}").contains("`router` cannot go in a preset"), "{cmd}: {err:#}");
+        }
         let _ = std::fs::remove_file(&p);
     }
     #[test]
