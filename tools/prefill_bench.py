@@ -1,5 +1,5 @@
-#!/home/growlith/.local/share/pipx/venvs/tiktoken/bin/python
-# pip install tiktoken   (or run with the pipx tiktoken venv, as the shebang above does)
+#!/usr/bin/env python3
+# pip install tiktoken
 #
 # Prefill throughput + needle-recall benchmark for the paged KV cache (`--kv-stream`).
 #
@@ -22,13 +22,15 @@ import sys
 import os
 import pathlib
 import re
+import tempfile
 import tiktoken
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--filler", default="/home/growlith/.claude/cache/changelog.md",
-                help="a large varied text; its tokens are the clutter pool (swap for a book/docs/etc.)")
-ap.add_argument("--model",
-                default="/home/growlith/.local/share/rusting_strata/models/Qwen4-35B-A3B-IQ4_XS/Qwen4-35B-A3B-part-00001-of-00002.gguf")
+ap.add_argument("--filler", default=os.environ.get("STRATA_FILLER"),
+                help="a large varied text; its tokens are the clutter pool (a book, docs, a changelog). "
+                     "Default $STRATA_FILLER, else a built-in sample corpus.")
+ap.add_argument("--model", default=os.environ.get("STRATA_MODEL"),
+                help="the model GGUF to bench. Default $STRATA_MODEL (required if unset).")
 ap.add_argument("--ple", default=None, help="pass --ple through to the binary (per-layer n-gram table GGUF)")
 ap.add_argument("--mtp", type=int, default=None, help="pass --mtp N through to the binary (0 = omit / use calibration)")
 ap.add_argument("--bin", default="./rustingstrata", help="the rustingstrata binary (a missing ./rustingstrata falls back to target/release, then target/debug)")
@@ -44,7 +46,8 @@ ap.add_argument("--no-kv", action="store_true", help="run the contiguous baselin
 ap.add_argument("--vram-margin", type=int, default=0, help="--vram-margin for the run (0 = omit)")
 ap.add_argument("--backend", default=None, help="pass --backend through to the binary (e.g. hip or vulkan); unset: the binary picks its default")
 ap.add_argument("--timeout", type=int, default=3600, help="seconds per run before it's killed (0 = no timeout)")
-ap.add_argument("--out", default="/tmp/opencode/prefill_bench", help="where to write the haystacks")
+ap.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "prefill_bench"),
+                help="where to write the haystacks")
 ap.add_argument("--seed", type=int, default=None, help="base RNG seed (default: random each run)")
 ap.add_argument("--gen-only", action="store_true", help="write the haystacks + keys, don't run")
 a = ap.parse_args()
@@ -60,6 +63,12 @@ if not os.path.exists(a.bin):
         sys.exit(f"no rustingstrata binary at {a.bin}")
 
 enc = tiktoken.get_encoding(a.encoding)
+# --filler and --model have no defaults baked in (they are machine-specific): take $STRATA_FILLER /
+# $STRATA_MODEL, or pass them. Both are required.
+if not a.filler:
+    sys.exit("no --filler and no $STRATA_FILLER: pass a large varied text whose tokens become the clutter pool")
+if not a.model or not os.path.exists(a.model):
+    sys.exit(f"no --model (or $STRATA_MODEL): {a.model!r} is not a readable GGUF")
 with open(a.filler, "r", encoding="utf-8") as f:
     filler = f.read()
 # The clutter is coherent contiguous slices of the filler, never token soup: random BPE tokens decode
