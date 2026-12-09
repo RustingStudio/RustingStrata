@@ -6825,7 +6825,7 @@ __device__ __forceinline__ bool qsa_bit(const unsigned* qm, int mw, int t, int k
 template <int HD>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
-                                               const float* sink, int win) {
+                                               const float* sink, int win, int ts) {
     constexpr int PQ = HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
 #if V_MODE >= 4
@@ -6885,10 +6885,51 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         }
         cp_async_commit();
     };
-    ld(0, ks, kc);
-    ld(0, vs, vc);
 #endif
-    for (int k0 = 0; k0 <= last; k0 += FA_BKL) {
+    // QSA tile skip (ts, with a mask): a key tile none of the block's 64 mask rows can see is skipped by every warp
+    // below (`skip`), which leaves all of a warp's state untouched, so the block need not load it or wait on it either.
+    // `next_on(k)` is the first tile at or after k that some row sees, from the OR of the rows' mask words, built 32
+    // words (4096 keys) at a time in shared memory. The tiles that remain run in the same order with the same
+    // arithmetic, so the output is the sweep's to the bit. Every row the warps read is ORed, padding rows included.
+    constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
+#if !STRATA_HIP
+    __shared__ unsigned su[32];
+    int sw0 = -32;  // no window yet: every word index is outside [sw0, sw0 + 32)
+    const bool tl = ts && qm;
+    auto next_on = [&](int k) {
+        while (k <= last) {
+            int wi = k >> 7;
+            if (wi < sw0 || wi >= sw0 + 32) {
+                sw0 = wi & ~31;
+                __syncthreads();  // every thread is done reading the previous window
+                if (tid < 32) su[tid] = 0;
+                __syncthreads();
+                int j = tid & 31, r0 = (tid >> 5) * 16;
+                unsigned acc = 0;
+                if (sw0 + j <= (last >> 7))
+                    for (int r = r0; r < r0 + 16; r++) acc |= qm[(size_t)(q0 + r) * mw + sw0 + j];
+                if (acc) atomicOr(&su[j], acc);
+                __syncthreads();
+            }
+            unsigned w = su[wi - sw0] >> ((k >> 2) & 31);
+            if (w & VM) break;
+            k = w ? k + FA_BKL : (k | 127) + 1;  // no row sees the rest of this word: go to the next word
+        }
+        return k;
+    };
+    int k0 = tl ? next_on(0) : 0;
+#else
+    int k0 = 0;
+#endif
+#if K_MODE == 0 && V_MODE == 0
+    if (k0 <= last) { ld(k0, ks, kc); ld(k0, vs, vc); }  // no copy left in flight when no row sees any tile
+#endif
+    while (k0 <= last) {
+#if !STRATA_HIP
+        const int kn = tl ? next_on(k0 + FA_BKL) : k0 + FA_BKL;  // the tile after this one
+#else
+        const int kn = k0 + FA_BKL;
+#endif
 #if K_MODE > 0 || V_MODE > 0
         __syncthreads();
         // All of a thread's loads, then its stores: with q8 the dequant between them kept the compiler from
@@ -6915,7 +6956,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         // shifted down so bit (key - k0) >> 2 is the block of `key`. At 16-key tiles k0 is not a multiple of 32, so
         // the shifted word must be read tile-relative and cut to the tile's 4 blocks. A warp whose 16 rows see none
         // of them skips the tile (its keys would add exactly nothing).
-        constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
+        // (VM, the tile's block bits, is defined above the loop.)
 #if __CUDA_ARCH__ < 800 && GEMM_TC
         // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
         int qp2[2][2];
@@ -7032,7 +7073,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (k0 + FA_BKL <= last) ld(k0 + FA_BKL, ks, kc);
+        if (kn <= last) ld(kn, ks, kc);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
@@ -7252,9 +7293,10 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (k0 + FA_BKL <= last) ld(k0 + FA_BKL, vs, vc);
+        if (kn <= last) ld(kn, vs, vc);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
+        k0 = kn;
     }
 #if __CUDA_ARCH__ < 800 && GEMM_TC
     const int c = g & 3, hi = g >> 2;
@@ -7517,9 +7559,9 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
 #define DEF_FA(HD) \
     extern "C" __global__ void __launch_bounds__(128) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
-            const float* sink, int win) { \
+            const float* sink, int win, int ts) { \
         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
-        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);                       \
+        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts);                   \
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 
