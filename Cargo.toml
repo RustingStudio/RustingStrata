@@ -1,6 +1,6 @@
 [package]
 name = "rusting_strata"
-version = "1.7.0"
+version = "1.8.1"
 edition = "2024"
 # `if let` match guards are stable from 1.95.
 rust-version = "1.95"

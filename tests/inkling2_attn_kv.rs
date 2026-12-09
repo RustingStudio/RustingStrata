@@ -50,8 +50,8 @@ fn decode(g: &Gpu, nh: usize, nkv: usize, hd: usize, nr: usize, ring: usize, ste
     let k_in = xs(ring * nkv * hd);
     let v_in: Vec<f32> = xs(ring * nkv * hd + 7)[7..].iter().map(|x| 0.5 * x).collect();
     let (dk_in, dv_in) = (up(g, &k_in), up(g, &v_in));
-    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring)).unwrap();
-    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring)).unwrap();
+    let kc = g.zeros::<u16>(g.kv_words(nkv * hd * ring, hd)).unwrap();
+    let vc = g.zeros::<u16>(g.kv_words_v(nkv * hd * ring, hd)).unwrap();
     g.ink_clip_n(dk_in.addr(), 0, hd, nkv, ring, 8.0, 0.0, 1.0, kc.addr(), 0, ring, 0, 0.0, 1.0).unwrap();
     g.ink_clip_n_v(dv_in.addr(), 0, hd, nkv, ring, 0.0, 1e-6, 1.0, vc.addr(), 0, ring, 0, 0.0, 1.0).unwrap();
     let (q, r, sink) = (xs(nh * hd + 3)[3..].to_vec(), xs(nh * nr + 5)[5..].to_vec(), xs(nh + 7)[7..].to_vec());

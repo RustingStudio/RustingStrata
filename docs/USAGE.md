@@ -75,7 +75,7 @@ the model that loads with them: another model keeps its own. Empty takes the def
 to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
-`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
+`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
 `"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
 `pretty` and `graph`.
 
@@ -209,7 +209,9 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
-- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size. The other turbo types are narrower.
+- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size (72 B per 128 values). `turbo3` packs in 3 bits,
+  50 B per 128 values; the other turbo types are narrower. A composite name (`turbo4-3`, `turbo3-2`) pairs a K and a V
+  half, and a `turbo3` half is 3-bit like `turbo3`, not 4-bit.
 - Every type but `f16` rounds keys and values, so the output can differ.
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
 - Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
@@ -298,7 +300,7 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--chunk N` | calibrated, else 4096 | Prefill chunk in tokens (GPU). |
+| `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
@@ -314,8 +316,17 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
 | `--llama-numerics` | off | Matches llama.cpp's numerics for parity runs. Slower. |
 
-- `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With the flag
-  the load fails.
+- `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With a fixed
+  `--chunk N` the load fails. A model that cannot hold the arena loads a fixed 4096 instead (and halves that on the same
+  retry); a `dynamic` load that still runs out of VRAM halves `STRATA_CHUNK_MAX` first, down to `STRATA_CHUNK_MIN`.
+- `--chunk dynamic`: one arena holds the expert pools from its start and the prompt's buffer at its top, so the VRAM a
+  prompt does not use stays with the experts (6180 slots resident against 6060 with `--chunk 2048` on a 16 GB card). A
+  prompt longer than the buffer hands the coldest experts to a host buffer, page-locked where the backend registers it
+  for writes, and the pools take that VRAM back after it. The buffer costs up to a quarter of the RAM, and that cap is
+  also how far the chunk grows (`STRATA_CHUNK_MIN`/`STRATA_CHUNK_MAX` bound it). A fixed chunk reserves its scratch at
+  the load and keeps no host copy. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
+  `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
+  4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
@@ -373,7 +384,7 @@ device = [0, 1]
 
 ```bash
 rustingstrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
-rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp and short into the file
+rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
 ```
 
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
@@ -387,7 +398,7 @@ rustingstrata calibrate --model model.gguf
 rustingstrata calibrate --model ~/models     # every model in the folder and its subfolders
 ```
 
-`calibrate` measures the best chunk, draft count and short-prompt threshold. Later runs read them unless flags override.
+`calibrate` measures the best chunk, draft count, short-prompt threshold and CPU thread count. Later runs read them unless flags override.
 The options and the file names are in [CALIBRATION.md](CALIBRATION.md).
 
 The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata` when that is set, or to
@@ -602,6 +613,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | Variable | What it does |
 |---|---|
 | `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
+| `STRATA_CHUNK_MIN=N`, `STRATA_CHUNK_MAX=N` | `--chunk dynamic`: tokens the buffer holds at rest (default 256, at most `--ctx`) and the most it grows to for a prompt (default 16384, at most `--ctx`); values under 64 are ignored. A longer prompt is prefilled in several passes, and more of them when the host buffer caps the growth. |
 | `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
 | `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
@@ -611,9 +623,11 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
 | `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
 | `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
+| `STRATA_IMAGE_MIN_TOKENS=N`, `STRATA_IMAGE_MAX_TOKENS=N` | Image token budget. A smaller image is scaled up to at least N tokens, a bigger one down to at most N. See [VISION.md](VISION.md). |
 | `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
+| `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA only. See [KV cache in host RAM](#kv-cache-in-host-ram). |

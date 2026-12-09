@@ -16,6 +16,8 @@ the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata
 
 RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
+On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
+`PATH`, then in `%HIP_PATH%\bin`. Windows is untested.
 
 | Variable | What it does |
 |---|---|
@@ -93,7 +95,9 @@ is two runs.
 
 A 128k prompt costs more VRAM in the KV cache than a 16 GB card has left for experts, so most experts stream from
 host memory. A shorter `--ctx` or `--kv q8` gives expert slots back. Token-by-token prefill (`--chunk 0`) does not
-help.
+help. `--chunk dynamic` keeps the slots a prompt's buffer would take: on a 16 GB card with `--ctx 69632` it holds 6180
+expert slots against 6060 with `--chunk 2048`, and its prompts prefill 15-21 % faster once past a few thousand tokens
+(67153 tokens: 59.1 s against 74.0; a 485-token prompt is 6 % slower, its buffer built for the first time).
 
 Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
 activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
@@ -270,10 +274,15 @@ An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is
 - `STRATA_MAP_EXPERTS=1` registers the expert tensors' pages of the mapped model file with the device, and the
   kernels read every expert there. The experts take no device memory and are not copied at load. The CPU and the GPU
   share the page cache. The registered pages do not count against the GTT pool.
-- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check). Registered pages cannot be reclaimed, so a
-  model larger than RAM would leave nothing for the rest of the machine; the switch then falls back to the expert
-  pool with a message. A registration that fails does the same, and releases the ranges it had registered already.
-- Not measured: what happens when the host runs short of memory while the pages are registered.
+- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check); a larger model makes the switch fall back to
+  the expert pool with a message. A registration that fails does the same, and releases the ranges it had registered
+  already.
+- Registration does not pin the pages: amdgpu tracks them as a userptr through HMM, and `VmPin` stays at 0 with
+  20.9 GB registered. The kernel may still reclaim or migrate them; the GPU would then wait while the driver
+  restores the mapping (expected from how HMM works, not measured). On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
+  migrations). `STRATA_MLOCK_EXPERTS=1` locks them (raise `ulimit -l` first); it measured no faster there,
+  36.5-37.2 against 36.3-37.1 tok/s.
+- Not measured: decode while the host runs short of memory with the pages registered and not locked.
 
 Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
 set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it: that variable asks for the expert
@@ -290,6 +299,15 @@ Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP r
 |---|---|---|---|
 | 12 GB weight budget (`--vram-margin 8192`), 3851 of 10240 experts in the pool | 1014 | 34.6 | 12.0 GB |
 | `STRATA_MAP_EXPERTS=1`, every expert in place | 1031 | 34.9 | 4.3 GB |
+| the same, with the launch-count fusions of this release | | 39 | |
+| Vulkan backend, same machine and model | 20% below HIP | 44 | |
+
+Decode on this machine is bound by the gaps between launches, not by the kernels. The fused launches cut the launch
+count of a Qwen4 decode token (159 hyper-connection, 80 hc_silu, 30 DeltaNet gate and 40 SwiGLU launches fewer), and
+decode went from 34.9 to 39 tok/s, still behind Vulkan's 44 tok/s. HIP keeps the better prefill (Vulkan's is 20% lower),
+so on Strix Halo use Vulkan where decode speed matters most and HIP for long prompts. Vulkan locks the experts in RAM;
+HIP does not, so the kernel can reclaim their pages under memory pressure and HIP is the friendlier of the two on a
+desktop. Locking the pages alone does not close the gap: `STRATA_MLOCK_EXPERTS=1` on HIP measured no faster.
 
 Perplexity of 6 chunks of 256 tokens: 4.3020 mapped (the same on two runs), 4.3314 with the pool, 4.3236 with every
 expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 with the pool.
@@ -323,6 +341,7 @@ Environment variables for tests and tuning.
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
+| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |

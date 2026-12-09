@@ -1213,7 +1213,7 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
 /// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
 /// blocks tool messages, and `thinking: {"type": "enabled"}` / `{"type": "disabled"}` turns thinking on / off.
-/// Images and server tools are dropped.
+/// User and `tool_result` image blocks keep their position alongside text; server tools are dropped.
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
@@ -1224,6 +1224,17 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         Json::Arr(a) => a.iter().filter(|b| b.get("type").as_str() == Some("text")).filter_map(|b| b.get("text").as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     };
+    let image_part = |b: &Json| {
+        let src = b.get("source");
+        let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
+            (src.get("type").as_str() == Some("base64")).then(|| {
+                format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
+            })
+        });
+        url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")).map(|url| {
+            obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))])
+        })
+    };
     let mut msgs = vec![];
     let sys = text(j.get("system"));
     if !sys.is_empty() { msgs.push(obj(vec![("role", s("system")), ("content", Json::Str(sys))])); }
@@ -1231,28 +1242,49 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     for m in ms {
         let role = m.get("role").as_str().context("message without role")?;
         let blocks = match m.get("content") { Json::Str(t) => vec![obj(vec![("type", s("text")), ("text", s(t))])], Json::Arr(a) => a.clone(), _ => bail!("bad content") };
-        let (mut texts, mut calls, mut reasoning, mut images) = (vec![], vec![], String::new(), vec![]);
+        let (mut texts, mut parts, mut calls, mut reasoning) = (vec![], vec![], vec![], String::new());
         for b in &blocks {
             match (role, b.get("type").as_str().unwrap_or("")) {
-                (_, "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
-                (_, "image") => {
-                    let src = b.get("source");
-                    let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
-                        (src.get("type").as_str() == Some("base64")).then(|| {
-                            format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
-                        })
-                    });
-                    if let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) {
-                        images.push(obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))]));
-                    }
-                }
+                ("assistant", "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
+                (_, "text") => parts.push(obj(vec![("type", s("text")), ("text", s(b.get("text").as_str().unwrap_or("")))])),
+                ("assistant", "image") => {}
+                (_, "image") => if let Some(img) = image_part(b) { parts.push(img); }
                 ("assistant", "thinking") => reasoning += b.get("thinking").as_str().unwrap_or(""),
                 ("assistant", "tool_use") => calls.push(obj(vec![("id", b.get("id").clone()), ("type", s("function")),
                     ("function", obj(vec![("name", b.get("name").clone()), ("arguments", b.get("input").clone())]))])),
                 ("user", "tool_result") => {
-                    let mut c = text(b.get("content"));
-                    if matches!(b.get("is_error"), Json::Bool(true)) { c = format!("Error: {c}"); }
-                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", Json::Str(c))]));
+                    if !parts.is_empty() {
+                        msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(std::mem::take(&mut parts)))]));
+                    }
+                    let is_error = matches!(b.get("is_error"), Json::Bool(true));
+                    let mut res_parts = vec![];
+                    let mut has_image = false;
+                    if let Json::Arr(a) = b.get("content") {
+                        for p in a {
+                            match p.get("type").as_str().unwrap_or("") {
+                                "text" => if let Some(t) = p.get("text").as_str() { res_parts.push(Ok(t.to_string())); }
+                                "image" => if let Some(img) = image_part(p) { has_image = true; res_parts.push(Err(img)); }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let content = if has_image {
+                        if is_error {
+                            match res_parts.first_mut() {
+                                Some(Ok(t)) => *t = format!("Error: {t}"),
+                                _ => res_parts.insert(0, Ok("Error:".into())),
+                            }
+                        }
+                        Json::Arr(res_parts.into_iter().map(|p| match p {
+                            Ok(t) => obj(vec![("type", s("text")), ("text", Json::Str(t))]),
+                            Err(img) => img,
+                        }).collect())
+                    } else {
+                        let mut c = text(b.get("content"));
+                        if is_error { c = format!("Error: {c}"); }
+                        Json::Str(c)
+                    };
+                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", content)]));
                 }
                 _ => {}
             }
@@ -1262,10 +1294,8 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
             if !reasoning.is_empty() { a.push(("reasoning_content", Json::Str(reasoning))); }
             if !calls.is_empty() { a.push(("tool_calls", Json::Arr(calls))); }
             msgs.push(obj(a));
-        } else if !texts.is_empty() || !images.is_empty() {
-            let mut content: Vec<Json> = texts.into_iter().map(|t| obj(vec![("type", s("text")), ("text", Json::Str(t))])).collect();
-            content.extend(images);
-            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(content))]));
+        } else if !parts.is_empty() {
+            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(parts))]));
         }
     }
     let mut out = vec![("messages", Json::Arr(msgs))];
@@ -1378,6 +1408,153 @@ mod messages_tests {
         assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
         assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
         assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+
+    /// Interleaved text and image blocks in Anthropic `user` messages keep their original order.
+    #[test]
+    fn user_messages_preserve_text_and_image_order() {
+        let anth = |b: &str| super::chat_request(&messages_body(b.as_bytes()).unwrap()).unwrap();
+        let mark = crate::chat::IMAGE_MARK;
+
+        // Standard Anthropic vision order: image first, question second.
+        let q = anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+            {"type":"text","text":"What is this?"}
+        ]}]}"#);
+        assert_eq!(q.messages[0].content, format!("{mark}\nWhat is this?"));
+        assert_eq!(q.messages[0].images, ["data:image/png;base64,AA=="]);
+
+        // Multi-image interleaved prompt: labels stay paired with their images; empty base64 is skipped.
+        let q = anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"text","text":"Before:"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":""}},
+            {"type":"text","text":"After:"},
+            {"type":"image","source":{"type":"url","url":"https://example.com/b.png"}}
+        ]}]}"#);
+        assert_eq!(q.messages[0].content, format!("Before:\n{mark}\nAfter:\n{mark}"));
+        assert_eq!(q.messages[0].images, ["data:image/png;base64,AA==", "https://example.com/b.png"]);
+    }
+
+    /// Anthropic `tool_result` blocks keep image blocks in order alongside text and `is_error`, while
+    /// text-only results remain plain strings and non-URL image sources are still rejected by `chat_request`.
+    #[test]
+    fn tool_result_preserves_images_and_error_prefix() {
+        let mark = crate::chat::IMAGE_MARK;
+
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"snap","input":{}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"text","text":"Screenshot:"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+                    {"type":"text","text":"Done"}
+                ]},
+                {"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[
+                    {"type":"text","text":"failed"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BB=="}}
+                ]},
+                {"type":"tool_result","tool_use_id":"t3","is_error":true,"content":[
+                    {"type":"image","source":{"type":"url","url":"https://example.com/err.png"}}
+                ]},
+                {"type":"tool_result","tool_use_id":"t4","is_error":true,"content":[
+                    {"type":"text","text":"plain"}
+                ]}
+            ]}
+        ]}"#;
+        let translated = messages_body(body.as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+        assert!(v["messages"][4]["content"].is_string(), "text-only tool_result stays a string");
+
+        let q = super::chat_request(&translated).unwrap();
+        assert_eq!(q.messages[1].role, "tool");
+        assert_eq!(q.messages[1].content, format!("Screenshot:\n{mark}\nDone"));
+        assert_eq!(q.messages[1].images, ["data:image/png;base64,AA=="]);
+
+        assert_eq!(q.messages[2].content, format!("Error: failed\n{mark}"));
+        assert_eq!(q.messages[2].images, ["data:image/jpeg;base64,BB=="]);
+
+        assert_eq!(q.messages[3].content, format!("Error:\n{mark}"));
+        assert_eq!(q.messages[3].images, ["https://example.com/err.png"]);
+
+        assert_eq!(q.messages[4].content, "Error: plain");
+        assert!(q.messages[4].images.is_empty());
+
+        // Rendered prompt preserves one IMAGE_MARK per image across tool responses.
+        let rendered = crate::chat::Template::Xml.render(&q.messages, &[], false, false, true);
+        let n_imgs: usize = q.messages.iter().map(|m| m.images.len()).sum();
+        assert_eq!((n_imgs, rendered.matches(mark).count()), (3, 3));
+
+        // Security boundary: a local file path inside a tool_result image is still rejected.
+        let bad = messages_body(br#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"url","url":"/etc/hostname"}}]}
+        ]}]}"#).unwrap();
+        assert!(super::chat_request(&bad).is_err());
+    }
+
+    /// Plain text-only `assistant` turns (string or text blocks, with no `tool_use` or `thinking`)
+    /// stay in the translated conversation history.
+    #[test]
+    fn text_only_assistant_turns_are_preserved() {
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"plain string reply"},
+            {"role":"user","content":"second"},
+            {"role":"assistant","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}]},
+            {"role":"user","content":"third"}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let summary: Vec<_> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len(), m.reasoning.as_deref())).collect();
+        assert_eq!(summary, [
+            ("user", "first", 0, None),
+            ("assistant", "plain string reply", 0, None),
+            ("user", "second", 0, None),
+            ("assistant", "line 1\nline 2", 0, None),
+            ("user", "third", 0, None),
+        ]);
+    }
+
+    /// A `user` turn mixing `tool_result` with surrounding text/image blocks preserves exact order.
+    #[test]
+    fn mixed_user_tool_result_preserves_surrounding_text_and_image_order() {
+        let mark = crate::chat::IMAGE_MARK;
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"t1","name":"snap","input":{}},
+                {"type":"tool_use","id":"t2","name":"check","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"text","text":"Before:"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"text","text":"Tool shot:"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"BB=="}}
+                ]},
+                {"type":"text","text":"Between"},
+                {"type":"tool_result","tool_use_id":"t2","content":"ok"},
+                {"type":"image","source":{"type":"url","url":"https://example.com/c.png"}},
+                {"type":"text","text":"After"}
+            ]}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let roles_and_text: Vec<_> = q.messages.iter().skip(1).map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        assert_eq!(roles_and_text, [
+            ("user", format!("Before:\n{mark}").as_str()),
+            ("tool", format!("Tool shot:\n{mark}").as_str()),
+            ("user", "Between"),
+            ("tool", "ok"),
+            ("user", format!("{mark}\nAfter").as_str()),
+        ]);
+        let images: Vec<&str> = q.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+        assert_eq!(images, ["data:image/png;base64,AA==", "data:image/png;base64,BB==", "https://example.com/c.png"]);
+        let rendered = crate::chat::Template::Xml.render(&q.messages, &[], false, false, true);
+        assert_eq!(rendered.matches(mark).count(), 3);
+        let p_before = rendered.find("Before:").unwrap();
+        let p_tool1 = rendered.find("Tool shot:").unwrap();
+        let p_between = rendered.find("Between").unwrap();
+        let p_tool2 = rendered.find("<tool_response>\nok\n</tool_response>").unwrap();
+        let p_after = rendered.find("After").unwrap();
+        assert!(p_before < p_tool1 && p_tool1 < p_between && p_between < p_tool2 && p_tool2 < p_after);
     }
 }
 

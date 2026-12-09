@@ -469,15 +469,18 @@ __device__ __forceinline__ int apply_signs(u32 g, u32 s) { u32 n = (s * 0x002040
 // The WORDS form on the four words already loaded: dm, then the scale bytes 0-3, 4-7, 8-11.
 __device__ __forceinline__ void k4_dm_w(u32 dm, u32 w0, u32 w1, u32 w2, int j, float& d, float& m) {
     u32 sh = 8 * (j & 3), a = (w0 >> sh) & 255, c = (w1 >> sh) & 255, e = (w2 >> sh) & 255;
-    int s, mi;
-    if (j < 4) { s = a & 63; mi = c & 63; }
-    else { s = (e & 0xF) | ((a >> 6) << 4); mi = (e >> 4) | ((c >> 6) << 4); }
+    // Both halves computed, then a select: with an if/else the compiler sinks the w2 load into the j >= 4 side, and
+    // as j differs across a warp's lanes both sides run, each waiting on its own load (HIP: two DRAM round trips a
+    // super-block instead of one).
+    int s = j < 4 ? (int)(a & 63) : (int)((e & 0xF) | ((a >> 6) << 4));
+    int mi = j < 4 ? (int)(c & 63) : (int)((e >> 4) | ((c >> 6) << 4));
     d = h2f((u16)dm) * (float)s; m = h2f((u16)(dm >> 16)) * (float)mi;
 }
 template <bool WORDS>
 __device__ __forceinline__ void k4_dm(const u8* b, int j, float& d, float& m) {
     u32 dm = ldu32(b); int s, mi;
-    if (WORDS) {
+    // HIP takes the word form for Q5_K too: scale_min_k4's byte loads sit in a lane-divergent branch.
+    if (WORDS || STRATA_HIP) {
         k4_dm_w(dm, ldu32(b + 4), ldu32(b + 8), ldu32(b + 12), j, d, m);
         return;
     } else {
@@ -887,6 +890,21 @@ template <> struct QS<18> : QI<18> {
         lo = apply_signs(s_iq3xxs_grid[qq & 255], sg & 15); hi = apply_signs(s_iq3xxs_grid[qq >> 8], sg >> 4);
     }
 };
+// IQ2_XXS for the GEMV paths, the same shared-memory lookups as IQ2_XS above (Qwen4 UD-IQ2_XXS experts). The prefill
+// GEMM's explicit QS list does not name 16, so it keeps QI<16> and the global tables.
+__shared__ u64 s_iq2xxs_grid[256];
+template <> struct QS<16> : QI<16> {
+    static constexpr bool SH = true;
+    __device__ static void load() { for (int i = threadIdx.x; i < 256; i += blockDim.x) s_iq2xxs_grid[i] = iq2xxs_grid[i]; load_ksigns(); }
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        int ib = sub >> 2, l = sub & 3;
+        u32 aux = ld16(b + 6 + 8 * ib) | (ld16(b + 8 + 8 * ib) << 16);
+        d = ldh(b) * (0.5f + (float)(aux >> 28)) * 0.25f;
+        u64 g = s_iq2xxs_grid[b[2 + 8 * ib + l]];
+        u32 sg = s_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+        lo = apply_signs((u32)g, sg & 15); hi = apply_signs((u32)(g >> 32), sg >> 4);
+    }
+};
 
 __shared__ u32 s_iq3s_grid[512];
 template <> struct QS<21> : QI<21> {
@@ -936,7 +954,7 @@ template <> struct QS<12> : QI<12> {
 #endif
 
 template <int T, int SBB, bool P, class Q = QI<T>>
-__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f) {
+__device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc = 0.0f;
     auto sb = [&](int s) {
@@ -951,7 +969,97 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
     acc = warp_sum(acc);
-    if (lane == 0) y[row] = acc * sc;
+    // hsc != 0: hc_silu fused into the store, silu(y * hsc) of the stored y (the bits of the two kernels).
+    if (lane == 0) { float v = acc * sc; y[row] = hsc != 0.0f ? silu(v * hsc) : v; }
+}
+
+// A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
+// held. The default keeps QS<T>::get whole (dec does the loads); Q4_K and Q5_K split, so a warp's NR rows of loads
+// go out together. The decode is QI<T>::get's, bit for bit.
+template <int T> struct QR {
+    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (Q6_K head: 1871 -> 2123 us)
+    const u8* b;
+    __device__ __forceinline__ void load(const u8* p, int) { b = p; }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const { QS<T>::get(b, sub, lo, hi, d, m); }
+};
+template <> struct QR<8> {  // Q8_0: the scale and the 8 quant bytes as 2-byte loads (blocks are 2-aligned)
+    static constexpr bool SPLIT = true;
+    u32 d, a, b, c, e;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* q = p + 34 * (sub >> 2);
+        d = ld16(q); q += 2 + (sub & 3) * 8;
+        a = ld16(q); b = ld16(q + 2); c = ld16(q + 4); e = ld16(q + 6);
+    }
+    __device__ __forceinline__ void dec(int, int& lo, int& hi, float& dd, float&) const {
+        dd = h2f((u16)d); lo = (int)(a | (b << 16)); hi = (int)(c | (e << 16));
+    }
+};
+template <> struct QR<12> {
+    static constexpr bool SPLIT = true;
+    u32 dm, w0, w1, w2, q0, q1;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int e = sub * 8, j = e >> 6, l = e & 31;
+        dm = ldu32(p); w0 = ldu32(p + 4); w1 = ldu32(p + 8); w2 = ldu32(p + 12);
+        q0 = ldu32(p + 16 + 32 * j + l); q1 = ldu32(p + 20 + 32 * j + l);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const {
+        int e = sub * 8, j = e >> 6, h = (e >> 5) & 1;
+        k4_dm_w(dm, w0, w1, w2, 2 * j + h, d, m);
+        lo = (int)((q0 >> (4 * h)) & 0x0F0F0F0Fu); hi = (int)((q1 >> (4 * h)) & 0x0F0F0F0Fu);
+    }
+};
+template <> struct QR<13> {
+    static constexpr bool SPLIT = true;
+    u32 dm, w0, w1, w2, h0, h1, q0, q1;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int e = sub * 8, j = e >> 6, l = e & 31;
+        dm = ldu32(p); w0 = ldu32(p + 4); w1 = ldu32(p + 8); w2 = ldu32(p + 12);
+        h0 = ldu32(p + 16 + l); h1 = ldu32(p + 20 + l);
+        q0 = ldu32(p + 48 + 32 * j + l); q1 = ldu32(p + 52 + 32 * j + l);
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const {
+        int e = sub * 8, j = e >> 6, h = (e >> 5) & 1, bit = 2 * j + h;
+        k4_dm_w(dm, w0, w1, w2, bit, d, m);
+        lo = (int)(((q0 >> (4 * h)) & 0x0F0F0F0Fu) | (((h0 >> bit) & 0x01010101u) << 4));
+        hi = (int)(((q1 >> (4 * h)) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4));
+    }
+};
+
+// gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
+// of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
+// short row (the MoE experts: 2 to 8 super-blocks) leaves too few reads in flight row by row to cover DRAM latency
+// on an integrated GPU. Each row sums in the order gemv_row_q does, so the result is the same bit for bit.
+template <int T, int SBB, bool P, class Q, int NR>
+__device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
+                                            float* y, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
+    int lane = threadIdx.x & 31;
+    float acc[NR] = {};
+    auto sb = [&](int s) {
+        QR<T> raw[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) raw[r].load(w + (size_t)r * nw * rowb + (size_t)s * SBB, lane);
+        int2 xq = *(const int2*)(qs + s * 256 + lane * 8);
+        float dx = xd[s * 8 + (lane >> 2)];
+#if STRATA_HIP
+        __builtin_amdgcn_sched_barrier(0);  // every load above goes out before the first decode below
+#endif
+        int lo[NR], hi[NR]; float d[NR], m[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) { m[r] = 0.0f; raw[r].dec(lane, lo[r], hi[r], d[r], m[r]); }
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            acc[r] += d[r] * dx * (float)__dp4a(lo[r], xq.x, __dp4a(hi[r], xq.y, 0));
+            if (QI<T>::MIN) acc[r] -= m[r] * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
+        }
+    };
+#pragma unroll 2
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int r = 0; r < NR; r++) {
+        float a = warp_sum(acc[r]);
+        if (lane == 0) { float v = a * sc; y[row + r * nw] = hsc != 0.0f ? silu(v * hsc) : v; }
+    }
 }
 
 // gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
@@ -999,17 +1107,52 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 QTYPES(DEF_DEQUANT)
 
+// HIP's single-token gemv_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
+// keeps its signatures; its float GEMV fuses the silu through `act` instead.
+#if STRATA_HIP
+#define GEMV_ACT_PARAM , float hsc
+#define GEMV_ACT (blockIdx.z ? 0.0f : hsc)
+#else
+#define GEMV_ACT_PARAM
+#define GEMV_ACT 0.0f
+#endif
 // Float types and the trellis types (their codebook is float) read x directly.
 #define DEF_FGEMV(T, NAME, SBB) DEF_FGEMV_(T, NAME, SBB, false) DEF_FGEMV_(T, NAME##_p, SBB, true)
 // The trellis types (is_tq) load the shared codebook, then each warp takes rpw rows (tq_rows; Gpu::gemv_cfg).
 #define DEF_FGEMV_(T, NAME, SBB, P)                                                                                   \
     extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw, \
                                            const signed char* act, long long w2, long long y2, int rows2,       \
-                                           float sc1, float sc2) {                                              \
+                                           float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
+        if constexpr (T == 30 && !P) { /* BF16 only: gemv_cfg_sk is the one source of rpw > 1 here */             \
+            if (rpw > 1) { /* split-K: rpw warps share a row, the block holds blockDim / 32 / rpw rows */        \
+                __shared__ float red[32];                                                                       \
+                int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
+                int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
+                int nsb = cols >> 8, per = (nsb + S - 1) / S, s0 = part * per, s1 = min(nsb, s0 + per);         \
+                const u8* wr = w + (size_t)min(r, rows - 1) * ROWB(cols, SBB);                                  \
+                float acc = 0.0f, v[8];                                                                         \
+                _Pragma("unroll 4")                                                                             \
+                for (int s = s0; s < s1; s++) {                                                                 \
+                    const float4* xs = (const float4*)(x + s * 256 + lane * 8);                                 \
+                    float4 a = xs[0], c = xs[1];                                                                \
+                    deq8<T>(wr + (size_t)s * SBB, lane, v);                                                     \
+                    acc += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; \
+                }                                                                                               \
+                acc = warp_sum(acc);                                                                            \
+                if (lane == 0) red[warp] = acc;                                                                 \
+                __syncthreads();                                                                                \
+                if (lane == 0 && part == 0 && r < rows) {                                                       \
+                    float t = 0.0f;                                                                             \
+                    for (int q = 0; q < S; q++) t += red[rl * S + q];                                           \
+                    y[r] = silu_out ? silu(t * sc) : t * sc;                                                    \
+                }                                                                                               \
+                return;                                                                                         \
+            }                                                                                                   \
+        }                                                                                                       \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc, silu_out); \
@@ -1062,7 +1205,7 @@ FTYPES(DEF_FGEMV)
 #define DEF_IGEMV_(T, NAME, SBB, P)                                                                                   \
     extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw,   \
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
-                                           float sc1, float sc2) {                                              \
+                                           float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         const signed char* xs = xq ? xq : sx;                                                                   \
         const float* xd = (const float*)(xs + cols);                                                       \
@@ -1072,8 +1215,13 @@ FTYPES(DEF_FGEMV)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
-        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, sc); \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
+        size_t rb = ROWB(cols, SBB);                                                                            \
+        if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */                \
+            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
+            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
+        }                                                                                                       \
+        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc, GEMV_ACT); \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
@@ -1095,9 +1243,13 @@ FTYPES(DEF_FGEMV)
         const u8* we = w + e * stride + blockIdx.z * w2;                                                        \
         y = (float*)((char*)y + blockIdx.z * y2);                                                               \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
-        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw)                                                                \
-            gemv_row_q<T, SBB, P, QS<T>>(we + row * ROWB(cols, SBB), xs, xd, y + (size_t)k * rows, row, cols);    \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
+        size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
+        if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */    \
+            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+        }                                                                                                       \
+        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);       \
     }
 ITYPES(DEF_IGEMV)
 
@@ -1128,6 +1280,30 @@ ITYPES(DEF_IGEMV)
         }                                                                                                       \
     }
 ITYPES(DEF_IGEMVN)
+
+// gemvr: gemvn over an indexed subset of rows: y[t * rows + i] = W[ids[i]] x[t] for i < rows, t < nt <= 4 (the MTP
+// draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
+#define DEF_IGEMVR(T, NAME, SBB) DEF_IGEMVR_(T, NAME, SBB, false) DEF_IGEMVR_(T, NAME##_p, SBB, true)
+#define DEF_IGEMVR_(T, NAME, SBB, P)                                                                                  \
+    extern "C" __global__ void gemvr_##NAME(const u8* w, const int* ids, const float* x, int xs_, float* y, int rows,  \
+                                            int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
+                                            float sc) {                                                         \
+        extern __shared__ __align__(16) signed char sx[];                                                       \
+        const signed char* xs = xq ? xq : sx;                                                                   \
+        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
+        if (!xq) for (int t = 0; t < nt; t++)                                                                   \
+            quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+        int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
+        int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
+        for (int row = r0; row < r1; row += nw) {                                                               \
+            const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                              \
+            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                         \
+            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                    \
+            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                                 \
+        }                                                                                                       \
+    }
+ITYPES(DEF_IGEMVR)
 
 // ---- prefill GEMM: Y[m, n] = sum_k X[m, k] W[n, k] on tensor cores (fp16 inputs, fp32 accumulate) ----
 // Work is a list of tiles of up to GEMM_BM consecutive positions m0 .. m0 + cnt, each with its own weight matrix (so one
@@ -2656,6 +2832,130 @@ extern "C" __global__ void argmax_rows(const int2* part, int n, int* out) {
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }
 
+// Total-order key matching Rust `f32::total_cmp` across all IEEE-754 bit patterns (including NaN and -0.0/+0.0).
+__device__ __forceinline__ unsigned int f32_total_key(float v) {
+    unsigned int b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+
+__device__ __forceinline__ int total_key_to_bits(unsigned int k) {
+    return (int)((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
+}
+
+__device__ __forceinline__ bool topk_better(unsigned int ka, int ia, unsigned int kb, int ib, int n) {
+    if (ia >= n) return false;
+    if (ib >= n) return true;
+    return ka > kb || (ka == kb && ia < ib);
+}
+
+__device__ __forceinline__ void topk_reduce(unsigned int& bk, int& bi, int n) {
+    for (int o = 16; o > 0; o >>= 1) {
+        unsigned int vk = __shfl_xor_sync(0xffffffff, bk, o);
+        int vi = __shfl_xor_sync(0xffffffff, bi, o);
+        if (topk_better(vk, vi, bk, bi, n)) { bk = vk; bi = vi; }
+    }
+    __shared__ unsigned int sk[32]; __shared__ int si[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (lane == 0) { sk[w] = bk; si[w] = bi; }
+    __syncthreads();
+    if (w == 0) {
+        bk = lane < (blockDim.x >> 5) ? sk[lane] : 0u;
+        bi = lane < (blockDim.x >> 5) ? si[lane] : n;
+        for (int o = 16; o > 0; o >>= 1) {
+            unsigned int vk = __shfl_xor_sync(0xffffffff, bk, o);
+            int vi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (topk_better(vk, vi, bk, bi, n)) { bk = vk; bi = vi; }
+        }
+    }
+}
+
+// Stage 1 of GPU top-k (1 <= k <= 32): grid = (parts, rows), block = 256.
+// Single coalesced read of each row; maintains per-thread sorted registers (compile-time unrolled, zero local spill)
+// and writes `k` descending (total_key, idx) pairs per block into `part`.
+template<int K>
+__device__ __forceinline__ void topk_part_k(const float* __restrict__ xr, int n, int k, int2* __restrict__ part) {
+    unsigned int lk[K];
+    int li[K];
+    #pragma unroll
+    for (int m = 0; m < K; ++m) { lk[m] = 0u; li[m] = n; }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        unsigned int vk = f32_total_key(xr[i]);
+        if (topk_better(vk, i, lk[K - 1], li[K - 1], n)) {
+            lk[K - 1] = vk;
+            li[K - 1] = i;
+            #pragma unroll
+            for (int m = K - 1; m > 0; --m) {
+                if (topk_better(lk[m], li[m], lk[m - 1], li[m - 1], n)) {
+                    unsigned int tk = lk[m - 1]; lk[m - 1] = lk[m]; lk[m] = tk;
+                    int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                }
+            }
+        }
+    }
+    __shared__ int s_win;
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = lk[0];
+        int bi = li[0];
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            part[(blockIdx.y * gridDim.x + blockIdx.x) * k + j] = make_int2((int)bk, bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n && li[0] == s_win) {
+            #pragma unroll
+            for (int m = 0; m < K - 1; ++m) { lk[m] = lk[m + 1]; li[m] = li[m + 1]; }
+            lk[K - 1] = 0u;
+            li[K - 1] = n;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void topk_part(const float* x, int n, int k, int2* part) {
+    const float* xr = x + (size_t)blockIdx.y * n;
+    if (k <= 16) {
+        topk_part_k<16>(xr, n, k, part);
+    } else {
+        topk_part_k<32>(xr, n, k, part);
+    }
+}
+
+// Stage 2 of GPU top-k: grid = rows, block = 256, parts * k <= 1024.
+// Writes global top-k (val_bits, idx) per row in descending total order (first index on ties).
+extern "C" __global__ void topk_rows(const int2* part, int n, int k, int parts, int2* out) {
+    const int m_tot = parts * k;
+    const int2* row_p = part + (size_t)blockIdx.x * m_tot;
+    __shared__ unsigned int cand_k[1024];
+    __shared__ int cand_i[1024];
+    __shared__ int s_win;
+    for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+        int2 c = row_p[p];
+        cand_k[p] = (unsigned int)c.x;
+        cand_i[p] = c.y;
+    }
+    __syncthreads();
+    for (int j = 0; j < k; ++j) {
+        unsigned int bk = 0u; int bi = n;
+        for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+            unsigned int vk = cand_k[p]; int idx = cand_i[p];
+            if (topk_better(vk, idx, bk, bi, n)) { bk = vk; bi = idx; }
+        }
+        topk_reduce(bk, bi, n);
+        if (threadIdx.x == 0) {
+            out[blockIdx.x * k + j] = make_int2(bi < n ? total_key_to_bits(bk) : (int)0xff800000u, bi);
+            s_win = bi;
+        }
+        __syncthreads();
+        if (s_win < n) {
+            for (int p = threadIdx.x; p < m_tot; p += blockDim.x) {
+                if (cand_i[p] == s_win) { cand_k[p] = 0u; cand_i[p] = n; }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // grid = rows, in place. Row r is vector r % per of token r / per (tokens `stride` floats apart).
 extern "C" __global__ void l2_norm(float* x, int n, int per, int stride, float eps) {
     float* xr = x + (size_t)(blockIdx.x / per) * stride + (size_t)(blockIdx.x % per) * n;
@@ -3964,6 +4264,29 @@ extern "C" __global__ void swiglu_q(const float* g, const float* u, int n, signe
     if (part) quant8(a, c, i, out + o, d, m); else quant8(a, c, i, out + o, d);
 }
 
+#if STRATA_HIP
+// swiglu_q of two row sets in one launch (HIP: the routed experts' and the shared expert's SwiGLU; a launch costs ~3 us
+// of dispatch gap on gfx1151). blockIdx.z picks the set; its blocks do what swiglu_q's do, blocks past its grid return.
+__device__ __forceinline__ void swiglu_q_set(const float* g, const float* u, int n, int rows, signed char* out) {
+    if ((int)blockIdx.x * 256 >= n || (int)blockIdx.y >= rows) return;
+    size_t o = (size_t)blockIdx.y * n + blockIdx.x * 256;
+    int i = threadIdx.x * 8;
+    bool part = (int)blockIdx.x * 256 + 256 > n;
+    unsigned m = part ? __ballot_sync(0xffffffff, blockIdx.x * 256 + i < n) : 0xffffffff;
+    if (blockIdx.x * 256 + i >= n) return;
+    float4 a = *(const float4*)(g + o + i), c = *(const float4*)(g + o + i + 4);
+    float4 ua = *(const float4*)(u + o + i), uc = *(const float4*)(u + o + i + 4);
+    a = make_float4(silu(a.x) * ua.x, silu(a.y) * ua.y, silu(a.z) * ua.z, silu(a.w) * ua.w);
+    c = make_float4(silu(c.x) * uc.x, silu(c.y) * uc.y, silu(c.z) * uc.z, silu(c.w) * uc.w);
+    float* d = (float*)(out + (size_t)rows * n) + o / 32;
+    if (part) quant8(a, c, i, out + o, d, m); else quant8(a, c, i, out + o, d);
+}
+extern "C" __global__ void swiglu_q2(const float* g0, const float* u0, int n0, int r0, signed char* o0,
+                                     const float* g1, const float* u1, int n1, int r1, signed char* o1) {
+    if (blockIdx.z == 0) swiglu_q_set(g0, u0, n0, r0, o0); else swiglu_q_set(g1, u1, n1, r1, o1);
+}
+#endif
+
 // ---- Gated DeltaNet ----
 
 // n = tokens * nv values; per-head parameters repeat every nv.
@@ -4437,18 +4760,47 @@ __device__ __forceinline__ float tq_group_sum(float cs, int g) {
     return warp_sum(t);
 }
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active) {
-    int q = tq_nearest<BITS>(x / norm);
-    unsigned nib = (unsigned)q;
-    unsigned pair = nib | (__shfl_xor_sync(0xffffffff, nib, 1) << 4);
+    float qnorm = norm;
+    if constexpr (BITS == 3) {
+        // The 3-bit centroids are calibrated for N(0, 1/128), the coordinates of a unit-L2 128-value WHT group. A
+        // 64-value group has twice that variance, so scale the norm by sqrt(128 / group) before quantizing and store
+        // the corrected norm in the same scaled units. Dequant then needs no width-dependent correction. Other bit
+        // widths keep the unscaled norm, so turbo4/turbo2 store exactly the values they did before this scaling.
+        int gw = hd >= 128 ? 128 : hd;
+        qnorm = norm * sqrtf(128.0f / (float)gw);
+    }
+    int q = tq_nearest<BITS>(x / qnorm);
     int we = e % hd;
     int w = we & 127;   // value within this 128-wide WHT group
     int g = we >> 7;    // WHT group within the head (0 when hd <= 128)
-    unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
-    if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
+    float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
     // The reference stores norm / ||reconstructed centroids||; without it dequant is systematically low.
     // Inactive lanes of a short head width still join the reduction but contribute no centroid energy.
-    float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
-    if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    if constexpr (BITS == 3) {
+        // True 3-bit layout: a 2-bit code plane (4 values per byte) and a 1-bit sign plane (8 per byte),
+        // followed by one fp16 corrected norm per 128 values. 50 B per group instead of 66.
+        unsigned mag = (unsigned)(q & 3), sign = (unsigned)(q >> 2);
+        unsigned char* r = (unsigned char*)c + e / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+        unsigned m4 = mag | (__shfl_xor_sync(0xffffffffu, mag, 1) << 2)
+                          | (__shfl_xor_sync(0xffffffffu, mag, 2) << 4)
+                          | (__shfl_xor_sync(0xffffffffu, mag, 3) << 6);
+        unsigned s8 = sign | (__shfl_xor_sync(0xffffffffu, sign, 1) << 1)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 2) << 2)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 3) << 3)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 4) << 4)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 5) << 5)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 6) << 6)
+                           | (__shfl_xor_sync(0xffffffffu, sign, 7) << 7);
+        if (active && (we & 3) == 0) r[we / 4] = (unsigned char)m4;
+        if (active && (we & 7) == 0) r[hd / 4 + we / 8] = (unsigned char)s8;
+        if (active && w == 0) *(u16*)(r + 3 * hd / 8 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    } else {
+        unsigned nib = (unsigned)q;
+        unsigned pair = nib | (__shfl_xor_sync(0xffffffffu, nib, 1) << 4);
+        unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
+        if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
+        if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    }
 }
 #endif
 __device__ __forceinline__ float warp_min(float v) {
@@ -4677,12 +5029,23 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
     if constexpr (M >= 4) {
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
-        const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
-        float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[we / 2 + i];
-            int q0 = b & 15, q1 = b >> 4;
-            o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+        if constexpr (BITS == 3) {
+            const unsigned char* r = (const unsigned char*)c + off / hd * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (we >> 7)));
+            for (int i = 0; i < PER / 2; i++) {
+                int a = we + 2 * i, b = a + 1;
+                int q0 = ((r[a / 4] >> (2 * (a & 3))) & 3) | (((r[hd / 4 + a / 8] >> (a & 7)) & 1) << 2);
+                int q1 = ((r[b / 4] >> (2 * (b & 3))) & 3) | (((r[hd / 4 + b / 8] >> (b & 7)) & 1) << 2);
+                o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+            }
+        } else {
+            const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
+            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
+            for (int i = 0; i < PER / 2; i++) {
+                unsigned b = r[we / 2 + i];
+                int q0 = b & 15, q1 = b >> 4;
+                o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+            }
         }
     } else if constexpr (M == 3) {
         int w = off % hd;
@@ -4777,11 +5140,18 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
     if constexpr (M >= 4) {
-        const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
-        float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
-        unsigned b = r[w / 2];
-        int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
-        return rh(tq_centroid<BITS>(q) * norm);
+        if constexpr (BITS == 3) {
+            const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + 2 * ((hd + 127) / 128));
+            float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
+            int q = ((r[w / 4] >> (2 * (w & 3))) & 3) | (((r[hd / 4 + w / 8] >> (w & 7)) & 1) << 2);
+            return rh(tq_centroid<BITS>(q) * norm);
+        } else {
+            const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
+            float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
+            unsigned b = r[w / 2];
+            int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
+            return rh(tq_centroid<BITS>(q) * norm);
+        }
     } else if constexpr (M == 3) {
         const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8);
         unsigned b = r[w / 4];

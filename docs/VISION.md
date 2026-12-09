@@ -60,7 +60,7 @@ An `http(s)` image is fetched only from a public address:
 
 ## GPU
 
-With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan.
+With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) on the GPU, and the others were not run there.
 
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).
@@ -71,12 +71,29 @@ With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CU
   is free.
 - The GPU encoder rounds differently, so its embeddings differ slightly from the CPU ones.
 
+## Video input (prototype)
+
+`generate` and `chat` take one video per run with `--video FILE` (a local file, not together with `--image`). The
+video goes where the prompt has `<video>`, else before it; `chat` attaches it to the first turn. Only
+`qwen3vl_merger` projectors are supported, and `serve` does not take video.
+
+- `ffmpeg` and `ffprobe` must be on `PATH`. The file is read through the `file`/`pipe` protocols only.
+- Frames are sampled at 2 fps, clamped to 4..768 frames, and resized with the Qwen3-VL video rule (keep the aspect
+  ratio, align to 32, shortest edge 4096 pixels).
+- Every group of two frames is encoded as one image token group: `v.patch_embd.weight` on the first frame,
+  `v.patch_embd.weight.1` on the second. A lone last frame is encoded like a still image.
+- Each group is preceded by its timestamp, `<%.1f seconds>`, the midpoint of its two source-frame times; the text
+  around the video is tokenized separately.
+- Token cost follows 2 fps and the resize: 10 s of 720p is about 8800 tokens.
+
 ## Limits and errors
 
 - Without a projector, `serve` answers an image request with a `400` that names `--mmproj`.
 - Gemma 4 in `chat` and `serve` decodes greedily. Its `serve` rejects tools and answers on `/v1/chat/completions`
   only.
 - A Qwen3-VL image is resized with its aspect ratio kept, to a pixel count in `[8*32*32, 4096*32*32]`.
+  A 1920x1080 screenshot is not scaled down; it takes about 2000 tokens. `STRATA_IMAGE_MIN_TOKENS` and
+  `STRATA_IMAGE_MAX_TOKENS` change the range: more tokens show small text better but cost prefill time and context.
 - A Gemma 4 image takes at least 40 tokens: a 64x64 image grows to 336x336.
 
 ## Not working or planned

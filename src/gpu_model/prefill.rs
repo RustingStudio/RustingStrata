@@ -107,67 +107,111 @@ pub(super) struct Scratch {
     staging: Buf,
 }
 
-impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
-        let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, dflash_mean: usize, ints: usize, tiles: usize, staging: usize }
+
+fn plan(m: &Model, chunk: usize) -> Plan {
+    let c = &m.cfg;
+    let mut stage_bytes = 0;
+    let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    for il in 0..max_il {
+        if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+        let mut b = 0;
+        for name in MATS {
+            if let Ok(t) = m.w.layer(il, name) {
+                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
             }
-            stage_bytes = stage_bytes.max(b);
         }
-        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
-        let q = c.n_head * c.head_dim;
-        let hd = c.hc_n.max(1) * ne;
-        let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
-        let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
-        let mix_end = at;
+        stage_bytes = stage_bytes.max(b);
+    }
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-        let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
-        let mut total = at.max(mix_end);
-        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
-        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-        if c.hc_n > 0 {
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
-            total = at;
-        } else if c.mhc_streams > 0 {
-            let md = c.mhc_streams * ne;
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            xn = take(md);
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (hg, mix, mo) = (take(md), take(ne), take(ne));
-            total = at;
-        }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    Plan {
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        total,
+        feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
+        dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
+        dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
+        ints: 4 * chunk * k,
+        tiles: 2 * n_tiles,
+        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+    }
+}
+
+impl Scratch {
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
+    }
+
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        gpu.memset(&slab)?;
+        Scratch::from_plan(gpu, chunk, slab, p)
+    }
+
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(4 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            chunk, lay: p.lay,
+            slab,
+            feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
+            dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
+            dflash_mean: (p.dflash_mean > 0).then(|| gpu.zeros::<f32>(p.dflash_mean)).transpose()?,
+            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            staging: gpu.zeros::<u8>(p.staging)?,
         })
+    }
+
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
+
+    pub fn bytes_for(m: &Model, chunk: usize) -> usize {
+        let p = plan(m, chunk);
+        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints) + 8 * p.tiles + p.staging
+    }
+
+    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
+
+    pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        let (mut lo, mut hi, mut best) = (min, max.max(min), min);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        best
     }
 
     /// Bytes of VRAM this scratch takes.
@@ -175,6 +219,7 @@ impl Scratch {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
             + self.dflash_feat.as_ref().map_or(0, Buf::len)
+            + self.dflash_mean.as_ref().map_or(0, Buf::len)
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
@@ -185,11 +230,11 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let t0 = std::time::Instant::now();
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
                 crate::say!(
@@ -200,7 +245,10 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()))?;
+        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
+        let r = r?;
+        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -214,8 +262,24 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+        }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
+        if let Err(e) = self.pf_grow(tokens.len()) {
+            let now = self.pf.as_ref().map_or(0, |p| p.chunk);
+            crate::say!("prefill buffer: {e:#}; the prompt takes {now} tokens a pass");
+        }
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+            if self.pf_missing() { return short(self); }
+        }
+        let chunk = match self.pf_chunk_min() { 0 => chunk, c => c };
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
@@ -279,6 +343,7 @@ impl GpuModel<'_> {
         let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
         let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
         for part in rest.iter_mut() {
+            if part.hand.iter_mut().any(|b| b.f32s().len() < cap) { part.hand.clear(); }
             // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
             while pinned && part.hand.len() < 2 {
                 let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
@@ -377,6 +442,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
+        let min = self.pf_chunk_min();
+        let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
         if n < 2 { return Ok(0); }
         let segs = crate::backend::mrope_segments(&pos[..n]);
@@ -417,13 +484,13 @@ impl GpuModel<'_> {
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
-    /// expert to place: skip the scan over all its entries (issue #34 R2).
-    fn adapt_experts(&mut self) -> anyhow::Result<()> {
+    pub(super) fn adapt_experts(&mut self) -> anyhow::Result<()> {
         let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
+            let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -444,6 +511,13 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        if r.is_err() { let _ = self.pf_end(); }
+        r
+    }
+
+    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
         self.reset_shortlist();
@@ -463,6 +537,8 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
+        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -475,6 +551,7 @@ impl GpuModel<'_> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         self.reply_base.clear();
+        self.reply_mark = 0;
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
         if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
@@ -616,10 +693,12 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
+        anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
-            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
         }
         // Missed experts are read from the mapped weights in the order the staging copies take them.
@@ -785,6 +864,11 @@ impl GpuModel<'_> {
                 // stack is row skip + r - 1 (row 0 of `x` before the chunk when skip = 0).
                 let skip = (self.pos == 0) as usize;
                 let tm = t - skip;
+                if tm == 0 {
+                    g.dtod(&pf.slab, 0, &self.x, 0, 4 * d)?;
+                    t = 0;
+                    break;
+                }
                 let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
                 g.put(&emb, &pf.slab, l.emb)?;
                 g.rms_norm(at(l.emb), ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, tm, eps)?;
@@ -793,7 +877,9 @@ impl GpuModel<'_> {
                     let eo = at(l.a + ne);
                     if skip == 0 {
                         g.rms_norm(self.x.addr() + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, 1, eps)?;
-                        g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo + 4 * (2 * ne) as u64, 2 * ne, ne, t - 1, eps)?;
+                        if t > 1 {
+                            g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo + 4 * (2 * ne) as u64, 2 * ne, ne, t - 1, eps)?;
+                        }
                     } else {
                         g.rms_norm(x + so, d, mh.hnorm.ptr + so, eo, 2 * ne, ne, tm, eps)?;
                     }
@@ -811,12 +897,18 @@ impl GpuModel<'_> {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
+                let tm = t - skip;
+                if tm == 0 {
+                    g.dtod(&pf.slab, 0, &self.x, 0, 4 * d)?;
+                    t = 0;
+                    break;
+                }
                 if skip == 0 { g.dtod(&self.x, 0, &pf.slab, 4 * l.h, 4 * ne)?; }
-                g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?;
+                if t > 1 { g.dtod(&pf.slab, 0, &pf.slab, 4 * (l.h + (1 - skip) * ne), 4 * (t - 1) * ne)?; }
                 g.dtod(&pf.slab, 4 * (t - 1) * ne, &self.x, 0, 4 * ne)?;
                 let emb: Vec<f32> = toks[skip..].iter().flat_map(|&tk| self.m.embed(tk)).collect();
                 g.put(&emb, &pf.slab, 0)?;
-                t -= skip;
+                t = tm;
                 g.rms_norm(x, ne, mh.enorm.ptr, at(l.a), 2 * ne, ne, t, eps)?;
                 g.rms_norm(h, ne, mh.hnorm.ptr, at(l.a + ne), 2 * ne, ne, t, eps)?;
                 g.gemm_dense(mh.eh_proj.as_ref().unwrap(), t, at(l.a), 2 * ne, x, ne, 0)?;
@@ -990,7 +1082,7 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
+                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
                             g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
                             (sk.addr(), sv.addr())
@@ -1639,7 +1731,11 @@ mod tests {
         }
         fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
         fn dtoh(&self, _src: &Buf, _off: usize, dst: &mut [u8]) -> anyhow::Result<()> { dst.fill(0); Ok(()) }
-        fn dtod(&self, _src: &Buf, _src_off: usize, _dst: &Buf, _dst_off: usize, _bytes: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(bytes > 0, "dtod: zero bytes");
+            anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
+            Ok(())
+        }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((4 << 30, 8 << 30)) }
         fn sync(&self) -> anyhow::Result<()> { Ok(()) }
@@ -1650,21 +1746,42 @@ mod tests {
             let addr = self.next_addr.fetch_add(((words.max(1) * 4) as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok((Buf::new(addr, words.max(1) * 4, v), ptr))
         }
-        fn kv_words(&self, n: usize) -> usize { n }
+        fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
         fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
-        fn gemm_dense(&self, _w: &GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, _w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+            anyhow::ensure!(n > 0, "launch gemm_dense: zero rows");
+            Ok(())
+        }
         fn gemv(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
         fn gemvn(&self, _w: &GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn gemvq(&self, _w: &GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
         fn dequant(&self, _w: &GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
-        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
-        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, r: usize, _eps: f32) -> anyhow::Result<()> {
+            anyhow::ensure!(r > 0, "launch rms_norm: zero rows");
+            Ok(())
+        }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, r: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> {
+            anyhow::ensure!(r > 0, "launch rms_norm: zero rows");
+            Ok(())
+        }
+        fn hc_silu(&self, _x: u64, _sc: f32, n: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(n > 0, "launch hc_silu: zero elements");
+            Ok(())
+        }
+        fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, nt: usize) -> anyhow::Result<()> {
+            anyhow::ensure!(nt > 0, "launch hc_mix: zero rows");
+            Ok(())
+        }
+        fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, nt: usize, _clear: bool) -> anyhow::Result<()> {
+            anyhow::ensure!(nt > 0, "launch hc_write: zero rows");
+            Ok(())
+        }
         fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
         fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
         fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _step: u64, _base: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1810,5 +1927,165 @@ mod tests {
         assert_eq!(dec.len(), 2);
         assert_eq!(*gm.slot_pos(1), p1.len() + 1);
         assert_eq!(*gm.slot_pos(2), p2.len() + 1);
+    }
+
+    fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
+        let mut kvs = Vec::new();
+        let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+        let arch = if hc_n > 0 { "qwen3moe" } else { "qwen3" };
+        let mut arch_v = Vec::new();
+        w_s(&mut arch_v, arch);
+        let mut kv_n = 0u64;
+        let mut push_kv = |k: &str, t: u32, p: &[u8]| { w_kv(&mut kvs, k, t, p); kv_n += 1; };
+        push_kv("general.architecture", 8, &arch_v);
+        push_kv(&format!("{arch}.block_count"), 4, &2u32.to_le_bytes());
+        push_kv(&format!("{arch}.nextn_predict_layers"), 4, &1u32.to_le_bytes());
+        push_kv(&format!("{arch}.embedding_length"), 4, &64u32.to_le_bytes());
+        push_kv(&format!("{arch}.feed_forward_length"), 4, &64u32.to_le_bytes());
+        push_kv(&format!("{arch}.attention.head_count"), 4, &1u32.to_le_bytes());
+        push_kv(&format!("{arch}.attention.head_count_kv"), 4, &1u32.to_le_bytes());
+        push_kv(&format!("{arch}.attention.key_length"), 4, &64u32.to_le_bytes());
+        push_kv(&format!("{arch}.attention.layer_norm_rms_epsilon"), 6, &1e-6f32.to_le_bytes());
+        if hc_n > 0 {
+            push_kv(&format!("{arch}.expert_count"), 4, &2u32.to_le_bytes());
+            push_kv(&format!("{arch}.expert_used_count"), 4, &1u32.to_le_bytes());
+            push_kv(&format!("{arch}.expert_feed_forward_length"), 4, &64u32.to_le_bytes());
+            push_kv(&format!("{arch}.hyper_connection.count"), 4, &(hc_n as u32).to_le_bytes());
+            push_kv(&format!("{arch}.hyper_connection.low_rank"), 4, &16u32.to_le_bytes());
+        }
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut t_n = 0u64;
+        let mut add_t = |name: &str, dims: &[u64]| {
+            w_s(&mut hdr, name);
+            hdr.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims { hdr.extend(d.to_le_bytes()); }
+            hdr.extend(0u32.to_le_bytes()); // F32
+            hdr.extend((body.len() as u64).to_le_bytes());
+            let n: usize = dims.iter().product::<u64>() as usize;
+            body.resize(body.len() + n * 4, 0);
+            while body.len() % 32 != 0 { body.push(0); }
+            t_n += 1;
+        };
+        let add_hc = |add: &mut dyn FnMut(&str, &[u64]), p: &str| {
+            let d = (hc_n * 64) as u64;
+            add(&format!("{p}norm.weight"), &[d]);
+            add(&format!("{p}down.weight"), &[d, 16]);
+            add(&format!("{p}up.weight"), &[16, d]);
+        };
+
+        add_t("token_embd.weight", &[64, 16]);
+        add_t("output.weight", &[64, 16]);
+        add_t("output_norm.weight", &[64]);
+        if hc_n > 0 {
+            add_hc(&mut add_t, "output_hc_");
+        }
+        for il in 0..2 {
+            if hc_n > 0 {
+                add_hc(&mut add_t, &format!("blk.{il}.hc_attn_"));
+                add_hc(&mut add_t, &format!("blk.{il}.hc_ffn_"));
+                add_t(&format!("blk.{il}.ffn_gate_inp.weight"), &[64, 2]);
+                add_t(&format!("blk.{il}.ffn_gate_exps.weight"), &[64, 64, 2]);
+                add_t(&format!("blk.{il}.ffn_up_exps.weight"), &[64, 64, 2]);
+                add_t(&format!("blk.{il}.ffn_down_exps.weight"), &[64, 64, 2]);
+            } else {
+                add_t(&format!("blk.{il}.attn_norm.weight"), &[64]);
+                add_t(&format!("blk.{il}.ffn_norm.weight"), &[64]);
+                add_t(&format!("blk.{il}.ffn_gate.weight"), &[64, 64]);
+                add_t(&format!("blk.{il}.ffn_up.weight"), &[64, 64]);
+                add_t(&format!("blk.{il}.ffn_down.weight"), &[64, 64]);
+            }
+            add_t(&format!("blk.{il}.attn_q_norm.weight"), &[64]);
+            add_t(&format!("blk.{il}.attn_k_norm.weight"), &[64]);
+            add_t(&format!("blk.{il}.attn_q.weight"), &[64, 64]);
+            add_t(&format!("blk.{il}.attn_k.weight"), &[64, 64]);
+            add_t(&format!("blk.{il}.attn_v.weight"), &[64, 64]);
+            add_t(&format!("blk.{il}.attn_output.weight"), &[64, 64]);
+        }
+        add_t("blk.1.nextn.enorm.weight", &[64]);
+        add_t("blk.1.nextn.hnorm.weight", &[(hc_n.max(1) * 64) as u64]);
+        add_t("blk.1.nextn.eh_proj.weight", &[128, 64]);
+        if hc_n > 0 {
+            add_hc(&mut add_t, "blk.1.nextn.hc_head_");
+        } else {
+            add_t("blk.1.nextn.shared_head_norm.weight", &[64]);
+        }
+
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(t_n.to_le_bytes());
+        gg.extend(kv_n.to_le_bytes());
+        gg.extend(kvs);
+        gg.extend(hdr);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        gg.extend(body);
+
+        let path = std::env::temp_dir().join(format!("strata_prefill_mtp_{}_{}.gguf", tag, std::process::id()));
+        std::fs::write(&path, &gg).unwrap();
+        TempFile(path)
+    }
+
+    #[test]
+    fn prefill_hc_mtp_handles_single_token_trailing_and_initial_chunks() {
+        let path = write_tiny_mtp_gguf("hc_mtp", 2);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+
+        // Trailing 1-token chunk (5 = 4 + 1 with chunk=4, pos > 0) reproduces issue #282:
+        // `t - 1 == 0` must not launch `rms_norm` with zero rows.
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        gm.short = 1;
+        gm.prefill(&[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(gm.pos, 5);
+        assert_eq!(gm.mtp.as_ref().unwrap().pos, 4);
+        assert!(gm.mtp_synced());
+        gm.prefill(&[6]).unwrap();
+        assert_eq!(gm.pos, 6);
+        assert_eq!(gm.mtp.as_ref().unwrap().pos, 5);
+        assert!(gm.mtp_synced());
+
+        // Single-token chunk at pos == 0 (`skip == 1`, `tm == 0`) followed by a second 1-token chunk.
+        let mut gm1 = GpuModel::load(&m, StubBackend::new(), 32, 1, 0, 2).unwrap();
+        gm1.short = 1;
+        gm1.prefill(&[1]).unwrap();
+        assert_eq!(gm1.pos, 1);
+        assert_eq!(gm1.mtp.as_ref().unwrap().pos, 0);
+        assert!(gm1.mtp_synced());
+        gm1.prefill(&[2]).unwrap();
+        assert_eq!(gm1.pos, 2);
+        assert_eq!(gm1.mtp.as_ref().unwrap().pos, 1);
+        assert!(gm1.mtp_synced());
+    }
+
+    #[test]
+    fn prefill_plain_mtp_handles_single_token_trailing_and_initial_chunks() {
+        let path = write_tiny_mtp_gguf("plain_mtp", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        gm.short = 1;
+        gm.prefill(&[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(gm.pos, 5);
+        assert_eq!(gm.mtp.as_ref().unwrap().pos, 4);
+        assert!(gm.mtp_synced());
+        gm.prefill(&[6]).unwrap();
+        assert_eq!(gm.pos, 6);
+        assert_eq!(gm.mtp.as_ref().unwrap().pos, 5);
+        assert!(gm.mtp_synced());
+
+        let mut gm1 = GpuModel::load(&m, StubBackend::new(), 32, 1, 0, 2).unwrap();
+        gm1.short = 1;
+        gm1.prefill(&[1]).unwrap();
+        assert_eq!(gm1.pos, 1);
+        assert_eq!(gm1.mtp.as_ref().unwrap().pos, 0);
+        assert!(gm1.mtp_synced());
+        gm1.prefill(&[2]).unwrap();
+        assert_eq!(gm1.pos, 2);
+        assert_eq!(gm1.mtp.as_ref().unwrap().pos, 1);
+        assert!(gm1.mtp_synced());
     }
 }

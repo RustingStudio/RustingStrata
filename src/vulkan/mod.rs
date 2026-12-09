@@ -519,9 +519,32 @@ impl Vk {
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
             .filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none()).map(|i| i as u32);
-        let qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
-        let dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
-            .enabled_extension_names(&exts).push_next(&mut f), None) }.with_context(|| format!("create device {name}"))?;
+        // STRATA_VK_PRIORITY=low|medium|high: the compute queue's global priority, so a desktop on the same GPU stays
+        // smooth (low). Without the driver extension it is ignored with a warning.
+        let gp = std::env::var("STRATA_VK_PRIORITY").ok().and_then(|v| match v.as_str() {
+            "low" => Some(vk::QueueGlobalPriorityKHR::LOW),
+            "medium" => Some(vk::QueueGlobalPriorityKHR::MEDIUM),
+            "high" => Some(vk::QueueGlobalPriorityKHR::HIGH),
+            _ => { crate::say!("warning: STRATA_VK_PRIORITY={v} is not low, medium or high; ignored"); None }
+        });
+        let gp_ext = [ash::khr::global_priority::NAME, ash::ext::global_priority::NAME].into_iter().find(|n| has(n));
+        if gp.is_some() && gp_ext.is_none() { crate::say!("warning: this driver has no queue priorities; STRATA_VK_PRIORITY ignored"); }
+        let gp = gp.filter(|_| gp_ext.is_some());
+        let mut gpi = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(gp.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
+        let mut qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+        let base_exts = exts.len();
+        if let (Some(_), Some(n)) = (gp, gp_ext) { qi[0] = qi[0].push_next(&mut gpi); exts.push(n.as_ptr()); }
+        let mut dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+            .enabled_extension_names(&exts).push_next(&mut f), None) };
+        if gp.is_some() && dev.is_err() {
+            // High priority may need privileges (VK_ERROR_NOT_PERMITTED): the default queue then.
+            crate::say!("warning: the driver refused STRATA_VK_PRIORITY ({:?}); default priority", dev.as_ref().err().unwrap());
+            qi[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio);
+            exts.truncate(base_exts);
+            dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+                .enabled_extension_names(&exts).push_next(&mut f), None) };
+        }
+        let dev = dev.with_context(|| format!("create device {name}"))?;
         let queue = unsafe { dev.get_device_queue(qf, 0) };
         let tq = tf.map(|f| unsafe { dev.get_device_queue(f, 0) });
         let tpool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(tf.unwrap_or(qf)), None) }?;
@@ -1283,6 +1306,8 @@ impl Backend for Vk {
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
+    fn batch_overlaps(&self) -> bool { true }
+
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.0.st().batch = true;
@@ -1297,18 +1322,26 @@ impl Backend for Vk {
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
+    fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
+
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
-        {
+        let prev = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "beside inside a graph or batch");
             self.0.submit(&mut st, None, false)?;
             st.bwait = st.cval;
-            st.beside = true;
+            std::mem::replace(&mut st.beside, true)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
         }
-        let r = f();
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
         let mut st = self.0.st();
-        st.beside = false;
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
@@ -1373,11 +1406,11 @@ impl Backend for Vk {
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
-    fn kv_words(&self, n: usize) -> usize {
-        match self.0.kv_k_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_k_mode, n, hd)
     }
-    fn kv_words_v(&self, n: usize) -> usize {
-        match self.0.kv_v_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_v_mode, n, hd)
     }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {

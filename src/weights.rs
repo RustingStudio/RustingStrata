@@ -372,8 +372,27 @@ impl<'a> Weights<'a> {
     /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
     /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
     pub fn clear_baked(&mut self) {
-        for name in std::mem::take(&mut self.lora_baked) { self.built.remove(&name); }
+        for name in std::mem::take(&mut self.lora_baked) {
+            self.built.remove(&name);
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
+                && let Ok(orig) = self.get(&name)
+            {
+                self.split_qkv_gate(prefix, orig);
+            }
+        }
         self.baked.clear();
+    }
+
+    /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
+    fn split_qkv_gate(&mut self, prefix: &str, qkvg: Tensor<'a>) {
+        let qkv_name = format!("{prefix}.attn_qkv.weight");
+        let gate_name = format!("{prefix}.attn_gate.weight");
+        let (Some(qkv), Some(gate)) = (self.built.get(&qkv_name), self.built.get(&gate_name)) else { return };
+        let (qkv_rows, gate_rows) = (qkv.rows, gate.rows);
+        if qkvg.rows != qkv_rows + gate_rows { return; }
+        let split_at = qkv_rows * qkvg.row_bytes();
+        self.built.insert(qkv_name, Tensor { rows: qkv_rows, data: &qkvg.data[..split_at], ..qkvg });
+        self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
     }
 
     pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
@@ -427,6 +446,9 @@ impl<'a> Weights<'a> {
             self.baked.insert(name.clone(), bytes);
             self.built.insert(name.clone(), t);
             self.lora_baked.insert(name.clone());
+            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
+                self.split_qkv_gate(prefix, t);
+            }
         }
         Ok(())
     }
@@ -526,6 +548,17 @@ pub fn will_need(p: usize, n: usize) {
 /// Bytes of the GGUF files this process has mapped now.
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Cached host RAM budget (total RAM capped by available RAM at first check, read once before model pages load).
+pub(crate) fn ram_budget() -> Option<u64> {
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))))
+}
+
+/// Bytes of the non-PLE GGUF files this process has mapped now.
+pub fn mapped_bytes() -> u64 {
+    MAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the mapped model files fit in RAM with 4 GiB to spare: then their pages stay in the page cache (`cold` is
 /// a no-op) and `preload` reads them. RAM is the total, or less what other programs hold when that is known (read
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
@@ -534,11 +567,7 @@ pub fn fits_ram() -> bool {
     match std::env::var("STRATA_PRELOAD").ok().as_deref() {
         Some("0") => false,
         Some(_) => true,
-        None => {
-            static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-            let ram = *RAM.get_or_init(|| crate::memory::total_ram().map(|t| crate::memory::available_ram().map_or(t, |a| a.min(t))));
-            ram.is_some_and(|t| MAPPED.load(std::sync::atomic::Ordering::Relaxed) + (4 << 30) <= t)
-        }
+        None => ram_budget().is_some_and(|t| mapped_bytes().saturating_add(4 << 30) <= t),
     }
 }
 
@@ -548,6 +577,11 @@ pub fn fits_ram() -> bool {
 /// touched. `STRATA_PRELOAD=1` reads it ahead all the same.
 pub fn net_fs(path: &std::path::Path) -> bool {
     if std::env::var_os("STRATA_PRELOAD").is_some() { return false; }
+    is_net_fs(path)
+}
+
+/// Pure network-filesystem check from `/proc/self/mountinfo`, ignoring `STRATA_PRELOAD`.
+pub fn is_net_fs(path: &std::path::Path) -> bool {
     let (Ok(p), Ok(mounts)) = (path.canonicalize(), std::fs::read_to_string("/proc/self/mountinfo")) else { return false };
     net_fs_in(&p, &mounts)
 }
@@ -783,6 +817,16 @@ pub fn cold(b: &[u8]) {
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
+}
+
+/// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its
+/// page, not a readahead window. With the window each 96-byte row of a 15 GB table brought ~88 KB into the page
+/// cache, so a long prompt filled GBs of it and pushed out the experts that decode reads from the host.
+/// Nothing when the model fits in RAM (`fits_ram`).
+pub fn random_access(b: &[u8]) {
+    if fits_ram() { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 1); }
 }
 
 /// `cold` for weights a VRAM copy now serves: MADV_PAGEOUT drops the pages from the page cache too, so a model

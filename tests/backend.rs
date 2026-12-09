@@ -234,3 +234,41 @@ fn gemm_speed() {
         }
     }
 }
+
+#[test]
+fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20; // 1 MiB (> RING_MIN so htod exercises host_is_pinned)
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let pinned = g.pin_host_rw(&dst).unwrap();
+        if bk == "cuda" {
+            assert!(pinned, "cuda pin_host_rw must succeed on host Vec");
+            // Re-pinning the same range must hit the existing (addr, len) record without overflow or error.
+            assert!(g.pin_host_rw(&dst).unwrap());
+        }
+        let dev = g.alloc(len).unwrap();
+        // Exercise htod from the pinned rw buffer too (checks host_is_pinned on self.pinned).
+        g.htod(&dst, &dev, 0).unwrap();
+        g.htod(&src, &dev, 0).unwrap();
+        g.dtoh_async(&dev, 0, &mut dst).unwrap();
+        g.sync().unwrap();
+        assert_eq!(dst, src, "{bk} dtoh_async roundtrip mismatch");
+        g.unpin_host(&dst);
+
+        assert!(!g.beside_active(), "{bk} beside_active outside beside");
+        if g.beside_overlaps() {
+            g.beside(&mut || {
+                assert!(g.beside_active(), "{bk} beside_active in outer beside");
+                g.beside(&mut || {
+                    assert!(g.beside_active(), "{bk} beside_active in nested beside");
+                    Ok(())
+                })?;
+                assert!(g.beside_active(), "{bk} beside_active restored after nested beside");
+                Ok(())
+            }).unwrap();
+            g.beside_join().unwrap();
+            assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
+        }
+    }
+}

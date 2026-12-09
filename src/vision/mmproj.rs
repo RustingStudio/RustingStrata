@@ -120,8 +120,16 @@ impl ClipConfig {
             ProjectorKind::Inkling2V => (1, 4096),
             _ => (8, 4096),
         };
-        let image_min_pixels = opt_u("clip.vision.image_min_pixels").unwrap_or(min_tok * patch_area);
-        let image_max_pixels = opt_u("clip.vision.image_max_pixels").unwrap_or(max_tok * patch_area);
+        // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.
+        let env_tok = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0);
+        let image_min_pixels = match env_tok("STRATA_IMAGE_MIN_TOKENS") {
+            Some(t) => t * patch_area,
+            None => opt_u("clip.vision.image_min_pixels").unwrap_or(min_tok * patch_area),
+        };
+        let image_max_pixels = match env_tok("STRATA_IMAGE_MAX_TOKENS") {
+            Some(t) => (t * patch_area).max(image_min_pixels),
+            None => opt_u("clip.vision.image_max_pixels").unwrap_or(max_tok * patch_area),
+        };
         let deepstack = match g.get("clip.vision.is_deepstack_layers") {
             Ok(v) => v.as_arr().context("clip.vision.is_deepstack_layers")?.iter().map(|x| matches!(x, Value::Bool(true))).collect(),
             Err(_) => vec![],

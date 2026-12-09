@@ -1,6 +1,6 @@
 # Calibration
 
-`rustingstrata calibrate` measures which prefill chunk, MTP draft count and short-prompt threshold are fastest for one
+`rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
 model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
 
 ```bash
@@ -30,7 +30,7 @@ One run per model, backend and device combination is enough. Every supported arc
 | `--warmup N` | 0 | Extra discarded run before each sample. It loads the model a second time. |
 | `--pp A,B,C` | `128,512,2048` | Prompt depths. |
 | `--tg N` | 64 | Decoded tokens. |
-| `--task LABEL` | `prose` | `prose`, `coding` or `user:PATH` (your own prompt file). Repeatable. |
+| `--task LABEL` | `prose` | `prose` (the text of USAGE.md), `coding` (the source of calibrate) or `user:PATH` (your own prompt file). Repeatable. A file shorter than the prompt is repeated. |
 | `--chunk-values A,B` | `256,512,1024,2048,4096` | Prefill chunks to search. |
 | `--seed N` | 1 | The same seed gives the same search. |
 | `--dry-run` | off | Print the workloads and the values to search. Load nothing. |
@@ -53,6 +53,8 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 | `short` | 32 and one value just above each `--pp` depth (default `32,129,513,2049`) | Main engine only. |
 
 A prompt shorter than `short` prefills one token at a time. Context length and KV format are never searched.
+
+The CPU thread count is not part of the search. After it, with the winner's chunk, MTP count and short threshold held, each candidate (half the physical cores up to all of them; 6 cores: `3,4,5,6`; none below 3 cores) is measured once on the same workloads, all cores included. The file gets `threads` only when a candidate beats all cores by 2 % (`MIN_GAIN`), so a thread count never rides on a chunk or MTP win. Main engine only; skipped when the runs pass `--threads`. It adds one sample per candidate to the run.
 
 Each candidate is scored against the baseline, a run without a calibration file:
 
@@ -98,12 +100,12 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 |---|---|
 | `schema` | 2 |
 | `arch` | Architecture of the model. |
-| `chunk`, `mtp`, `short` | The values later runs read. A DeepSeek file has none. |
+| `chunk`, `mtp`, `short`, `threads` | The values later runs read (`threads` only when the thread pass found a gain). A DeepSeek file has none. |
 | `ctx` | Context of the measurement. Later runs do not apply it. |
 | `gpu`, `bytes` | GPU and model file size of the measurement. |
 | `aux` | Draft file of the measurement. |
 | `measured` | `prefill_tok_s` and `decode_tok_s` of the winner. |
-| `best` | The winner's `chunk`, `mtp` and `short`. |
+| `best` | The winner's `chunk`, `mtp` and `short`, and `threads` when the thread pass found a gain. |
 | `search` | `samples_used`, `score`, `stop_reason`, `elapsed_ms`, `seed`. |
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
@@ -114,7 +116,7 @@ The file has no `kv`, `threads` or `split` key.
 
 - Run calibrate again after you change the GPU, the driver, the quant, the KV format or the draft file.
 - A file measured on another GPU, or on a same-name model file of another size, is ignored with a warning.
-- A flag wins over the file: `--chunk`, `--mtp`, `--short`.
+- A flag wins over the file: `--chunk`, `--mtp`, `--short`, `--threads`.
 - To go back to the defaults, delete the file.
 
 ## Environment variables

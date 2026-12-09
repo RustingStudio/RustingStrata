@@ -112,12 +112,21 @@ impl VisionProjector {
     /// Run the encoder. Returns `nx * ny` rows of `projection_dim` features in row-major token order.
     pub fn encode(&self, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
         match self.model.cfg.kind {
-            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img),
+            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img, None),
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
+    }
+
+    /// Encode two frames as one Qwen3-VL video group: `f0` goes through `v.patch_embd.weight`, `f1` through
+    /// `v.patch_embd.weight.1`. Both frames must be the same size.
+    pub fn encode_pair(&self, f0: &PreprocessedImage, f1: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(self.model.cfg.kind == ProjectorKind::Qwen3Vl, "video pairs need a qwen3vl_merger projector");
+        anyhow::ensure!(f0.width == f1.width && f0.height == f1.height,
+            "video frames differ in size: {}x{} vs {}x{}", f0.width, f0.height, f1.width, f1.height);
+        encode_qwen3vl(self, f0, Some(f1))
     }
 }
 
@@ -132,19 +141,19 @@ fn merge_shape(c: &ClipConfig, img: &PreprocessedImage) -> anyhow::Result<(usize
     Ok((nx, ny, mx, my))
 }
 
-/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
-/// then the `mm.0`/`mm.2` merger.
-fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+/// Qwen3-VL patch convolution: `[n_patches][n_embd]` rows in raster order, before position embeddings.
+/// `w0` reads `f0` and `w1` reads `f1`; without `f1` both read `f0`, which is the still-image path
+/// (`dot(w0, patch) + dot(w1, patch) + bias`). A video pair instead puts its other frame under `w1`.
+pub fn qwen3vl_patch_embed(p: &VisionProjector, f0: &PreprocessedImage, f1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<f32>> {
     let c = &p.model.cfg;
-    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
-    let m = c.n_merge;
-    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let (n_patches_x, n_patches_y, _, _) = merge_shape(c, f0)?;
+    let f1 = f1.unwrap_or(f0);
+    anyhow::ensure!(f0.width == f1.width && f0.height == f1.height, "qwen3vl patch embed: frames differ in size");
     let n_patches = n_patches_x * n_patches_y;
-    let n_merged = mx * my;
     let n_embd = c.n_embd;
     let patch_area = c.patch_size * c.patch_size * 3;
 
-    // 1. patch convolution. `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
+    // `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
     let w0 = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(patch_area))?);
     let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?);
     let bias = p.model.tensor("v.patch_embd.bias")?;
@@ -154,20 +163,41 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % n_patches_x;
         let py = q / n_patches_x;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+        let gather = |img: &PreprocessedImage, patch: &mut [f32]| {
+            for ky in 0..c.patch_size {
+                for kx in 0..c.patch_size {
+                    for ch in 0..3 {
+                        let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
+                        patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+                    }
                 }
             }
-        }
+        };
+        let mut patch0 = vec![0f32; patch_area];
+        let mut patch1 = vec![0f32; patch_area];
+        gather(f0, &mut patch0);
+        gather(f1, &mut patch1);
         for (o, (r0, r1)) in w0.chunks_exact(patch_area).zip(w1.chunks_exact(patch_area)).enumerate() {
-            let v = crate::weights::dot(r0, &patch) + crate::weights::dot(r1, &patch);
+            let v = crate::weights::dot(r0, &patch0) + crate::weights::dot(r1, &patch1);
             xs[o] = v + patch_bias[o];
         }
     });
+    Ok(x)
+}
+
+/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
+/// then the `mm.0`/`mm.2` merger.
+fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<Vec<f32>>> {
+    let c = &p.model.cfg;
+    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
+    let m = c.n_merge;
+    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let n_patches = n_patches_x * n_patches_y;
+    let n_merged = mx * my;
+    let n_embd = c.n_embd;
+
+    // 1. patch convolution.
+    let mut x = qwen3vl_patch_embed(p, img, img1)?;
 
     // 2. learned 2-D position embedding, resized from 48x48 to the actual patch grid.
     let pos = p.model.to_f32("v.position_embd.weight")?;
