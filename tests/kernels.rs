@@ -2151,6 +2151,58 @@ fn qsa_selection_orders_tied_blocks() {
     }
 }
 
+/// The QSA tile skip (CUDA): with a sparse mask the masked prefill loads and walks only the key tiles some row of the
+/// 64-query block can see. The warps skip every other tile anyway, so the output must be the full sweep's to the bit
+/// (`STRATA_QSA_TILE_SKIP=0`). Deep and shallow starts, a chunk that is not a multiple of 64 (padding rows), rows that
+/// see a few scattered blocks, rows that see whole words, and rows that see nothing but their own block.
+#[test]
+fn attn_prefill_qsa_tile_skip_matches_full_sweep() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        for &(pos0, t, nh, nkv, hd) in &[(9000usize, 100usize, 16usize, 2usize, 256usize), (300, 64, 8, 2, 128), (5000, 130, 8, 1, 64)] {
+            let n = (pos0 + t) * nkv * hd;
+            let (kf, vf) = (xs(n), xs(n + 5)[5..].to_vec());
+            let (dk, dv) = (gpu.zeros::<u16>(n).unwrap(), gpu.zeros::<u16>(n).unwrap());
+            let step = up(gpu, &[pos0 as i32]);
+            let zero = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, pos0 + t, zero.addr(), hd).unwrap();
+            let q: Vec<f32> = xs(t * nh * hd + 3)[3..].iter().map(|v| 4.0 * v).collect();
+            let dq = up(gpu, &q);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mw = (pos0 + t).div_ceil(128);
+            let rows = t.next_multiple_of(64);
+            // Rows past `t` (padding) get bits too: the kernel reads them, so the tile list must include them.
+            let mut pat = vec![0u32; rows * mw];
+            let mut h = 0x9e37_79b9u32;
+            for r in 0..rows {
+                let p = pos0 + r.min(t - 1);
+                let blocks = p / 4 + 1;
+                pat[r * mw + p / 128] |= 1 << ((p / 4) & 31);  // its own block
+                if r % 7 == 3 { continue; }  // a few rows see only their own block
+                for _ in 0..12 {
+                    h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+                    let b = (h as usize) % blocks;
+                    pat[r * mw + b / 32] |= 1 << (b % 32);
+                }
+                if r % 5 == 0 { pat[r * mw + (h as usize) % (p / 128 + 1)] = u32::MAX; }  // a whole word
+            }
+            let dpat = up(gpu, &pat);
+            let mut out = vec![];
+            for skip in ["0", "1"] {
+                unsafe { std::env::set_var("STRATA_QSA_TILE_SKIP", skip) };
+                let buf = gpu.zeros::<f32>(t * nh * hd).unwrap();
+                gpu.attn_prefill_m(dq.addr(), dk.addr(), dv.addr(), 0, buf.addr(), step.addr(), t, nh, nkv, hd, scale,
+                    dpat.addr(), mw, 0, 0).unwrap();
+                out.push(down::<f32>(gpu, &buf));
+            }
+            unsafe { std::env::remove_var("STRATA_QSA_TILE_SKIP") };
+            let diff = out[0].iter().zip(&out[1]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(diff, 0, "{bk}: pos0 {pos0} t {t} hd {hd}: {diff} outputs differ from the full sweep in their bits");
+            assert!(out[1].iter().any(|v| *v != 0.0), "{bk}: pos0 {pos0} t {t}: nothing was written");
+        }
+    }
+}
+
 /// A prefill chunk (16 rows or more) scores with `qsa_score_s`; one row a call (decode) takes `qsa_score`. Both must
 /// give the same bits: every score, and so every cell list the select makes from them. Rows below and past `top`
 /// blocks, and chunks that leave a partial last `qsa_score_s` CTA.
