@@ -1092,6 +1092,14 @@ impl Gpu {
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
+            // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
+            // new allocation (which may reuse it in stream order): holding both while growing (a short prompt, then
+            // a full chunk) needs old + new above the margin, more than the lazy scratch reserve leaves. No sync, so
+            // this also holds inside a graph capture.
+            if self.margin.load(Relaxed) > 0 && q8.0.len() >= 1 << 20 {
+                q8.0 = self.stream.alloc_zeros::<u8>(1)?;
+                q8.1 = None;
+            }
             self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
             q8.0 = self.stream.alloc_zeros::<u8>(need)?;
         }
