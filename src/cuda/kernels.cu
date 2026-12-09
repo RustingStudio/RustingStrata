@@ -1094,6 +1094,65 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
     }
 }
 
+#if STRATA_HIP
+// gemv_row_qn over NR rows of one warp at once, as gemv_rows_q is to gemv_row_q: the NR rows' loads of a super-block
+// go out together and each (row, input) sums in gemv_row_qn's order, so the result is the same bit for bit. Row by
+// row, a verify forward of 2 to 4 tokens left the card waiting on one row's reads at a time. HIP only: this block
+// and GEMVN_ROWS are preprocessed out of the CUDA build, whose source is unchanged by them.
+template <int T, int SBB, bool P, int NR, int NT>
+__device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
+                                             float* y, int ys, int row, int cols, float sc = 1.0f) {
+    int lane = threadIdx.x & 31;
+    float acc[NR][NT] = {};
+    auto sb = [&](int s) {
+        QR<T> raw[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) raw[r].load(w + (size_t)r * nw * rowb + (size_t)s * SBB, lane);
+        int2 xq[NT]; float dx[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            xq[t] = *(const int2*)(qs + t * cols + s * 256 + lane * 8);
+            dx[t] = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
+        }
+        __builtin_amdgcn_sched_barrier(0);  // every load above goes out before the first decode below
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            int lo, hi; float d, m = 0.0f;
+            raw[r].dec(lane, lo, hi, d, m);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                acc[r][t] += d * dx[t] * (float)__dp4a(lo, xq[t].x, __dp4a(hi, xq[t].y, 0));
+                if (QI<T>::MIN) acc[r][t] -= m * dx[t] * (float)__dp4a(0x01010101, xq[t].x, __dp4a(0x01010101, xq[t].y, 0));
+            }
+        }
+    };
+    // No `#pragma unroll 2` as in gemv_rows_q: with it gemvn_q5_k spills 24 registers for no gain (gfx1100, ROCm 10.2).
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int r = 0; r < NR; r++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            float a = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t)t * ys + row + r * nw] = a * sc;
+        }
+}
+// In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
+// after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
+// and so does an nt outside 2 to 4, which that loop runs as one input.
+#define GEMVN_ROWS_(T, SBB, P, NT) {                                                                            \
+            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+        }
+#define GEMVN_ROWS(T, SBB, P)                                                                                   \
+        if constexpr (QR<T>::SPLIT) {                                                                           \
+            size_t rb = ROWB(cols, SBB);                                                                        \
+            if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
+        }
+#else
+#define GEMVN_ROWS(T, SBB, P)
+#endif
+
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
@@ -1278,6 +1337,7 @@ ITYPES(DEF_IGEMV)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
+            GEMVN_ROWS(T, SBB, P)                                                                               \
             for (int row = r0; row < r1; row += nw) {                                                           \
                 const u8* wr = w + row * ROWB(cols, SBB);                                                       \
                 if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                       \
