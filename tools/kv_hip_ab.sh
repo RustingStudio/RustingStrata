@@ -12,7 +12,7 @@ set -eu
 
 : "${MODEL:?set MODEL to the model GGUF to sweep}"
 : "${PLE:?set PLE to the per-layer n-gram table GGUF (or drop it from the run)}"
-OUT="${OUT:-kv_sweep.log}"
+OUT="${OUT:-kv_ab.log}"
 
 for mpred in 0 1 2 4; do
   for resident in 256 450 512; do
