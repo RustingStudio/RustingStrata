@@ -5446,16 +5446,19 @@ mod tests {
 
     #[test]
     fn adaptive_spec_keeps_depth_until_acceptance_collapses() {
+        // Cold start has a full 12-step window (adapt_window initializes to 0x0FFF).
+        assert_eq!(adaptive_draft_len(4, 12, 6, false, false), 4);
         // Fully resident: one bad step does not throw away MTP depth.
-        assert_eq!(adaptive_draft_len(4, 12, 12, false, false), 4);
+        assert_eq!(adaptive_draft_len(4, 11, 5, false, false), 4);
         assert_eq!(adaptive_draft_len(4, 6, 2, false, false), 4);
         // Fully resident, sustained collapse: one draft, then pause.
         assert_eq!(adaptive_draft_len(4, 2, 0, false, false), 1);
         assert!(adaptive_pause_after_miss(2, 0, false, false));
         // Partial MoE keeps the stricter threshold; no draft slot stays no draft.
-        assert_eq!(adaptive_draft_len(4, 10, 10, true, false), 1);
-        assert_eq!(adaptive_draft_len(4, 11, 11, true, false), 4);
-        assert_eq!(adaptive_draft_len(4, 7, 7, true, true), 4);
+        assert_eq!(adaptive_draft_len(4, 10, 6, true, false), 1);
+        assert_eq!(adaptive_draft_len(4, 11, 5, true, false), 4);
+        assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
         assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
     }
 
