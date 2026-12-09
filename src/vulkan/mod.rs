@@ -179,6 +179,11 @@ struct Inner {
     tsem: vk::Semaphore,
     mem: vk::PhysicalDeviceMemoryProperties,
     budget: bool,
+    /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
+    /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
+    freed: crate::hip::RecentFrees,
+    /// `--vram-margin` in bytes (`Backend::set_vram_margin`): device-local VRAM `alloc` keeps free. 0: no floor.
+    margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
     /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
@@ -303,7 +308,7 @@ struct State {
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64 }
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
 
 impl Drop for Mem {
     fn drop(&mut self) {
@@ -311,6 +316,7 @@ impl Drop for Mem {
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
+        self.vk.freed.note(self.device_bytes);
     }
 }
 
@@ -572,7 +578,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1008,7 +1014,7 @@ impl Vk {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr };
+        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
@@ -1154,7 +1160,20 @@ impl Backend for Vk {
         Ok(Box::new(v))
     }
 
-    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, DEVICE)?.0) }
+    /// Refuses, past the `--vram-margin` floor, before the driver would hand out the VRAM the desktop needs, as the HIP
+    /// backend does. `mem_info` counts what other processes hold when the driver has `VK_EXT_memory_budget`. Not on an
+    /// iGPU, whose device-local allocations fall back to host memory, and not under 1 MiB (short-lived scratch).
+    fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
+        if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
+            let (free, _) = self.mem_info()?;
+            ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into the \
+                {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+        }
+        Ok(self.buf(bytes, DEVICE)?.0)
+    }
+
+    fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
@@ -1274,6 +1293,7 @@ impl Backend for Vk {
             unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
             let _ = p;
             heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+                .saturating_add(if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 })
         };
         let free = if self.0.igpu {
             let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));

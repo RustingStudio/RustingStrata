@@ -11,6 +11,17 @@ pub fn step_rows_max() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("STRATA_STEP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(STEP_ROWS).clamp(1, TMAX - 1));
     *N
 }
+/// Lazily grown scratch that does not depend on the model's shapes: the CUDA gemmd slot (16 MiB) and split-K slot (16 MiB).
+const LAZY_FIXED: usize = 32 << 20;
+
+/// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
+/// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
+/// (a Qwen4-35B-A3B part reaches 8192 columns: 44 MiB at a 4096-token chunk), and as much again for the MoE gate's copy.
+fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    let cols = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
+    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) * 2
+}
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -957,6 +968,11 @@ impl<'a> GpuModel<'a> {
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
+        // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
+        // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
+        // it would refuse the weights and scratch too, so it only sets the budget there, and the after-load check below skips.
+        let floor_on = crate::backend::margin_floor() && gpu.mem_info().is_ok_and(|(_, total)| vram_margin < total);
+        if floor_on { gpu.set_vram_margin(vram_margin); }
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
             && GgmlType::from_u32(t.ty).is_ok_and(|ty| !ty.gpu(gpu.name()) && !f32_up(&t.name, ty))) {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
@@ -1462,7 +1478,7 @@ impl<'a> GpuModel<'a> {
         }
         if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
             match gpu.zeros::<u8>(arena_bytes) {
-                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
+                Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
                         if evict > 0 && evict < want {
@@ -1575,8 +1591,10 @@ impl<'a> GpuModel<'a> {
         };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
-        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
-        let floor = vram_margin.min(512 << 20);
+        // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
+        // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
+        // Without a `--vram-margin` on the command line only the first 512 MB are checked, as before the floor.
+        let floor = if floor_on { vram_margin } else if crate::backend::margin_floor() { 0 } else { vram_margin.min(512 << 20) };
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
@@ -1595,10 +1613,12 @@ impl<'a> GpuModel<'a> {
                 }
                 // The buffers that follow the slots have no budget: without their room the slots end at the margin
                 // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
-                // leaving rounding slack).
-                None => free1.saturating_sub(vram_margin).saturating_sub(after_pools(&*gpu, m)),
+                // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
+                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
+                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
+                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
             };
-            Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which

@@ -190,6 +190,8 @@ pub struct Gpu {
     mla_part: std::sync::Mutex<Option<Buf>>,
     /// Host ranges pinned by `host_register` (address, length), unpinned on drop.
     pinned: std::sync::Mutex<Vec<(usize, usize, bool)>>,
+    /// VRAM `alloc` keeps free (`Backend::set_vram_margin`), in bytes.
+    margin: AtomicUsize,
 }
 
 const RING: usize = 64 << 20;
@@ -847,7 +849,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -864,13 +866,17 @@ impl Gpu {
             fr.1.push((base, n_rot));
             return Ok(0);
         }
+        self.check_floor(8 * (n_rot / 2).max(1))?;
         let t = self.stream.alloc_zeros::<f64>((n_rot / 2).max(1))?;
         let p = self.ptr(&t);
         let mut b = self.stream.launch_builder(self.f("rope_freq"));
         let (bs, nr) = (base, n_rot as i32);
         b.arg(&p); b.arg(&bs); b.arg(&nr);
         unsafe { b.launch(cfg((1, 1), 256, 0)) }.context("launch rope_freq")?;
-        if self.cs.get().is_none() { let _ = self.cs.set(self.stream.alloc_zeros::<f32>(2 * ROPE_CS)?); }
+        if self.cs.get().is_none() {
+            self.check_floor(4 * 2 * ROPE_CS)?;  // exactly 1 MiB: at the floor's threshold
+            let _ = self.cs.set(self.stream.alloc_zeros::<f32>(2 * ROPE_CS)?);
+        }
         self.stream.synchronize()?;
         fr.0.insert((base.to_bits(), n_rot), t);
         Ok(p)
@@ -976,7 +982,10 @@ impl Gpu {
             let (kn, grid) = if md { ("gemmm", (grid.0, 1)) } else { (if sm { "gemms" } else { "gemm" }, grid) };
             // gemmm_* reads x as halves (X is a quarter of the L2 traffic of a 64-position step in f32, half in f16).
             let (x, x_stride) = if md {
-                if self.xh.get().is_none() { let _ = self.xh.set(self.stream.alloc_zeros::<u16>(2 * XH_SLOT)?); }
+                if self.xh.get().is_none() {
+                    self.check_floor(2 * 2 * XH_SLOT)?;  // 8 MiB
+                    let _ = self.xh.set(self.stream.alloc_zeros::<u16>(2 * XH_SLOT)?);
+                }
                 let xh = self.ptr(self.xh.get().unwrap()) + if odd { 2 * XH_SLOT as u64 } else { 0 };
                 // k and v after q, up after gate: SAME_X promises x still holds what was converted.
                 let key = Some([x, x_stride as u64, nd as u64, cols as u64, xh]);
@@ -993,13 +1002,19 @@ impl Gpu {
                 target.div_ceil(grid.0 as usize * grid.1 as usize).min(8).min(cols / 64 / 4).min(SPLITK_SLOT / (nd * rows)).max(1)
             } else { 1 };
             if ks > 1 {
-                if self.sk.get().is_none() { let _ = self.sk.set(self.stream.alloc_zeros::<f32>(2 * SPLITK_SLOT)?); }
+                if self.sk.get().is_none() {
+                    self.check_floor(4 * 2 * SPLITK_SLOT)?;  // 16 MiB
+                    let _ = self.sk.set(self.stream.alloc_zeros::<f32>(2 * SPLITK_SLOT)?);
+                }
                 let part = self.ptr(self.sk.get().unwrap()) + if odd { 4 * SPLITK_SLOT as u64 } else { 0 };
                 let mut c = cfg(grid, 2 * GEMM_BM as u32, 0);
                 c.grid_dim.2 = ks as u32;
                 // gemmm_* adds the segments itself (its last segment of a tile to finish); gemms_* takes gemm_splitk_sum.
                 if md && rows % 4 == 0 && (grid.0 * grid.1) as usize <= SPLITK_TILES {
-                    if self.skc.get().is_none() { let _ = self.skc.set(self.stream.alloc_zeros::<i32>(2 * SPLITK_TILES)?); }
+                    if self.skc.get().is_none() {
+                        self.check_floor(4 * 2 * SPLITK_TILES)?;  // 2 KiB: under the floor's threshold, left as it is
+                        let _ = self.skc.set(self.stream.alloc_zeros::<i32>(2 * SPLITK_TILES)?);
+                    }
                     let cnt = self.ptr(self.skc.get().unwrap()) + if odd { 4 * SPLITK_TILES as u64 } else { 0 };
                     pin();
                     launch!(self, &kname(kn, ty), c,
@@ -1047,7 +1062,10 @@ impl Gpu {
                     .min(2 * 64 * GEMMD_SPLIT_ROWS / (nd * rows))  // scr holds the sums of every segment
             } else { ks };
             // The launches of a stream run in order, so each stream has a slot (`st`: the odd launches of a batch go to `side`).
-            if self.gd.get().is_none() { let _ = self.gd.set(self.stream.alloc_zeros(2 * GEMMD_SLOT)?); }
+            if self.gd.get().is_none() {
+                self.check_floor(2 * GEMMD_SLOT)?;  // about 16 MiB: 2 x GEMMD_SPLIT_ROWS x 64 float segments
+                let _ = self.gd.set(self.stream.alloc_zeros(2 * GEMMD_SLOT)?);
+            }
             let slot = self.ptr(self.gd.get().unwrap()) + if odd { GEMMD_SLOT as u64 } else { 0 };
             pin();
             launch!(self, &kname("gemmd", ty),
@@ -1073,7 +1091,10 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need { q8.0 = self.stream.alloc_zeros::<u8>(need)?; }
+        if q8.0.len() < need {
+            self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
+            q8.0 = self.stream.alloc_zeros::<u8>(need)?;
+        }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;
@@ -1249,6 +1270,20 @@ impl Gpu {
     /// flags are cached in `flags` at `Gpu` creation).
     pub(crate) fn ink_attn_kernel(&self, hd: usize, nr: usize) -> (&'static str, usize) {
         self.flags.decode_kernel(self.kv_mode, hd, nr)
+    }
+
+    /// The `--vram-margin` floor, shared by `Backend::alloc` and the lazily grown scratch buffers that call
+    /// `stream.alloc_zeros` themselves: an allocation of 1 MiB or more that would leave less than the margin free
+    /// fails as out of memory, so the caller's fallback runs instead of the driver handing out the desktop's VRAM.
+    /// Under 1 MiB is not checked: it is short-lived scratch, and a check costs a `cuMemGetInfo`.
+    fn check_floor(&self, bytes: usize) -> anyhow::Result<()> {
+        let margin = self.margin.load(Relaxed);
+        if margin > 0 && bytes >= 1 << 20 {
+            let (free, _) = self.mem_info()?;
+            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
+                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+        }
+        Ok(())
     }
 }
 
@@ -1478,6 +1513,9 @@ impl Backend for Gpu {
             cs: Default::default(),
             mla_part: Default::default(),
             pinned: Default::default(),
+            // A handle on the same device: no floor until one is set, as on a backend from `new`. `load_part`, which
+            // loads the draft through this handle, calls `set_vram_margin` on it.
+            margin: AtomicUsize::new(0),
         };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(g))
@@ -1489,9 +1527,12 @@ impl Backend for Gpu {
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+        self.check_floor(bytes)?;
         let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
         Ok(Buf::new(self.ptr(&s), s.len(), s))
     }
+
+    fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, Relaxed) }
 
     // Returns once `src` is copied (a copy still reading `src` after return broke greedy output).
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {

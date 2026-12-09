@@ -239,8 +239,13 @@ const KV_RESERVE: usize = 16384;
 
 fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple_of(1024).min(max_ctx) }
 
-/// Free expert slots until `need` bytes of VRAM are free.
+/// The `--vram-margin` the backend holds free on GPU 0, which what the forward allocates later has to leave alone:
+/// 0 when the flag was not given (the margin only sized the pool then).
+fn margin_held() -> usize { if crate::backend::margin_floor() { crate::deepseek::mat::dev_margin() } else { 0 } }
+
+/// Frees expert cache entries until `need` bytes are free on GPU 0 above the margin the backend holds.
 fn room(d: &mut dev::Dev, need: usize) {
+    let need = need + margin_held();
     let free = d.parts[0].be.mem_info().map_or(0, |m| m.0);
     if free < need { d.release(0, need - free); }
 }
@@ -418,7 +423,7 @@ impl Device {
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
                     let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
-                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
+                    let res0 = if n_parts > 1 { margin_held() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -580,6 +585,8 @@ impl Device {
             // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
             let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
             room(&mut d, bytes);
+            // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
+            let bytes = bytes + margin_held();
             // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
             // then run through the expert cache or on the CPU, which costs less than a model without its device state.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);

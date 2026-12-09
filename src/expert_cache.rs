@@ -60,9 +60,15 @@ fn rate(bytes: u64, secs: f64) -> f64 { bytes as f64 / secs.max(1e-6) / 1e9 }
 fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
 
 /// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
-/// estimate, which can be more than it will allocate (AMD's Windows driver): on a failed allocation, free the pools
-/// and try a tenth less.
-fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize) -> anyhow::Result<Vec<Pool>> {
+/// estimate, which can be more than it will allocate (AMD's Windows driver), and the backend refuses a pool that would
+/// cut into `margin`, the `--vram-margin`. A failed attempt drops its pools (each `Pool` owns its buffer), which frees
+/// the room it took before the next attempt. The refusal came before hipMalloc, so one retry costs no VRAM work, and a
+/// flat tenth off the old size left up to a tenth of the room unused (0.7 GiB at --vram-margin 1024): each retry now
+/// shrinks by 2%, when `--vram-margin` is given (without it the step stays a tenth). Using the free figure alone does not work here: after the drop HIP reports roughly the old free
+/// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
+/// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
+/// something to say.
+fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
@@ -72,8 +78,9 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
         match r {
             Ok(p) => return Ok(p),
             Err(e) if frac > 0.01 => {
-                crate::say!("expert slots: {e:#}; trying {:.0} MB", 0.9 * frac * total as f64 / 1048576.0);
-                frac *= 0.9;
+                // Without `--vram-margin` the retry is the old flat tenth, so a run without the flag sizes as before.
+                frac = if crate::backend::margin_floor() { retry_frac(frac, gpu.mem_info().ok().map(|(free, _)| free), margin, total) } else { frac * 0.9 };
+                crate::say!("expert slots: {e:#}; trying {:.0} MB", frac * total as f64 / 1048576.0);
             }
             Err(e) => return Err(e),
         }
@@ -128,6 +135,8 @@ pub struct ExpertCache {
     pools: Vec<Pool>,
     /// (slot bytes, experts) of each pool, to allocate it again in `resize`.
     specs: Vec<(usize, usize)>,
+    /// The `--vram-margin` of the device, which `resize` keeps free as the load did.
+    margin: usize,
     /// Bytes and slots of the pools at the load: `resize` never grows past them.
     full: (usize, usize),
     layers: Vec<Option<LayerExperts>>,
@@ -249,13 +258,15 @@ pub(crate) fn map_wanted(m: &Model) -> bool {
 
 impl ExpertCache {
     /// Allocate slots worth at most `budget` bytes for the layers in `range` (up to n_layer, or n_layer + 1 with the
-    /// MTP layer) and fill them from the saved routing profile, or in layer order. `arena`: `(allocation, bytes)` the
-    /// one pool lives in instead, at its start (`--chunk dynamic` shares that allocation with the prefill buffer).
-    pub fn new(m: &Model, gpu: &dyn Backend, budget: usize, range: std::ops::Range<usize>) -> anyhow::Result<ExpertCache> {
-        Self::new_in(m, gpu, budget, range, None)
+    /// MTP layer) and fill them from the saved routing profile, or in layer order. `margin` is the `--vram-margin` of
+    /// this device: the budget is built from free VRAM minus it, and a retry after a failed allocation sizes the
+    /// slots the same way again. `arena`: `(allocation, bytes)` the one pool lives in instead, at its start
+    /// (`--chunk dynamic` shares that allocation with the prefill buffer).
+    pub fn new(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize, range: std::ops::Range<usize>) -> anyhow::Result<ExpertCache> {
+        Self::new_in(m, gpu, budget, margin, range, None)
     }
 
-    pub fn new_in(m: &Model, gpu: &dyn Backend, budget: usize, range: std::ops::Range<usize>, arena: Option<(&Buf, usize)>)
+    pub fn new_in(m: &Model, gpu: &dyn Backend, budget: usize, margin: usize, range: std::ops::Range<usize>, arena: Option<(&Buf, usize)>)
         -> anyhow::Result<ExpertCache> {
         let n_layers = range.end;
         let c = &m.cfg;
@@ -319,7 +330,7 @@ impl ExpertCache {
                 }
                 out
             }
-            None => alloc_pools(gpu, &pool_specs, frac, 0)?,
+            None => alloc_pools(gpu, &pool_specs, frac, 0, margin)?,
         };
         let mut out: Vec<Option<LayerExperts>> = Vec::new();
         for (il, l) in layers.iter().enumerate() {
@@ -334,7 +345,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
@@ -384,7 +395,9 @@ impl ExpertCache {
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         self.pools.clear();
-        self.pools = alloc_pools(gpu, &self.specs, frac, 1)?;
+        // Queued work may still read the old pools; the backend frees them for good at this sync.
+        gpu.sync_freed()?;
+        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
         self.fill(m, gpu, false)?;
         Ok(true)
     }
@@ -776,6 +789,22 @@ fn profile_update(existing: &[f32], n_expert: usize, long: &[f32], moe: &[bool])
     all
 }
 
+/// The 2% a refused slot set gives up per retry. Small enough to leave a few percent of the room unused at worst, and
+/// the refusal comes before any allocation, so the retries cost no VRAM work.
+const RETRY_STEP: f64 = 0.98;
+
+/// Share of the pools one slot set of `total` bytes asks for, from a failed attempt at `failed`, the backend's free
+/// VRAM now (`free`) and `margin`, the `--vram-margin` the budget leaves free. The step is `RETRY_STEP` unless the
+/// free figure is more than that below the failed size, which is where it adds something. Pure, so the retry rule is
+/// tested without a device.
+fn retry_frac(failed: f64, free: Option<usize>, margin: usize, total: usize) -> f64 {
+    let step = failed * RETRY_STEP;
+    let sized = free.map_or(step, |f| f.saturating_sub(margin) as f64 / total.max(1) as f64);
+    // The freed pools leave more room than the failed attempt had, so a size above the step is the free figure lagging
+    // our own frees (HIP adds recent frees back to sysfs) or another process taking the room: the step still shrinks.
+    if sized < step { sized } else { step }
+}
+
 /// Keeps the `k` first elements of `v` in the order a stable sort by `cmp` gives, without sorting all of `v`.
 fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::cmp::Ordering) {
     let cmp = |a: &usize, b: &usize| cmp(a, b).then(a.cmp(b));
@@ -993,7 +1022,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
             host: None,
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
+        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
         for il in 0..layers {
             for e in 0..resident {
@@ -1027,7 +1056,7 @@ mod tests {
             host: Some(*h),
         })).collect();
         let mut c = ExpertCache {
-            pools: vec![], specs: vec![], full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
+            pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
         };
         assert!(c.mapped());
@@ -1091,6 +1120,23 @@ mod tests {
         assert_eq!(&all[4..], &[9.0; 4]);
         let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
         assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");
+    }
+
+    /// A refused slot set gives up 2% per retry, and uses the free figure only when it is clearly lower. The run
+    /// that measured the first version: after the drop HIP reports the old free again, so the figure says the failed
+    /// size still fits and a rule that must shrink would stop after one 10% step, 0.7 GiB unused at margin 1024.
+    #[test]
+    fn retry_frac_steps_two_percent_unless_free_is_lower() {
+        let total = 8 << 30;
+        // 6 GiB free with a 1 GiB margin: 5/8 of the pool fits, further below the 2% step of 0.882.
+        assert!((retry_frac(0.9, Some(6 << 30), 1 << 30, total) - 5.0 / 8.0).abs() < 1e-9);
+        // Free below the margin asks for nothing.
+        assert_eq!(retry_frac(0.5, Some(1 << 29), 1 << 30, total), 0.0);
+        // A free figure that would grow the size, or only shrink it inside the 2% step, still gives up 2%.
+        assert!((retry_frac(0.5, Some(8 << 30), 1 << 30, total) - 0.49).abs() < 1e-9);
+        assert!((retry_frac(0.5, Some(5 << 30), 1 << 30, total) - 0.49).abs() < 1e-9);
+        // No figure from the backend: the 2% step.
+        assert!((retry_frac(0.5, None, 1 << 30, total) - 0.49).abs() < 1e-9);
     }
 
     #[test]
