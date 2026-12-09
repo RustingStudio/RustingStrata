@@ -5736,10 +5736,27 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q4(const float*, 
         const u16*, const float*, float*, int, int, int, int, int, int, int, const int*) { __trap(); }
 #endif
 
-// The merge sums the chunk partials of one head. HIP runs it warp-strided (four warps, a quarter of the chunks
-// each); CUDA keeps the original per-thread chunk order, which its greedy outputs are pinned to.
-#if STRATA_HIP
+// The merge sums the chunk partials of one head, in the per-thread chunk order CUDA's greedy outputs are pinned
+// to. It stays live on CUDA and on HIP's old-kernel paths (STRATA_DS_FAST_KERNELS=0, STRATA_DS_ATTN_OLD=1,
+// STRATA_DS_ATTN_G3=0); HIP's fast decode runs the scan warp-strided in ink_attn_merge_ws below.
 extern "C" __global__ void ink_attn_merge(const float* sc, const float* gate, float* out, int chunks, int hd) {
+    int h = blockIdx.x, t = threadIdx.x;
+    const float* p = sc + (size_t)h * chunks * (hd + 2);
+    float mx = 0.f;
+    for (int j = 0; j < chunks; j++) mx = fmaxf(mx, p[j * (hd + 2)]);
+    float z = expf(-mx), o = 0.f;
+    for (int j = 0; j < chunks; j++) {
+        float e = expf(p[j * (hd + 2)] - mx);
+        z += p[j * (hd + 2) + 1] * e;
+        if (t < hd) o += p[j * (hd + 2) + 2 + t] * e;
+    }
+    if (t < hd) out[h * hd + t] = o / z * sigmoid(gate[h * hd + t]);
+}
+
+// ink_attn_merge with the chunk scan warp-strided: four warps, a quarter of the chunks each, four dims a thread.
+// The same partials in another summation order, so another last-bit result: HIP's fast decode default, off with
+// STRATA_DS_ATTN_G3=0.
+extern "C" __global__ void ink_attn_merge_ws(const float* sc, const float* gate, float* out, int chunks, int hd) {
     int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
     __shared__ float red[4], oacc[4][128];
     const float* p = sc + (size_t)h * chunks * (hd + 2);
@@ -5772,21 +5789,6 @@ extern "C" __global__ void ink_attn_merge(const float* sc, const float* gate, fl
     z = expf(-mx) + red[0] + red[1] + red[2] + red[3];
     if (t < hd) out[h * hd + t] = (oacc[0][t] + oacc[1][t] + oacc[2][t] + oacc[3][t]) / z * sigmoid(gate[h * hd + t]);
 }
-#else
-extern "C" __global__ void ink_attn_merge(const float* sc, const float* gate, float* out, int chunks, int hd) {
-    int h = blockIdx.x, t = threadIdx.x;
-    const float* p = sc + (size_t)h * chunks * (hd + 2);
-    float mx = 0.f;
-    for (int j = 0; j < chunks; j++) mx = fmaxf(mx, p[j * (hd + 2)]);
-    float z = expf(-mx), o = 0.f;
-    for (int j = 0; j < chunks; j++) {
-        float e = expf(p[j * (hd + 2)] - mx);
-        z += p[j * (hd + 2) + 1] * e;
-        if (t < hd) o += p[j * (hd + 2) + 2 + t] * e;
-    }
-    if (t < hd) out[h * hd + t] = o / z * sigmoid(gate[h * hd + t]);
-}
-#endif
 
 // Inkling 2 causal prefill attention with online softmax + virtual sink logit 0.
 template <int PER>
