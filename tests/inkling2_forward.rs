@@ -174,14 +174,21 @@ fn paged_kv_stream_matches_contiguous() {
     }
 
     // The paged run: the pool with a small resident budget, the same tokens fed, the same record.
-    // RAII guard so a panic (e.g. OOM in the paged path) doesn't leak the env vars to later tests.
-    struct EnvGuard;
+    // RAII guard so a panic (e.g. OOM in the paged path) doesn't leak the env vars to later tests, and so
+    // prior values (if the harness or a previous test set them) are restored rather than deleted.
+    struct EnvGuard { saved_stream: Option<String>, saved_mib: Option<String> }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            unsafe { std::env::remove_var("STRATA_KV_STREAM"); std::env::remove_var("STRATA_KV_RESIDENT_MIB"); }
+            unsafe {
+                match &self.saved_stream { Some(v) => std::env::set_var("STRATA_KV_STREAM", v), None => std::env::remove_var("STRATA_KV_STREAM") }
+                match &self.saved_mib { Some(v) => std::env::set_var("STRATA_KV_RESIDENT_MIB", v), None => std::env::remove_var("STRATA_KV_RESIDENT_MIB") }
+            }
         }
     }
-    let _env = EnvGuard;
+    let _env = EnvGuard {
+        saved_stream: std::env::var("STRATA_KV_STREAM").ok(),
+        saved_mib: std::env::var("STRATA_KV_RESIDENT_MIB").ok(),
+    };
     unsafe { std::env::set_var("STRATA_KV_STREAM", "1"); std::env::set_var("STRATA_KV_RESIDENT_MIB", "8"); }
 
     let (mut got, mut got_logits) = (vec![], vec![]);
