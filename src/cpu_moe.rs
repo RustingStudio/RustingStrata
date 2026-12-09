@@ -553,7 +553,8 @@ fn dot_q6k(row: &[u8], xq: &[Q8K]) -> f32 {
 /// SSSE3 versions of `dot_q4k`, `dot_q5k` and `dot_q6k` for builds without AVX2 (x86-64 CPUs from before Haswell),
 /// with `N` activations per row: each block is decoded once for all of them. pmaddubsw/pmaddwd sums are exact
 /// integers, and the float steps are those of the scalar kernels in their order, so every result has their bits.
-/// Picked where those kernels would be (`STRATA_SCALAR` in a build without AVX2); compiled for tests everywhere.
+/// Picked where those kernels would be (`STRATA_SCALAR` in a build without AVX2). Tests build it wherever SSSE3 is
+/// enabled: `target-cpu=native` on such a CPU, and x86-64-v2 or later (so x86-64-v3 builds too).
 #[cfg(all(target_arch = "x86_64", target_feature = "ssse3", any(test, not(target_feature = "avx2"))))]
 mod ssse3 {
     use super::{d16, Q8K};
