@@ -36,6 +36,12 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
   positions the engine otherwise switches to the GQA-shared kernel, which costs a constant ~12 ms per token on Arc (decode at
   4096 / 8192 tokens of context: 24.6 tok/s vs 36.3 with the one-head kernel; 38.3 at 1024). Accuracy is the same within noise
   (KL divergence against llama.cpp at 4096 context 0.0209 +- 0.0009 vs 0.0201 +- 0.0007).
+- `attn_prefill_xmx`: prefill attention on the XMX units (8 x 8 x 16 f16 cooperative matrix), for f16 KV caches and head_dim >= 128. One
+  workgroup (4 HD invocations, subgroup size 8) takes 32 (query, head) rows of one KV head and walks the keys in tiles of 32: `S = Q K^T`
+  on the matrix units into shared memory, the online softmax one row per subgroup with native `subgroupMax` / `subgroupAdd`, `O += P V`
+  on the matrix units with the accumulators in registers. K and V are read as 16-byte vectors (reading them half by half was 2x slower).
+  Close to `attn_prefill_tile`, not the same bits (f16 Q and P): KL divergence against llama.cpp unchanged at 4096 context (0.0213). Prefill at
+  16K of context 773 -> 884 tok/s. `STRATA_VK_NO_XMX_ATTN=1` runs `attn_prefill_tile`. Other KV types and turbo caches use the old kernel.
 - `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
   indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
   every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.

@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_xmx", include_bytes!("spv/attn_prefill_xmx.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -1030,7 +1031,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 20).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &self.mb_spins, &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
+        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemm_f_xmx" || name == "gemmi_xmx" || name == "attn_prefill_xmx" { 8 } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
@@ -1971,7 +1972,9 @@ impl Backend for Vk {
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;
-        let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
+        let xmx_attn = self.0.xmx && !self.0.coop && self.0.llama == 0 && hd >= 128 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0
+            && std::env::var_os("STRATA_VK_NO_XMX_ATTN").is_none();
+        let default = if (self.0.coop && self.0.llama == 0) || xmx_attn { 1 << 27 } else { 1 << 25 };
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
         let sliced = per_slice < t;
@@ -1983,6 +1986,16 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !self.0.coop {
+                if xmx_attn {
+                    // XMX flash attention: the same 32 (query, head) tasks per workgroup as attn_prefill_tile.
+                    let g = nh / nkv;
+                    let hper = g.min(32);
+                    let bq = 32 / hper;
+                    let hgroups = g.div_ceil(hper);
+                    return self.run("attn_prefill_xmx", &[4 * hd as u32, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                        &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                          &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                }
                 if self.0.dp_tile {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
