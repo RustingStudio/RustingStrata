@@ -316,27 +316,31 @@ pub fn chat_prompt_tools(msgs: &[Msg], tools: &[Json]) -> String {
 /// None when there is no call or one is malformed. A value is a string when the tool's schema says so, else JSON if
 /// it parses, else a string.
 fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find("<tool_call>")?;
-    let (mut rest, mut calls) = (&text[start..], vec![]);
-    while !rest.trim_start().is_empty() {
-        let (inner, r) = rest.trim_start().strip_prefix("<tool_call>")?.split_once("</tool_call>")?;
-        rest = r;
-        let p = inner.find("<arg_key>").unwrap_or(inner.len());
-        let (name, mut a) = (inner[..p].trim(), &inner[p..]);
-        let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name)).map_or(&Json::Null, |f| f.get("parameters").get("properties"));
-        let mut args = vec![];
-        while let Some(x) = a.strip_prefix("<arg_key>") {
-            let (k, x) = x.split_once("</arg_key>")?;
-            let (v, x) = x.strip_prefix("<arg_value>")?.split_once("</arg_value>")?;
-            a = x;
-            let string = props.get(k).get("type").as_str() == Some("string");
-            args.push((k.to_string(), if string { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+    crate::chat::parse_after_think(text, "<think>", "</think>", |from| {
+        let start = from + text[from..].find("<tool_call>")?;
+        let (mut rest, mut calls) = (&text[start..], vec![]);
+        let mut end = start;
+        while !rest.trim_start().is_empty() {
+            let (inner, r) = rest.trim_start().strip_prefix("<tool_call>")?.split_once("</tool_call>")?;
+            end = text.len() - r.len();
+            rest = r;
+            let p = inner.find("<arg_key>").unwrap_or(inner.len());
+            let (name, mut a) = (inner[..p].trim(), &inner[p..]);
+            if name.is_empty() { return None; }
+            let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name)).map_or(&Json::Null, |f| f.get("parameters").get("properties"));
+            let mut args = vec![];
+            while let Some(x) = a.strip_prefix("<arg_key>") {
+                let (k, x) = x.split_once("</arg_key>")?;
+                let (v, x) = x.strip_prefix("<arg_value>")?.split_once("</arg_value>")?;
+                a = x;
+                let string = props.get(k).get("type").as_str() == Some("string");
+                args.push((k.to_string(), if string { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+            }
+            if !a.is_empty() { return None; }
+            calls.push((name.to_string(), Json::Obj(args).dump()));
         }
-        if !a.is_empty() { return None; }
-        calls.push((name.to_string(), Json::Obj(args).dump()));
-    }
-    Some((text[..start].trim_end().to_string(), calls))
+        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
+    })
 }
 
 /// Greedy decode up to `n` tokens from `logits`; `emit` gets each new text piece. Returns (ids, finish reason).
@@ -508,5 +512,10 @@ mod chat_tests {
         assert_eq!(txt, "<think>a <tool_call> b</think>ok");
         assert_eq!(c, vec![("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string())]);
         assert!(parse_calls("plain", &tools).is_none());
+        // Literal </think> inside an argument must not drop the call, while unclosed <think> must not fire calls.
+        let with_close = "<think>plan</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call>";
+        assert_eq!(parse_calls(with_close, &tools), Some(("<think>plan</think>ok".into(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into())])));
+        assert_eq!(parse_calls("<think>plan <tool_call>f</tool_call>", &tools), None);
+        assert_eq!(parse_calls("<tool_call></tool_call>", &tools), None);
     }
 }

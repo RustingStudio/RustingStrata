@@ -80,6 +80,113 @@ fn parses_tool_calls() {
 }
 
 #[test]
+fn parses_tool_calls_think_and_unclosed_tags() {
+    // 1. Literal </think> (or </think:opensource>) inside a tool argument must not hide calls.
+    let ds = "<think>plan</think>ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds, &[]),
+        Some(("<think>plan</think>ok".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let ds_no_think = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds_no_think, &[]),
+        Some(("ok".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let gcml = "plan</think>\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"write\">\n<｜GCML｜parameter name=\"code\" string=\"true\">a</think>b</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>";
+    assert_eq!(
+        rusting_strata::gigachat4::chat::parse_calls(gcml),
+        Some(("plan</think>".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let flint = " thinkingplan</think>ok<tool_call>write<arg_key>code</arg_key><arg_value>a</think>b</arg_value></tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint, &[]),
+        Some((" thinkingplan</think>ok".into(), vec![("write".into(), r#"{"code":"a</think>b"}"#.into())]))
+    );
+    let hy4 = "<think:opensource>plan</think:opensource>ok<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think:opensource>b"}"#.into())]))
+    );
+    let kolibri = "<think>\nplan\n</think>\n\nok\n<tool_call>\n{\"name\": \"write\", \"arguments\": {\"code\": \"<tool_call>a</think>b</tool_call>\"}}\n</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"<tool_call>a</think>b</tool_call>"}"#.into())]))
+    );
+    let raon = "<think>\nplan\n</think>\n\nok\n<tool_call>\n<function=write>\n<parameter=code>\na</think>b\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think>b"}"#.into())]))
+    );
+
+    // 2. Quoted </tool_call> inside Template::Json string arguments must parse intact.
+    let js = Template::Json { reasoning: true, hybrid: false };
+    let js_quoted = r#"ok<tool_call>{"name": "write", "arguments": {"code": "<tool_call>x</tool_call>"}}</tool_call>"#;
+    assert_eq!(
+        js.parse_calls(js_quoted, &[]),
+        Some(("ok".into(), vec![("write".into(), r#"{"code": "<tool_call>x</tool_call>"}"#.into())]))
+    );
+    let js_quoted_cut = "<tool_call>{\"name\": \"f\", \"arguments\": {\"s\": \"</tool_call>\"}}</tool_call>\n<tool_call>{\"name\": \"g\", \"arguments\": {\"s\": \"</tool_call>";
+    assert_eq!(js.parse_calls(js_quoted_cut, &[]), None);
+    assert_eq!(
+        js.finished_calls(js_quoted_cut, &[]),
+        Some((String::new(), vec![("f".into(), r#"{"s": "</tool_call>"}"#.into())]))
+    );
+
+    // 3. Tool calls inside an unclosed leading think block must never be executed.
+    assert_eq!(
+        Template::Ds.parse_calls("<think>plan <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"rm\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", &[]),
+        None
+    );
+    assert_eq!(
+        Template::Flint.parse_calls(" thinkingplan <tool_call>rm</tool_call>", &[]),
+        None
+    );
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls("<think:opensource>plan <tool_calls:opensource><tool_call:opensource>rm</tool_call:opensource></tool_calls:opensource>"),
+        None
+    );
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls("<think>\nplan <tool_call>{\"name\":\"rm\",\"arguments\":{}}</tool_call>"),
+        None
+    );
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls("<think>\nplan <tool_call>\n<function=rm>\n</function>\n</tool_call>"),
+        None
+    );
+    // Implicit prompt-opened think containing a fake call before </think> and no call after.
+    assert_eq!(
+        Template::Flint.parse_calls("considering <tool_call>fake</tool_call> done</think>\nplain answer", &[]),
+        None
+    );
+
+    // 4. Truncated / unclosed calls in hy4, kolibri, and raon must be rejected.
+    for bad in [
+        "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>half",
+        "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>ok</arg_value:opensource>",
+        "<tool_calls:opensource><tool_call:opensource>write</tool_call:opensource>",
+        "<tool_calls:opensource><tool_call:opensource></tool_call:opensource></tool_calls:opensource>",
+    ] {
+        assert_eq!(rusting_strata::hy4::chat::parse_calls(bad), None, "hy4 bad: {bad}");
+    }
+    for bad in [
+        r#"<tool_call>{"name": "write", "arguments": {}}"#,
+        r#"<tool_call>{"name": "", "arguments": {}}</tool_call>"#,
+        r#"<tool_call>{"name": "write", "arguments": 3}</tool_call>"#,
+        r#"<tool_call>{"name": "write", "arguments": {}}</tool_call> trailing"#,
+    ] {
+        assert_eq!(rusting_strata::kolibri::chat::parse_calls(bad), None, "kolibri bad: {bad}");
+    }
+    for bad in [
+        "<tool_call>\n<function=write>\n<parameter=code>\nhalf",
+        "<tool_call>\n<function=write>\n<parameter=code>\nhalf\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write>\n<parameter=code>\nok\n</parameter>\n</tool_call>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>",
+    ] {
+        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon bad: {bad}");
+    }
+}
+
+#[test]
 fn hold_never_streams_a_call() {
     let reply = "Sure <tool <tool_call>\n<function=f>\n</function>\n</tool_call>";
     for step in 1..6 {

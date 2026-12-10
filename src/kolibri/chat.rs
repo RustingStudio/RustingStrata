@@ -73,15 +73,35 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str, preserve: bool) -> Str
 /// The tool calls of a reply: the text before the first call and (name, JSON arguments) per call. The thinking part
 /// is skipped, so a tag inside it is not a call.
 pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind(THINK_END).map_or(0, |p| p + THINK_END.len());
-    let start = from + text[from..].find(CALL)?;
-    let mut calls = vec![];
-    for c in text[start..].split(CALL).skip(1) {
-        let v: serde_json::Value = serde_json::from_str(c.split(CALL_END).next()?.trim()).ok()?;
-        let args = match &v["arguments"] { serde_json::Value::String(s) => s.clone(), a => a.to_string() };
-        calls.push((v["name"].as_str()?.to_string(), args));
-    }
-    (!calls.is_empty()).then(|| (text[from..start].trim().to_string(), calls))
+    crate::chat::parse_after_think(text, "<think>", THINK_END, |from| {
+        let start = from + text[from..].find(CALL)?;
+        let mut rest = &text[start..];
+        let mut calls = vec![];
+        let mut end = start;
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() { break; }
+            let after_open = rest.strip_prefix(CALL)?;
+            let mut de = serde_json::Deserializer::from_str(after_open).into_iter::<serde_json::Value>();
+            let v = de.next()?.ok()?;
+            let after_close = after_open[de.byte_offset()..].trim_start().strip_prefix(CALL_END)?;
+            let name = v.get("name")?.as_str()?.trim();
+            if name.is_empty() { return None; }
+            let args = match v.get("arguments")? {
+                serde_json::Value::String(s) => {
+                    let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
+                    if !parsed.is_object() { return None; }
+                    parsed.to_string()
+                }
+                a if a.is_object() => a.to_string(),
+                _ => return None,
+            };
+            end = text.len() - after_close.len();
+            calls.push((name.to_string(), args));
+            rest = after_close;
+        }
+        (!calls.is_empty()).then(|| (start, end, (text[from..start].trim().to_string(), calls)))
+    })
 }
 
 /// Greedy decode of up to `n` tokens after `logits`; `piece` gets each new piece of text and returns false to stop.
