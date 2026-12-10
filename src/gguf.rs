@@ -62,10 +62,12 @@ pub struct Gguf {
 }
 
 #[derive(Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct PreloadState {
     handles: Vec<crate::weights::PreloadHandle>,
     deferred_files: Vec<(PathBuf, usize, crate::weights::PreloadPermit)>,
     deferred_ple: Option<(PathBuf, usize)>,
+    #[allow(dead_code)]
     deferred_ple_handle: Option<PlePreload>,
     deferred_log: Option<(PathBuf, usize)>,
 }

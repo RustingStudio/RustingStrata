@@ -794,6 +794,7 @@ impl Drop for PreloadPermit {
 /// Bounded to 2 by default so synchronous `read_at` keeps <= 2 I/Os in flight on NVMe `none` queues
 /// instead of saturating all `blk_mq` tags and starving foreground startup reads (`token_embd`, GPU upload).
 /// `STRATA_PRELOAD_THREADS=<n>` overrides (clamped to `1..=avail`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> usize {
     let avail = avail.max(1);
     if let Some(n) = env_override.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
