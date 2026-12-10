@@ -52,11 +52,14 @@ void main() {
         if (tok + 1 < p.T) ld(tok + 1, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
         precise float sk = 0.0, oq = 0.0;
         [[unroll]] for (uint e = 0; e < 4 * NC; e++) { r[e] *= decay; sk = fma(r[e], kk[e], sk); }
-        [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) sk += subgroupShuffleXor(sk, off);
+        // One state row per subgroup (L == SGS): the native reduction instead of 4 dynamic shuffles (FAST_SUM, as warp_sum).
+        if (FAST_SUM && L == SGS) sk = subgroupAdd(sk);
+        else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) sk += subgroupShuffleXor(sk, off);
         float d = bt * (vt - sk);
         if (uint64_t(OO) != 0) {
             [[unroll]] for (uint e = 0; e < 4 * NC; e++) { r[e] = fma(d, kk[e], r[e]); oq = fma(r[e], qv[e], oq); }
-            [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) oq += subgroupShuffleXor(oq, off);
+            if (FAST_SUM && L == SGS) oq = subgroupAdd(oq);
+            else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) oq += subgroupShuffleXor(oq, off);
             if (s == 0) OO.v[tok * p.nv * p.dv + vh * p.dv + j] = oq * p.scale;
         } else {
             [[unroll]] for (uint e = 0; e < 4 * NC; e++) r[e] = fma(d, kk[e], r[e]);
