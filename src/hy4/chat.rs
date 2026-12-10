@@ -81,23 +81,33 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
 /// The tool calls of a reply: the text before the call block and (name, JSON arguments) per call. An argument is
 /// JSON when it parses as JSON, else a string. The thinking part is skipped, so a tag inside it is not a call.
 pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind(THINK_END).map_or(0, |p| p + THINK_END.len());
-    let start = from + text[from..].find(CALLS)?;
-    let body = text[start + CALLS.len()..].split(CALLS_END).next()?;
-    let mut calls = vec![];
-    for c in body.split(CALL).skip(1) {
-        let c = c.split(CALL_END).next()?;
-        let mut parts = c.split(KEY);
-        let name = parts.next()?.trim().to_string();
-        let mut args = serde_json::Map::new();
-        for p in parts {
-            let (k, rest) = p.split_once(KEY_END)?;
-            let v = rest.split_once(VAL)?.1.split(VAL_END).next()?;
-            args.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| v.into()));
+    crate::chat::parse_after_think(text, THINK, THINK_END, |from| {
+        let start = from + text[from..].find(CALLS)?;
+        let (body, tail) = text[start + CALLS.len()..].split_once(CALLS_END)?;
+        if !tail.trim().is_empty() { return None; }
+        let end = text.len() - tail.len();
+        let mut rest = body;
+        let mut calls = vec![];
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() { break; }
+            let (c, next) = rest.strip_prefix(CALL)?.split_once(CALL_END)?;
+            rest = next;
+            let at = c.find(KEY).unwrap_or(c.len());
+            let name = c[..at].trim();
+            if !crate::chat::valid_tool_name(name) { return None; }
+            let mut a = &c[at..];
+            let mut args = serde_json::Map::new();
+            while !a.trim_start().is_empty() {
+                let (k, x) = a.trim_start().strip_prefix(KEY)?.split_once(KEY_END)?;
+                let (v, x) = x.trim_start().strip_prefix(VAL)?.split_once(VAL_END)?;
+                a = x;
+                args.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| v.into()));
+            }
+            calls.push((name.to_string(), serde_json::Value::Object(args).to_string()));
         }
-        calls.push((name, serde_json::Value::Object(args).to_string()));
-    }
-    (!calls.is_empty()).then(|| (text[from..start].trim().to_string(), calls))
+        (!calls.is_empty()).then(|| (start, end, (text[from..start].trim().to_string(), calls)))
+    })
 }
 
 /// Greedy decode of up to `n` tokens after `logits`; `piece` gets each new piece of text and returns false to stop.

@@ -420,39 +420,93 @@ fn flint_arg(raw: &str) -> String {
     serde_json::from_str::<serde_json::Value>(raw).map_or_else(|_| serde_json::to_string(raw).unwrap(), |v| v.to_string())
 }
 
+/// Whether `name` is a plausible unquoted tool/function name (non-empty, no whitespace or angle-bracket markup).
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
+/// Run `parse(from)` after skipping any leading think block delimited by `open`/`close`.
+///
+/// `parse` receives the byte offset `from` in `text` to begin scanning from, and returns
+/// `Some((call_start, call_end, value))` where `call_start..call_end` is the byte span of
+/// the parsed call block(s).
+///
+/// - When `text` starts with `open` (ignoring leading whitespace unless `open` itself starts
+///   with whitespace, as in Flint's `" thinking"`), requires a matching `close` and runs
+///   `parse` only after that first `close` so unclosed thinking never fires tool calls and a
+///   later `close` inside a tool argument never hides the calls.
+/// - Otherwise, when `close` appears in `text`, first tries `parse(0)` and accepts it only
+///   when `close` lies strictly inside `call_start..call_end` (literal text inside a tool
+///   argument rather than a think-block terminator, preserving earlier calls when later calls
+///   follow); otherwise runs `parse` after that first `close` (covering prompt-opened think
+///   blocks that omit `open`).
+pub fn parse_after_think<T>(
+    text: &str,
+    open: &str,
+    close: &str,
+    mut parse: impl FnMut(usize) -> Option<(usize, usize, T)>,
+) -> Option<T> {
+    let open_match = if let Some(after) = text.strip_prefix(open) {
+        Some((open.len(), after))
+    } else if !open.starts_with(char::is_whitespace) {
+        let trimmed = text.trim_start();
+        trimmed.strip_prefix(open).map(|after| (text.len() - trimmed.len() + open.len(), after))
+    } else {
+        None
+    };
+    if let Some((after_open_pos, after_open)) = open_match {
+        let close_rel = after_open.find(close)?;
+        let from = after_open_pos + close_rel + close.len();
+        return parse(from).map(|(_, _, v)| v);
+    }
+    if let Some(close_pos) = text.find(close) {
+        if let Some((_, _, v)) = parse(0)
+            .filter(|&(start, end, _)| start < close_pos && close_pos + close.len() <= end)
+        {
+            return Some(v);
+        }
+        let from = close_pos + close.len();
+        return parse(from).map(|(_, _, v)| v);
+    }
+    parse(0).map(|(_, _, v)| v)
+}
+
 /// Flint reply calls: `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>`.
 fn flint_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find(TAG)?;
-    let mut rest = &text[start..];
-    let mut calls = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() { break; }
-        let (body, tail) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-        rest = tail;
-        let at = body.find("<arg_key>").unwrap_or(body.len());
-        let name = body[..at].trim();
-        if name.is_empty() { return None; }
-        let mut args = String::from("{");
-        let mut b = &body[at..];
-        let mut first = true;
-        while let Some(x) = b.strip_prefix("<arg_key>") {
-            let (k, x) = x.split_once("</arg_key>")?;
-            let x = x.strip_prefix("<arg_value>")?;
-            let (v, x) = x.split_once("</arg_value>")?;
-            b = x;
-            if !first { args.push(','); }
-            first = false;
-            args += &serde_json::to_string(k.trim()).ok()?;
-            args.push(':');
-            args += &flint_arg(v);
+    parse_after_think(text, " thinking", "</think>", |from| {
+        let start = from + text[from..].find(TAG)?;
+        let mut rest = &text[start..];
+        let mut calls = Vec::new();
+        let mut end = start;
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() { break; }
+            let (body, tail) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
+            end = text.len() - tail.len();
+            rest = tail;
+            let at = body.find("<arg_key>").unwrap_or(body.len());
+            let name = body[..at].trim();
+            if !valid_tool_name(name) { return None; }
+            let mut args = String::from("{");
+            let mut b = &body[at..];
+            let mut first = true;
+            while let Some(x) = b.strip_prefix("<arg_key>") {
+                let (k, x) = x.split_once("</arg_key>")?;
+                let x = x.strip_prefix("<arg_value>")?;
+                let (v, x) = x.split_once("</arg_value>")?;
+                b = x;
+                if !first { args.push(','); }
+                first = false;
+                args += &serde_json::to_string(k.trim()).ok()?;
+                args.push(':');
+                args += &flint_arg(v);
+            }
+            if !b.trim().is_empty() { return None; }
+            args.push('}');
+            calls.push((name.to_string(), args));
         }
-        if !b.trim().is_empty() { return None; }
-        args.push('}');
-        calls.push((name.to_string(), args));
-    }
-    Some((text[..start].trim_end().to_string(), calls))
+        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
+    })
 }
 
 /// Index of the last user turn that is not a tool response (the templates' `last_query_index`).
@@ -777,6 +831,7 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
+        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
         let start = text.find(TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
@@ -785,7 +840,7 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint | Template::MiniCpm5 => unreachable!(), Template::Xml | Template::Qwen4 { .. } => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(xml_call(inner, tools)?);
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
@@ -794,6 +849,7 @@ impl Template {
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
+        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
         self.parse_calls(&text[..end], tools)
     }
@@ -806,14 +862,15 @@ impl Template {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
+        if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
         let Some(start) = text.find(TAG) else { return out };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
-                if matches!(self, Template::Xml | Template::Qwen4 { .. }) && let Some(c) = xml_partial(r, tools) { out.push(c); }
+                if let Some(c) = xml_partial(r, tools) { out.push(c); }
                 break;
             };
-            match if matches!(self, Template::Xml | Template::Qwen4 { .. }) { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
+            match xml_call(inner, tools) { Some(c) => out.push(c), None => break }
             rest = after;
         }
         out
@@ -830,41 +887,80 @@ fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { markup_call
 pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(String, String)>)> {
     let (open, close) = (format!("<{p}{block}>"), format!("</{p}{block}>"));
     let (inv, inv_end, par, par_end) = (format!("<{p}invoke name=\""), format!("</{p}invoke>"), format!("<{p}parameter name=\""), format!("</{p}parameter>"));
-    let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find(&open)?;
-    let mut rest = &text[start + open.len()..];
-    let mut calls = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if let Some(x) = rest.strip_prefix(close.as_str()) {
-            if !x.trim().is_empty() || calls.is_empty() { return None; }
-            break;
-        }
-        let (name, mut r) = rest.strip_prefix(inv.as_str())?.split_once("\">")?;
-        let mut args = Vec::new();
+    parse_after_think(text, "<think>", "</think>", |from| {
+        let start = from + text[from..].find(&open)?;
+        let mut rest = &text[start + open.len()..];
+        let mut calls = Vec::new();
+        let end;
         loop {
-            r = r.trim_start();
-            if let Some(x) = r.strip_prefix(inv_end.as_str()) { rest = x; break; }
-            let (head, x) = r.strip_prefix(par.as_str())?.split_once("\">")?;
-            let (k, string) = head.split_once("\" string=\"")?;
-            let (v, x) = x.split_once(par_end.as_str())?;
-            r = x;
-            args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+            rest = rest.trim_start();
+            if let Some(x) = rest.strip_prefix(close.as_str()) {
+                if !x.trim().is_empty() || calls.is_empty() { return None; }
+                end = text.len() - x.len();
+                break;
+            }
+            let (name, mut r) = rest.strip_prefix(inv.as_str())?.split_once("\">")?;
+            if name.trim().is_empty() { return None; }
+            let mut args = Vec::new();
+            loop {
+                r = r.trim_start();
+                if let Some(x) = r.strip_prefix(inv_end.as_str()) { rest = x; break; }
+                let (head, x) = r.strip_prefix(par.as_str())?.split_once("\">")?;
+                let (k, string) = head.split_once("\" string=\"")?;
+                let (v, x) = x.split_once(par_end.as_str())?;
+                r = x;
+                args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
+            }
+            calls.push((name.to_string(), Json::Obj(args).dump()));
         }
-        calls.push((name.to_string(), Json::Obj(args).dump()));
-    }
-    Some((text[..start].trim_end().to_string(), calls))
+        Some((start, end, (text[..start].trim_end().to_string(), calls)))
+    })
 }
 
 /// `{"name": .., "arguments": {..}}`; arguments given as a JSON string are accepted too.
-fn json_call(inner: &str) -> Option<(String, String)> {
-    let v: Json = serde_json::from_str(inner.trim()).ok()?;
+fn json_call_value(v: &Json) -> Option<(String, String)> {
+    let name = v.get("name").as_str()?.trim();
+    if name.is_empty() { return None; }
     let args = match v.get("arguments") {
         Json::Str(s) => serde_json::from_str(s).ok()?,
         a => a.clone(),
     };
     let Json::Obj(_) = args else { return None };
-    Some((v.get("name").as_str()?.to_string(), args.dump()))
+    Some((name.to_string(), args.dump()))
+}
+
+fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
+    parse_after_think(text, "<think>", "</think>", |from| {
+        let start = from + text[from..].find(TAG)?;
+        let mut rest = &text[start..];
+        let mut calls = Vec::new();
+        let mut end = start;
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() { break; }
+            let Some(after_open) = rest.strip_prefix(TAG) else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let mut de = serde_json::Deserializer::from_str(after_open).into_iter::<Json>();
+            let Some(Ok(v)) = de.next() else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let Some(after_close) = after_open[de.byte_offset()..].trim_start().strip_prefix("</tool_call>") else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let Some(call) = json_call_value(&v) else {
+                if allow_trailing { break; }
+                return None;
+            };
+            end = text.len() - after_close.len();
+            calls.push(call);
+            rest = after_close;
+        }
+        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
+    })
 }
 
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
