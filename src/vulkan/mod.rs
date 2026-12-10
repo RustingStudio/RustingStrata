@@ -2122,9 +2122,11 @@ impl Vk {
             self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
             self.1.addr()
         };
+        // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
+        // second read comes from the L2) and is faster than the deduplicating variant, which costs registers and two barriers.
         let max_nm = match max_dup.min(17) {
-            0 | 1 => 1u32,
-            2..=4 => 4,
+            0..=2 => 1u32,
+            3..=4 => 4,
             5..=8 => 8,
             _ => 17,
         };

@@ -2420,7 +2420,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Generate { model, prompt, n, image, video, mut engine } => {
             let (interval, pretty, graph) = engine.status_options()?;
-            term::live(false, interval, pretty, graph);
+            term::live(true, interval, pretty, graph);
             engine.own_calib(&model);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
@@ -2612,7 +2612,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             // The live status (prefill and decode speed every --status-interval, 2 s by default) as generate, chat and serve have it.
             let (interval, pretty, graph) = engine.status_options()?;
-            term::live(false, interval, pretty, graph);
+            term::live(true, interval, pretty, graph);
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
