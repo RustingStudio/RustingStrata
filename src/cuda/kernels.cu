@@ -683,31 +683,27 @@ template <> struct QI<34> {  // TQ1_0 (54 bytes: rows 2-aligned)
     }
 };
 // Trit n of each byte of w (p = 3^n) as a byte 0..2: two bytes at a time in 16-bit lanes, (v p mod 256) 3 >> 8.
-__device__ __forceinline__ u32 trit4(u32 w, u32 p) {
-    u32 a = ((w & 0x00ff00ffu) * p) & 0x00ff00ffu, c = (((w >> 8) & 0x00ff00ffu) * p) & 0x00ff00ffu;
+// mk picks the bytes (0x00ff00ff: all four); p may differ between the two 16-bit lanes.
+__device__ __forceinline__ u32 trit4(u32 w, u32 mk, u32 p) {
+    u32 a = ((w & mk) * p) & 0x00ff00ffu, c = (((w >> 8) & mk) * p) & 0x00ff00ffu;
     return (((a * 3) >> 8) & 0x00030003u) | ((((c * 3) >> 8) & 0x00030003u) << 8);
 }
-template <> struct QI<143> {  // PTQ1_0 (56 bytes: rows 4-aligned, so are the 8 bytes of a sub below 120)
+template <> struct QI<143> {  // PTQ1_0 (56 bytes: rows 4-aligned, so are the 8 bytes of a sub and the word at 24)
     static constexpr bool MIN = false;
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
         m = 0.0f;
         int e = (sub & 15) * 8;
         const u8* r = b + (sub >> 4) * 28;
-        u32 wl, wh, p;
-        if (e < 120) {
-            int n = e < 80 ? e >> 4 : (e - 80) >> 3;
-            p = (u8)(0x511B090301ull >> (8 * n));
-            const u8* w = r + (e < 80 ? (e & 15) : 16);
-            wl = ldu32(w); wh = ldu32(w + 4);
-        } else {
-            // Elements 120..127 are trits 0..3 of bytes 24 and 25, interleaved. Each byte is multiplied by its 3^n
-            // here (mod 256, as trit4's product is), so trit4 runs with p = 1: the same integers as ptq1_vals without
-            // its eight scalar trits, which every other lane of the warp waited for.
-            u32 v = ldu32(r + 24), a = v & 0xffu, c = (v >> 8) & 0xffu;
-            auto two = [&](u32 pa, u32 pb) { return ((a * pa) & 0xffu) | (((c * pa) & 0xffu) << 8) | (((a * pb) & 0xffu) << 16) | (((c * pb) & 0xffu) << 24); };
-            wl = two(1, 3); wh = two(9, 27); p = 1;
-        }
-        lo = (int)__vsub4(trit4(wl, p), 0x01010101u); hi = (int)__vsub4(trit4(wh, p), 0x01010101u);
+        // trit4 with a per-lane mask and multiplier, all of them functions of sub only, so a gemv hoists them out of
+        // its loop. Elements e < 120: 8 bytes at one power 3^n. Elements 120..127 are trits 0..3 of bytes 24 and 25,
+        // interleaved: the word at 24 masked to byte 24 (and 25 after the shift) is multiplied by 3^n in each 16-bit
+        // lane at once (1 | 3 << 16, then 9 | 27 << 16). The & 0x00ff00ff after the product takes each mod 256, so
+        // these are the integers of ptq1_vals, and the warp no longer issues a scalar tail decode in every lane.
+        bool t = e >= 120;
+        int n = e < 80 ? e >> 4 : (e - 80) >> 3;
+        u32 p = (u8)(0x511B090301ull >> (8 * n)), mk = t ? 0xffu : 0x00ff00ffu, pl = t ? 0x00030001u : p, ph = t ? 0x001b0009u : p;
+        int ol = t ? 24 : e < 80 ? (e & 15) : 16, oh = t ? 24 : ol + 4;
+        lo = (int)__vsub4(trit4(ldu32(r + ol), mk, pl), 0x01010101u); hi = (int)__vsub4(trit4(ldu32(r + oh), mk, ph), 0x01010101u);
         d = ldh(r + 26);
     }
 };

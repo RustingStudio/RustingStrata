@@ -58,9 +58,10 @@ int sb(uint x) { return int(x << 24) >> 24; }  // the low byte, signed
 uint tq_pow3(uint n) { return n == 4u ? 81u : (0x1B090301u >> (8u * n)) & 255u; }
 // TQ1_0 trit n of byte v: v * 3^n in u8, then (3 q) >> 8, minus 1 (llama.cpp dequantize_row_tq1_0).
 int tq1_trit(uint v, uint n) { uint q = (v * tq_pow3(n)) & 255u; return int((q * 3u) >> 8) - 1; }
-// Trit n of each byte of w (p = 3^n) as a byte 0..2, two bytes at a time in 16-bit lanes.
-uint trit4(uint w, uint p) {
-    uint a = ((w & 0x00ff00ffu) * p) & 0x00ff00ffu, c = (((w >> 8) & 0x00ff00ffu) * p) & 0x00ff00ffu;
+// Trit n of each byte of w (p = 3^n) as a byte 0..2, two bytes at a time in 16-bit lanes. mk picks the bytes
+// (0x00ff00ff: all four); p may differ between the two 16-bit lanes.
+uint trit4(uint w, uint mk, uint p) {
+    uint a = ((w & mk) * p) & 0x00ff00ffu, c = (((w >> 8) & mk) * p) & 0x00ff00ffu;
     return (((a * 3u) >> 8) & 0x00030003u) | ((((c * 3u) >> 8) & 0x00030003u) << 8);
 }
 
@@ -281,20 +282,15 @@ void qi8(U8 w, uint b, uint sub, out int q[8], out float d, out float m) {
     } else if (T == 143) {  // PTQ1_0, 2 blocks of 28: qs[24] five trits a byte, qh[2] four, f16 d at 26
         uint p = b + 28 * (sub >> 4), e = (sub & 15) * 8;
         d = ldh(w, p + 26);
-        uint wl, wh, pw;
-        if (e < 120) {
-            uint n = e < 80 ? e >> 4 : (e - 80) >> 3, o = p + (e < 80 ? (e & 15) : 16);
-            pw = tq_pow3(n); wl = ld32(w, o); wh = ld32(w, o + 4);
-        } else {
-            // Elements 120..127: trits 0..3 of bytes 24 and 25, interleaved. Each byte is multiplied by its 3^n here
-            // (mod 256, as trit4's product is), so trit4 runs with p = 1 and the invocation does not decode eight
-            // scalar trits while the rest of its subgroup waits.
-            uint v = ld16(w, p + 24), a = v & 255u, c = v >> 8;
-            wl = a | (c << 8) | (((3u * a) & 255u) << 16) | (((3u * c) & 255u) << 24);
-            wh = ((9u * a) & 255u) | (((9u * c) & 255u) << 8) | (((27u * a) & 255u) << 16) | (((27u * c) & 255u) << 24);
-            pw = 1u;
-        }
-        uint lo = trit4(wl, pw), hi = trit4(wh, pw);
+        // trit4 with a per-invocation mask and multiplier (functions of sub only). Elements 120..127 are trits 0..3
+        // of bytes 24 and 25, interleaved: the word at 24 masked to byte 24 (25 after the shift) is multiplied by
+        // 3^n in each 16-bit lane at once (1 | 3 << 16, then 9 | 27 << 16), and the & 0x00ff00ff after the product
+        // takes each mod 256. The same integers as tq1_trit, with no tail decode for the whole subgroup to wait on.
+        bool t = e >= 120;
+        uint n = e < 80 ? e >> 4 : (e - 80) >> 3, p0 = tq_pow3(n);
+        uint mk = t ? 0xffu : 0x00ff00ffu, pl = t ? 0x00030001u : p0, ph = t ? 0x001b0009u : p0;
+        uint ol = p + (t ? 24 : e < 80 ? (e & 15) : 16), oh = t ? ol : ol + 4;
+        uint lo = trit4(ld32(w, ol), mk, pl), hi = trit4(ld32(w, oh), mk, ph);
         [[unroll]] for (uint i = 0; i < 8; i++) q[i] = int(((i < 4 ? lo : hi) >> (8 * (i & 3))) & 3u) - 1;
     } else if (T == 35) {  // TQ2_0: 64 bytes of 2-bit codes, f16 d at 64; value (code - 1) d
         uint e = sub * 8, j = e >> 7, l = (e >> 5) & 3, m = e & 31;
