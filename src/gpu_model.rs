@@ -4803,21 +4803,21 @@ impl<'a> GpuModel<'a> {
                     }
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
-                    ensure!(self.rows.is_empty() && nt == 1 && self.rope_offset == 0 && !self.mrope && kw == 0,
-                        "MiniCPM5 currently supports single-slot, non-speculative decode only");
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
                     g.batch(&mut || {
                         mv2(q, k, "qg", "kraw")?;
                         mv(v, "h", ne, "v", kv)?;
                         mv(gate, "h", ne, "q", nh * hd)
                     })?;
                     if use_rope {
-                        g.rope_neox(p("qg"), hd, nh, nh, c.n_rot, rope, c.rope_base)?;
-                        g.rope_neox(p("kraw"), hd, nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                        g.rope_neox(p("qg"), hd, nt * nh, nh, c.n_rot, rope, c.rope_base)?;
+                        g.rope_neox(p("kraw"), hd, nt * nkv, nkv, c.n_rot, rope, c.rope_base)?;
                     }
-                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, 1, step, hd)?;
+                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, 1, 0, 0, 0, 0, 0)?;
-                    g.sigmoid_mul(p("att"), p("q"), nh * hd)?;
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
+                    g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
