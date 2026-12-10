@@ -101,6 +101,7 @@ pub const BLAS_R_32F: c_int = 151;
 pub const BLAS_COMPUTE_32F: c_int = BLAS_R_32F;
 pub const BLAS_GEMM_DEFAULT: c_int = 160;
 pub const BLAS_V2_R_16F: c_int = 2;
+pub const BLAS_V2_R_32F: c_int = 0;
 pub const BLAS_V2_COMPUTE_32F: c_int = 2;
 
 type GemmBatchedEx = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void,
@@ -116,6 +117,8 @@ pub struct Blas {
     destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     set_stream: unsafe extern "C" fn(*mut c_void, Stream) -> c_int,
     gemm_ex: GemmEx,
+    /// hipBLAS 3 (ROCm 7+) has no `_v2` names: its plain `hipblasGemmEx` takes the v2 types (`hipDataType`).
+    v2_types: bool,
     gemm_ex_v2: Option<GemmEx>,
     pub gemm_batched: Option<GemmBatchedEx>,
     _lib: &'static Library,
@@ -153,9 +156,14 @@ impl Blas {
                 if create(&mut handle) != 0 || handle.is_null() {
                     tried.push(format!("{}: hipblasCreate failed", path.display())); continue
                 }
-                let gemm_ex_v2 = Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2");
-                let gemm_batched = Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx_v2");
-                return Ok(Blas { handle, destroy, set_stream, gemm_ex, gemm_ex_v2, gemm_batched, _lib: Box::leak(Box::new(lib)) });
+                // hipBLAS 2 (ROCm 6) exports the v2 API under `_v2` names; hipBLAS 3 only under the plain ones.
+                let v2_types = Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2").is_none();
+                let (gemm_ex_v2, gemm_batched) = if v2_types {
+                    (Some(gemm_ex), Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx"))
+                } else {
+                    (Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2"), Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx_v2"))
+                };
+                return Ok(Blas { handle, destroy, set_stream, gemm_ex, v2_types, gemm_ex_v2, gemm_batched, _lib: Box::leak(Box::new(lib)) });
             }
         }
         Err(anyhow::anyhow!("no hipblas: {}", tried.join(", "))).context("hipblas init")
@@ -170,11 +178,12 @@ impl Blas {
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_ex_f16_f32(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
                            a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
+        let (h, f, cp) = if self.v2_types { (BLAS_V2_R_16F, BLAS_V2_R_32F, BLAS_V2_COMPUTE_32F) } else { (BLAS_R_16F, BLAS_R_32F, BLAS_COMPUTE_32F) };
         let r = unsafe { (self.gemm_ex)(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
-                                        &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_R_16F, lda as c_int,
-                                        b as *const c_void, BLAS_R_16F, ldb as c_int,
-                                        &beta as *const f32 as *const c_void, c as *mut c_void, BLAS_R_32F, ldc as c_int,
-                                        BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) };
+                                        &alpha as *const f32 as *const c_void, a as *const c_void, h, lda as c_int,
+                                        b as *const c_void, h, ldb as c_int,
+                                        &beta as *const f32 as *const c_void, c as *mut c_void, f, ldc as c_int,
+                                        cp, BLAS_GEMM_DEFAULT) };
         if r != 0 { anyhow::bail!("hipblasGemmEx({m}x{n}x{k}): status {r}") }
         Ok(())
     }
@@ -182,7 +191,7 @@ impl Blas {
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_ex_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
                            a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
-        let Some(f) = self.gemm_ex_v2 else { anyhow::bail!("hipblasGemmEx_v2 is not exported") };
+        let Some(f) = self.gemm_ex_v2 else { anyhow::bail!("this hipBLAS has no v2 GemmEx") };
         let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
                                            &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int,
                                            b as *const c_void, BLAS_V2_R_16F, ldb as c_int,
@@ -194,7 +203,7 @@ impl Blas {
 
     pub fn gemm_batched_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, a: u64, lda: usize, sa: i64,
                                 b: u64, ldb: usize, sb: i64, c: u64, ldc: usize, sc: i64, batch: usize) -> anyhow::Result<()> {
-        let Some(f) = self.gemm_batched else { anyhow::bail!("hipblasGemmStridedBatchedEx_v2 is not exported") };
+        let Some(f) = self.gemm_batched else { anyhow::bail!("this hipBLAS has no v2 GemmStridedBatchedEx") };
         let (alpha, beta) = (1.0f32, 0.0f32);
         let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
                            &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int, sa as c_longlong,

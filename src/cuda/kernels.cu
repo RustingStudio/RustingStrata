@@ -455,8 +455,11 @@ __device__ __forceinline__ float ue4m3(u32 x) {
 // 8 bytes at 2-aligned p from the three 4-byte words that cover them, shifted when p is not 4-aligned (so the 2
 // bytes after p + 8 must be readable). No branch, so the loads of unrolled superblocks can be issued together.
 __device__ __forceinline__ uint2 ld8a2(const u8* p) {
-    const u8* a = (const u8*)((size_t)p & ~(size_t)3);
-    u32 sh = ((size_t)p & 2) * 8, a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32((const u8*)(((size_t)p + 7) & ~(size_t)3));
+    // The align offset comes off as pointer arithmetic: a pointer rebuilt from an integer loses its address space,
+    // and HIP then reads every Q6_K/Q3_K weight with flat loads.
+    size_t off = (size_t)p & 3;
+    const u8* a = p - off;
+    u32 sh = (u32)off * 8, a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32(a + (off ? 8 : 4));
     return make_uint2(__funnelshift_r(a0, a1, sh), __funnelshift_r(a1, a2, sh));
 }
 // Byte j of the result is 0xFF when bit j of s is set (j < 4).
@@ -1207,8 +1210,6 @@ FTYPES(DEF_FGEMV)
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
                                            float sc1, float sc2 GEMV_ACT_PARAM) {                               \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
-        const float* xd = (const float*)(xs + cols);                                                       \
         QS<T>::load();                                                                                          \
         if (!xq) quant_x<P>(x, cols, sx, (float*)(sx + cols));                                           \
         else if (QS<T>::SH) __syncthreads();                                                                    \
@@ -1217,11 +1218,16 @@ FTYPES(DEF_FGEMV)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB);                                                                            \
-        if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */                \
-            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
-            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
-        }                                                                                                       \
-        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc, GEMV_ACT); \
+        /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
+        /* that would be a generic pointer, read with flat loads on HIP. */                                     \
+        auto run = [&](const signed char* xs, const float* xd) {                                                \
+            if (STRATA_HIP && QR<T>::SPLIT) {  /* as moe_gemv: a warp's rows read together, not one after another */ \
+                for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
+                for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
+            }                                                                                                   \
+            for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * rb, xs, xd, y, row, cols, sc, GEMV_ACT); \
+        };                                                                                                      \
+        if (xq) run(xq, (const float*)(xq + cols)); else run(sx, (const float*)(sx + cols));                    \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
@@ -1230,26 +1236,26 @@ FTYPES(DEF_FGEMV)
         int k = blockIdx.y, e = ids[k];                                                                         \
         if (e < 0) return;                                                                                      \
         QS<T>::load();                                                                                          \
-        const signed char* xs; const float* xd;                                                                 \
-        if (xq) {                                                                                               \
-            int t = k / xg;                                                                                     \
-            xs = xq + (size_t)t * cols;                                                                    \
-            xd = (const float*)(xq + (size_t)gridDim.y / xg * cols) + t * (cols >> 5);                         \
-            if (QS<T>::SH) __syncthreads();                                                                     \
-        } else {                                                                                                \
-            quant_x<P>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                  \
-            xs = sx; xd = (const float*)(sx + cols);                                                       \
-        }                                                                                                       \
         const u8* we = w + e * stride + blockIdx.z * w2;                                                        \
         y = (float*)((char*)y + blockIdx.z * y2);                                                               \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
-        if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */    \
-            for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
-            for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+        auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
+            if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */ \
+                for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+                for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+            }                                                                                                   \
+            for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);   \
+        };                                                                                                      \
+        if (xq) {                                                                                               \
+            int t = k / xg;                                                                                     \
+            if (QS<T>::SH) __syncthreads();                                                                     \
+            run(xq + (size_t)t * cols, (const float*)(xq + (size_t)gridDim.y / xg * cols) + t * (cols >> 5));   \
+        } else {                                                                                                \
+            quant_x<P>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                         \
+            run(sx, (const float*)(sx + cols));                                                                 \
         }                                                                                                       \
-        for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);       \
     }
 ITYPES(DEF_IGEMV)
 
@@ -1263,21 +1269,22 @@ ITYPES(DEF_IGEMV)
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
                                             int rows2, float sc1, float sc2, long long xdo) {                   \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
-        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
             quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) {                                                               \
-            const u8* wr = w + row * ROWB(cols, SBB);                                                         \
-            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                           \
-            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                      \
-            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                                   \
-        }                                                                                                       \
+        auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
+            for (int row = r0; row < r1; row += nw) {                                                           \
+                const u8* wr = w + row * ROWB(cols, SBB);                                                       \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                       \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                  \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                  \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                               \
+            }                                                                                                   \
+        };                                                                                                      \
+        if (xq) run(xq, (const float*)(xq + xdo)); else run(sx, (const float*)(sx + (long long)nt * cols));     \
     }
 ITYPES(DEF_IGEMVN)
 
@@ -1289,19 +1296,20 @@ ITYPES(DEF_IGEMVN)
                                             int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
                                             float sc) {                                                         \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
-        const float* xd = (const float*)(xs + (xq ? xdo : (long long)nt * cols));                         \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
             quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
-        for (int row = r0; row < r1; row += nw) {                                                               \
-            const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                              \
-            if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                         \
-            else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                    \
-            else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                    \
-            else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                                 \
-        }                                                                                                       \
+        auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
+            for (int row = r0; row < r1; row += nw) {                                                           \
+                const u8* wr = w + (size_t)ids[row] * ROWB(cols, SBB);                                          \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                     \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                             \
+            }                                                                                                   \
+        };                                                                                                      \
+        if (xq) run(xq, (const float*)(xq + xdo)); else run(sx, (const float*)(sx + (long long)nt * cols));     \
     }
 ITYPES(DEF_IGEMVR)
 
@@ -6825,7 +6833,7 @@ __device__ __forceinline__ bool qsa_bit(const unsigned* qm, int mw, int t, int k
 template <int HD>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
-                                               const float* sink, int win) {
+                                               const float* sink, int win, int ts) {
     constexpr int PQ = HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
 #if V_MODE >= 4
@@ -6885,10 +6893,51 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         }
         cp_async_commit();
     };
-    ld(0, ks, kc);
-    ld(0, vs, vc);
 #endif
-    for (int k0 = 0; k0 <= last; k0 += FA_BKL) {
+    // QSA tile skip (ts, with a mask): a key tile none of the block's 64 mask rows can see is skipped by every warp
+    // below (`skip`), which leaves all of a warp's state untouched, so the block need not load it or wait on it either.
+    // `next_on(k)` is the first tile at or after k that some row sees, from the OR of the rows' mask words, built 32
+    // words (4096 keys) at a time in shared memory. The tiles that remain run in the same order with the same
+    // arithmetic, so the output is the sweep's to the bit. Every row the warps read is ORed, padding rows included.
+    constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
+#if !STRATA_HIP
+    __shared__ unsigned su[32];
+    int sw0 = -32;  // no window yet: every word index is outside [sw0, sw0 + 32)
+    const bool tl = ts && qm;
+    auto next_on = [&](int k) {
+        while (k <= last) {
+            int wi = k >> 7;
+            if (wi < sw0 || wi >= sw0 + 32) {
+                sw0 = wi & ~31;
+                __syncthreads();  // every thread is done reading the previous window
+                if (tid < 32) su[tid] = 0;
+                __syncthreads();
+                int j = tid & 31, r0 = (tid >> 5) * 16;
+                unsigned acc = 0;
+                if (sw0 + j <= (last >> 7))
+                    for (int r = r0; r < r0 + 16; r++) acc |= qm[(size_t)(q0 + r) * mw + sw0 + j];
+                if (acc) atomicOr(&su[j], acc);
+                __syncthreads();
+            }
+            unsigned w = su[wi - sw0] >> ((k >> 2) & 31);
+            if (w & VM) break;
+            k = w ? k + FA_BKL : (k | 127) + 1;  // no row sees the rest of this word: go to the next word
+        }
+        return k;
+    };
+    int k0 = tl ? next_on(0) : 0;
+#else
+    int k0 = 0;
+#endif
+#if K_MODE == 0 && V_MODE == 0
+    if (k0 <= last) { ld(k0, ks, kc); ld(k0, vs, vc); }  // no copy left in flight when no row sees any tile
+#endif
+    while (k0 <= last) {
+#if !STRATA_HIP
+        const int kn = tl ? next_on(k0 + FA_BKL) : k0 + FA_BKL;  // the tile after this one
+#else
+        const int kn = k0 + FA_BKL;
+#endif
 #if K_MODE > 0 || V_MODE > 0
         __syncthreads();
         // All of a thread's loads, then its stores: with q8 the dequant between them kept the compiler from
@@ -6915,7 +6964,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         // shifted down so bit (key - k0) >> 2 is the block of `key`. At 16-key tiles k0 is not a multiple of 32, so
         // the shifted word must be read tile-relative and cut to the tile's 4 blocks. A warp whose 16 rows see none
         // of them skips the tile (its keys would add exactly nothing).
-        constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
+        // (VM, the tile's block bits, is defined above the loop.)
 #if __CUDA_ARCH__ < 800 && GEMM_TC
         // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
         int qp2[2][2];
@@ -7032,7 +7081,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (k0 + FA_BKL <= last) ld(k0 + FA_BKL, ks, kc);
+        if (kn <= last) ld(kn, ks, kc);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
@@ -7252,9 +7301,10 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (k0 + FA_BKL <= last) ld(k0 + FA_BKL, vs, vc);
+        if (kn <= last) ld(kn, vs, vc);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
+        k0 = kn;
     }
 #if __CUDA_ARCH__ < 800 && GEMM_TC
     const int c = g & 3, hi = g >> 2;
@@ -7517,9 +7567,9 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
 #define DEF_FA(HD) \
     extern "C" __global__ void __launch_bounds__(128) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
-            const float* sink, int win) { \
+            const float* sink, int win, int ts) { \
         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
-        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);                       \
+        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts);                   \
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 

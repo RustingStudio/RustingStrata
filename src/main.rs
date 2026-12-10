@@ -677,15 +677,22 @@ impl Engine {
         if self.margin_given() { self.vram_margin.clone() } else { vec!["512".into()] }
     }
 
-    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
-    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
-    fn ds_env(&self) -> anyhow::Result<()> {
+    /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
+    /// `--vram-margin` was not given). Called at startup (`ds_env`) and before each `/api/load` (`serve_model`).
+    fn vision_gpu(&self) -> anyhow::Result<()> {
         if self.gpu {
             // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
             // backend instance, which nothing else sets the margin on.
             let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![0] };
             vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0), mb.first().copied().unwrap_or(0) << 20);
         }
+        Ok(())
+    }
+
+    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
+    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
+    fn ds_env(&self) -> anyhow::Result<()> {
+        self.vision_gpu()?;
         // SAFETY: called at the start of a command, before any thread reads these variables.
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
@@ -801,8 +808,14 @@ impl Engine {
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
                 .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
         }
-        // After `device`: a per-device margin is checked against the devices this load will use.
-        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? { e.vram_margin = spec; }
+        // After `device`: a per-device margin is checked against the devices this load will use, whether it came from
+        // this request or was carried over from an earlier one; a carried `--split` is checked against the new count.
+        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? {
+            e.vram_margin = spec;
+        } else if !v["device"].is_null() && e.margin_given() {
+            vram_margins(&e.vram_margin, &e.device)?;
+        }
+        if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
             e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
@@ -3344,13 +3357,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     },
                 };
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx) = (engine.clone(), rusting_strata::CTX.load(Relaxed));
+                let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
                 let o = s.opts.lock().unwrap().take();
                 if !o.is_null() {
                     engine = engine.with(&o)?;
                     if o["threads"] == 0 { engine.threads = threads0; }
                     // The models outside the main engine read their limit here (`ctx_limit`).
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
+                    if !o["device"].is_null() {
+                        // SAFETY: between loads, before the next model opens its GPUs.
+                        unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
+                    }
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                 }
@@ -3417,7 +3434,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) => {
                         engine = old;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
+                        // SAFETY: between loads, after the failed load attempt has dropped.
+                        match old_ds_devices {
+                            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
+                            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+                        }
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                        let _ = engine.own_margin();
+                        let _ = engine.vision_gpu();
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
@@ -5495,8 +5519,9 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // `/api/load` can change `--vram-margin` for this model; `ds_env` set the one the server started with.
+    // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
     engine.own_margin()?;
+    engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
@@ -6593,6 +6618,32 @@ mod flag_tests {
             serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_change_validates_carried_vram_margin_and_split() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+
+        // Per-device positional margin (`512,256`) must be rejected when `/api/load` narrows `device` without updating `vram_margin`.
+        let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512,256"})).unwrap();
+        let err = two.with(&serde_json::json!({"device": "0"})).err().expect("mismatched carried margin must fail").to_string();
+        assert!(err.contains("--vram-margin"), "expected --vram-margin mismatch error, got: {err}");
+
+        // Indexed margin (`0:512,1:256`) must fail if a referenced GPU is dropped, and succeed if reordered (`1,0`).
+        let indexed = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
+        assert!(indexed.with(&serde_json::json!({"device": "0"})).is_err());
+        assert_eq!(indexed.with(&serde_json::json!({"device": "1,0"})).unwrap().device, vec![1, 0]);
+
+        // A single uniform margin stays valid across any device count.
+        let uniform = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512"})).unwrap();
+        assert_eq!(uniform.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
+
+        // A carried `--split` with 2 shares must fail when `/api/load` widens `device` to 3 GPUs, and pass on 1 GPU.
+        let split = <T as clap::Parser>::parse_from(["t", "--device", "0,1", "--split", "30,70"]).e;
+        assert!(split.with(&serde_json::json!({"device": "0,1,2"})).is_err());
+        assert_eq!(split.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
     }
 
     #[test]
