@@ -938,17 +938,16 @@ mod preload_tests {
         let path = std::env::temp_dir().join(format!("strata-preload-test-{}", std::process::id()));
         let bytes = vec![0x5Au8; 3 * (1 << 20) + 123];
         std::fs::write(&path, &bytes).unwrap();
-        let before = PRELOADING.load(std::sync::atomic::Ordering::Relaxed);
         let handle = spawn_file_preload(path.clone(), bytes.len(), None);
         if fits_ram() {
-            assert!(handle.is_some());
+            let h = handle.as_ref().expect("spawn_file_preload must return a handle when fits_ram()");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while PRELOADING.load(std::sync::atomic::Ordering::Relaxed) > before
-                && std::time::Instant::now() < deadline
-            {
+            // Wait on the thread-local Arc refcount (drops together with `_permit` on thread exit)
+            // instead of polling the process-global PRELOADING counter under parallel `cargo test`.
+            while std::sync::Arc::strong_count(&h.cancel) > 1 && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            assert_eq!(PRELOADING.load(std::sync::atomic::Ordering::Relaxed), before);
+            assert_eq!(std::sync::Arc::strong_count(&h.cancel), 1, "preload worker thread did not finish");
         }
         drop(handle);
         std::fs::remove_file(&path).ok();
