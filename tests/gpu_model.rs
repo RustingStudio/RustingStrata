@@ -139,6 +139,37 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
     }
 }
 
+/// The draft after a batched prefill matches `Model::mtp_step` stepped over the same prompt: the prefill fills the
+/// draft block's K/V itself (plain in a rotated dense file, see `config::Hadamard`). The CPU side pairs each prompt
+/// token with its own hidden state before it, and the final draft gets the GPU's last hidden state.
+#[test]
+fn mtp_draft_after_prefill_matches_reference() {
+    use rusting_strata::model::Mtp;
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode("The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 64, usize::MAX / 2, 1).unwrap();
+        gm.short = 0; // the chunked prefill, not `step_all`
+        let next = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let hid = gm.hidden().unwrap();
+        let got = gm.mtp_draft(next, 0).unwrap();
+        let (mut st, mut mtp, mut prev) = (State::new(&m.cfg), Mtp::default(), None);
+        for &t in &ids {
+            let (_, x) = m.step_h(&mut st, t);
+            if let Some(h) = prev.replace(x) { m.mtp_step(&mut mtp, &h, t); }
+        }
+        let want = m.mtp_step(&mut mtp, &hid, next).0;
+        let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("{bk}: {} prompt tokens, draft {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ids.len(), ops::argmax(&got), ops::argmax(&want));
+        assert!(ops::argmax(&got) == ops::argmax(&want) && diff <= 0.05 * range, "{bk}: the draft after prefill differs");
+    }
+}
+
 /// `verify` on several tokens matches the same tokens stepped one by one after `restore_state`, and the restored
 /// state replays bit for bit (rollback for rejected drafts).
 #[test]

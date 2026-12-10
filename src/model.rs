@@ -211,7 +211,7 @@ impl<'a> Model<'a> {
     /// `deltanet` or `attention` of the normed inputs `hs` at positions `pos`, `pos + 1`, ...: the matrices once for
     /// the chunk, the recurrence, the QSA selection and the attention over the cache token by token.
     fn mixer_batch(&self, il: usize, hs: &[Vec<f32>], ls: &mut LayerState, pos: usize, rope: &[[i32; 4]]) -> Vec<Vec<f32>> {
-        let rot = |xs: &[Vec<f32>]| xs.iter().map(|x| self.dense_rot(x).into_owned()).collect::<Vec<_>>();
+        let rot = |xs: &[Vec<f32>]| xs.iter().map(|x| self.dense_rot(il, x).into_owned()).collect::<Vec<_>>();
         let hr = rot(hs);
         let (qh, qr) = (OnceCell::new(), OnceCell::new());
         match ls {
@@ -250,7 +250,7 @@ impl<'a> Model<'a> {
 
     /// `ffn` of each of `hs`, every matrix read once for all of them.
     fn ffn_batch(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let rot = self.cfg.hadamard.as_ref().filter(|r| r.dense || down_name == "ffn_down_exps.weight");
+        let rot = self.rot(il).filter(|r| r.dense || down_name == "ffn_down_exps.weight");
         let hr: Vec<Vec<f32>>;
         let hin = match rot { Some(r) => { hr = hs.iter().map(|h| r.rotated(h)).collect(); &hr[..] } None => hs };
         let q = OnceCell::new();
@@ -970,12 +970,20 @@ impl<'a> Model<'a> {
         let mut h = vec![0f32; self.cfg.n_embd];
         ops::rms_norm(x, norm, self.cfg.eps, &mut h);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
-        self.mv(&head, &self.dense_rot(&h))
+        // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
+        let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
+        self.mv(&head, &h)
     }
 
-    /// The input of a matrix of a rotated dense file (`config::Hadamard::dense`) as that matrix reads it.
-    fn dense_rot<'x>(&self, x: &'x [f32]) -> std::borrow::Cow<'x, [f32]> {
-        match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(x).into(), None => x.into() }
+    /// The rotation (`config::Hadamard`) the matrices of block `il` read: none in the MTP draft block of a dense file,
+    /// which is stored plain (see the check in `Hadamard::from_gguf`).
+    fn rot(&self, il: usize) -> Option<&crate::config::Hadamard> {
+        self.cfg.hadamard.as_ref().filter(|r| !r.dense || il < self.cfg.n_layer)
+    }
+
+    /// The input of a matrix of block `il` of a rotated dense file (`config::Hadamard::dense`) as that matrix reads it.
+    fn dense_rot<'x>(&self, il: usize, x: &'x [f32]) -> std::borrow::Cow<'x, [f32]> {
+        match self.rot(il).filter(|r| r.dense) { Some(r) => r.rotated(x).into(), None => x.into() }
     }
 
     /// MTP draft (`nextn` block, stored as layer n_layer): logits for the token after `token`, from `hid`, the main
@@ -1042,7 +1050,7 @@ impl<'a> Model<'a> {
     }
 
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
-        let hr = self.dense_rot(h);
+        let hr = self.dense_rot(il, h);
         let qkv = self.mv(&self.t(il, "attn_qkv.weight"), &hr);
         let z = self.mv(&self.t(il, "attn_gate.weight"), &hr);
         let beta = self.mv(&self.t(il, "ssm_beta.weight"), h);
@@ -1105,7 +1113,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&o, &norm_w, c.eps, oh);
             for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
         });
-        if let Some(r) = self.cfg.hadamard.as_ref().filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
+        if let Some(r) = self.rot(il).filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
         out
     }
 
@@ -1175,7 +1183,7 @@ impl<'a> Model<'a> {
     fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
-        let h = &*self.dense_rot(h);
+        let h = &*self.dense_rot(il, h);
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
         let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
         let v = self.mv(&self.t(il, "attn_v.weight"), h);
@@ -1183,7 +1191,7 @@ impl<'a> Model<'a> {
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv(&self.t(il, "attn_gate.weight"), h)) { *v *= ops::sigmoid(g); }
         }
-        self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
+        self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(il, &out))
     }
 
     /// The cache cells row `pos` attends to without QSA: all up to it, or the window of a sliding-window layer.
@@ -1244,7 +1252,7 @@ impl<'a> Model<'a> {
     fn ffn(&self, il: usize, gate: &Tensor, up: &Tensor, down: &Tensor, down_name: &str, expert: Option<usize>, h: &[f32]) -> Vec<f32> {
         // A routed expert of a Gyro file reads rotated inputs (`config::Hadamard`); the LoRA delta reads the plain ones.
         // The shared expert (also called with an expert index) reads plain inputs.
-        let rot = self.cfg.hadamard.as_ref().filter(|r| r.dense || down_name == "ffn_down_exps.weight");
+        let rot = self.rot(il).filter(|r| r.dense || down_name == "ffn_down_exps.weight");
         let hr = rot.map(|r| r.rotated(h));
         let h = hr.as_deref().unwrap_or(h);
         let activation = OnceCell::new();

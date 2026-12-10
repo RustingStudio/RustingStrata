@@ -139,7 +139,9 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
     let mut total = at.max(mix_end);
-    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
+    let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
     if c.hc_n > 0 {
         at = base;
@@ -477,7 +479,7 @@ impl GpuModel<'_> {
     }
 
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
-    fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
+    pub(super) fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
         if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
             self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
         }
@@ -805,15 +807,9 @@ impl GpuModel<'_> {
         };
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read h read its rotation (`hm`, region
         // hr), except ssm_beta and ssm_alpha; the attention and ssm_out outputs and the SwiGLU output are rotated
-        // before their matrices. SAME_X never spans h and hr.
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
-        let hm = if dense.is_some() { at(l.hr) } else { h };
-        let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
-            let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(src, 0, s[if n == ne { 0 } else { 1 }].addr(), perm, at(l.hr), n, r.block, t)?;
-            Ok(at(l.hr))
-        };
-        let sx = if dense.is_some() { 0 } else { SAME_X };
+        // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
+        // n_layer) is stored plain (`config::Hadamard::from_gguf`).
+        let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
@@ -854,6 +850,14 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            let dense = file_dense.filter(|_| il < c.n_layer);
+            let hm = if dense.is_some() { at(l.hr) } else { h };
+            let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
+                let Some((s, r)) = dense else { return Ok(src) };
+                g.hadamard(src, 0, s[if n == ne { 0 } else { 2 }].addr(), perm, at(l.hr), n, r.block, t)?;
+                Ok(at(l.hr))
+            };
+            let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
