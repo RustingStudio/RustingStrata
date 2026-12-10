@@ -212,15 +212,22 @@ impl Gguf {
             else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
         }
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
-        // pages are not mapped into the process, so its resident size does not grow.
+        // pages are not mapped into the process, so its resident size does not grow. Files already copied into
+        // anonymous memory (`--arena`) are skipped because `preload` did not queue page-cache reads for them.
         #[cfg(target_os = "linux")]
-        if crate::weights::fits_ram() && !crate::weights::net_fs(path) && {
-            // A command can open the file twice (once to look at the architecture): say it once per file.
-            static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-            SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
-        } {
-            crate::say!("reading {} MB of {} into the page cache in the background",
-                g.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+        {
+            let file_preload_bytes: usize = g.files.iter()
+                .filter(|(m, _)| m.2 && matches!(m.0, Bytes::File(_)))
+                .map(|(m, _)| m.0.len())
+                .sum();
+            if file_preload_bytes > 0 && crate::weights::fits_ram() && !crate::weights::net_fs(path) && {
+                // A command can open the file twice (once to look at the architecture): say it once per file.
+                static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+                SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
+            } {
+                crate::say!("reading {} MB of {} into the page cache in the background",
+                    file_preload_bytes >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+            }
         }
         Ok(g)
     }
@@ -391,13 +398,17 @@ impl Gguf {
         // The budget is read once; read it before the preload or `--arena` fill RAM with this file, or a later check
         // (`STRATA_PRELOAD_PLE` with `STRATA_PRELOAD=1`, which skips `fits_ram`) counts the model twice.
         if read { crate::weights::ram_budget(); }
-        if !Self::is_ple_only(&tensors) {
-            crate::weights::preload(&mmap.0, read && !crate::weights::net_fs(path));
+        let ple_only = Self::is_ple_only(&tensors);
+        let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
+        if !ple_only {
+            // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without
+            // spawning background `MADV_WILLNEED` threads that would race `read_anon`'s `pread` + `POSIX_FADV_DONTNEED`.
+            crate::weights::preload(&mmap.0, read && !use_arena && !crate::weights::net_fs(path));
             mmap.2 = true;
         }
         #[cfg(target_os = "linux")]
         if read { crate::weights::warn_compressed_fs(path); }
-        if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
+        if use_arena {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
         Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None })
@@ -1392,6 +1403,29 @@ mod tests {
             p.join();
         }
         drop(g_split);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When `--arena` copies a weight file into anonymous memory, `weights::preload` must still count its bytes
+    /// toward mapped RAM (`mmap.2 = true`) without spawning background page-cache `MADV_WILLNEED` threads.
+    #[test]
+    fn arena_skips_background_file_preload() {
+        let _env = PleEnvGuard::set(None);
+        let d = std::env::temp_dir().join(format!("strata-{}-arena-no-preload", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let weights = d.join("weights.gguf");
+        write_gguf(&weights, &[("blk.0.attn_norm.weight", 64)]);
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g = Gguf::open_with_moe_options(&weights, MoeOptions { arena: true, ..MoeOptions::default() }).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert!(g.files[0].0.2, "arena weight file must still count toward mapped RAM");
+        assert_eq!(t1, t0 + 1, "arena weight file must still register mapped bytes via weights::preload");
+        if !g.anon_spans().is_empty() {
+            assert_eq!(r1, r0, "arena weight file must call weights::preload with read=false");
+            assert_eq!(s1, s0, "arena weight file must not spawn background file preload threads");
+        }
+        drop(g);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
