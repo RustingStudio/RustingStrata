@@ -3817,6 +3817,9 @@ struct CalibSettings {
     pp: Vec<usize>,
     tg: usize,
     chunk_values: Vec<usize>,
+    /// The default chunk failed its baseline (a small card cannot hold its prefill buffer, and a `--chunk` given on
+    /// the command line is not halved the way the default is): the smaller chunks cannot tie it and are searched.
+    small_chunks: bool,
     tasks: Vec<String>,
     seed: u64,
     dry_run: bool,
@@ -3837,7 +3840,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
@@ -3882,7 +3885,7 @@ struct BenchSample {
 }
 
 struct CappedOutput {
-    success: bool,
+    status: std::process::ExitStatus,
     stdout: String,
     stderr: String,
 }
@@ -3913,7 +3916,7 @@ fn run_capped(mut c: Command, secs: u64, dir: &Path, id: usize) -> anyhow::Resul
     let stderr = std::fs::read_to_string(&err).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&err);
-    Ok(CappedOutput { success: status.success(), stdout, stderr })
+    Ok(CappedOutput { status, stdout, stderr })
 }
 
 /// Draft counts are in the main engine's bench JSON; the arch-specific benchners print them. Accept both.
@@ -3976,6 +3979,14 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     args
 }
 
+/// Why a bench child failed, first line first: the sample line prints only that line, and the child's first line is
+/// the device banner. Its own `error:` message when it printed one; otherwise how it ended (a kill by the system
+/// prints nothing) and the last thing it said.
+fn bench_failure(output: &str, status: &str) -> String {
+    if let Some(i) = output.rfind("error: ") { return output[i + 7..].trim().to_string(); }
+    format!("{status}, last output: {}", output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("none"))
+}
+
 /// One measurement sample: run `bench` as a child process with the candidate knobs applied, then read its JSON.
 /// Using the public bench command as the measurement channel is what makes calibration work with every architecture:
 /// there is one code path that times a prompt and a decode, and calibration never duplicates it.
@@ -3998,9 +4009,9 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     };
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
     let out = run_capped(build(s.reps), s.timeout, &dir, id + 1)?;
-    if !out.success {
+    if !out.status.success() {
         let _ = std::fs::remove_file(&json);
-        anyhow::bail!("bench failed: {}{}", out.stdout, out.stderr);
+        anyhow::bail!("bench failed: {}", bench_failure(&format!("{}{}", out.stdout, out.stderr), &out.status.to_string()));
     }
     let text = std::fs::read_to_string(&json).with_context(|| format!("reading {}", json.display()))?;
     let v: serde_json::Value = match serde_json::from_str(&text) {
@@ -4059,8 +4070,8 @@ fn measure_fn<'a>(s: &'a CalibSettings, backend: &'a RefCell<String>) -> impl Fn
 
 /// A failed baseline (typically OOM at the default chunk) must not abort the run: the search can still find a
 /// working point. Returning no baseline makes `search` use its neutral fallback for scoring.
-fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, bool) {
-    match r { Ok(v) => (v, true), Err(_) => (vec![], false) }
+fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, Option<String>) {
+    match r { Ok(v) => (v, None), Err(e) => (vec![], Some(format!("{e:#}").lines().next().unwrap_or("").to_string())) }
 }
 
 /// Whether the model has a draft head: an MTP head in the file, a DFlash/EAGLE3 head, or an auxiliary draft.
@@ -4164,7 +4175,7 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
         // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
         chunks.retain(|&c| {
-            if c == d || p >= d && (c < d || p > d) { return true; }
+            if c == d || c < d && s.small_chunks || p >= d && (c < d || p > d) { return true; }
             if c < d {
                 drop(c, format!("no --pp is {d} or longer, so each ties the default {d} on every prompt"));
             } else {
@@ -4466,7 +4477,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         None => s,
     };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
-    let space = build_space(&arch, s, has_mtp);
+    let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
@@ -4488,7 +4499,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
-    let (baseline, ok) = baseline_samples(measure(&base_knobs, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
@@ -4498,7 +4509,14 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
-    if !ok { say!("warning: baseline failed (e.g. OOM at the default chunk); searching from a neutral reference"); }
+    if let Some(e) = &failed {
+        say!("warning: baseline failed: {e}");
+        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp);
+        if wider.first().map(|k| &k.values) != space.first().map(|k| &k.values) {
+            say!("the default chunk did not run, so the smaller chunks are searched too");
+            space = wider;
+        }
+    }
     let backend_name = calib_backend_name(s, &backend);
     let gpu = calib_gpu_name(s, &backend_name);
     if space.is_empty() {
@@ -4585,14 +4603,14 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
-    let (baseline, ok) = baseline_samples(measure(&base, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
         say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
     }
-    if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
+    if let Some(e) = &failed { say!("warning: baseline failed: {e}"); }
     say!("baseline (current defaults): {}", base.label());
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
@@ -7053,11 +7071,19 @@ mod calibrate_cli_tests {
     #[test]
     fn a_failing_baseline_does_not_abort_the_search_setup() {
         let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }]));
-        assert!(ok);
+        assert!(ok.is_none());
         assert_eq!(ms.len(), 1);
-        let (ms, ok) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory")));
-        assert!(!ok);
+        let (ms, failed) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory\nmore")));
+        assert_eq!(failed.as_deref(), Some("out of memory"));
         assert!(ms.is_empty());
+    }
+
+    #[test]
+    fn a_failed_bench_reports_its_error_not_its_banner() {
+        let out = "[23:37:48] cuda device 0: RTX, sm_86\n[23:37:49] error: out of memory\n";
+        assert_eq!(bench_failure(out, "exit status: 1"), "out of memory");
+        assert_eq!(bench_failure("[23:37:48] cuda device 0: RTX, sm_86\n\n", "signal: 9 (SIGKILL)"),
+                   "signal: 9 (SIGKILL), last output: [23:37:48] cuda device 0: RTX, sm_86");
     }
 
     #[test]
@@ -7493,6 +7519,8 @@ mod calibrate_cli_tests {
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        (s.pp, s.small_chunks) = (vec![512], true);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
     }
 
     #[test]
