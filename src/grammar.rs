@@ -177,10 +177,10 @@ pub fn response_format(v: &Json) -> anyhow::Result<Option<Grammar>> {
 }
 
 /// A JSON schema written out as GBNF rules `s0`, `s1`, ...: `type` (one or a list), `properties` with `required`
-/// (in the schema's order) and `additionalProperties`, `items` / `prefixItems` tuples, `enum`, `const`,
-/// `anyOf`/`oneOf`, `allOf` of one, and local `$ref`s (with RFC 6901 URI-fragment percent-decoding).
-/// ponytail: string lengths, patterns, formats, numeric bounds and non-tuple array counts are not enforced; any value
-/// that fits the structure passes them.
+/// (in the schema's order) and `additionalProperties`, `items` / `prefixItems` tuples with `minItems`/`maxItems`,
+/// `enum`, `const`, `anyOf`/`oneOf`, `allOf` of one, and local `$ref`s (with RFC 6901 URI-fragment percent-decoding).
+/// ponytail: string lengths, patterns, formats and numeric bounds are not enforced; any value that fits the
+/// structure passes them.
 /// `size` counts the bytes written so far and `depth` the schemas being written, both bounded, so a schema that
 /// repeats a large `const` through many `$ref`s or chains `$ref`s deep is refused before it takes memory or stack.
 struct Schema<'a> { root: &'a Json, rules: Vec<String>, refs: Vec<(*const Json, usize)>, size: usize, depth: usize }
@@ -352,6 +352,16 @@ impl<'a> Schema<'a> {
         self.add(format!("\"{{\" ws ({}{empty}) \"}}\" ws", first.join(" | ")))
     }
 
+    fn array_repeat(item: &str, min: usize, max: Option<usize>) -> String {
+        match (min, max) {
+            (0, None) => format!("(\",\" ws {item})*"),
+            (m, None) => format!("(\",\" ws {item}){{{m},}}"),
+            (_, Some(0)) => String::new(),
+            (m, Some(n)) if m == n => format!("(\",\" ws {item}){{{m}}}"),
+            (m, Some(n)) => format!("(\",\" ws {item}){{{m},{n}}}"),
+        }
+    }
+
     fn array(&mut self, s: &'a Json) -> anyhow::Result<String> {
         let (prefix, rest) = match (s.get_opt("prefixItems").and_then(Json::opt), s.get_opt("items").and_then(Json::opt)) {
             (Some(Json::List(p)), items) => (p.as_slice(), items),
@@ -383,42 +393,17 @@ impl<'a> Schema<'a> {
         if prefix.is_empty() {
             if closed { return self.add("\"[\" ws \"]\" ws".into()); }
             let item = match rest { Some(i) => self.rule(i)?, None => "value".into() };
-            return self.add(format!("\"[\" ws ({item} (\",\" ws {item})*)? \"]\" ws"));
+            let tail = Self::array_repeat(&item, min_items.saturating_sub(1), max_items.map(|m| m.saturating_sub(1)));
+            let sep = if tail.is_empty() { String::new() } else { format!(" {tail}") };
+            let body = if min_items > 0 { format!("{item}{sep}") } else { format!("({item}{sep})?") };
+            return self.add(format!("\"[\" ws {body} \"]\" ws"));
         }
         let elems: Vec<String> = prefix.iter().map(|p| self.rule(p)).collect::<anyhow::Result<_>>()?;
-        let tail_item = if closed {
-            None
+        let mut cur = if closed {
+            String::new()
         } else {
-            Some(match rest { Some(i) => self.rule(i)?, None => "value".into() })
-        };
-        let mut cur = match &tail_item {
-            None => String::new(),
-            Some(t) => {
-                let extra_req = min_items.saturating_sub(elems.len());
-                if let Some(max) = max_items {
-                    let extra_opt = max.saturating_sub(elems.len().max(min_items));
-                    let est = extra_req.saturating_add(extra_opt).saturating_mul(t.len() + 12);
-                    ensure!(self.size.saturating_add(est) <= MAX_CHARS, "response_format: the schema's grammar is longer than {MAX_CHARS} characters");
-                    let mut c = String::new();
-                    for _ in 0..extra_opt {
-                        let sep = if c.is_empty() { String::new() } else { format!(" {c}") };
-                        c = self.add(format!("(\",\" ws {t}{sep})?"))?;
-                    }
-                    for _ in 0..extra_req {
-                        let sep = if c.is_empty() { String::new() } else { format!(" {c}") };
-                        c = self.add(format!("\",\" ws {t}{sep}"))?;
-                    }
-                    c
-                } else {
-                    let est = extra_req.saturating_mul(t.len() + 12);
-                    ensure!(self.size.saturating_add(est) <= MAX_CHARS, "response_format: the schema's grammar is longer than {MAX_CHARS} characters");
-                    let mut c = format!("(\",\" ws {t})*");
-                    for _ in 0..extra_req {
-                        c = self.add(format!("\",\" ws {t} {c}"))?;
-                    }
-                    c
-                }
-            }
+            let t = match rest { Some(i) => self.rule(i)?, None => "value".into() };
+            Self::array_repeat(&t, min_items.saturating_sub(elems.len()), max_items.map(|m| m.saturating_sub(elems.len())))
         };
         let req = min_items.min(elems.len());
         for i in (1..elems.len()).rev() {
@@ -1067,13 +1052,41 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": "bad"}}}"#).is_err());
         assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "additionalProperties": 123}}}"#).is_err());
 
-        // RFC 6901 URI fragment percent-decoding in local `$ref`s.
+        // Homogeneous arrays (and empty `prefixItems: []`) also enforce `minItems` / `maxItems` and size bounds.
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 3}}}"#);
+        assert!(full(&g, "[1, 2]") && full(&g, "[1, 2, 3]"));
+        assert!(!full(&g, "[]") && !full(&g, "[1]") && !full(&g, "[1, 2, 3, 4]"));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": [], "items": {"type": "integer"}, "minItems": 2}}}"#);
+        assert!(full(&g, "[1, 2]") && full(&g, "[1, 2, 3, 4]"));
+        assert!(!full(&g, "[]") && !full(&g, "[1]"));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "maxItems": 2}}}"#);
+        assert!(full(&g, "[]") && full(&g, "[1]") && full(&g, "[1, 2]") && !full(&g, "[1, 2, 3]"));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "maxItems": 0}}}"#);
+        assert!(full(&g, "[]") && !full(&g, "[1]"));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 1}}}"#);
+        assert!(full(&g, "[7]") && !full(&g, "[]") && !full(&g, "[7, 8]"));
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "minItems": 100000}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "items": {"type": "integer"}, "maxItems": 100000}}}"#).is_err());
+
+        // RFC 6901 URI fragment percent-decoding in local `$ref`s (percent-decoded before JSON Pointer evaluation).
         let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
             "type": "object",
-            "properties": {"u": {"$ref": "#/$defs/User%20Info"}, "c": {"$ref": "#/$defs/caf%C3%A9"}, "s": {"$ref": "#/$defs/a~1b"}},
-            "required": ["u", "c", "s"],
-            "$defs": {"User Info": {"type": "string"}, "café": {"type": "integer"}, "a/b": {"type": "boolean"}}}}}"##);
-        assert!(full(&g, r#"{"u": "hi", "c": 42, "s": true}"#) && !full(&g, r#"{"u": 1, "c": 42, "s": true}"#));
+            "properties": {
+                "u": {"$ref": "#/$defs/User%20Info"},
+                "c": {"$ref": "#/$defs/caf%C3%A9"},
+                "s": {"$ref": "#/$defs/a~1b"},
+                "p": {"$ref": "#/$defs/c%25d"},
+                "t": {"$ref": "#/$defs/m%7E0n"}
+            },
+            "required": ["u", "c", "s", "p", "t"],
+            "$defs": {
+                "User Info": {"type": "string"},
+                "café": {"type": "integer"},
+                "a/b": {"type": "boolean"},
+                "c%d": {"type": "null"},
+                "m~n": {"type": "integer"}
+            }}}}"##);
+        assert!(full(&g, r#"{"u": "hi", "c": 42, "s": true, "p": null, "t": 7}"#) && !full(&g, r#"{"u": 1, "c": 42, "s": true, "p": null, "t": 7}"#));
         assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/bad%2", "$defs": {"bad%2": {"type": "string"}}}}}"##).is_err());
         assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/bad%ZZ", "$defs": {"bad%ZZ": {"type": "string"}}}}}"##).is_err());
     }
