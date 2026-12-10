@@ -2610,6 +2610,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            // The live status (prefill and decode speed every --status-interval, 2 s by default) as generate, chat and serve have it.
+            let (interval, pretty, graph) = engine.status_options()?;
+            term::live(false, interval, pretty, graph);
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
                 anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
@@ -2617,6 +2620,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
+            let _live = term::Live::start();
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
                 if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || rusting_strata::inkling2::is_arch(arch) {
