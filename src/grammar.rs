@@ -138,6 +138,25 @@ impl Json {
     }
 }
 
+/// Percent-decodes an RFC 6901 URI fragment before JSON Pointer evaluation.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hi = char::from(*b.get(i + 1)?).to_digit(16)? as u8;
+            let lo = char::from(*b.get(i + 2)?).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The grammar of a request's `response_format`: `text` is none, `json_object` any JSON object (or, with a
 /// `schema`, that schema as llama.cpp's server takes it), `json_schema` the OpenAI form `{"json_schema": {"schema"}}`.
 pub fn response_format(v: &Json) -> anyhow::Result<Option<Grammar>> {
@@ -158,9 +177,10 @@ pub fn response_format(v: &Json) -> anyhow::Result<Option<Grammar>> {
 }
 
 /// A JSON schema written out as GBNF rules `s0`, `s1`, ...: `type` (one or a list), `properties` with `required`
-/// (in the schema's order), `items`, `enum`, `const`, `anyOf`/`oneOf`, `allOf` of one, and local `$ref`s.
-/// ponytail: lengths, counts, patterns, formats and numeric bounds are not enforced; any value that fits the
-/// structure passes them.
+/// (in the schema's order) and `additionalProperties`, `items` / `prefixItems` tuples, `enum`, `const`,
+/// `anyOf`/`oneOf`, `allOf` of one, and local `$ref`s (with RFC 6901 URI-fragment percent-decoding).
+/// ponytail: string lengths, patterns, formats, numeric bounds and non-tuple array counts are not enforced; any value
+/// that fits the structure passes them.
 /// `size` counts the bytes written so far and `depth` the schemas being written, both bounded, so a schema that
 /// repeats a large `const` through many `$ref`s or chains `$ref`s deep is refused before it takes memory or stack.
 struct Schema<'a> { root: &'a Json, rules: Vec<String>, refs: Vec<(*const Json, usize)>, size: usize, depth: usize }
@@ -206,7 +226,8 @@ impl<'a> Schema<'a> {
         }
         if let Some(r) = s.get("$ref").str() {
             let path = r.strip_prefix('#').with_context(|| format!("response_format: only local $refs work, not {r}"))?;
-            let target = self.root.pointer(path).with_context(|| format!("response_format: $ref {r} is not in the schema"))?;
+            let path = percent_decode(path).with_context(|| format!("response_format: bad percent-encoding in $ref {r}"))?;
+            let target = self.root.pointer(&path).with_context(|| format!("response_format: $ref {r} is not in the schema"))?;
             // Keyed by the node, so two spellings of one $ref share its rule.
             if let Some(&(_, i)) = self.refs.iter().find(|(n, _)| std::ptr::eq(*n, target)) { return Ok(format!("s{i}")); }
             // The rule gets its name first, so a schema that refers to itself is a recursive rule.
@@ -235,9 +256,20 @@ impl<'a> Schema<'a> {
             return self.rule(&a[0]);
         }
         let types: Vec<&str> = match s.get("type") {
-            Json::Leaf(Value::Null) => return Ok(if !s.get("properties").null() { self.object(s)? } else if !s.get("items").null() { self.array(s)? } else { "value".into() }),
+            Json::Leaf(Value::Null) => return Ok(
+                if s.get_opt("properties").is_some_and(|v| !v.null()) || s.get_opt("additionalProperties").is_some_and(|v| !v.null()) {
+                    self.object(s)?
+                } else if s.get_opt("items").is_some_and(|v| !v.null()) || s.get_opt("prefixItems").is_some_and(|v| !v.null()) {
+                    self.array(s)?
+                } else {
+                    "value".into()
+                }
+            ),
             Json::Leaf(Value::String(t)) => vec![t],
-            Json::List(a) => a.iter().map(|t| t.str().context("response_format: a type must be a string")).collect::<anyhow::Result<_>>()?,
+            Json::List(a) => {
+                ensure!(!a.is_empty(), "response_format: type must not be an empty array");
+                a.iter().map(|t| t.str().context("response_format: a type must be a string")).collect::<anyhow::Result<_>>()?
+            }
             _ => bail!("response_format: type must be a string or an array"),
         };
         let alts = types.iter().map(|&t| Ok(match t {
@@ -249,37 +281,155 @@ impl<'a> Schema<'a> {
         Ok(if alts.len() == 1 { alts.into_iter().next().unwrap() } else { format!("({})", alts.join(" | ")) })
     }
 
-    /// An object with the listed properties: the required ones always, the rest each optional, all in the schema's
-    /// order. Without `properties` any object.
+    /// An object with the listed properties (the required ones always, the rest each optional, all in the schema's
+    /// order) and `additionalProperties` (`false` for strict empty objects, a schema for typed maps or trailing
+    /// dynamic entries, `true` for open objects). Without `properties` or `additionalProperties`, any object.
+    // ponytail: when both `properties` and `additionalProperties` are present, GBNF does not forbid a dynamic entry
+    // from repeating a declared key name.
     fn object(&mut self, s: &'a Json) -> anyhow::Result<String> {
-        let Json::Map(props) = s.get("properties") else { return Ok("object".into()) };
-        if props.is_empty() { return Ok("object".into()); }
         let req: Vec<&str> = match s.get("required") { Json::List(r) => r.iter().filter_map(Json::str).collect(), _ => vec![] };
+        let add_prop = s.get_opt("additionalProperties").and_then(Json::opt);
+        let props = match s.get("properties") {
+            Json::Map(p) => p.as_slice(),
+            Json::Leaf(Value::Null) => &[],
+            _ => bail!("response_format: properties must be an object"),
+        };
+        if matches!(add_prop, Some(Json::Leaf(Value::Bool(false)))) {
+            for &r in &req {
+                ensure!(props.iter().any(|(k, _)| k == r),
+                    "response_format: required property {r:?} is disallowed by additionalProperties: false");
+            }
+        }
+        let extra_val = match add_prop {
+            None => None,
+            Some(Json::Leaf(Value::Bool(false))) => {
+                if props.is_empty() { return self.add("\"{\" ws \"}\" ws".into()); }
+                None
+            }
+            Some(Json::Leaf(Value::Bool(true))) => Some("value".into()),
+            Some(ap @ Json::Map(_)) => Some(self.rule(ap)?),
+            Some(_) => bail!("response_format: additionalProperties must be a boolean or an object"),
+        };
+        if props.is_empty() {
+            return match extra_val {
+                Some(val) if val != "value" => self.add(format!("\"{{\" ws (string \":\" ws {val} (\",\" ws string \":\" ws {val})*)? \"}}\" ws")),
+                _ => Ok("object".into()),
+            };
+        }
         let mut kv = vec![];
         for (k, v) in props {
             let val = self.rule(v)?;
             kv.push((req.contains(&k.as_str()), format!("{} \":\" ws {val}", Self::lit(&Json::Leaf(k.as_str().into())))));
         }
+        let extra = match extra_val {
+            Some(val) => {
+                let kv_rule = format!("string \":\" ws {val}");
+                let tail = self.add(format!("(\",\" ws {kv_rule})*"))?;
+                Some((kv_rule, tail))
+            }
+            None => None,
+        };
         // rests[i]: the properties from i on, each after a comma; the optional ones may be left out.
         let mut rests = vec![String::new(); kv.len() + 1];
+        if let Some((_, tail)) = &extra { rests[kv.len()] = tail.clone(); }
         for i in (0..kv.len()).rev() {
             let (r, x) = &kv[i];
             let tail = if rests[i + 1].is_empty() { String::new() } else { format!(" {}", rests[i + 1]) };
             rests[i] = self.add(if *r { format!("\",\" ws {x}{tail}") } else { format!("(\",\" ws {x})?{tail}") })?;
         }
-        // The first property written: the first required one, any optional one before it, or (none required) none.
+        // The first property written: the first required one, any optional one before it, or (none required) extra/none.
         let mut first = vec![];
         for (i, (r, x)) in kv.iter().enumerate() {
-            first.push(format!("{x} {}", rests[i + 1]));
+            let tail = if rests[i + 1].is_empty() { String::new() } else { format!(" {}", rests[i + 1]) };
+            first.push(format!("{x}{tail}"));
             if *r { break; }
         }
-        let empty = if kv.iter().any(|(r, _)| *r) { "" } else { " | " };
+        let any_req = kv.iter().any(|(r, _)| *r);
+        if !any_req && let Some((kv_rule, tail)) = &extra {
+            first.push(format!("{kv_rule} {tail}"));
+        }
+        let empty = if any_req { "" } else { " | " };
         self.add(format!("\"{{\" ws ({}{empty}) \"}}\" ws", first.join(" | ")))
     }
 
     fn array(&mut self, s: &'a Json) -> anyhow::Result<String> {
-        let item = match s.get("items").opt() { Some(i) => self.rule(i)?, None => "value".into() };
-        self.add(format!("\"[\" ws ({item} (\",\" ws {item})*)? \"]\" ws"))
+        let (prefix, rest) = match (s.get_opt("prefixItems").and_then(Json::opt), s.get_opt("items").and_then(Json::opt)) {
+            (Some(Json::List(p)), items) => (p.as_slice(), items),
+            (Some(_), _) => bail!("response_format: prefixItems must be an array"),
+            (None, Some(Json::List(p))) => (p.as_slice(), s.get_opt("additionalItems").and_then(Json::opt)),
+            (None, items) => (&[][..], items),
+        };
+        let count = |k: &str| match s.get_opt(k).and_then(Json::opt) {
+            None => Ok(None),
+            Some(Json::Leaf(v)) => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some)
+                .with_context(|| format!("response_format: {k} must be a non-negative integer")),
+            Some(_) => bail!("response_format: {k} must be a non-negative integer"),
+        };
+        let min_items = count("minItems")?.unwrap_or(0);
+        let max_items = count("maxItems")?;
+        if let Some(max) = max_items {
+            ensure!(min_items <= max, "response_format: minItems ({min_items}) exceeds maxItems ({max})");
+        }
+        let mut closed = matches!(rest, Some(Json::Leaf(Value::Bool(false))));
+        let prefix = if let Some(max) = max_items {
+            if max <= prefix.len() { closed = true; }
+            &prefix[..prefix.len().min(max)]
+        } else {
+            prefix
+        };
+        if closed && min_items > prefix.len() {
+            bail!("response_format: array minItems ({min_items}) cannot be satisfied when additional items are disallowed");
+        }
+        if prefix.is_empty() {
+            if closed { return self.add("\"[\" ws \"]\" ws".into()); }
+            let item = match rest { Some(i) => self.rule(i)?, None => "value".into() };
+            return self.add(format!("\"[\" ws ({item} (\",\" ws {item})*)? \"]\" ws"));
+        }
+        let elems: Vec<String> = prefix.iter().map(|p| self.rule(p)).collect::<anyhow::Result<_>>()?;
+        let tail_item = if closed {
+            None
+        } else {
+            Some(match rest { Some(i) => self.rule(i)?, None => "value".into() })
+        };
+        let mut cur = match &tail_item {
+            None => String::new(),
+            Some(t) => {
+                let extra_req = min_items.saturating_sub(elems.len());
+                if let Some(max) = max_items {
+                    let extra_opt = max.saturating_sub(elems.len().max(min_items));
+                    let est = extra_req.saturating_add(extra_opt).saturating_mul(t.len() + 12);
+                    ensure!(self.size.saturating_add(est) <= MAX_CHARS, "response_format: the schema's grammar is longer than {MAX_CHARS} characters");
+                    let mut c = String::new();
+                    for _ in 0..extra_opt {
+                        let sep = if c.is_empty() { String::new() } else { format!(" {c}") };
+                        c = self.add(format!("(\",\" ws {t}{sep})?"))?;
+                    }
+                    for _ in 0..extra_req {
+                        let sep = if c.is_empty() { String::new() } else { format!(" {c}") };
+                        c = self.add(format!("\",\" ws {t}{sep}"))?;
+                    }
+                    c
+                } else {
+                    let est = extra_req.saturating_mul(t.len() + 12);
+                    ensure!(self.size.saturating_add(est) <= MAX_CHARS, "response_format: the schema's grammar is longer than {MAX_CHARS} characters");
+                    let mut c = format!("(\",\" ws {t})*");
+                    for _ in 0..extra_req {
+                        c = self.add(format!("\",\" ws {t} {c}"))?;
+                    }
+                    c
+                }
+            }
+        };
+        let req = min_items.min(elems.len());
+        for i in (1..elems.len()).rev() {
+            let e = &elems[i];
+            let sep = if cur.is_empty() { String::new() } else { format!(" {cur}") };
+            cur = self.add(if i < req { format!("\",\" ws {e}{sep}") } else { format!("(\",\" ws {e}{sep})?") })?;
+        }
+        let e0 = &elems[0];
+        let sep = if cur.is_empty() { String::new() } else { format!(" {cur}") };
+        let body = if req > 0 { format!("{e0}{sep}") } else { format!("({e0}{sep})?") };
+        self.add(format!("\"[\" ws {body} \"]\" ws"))
     }
 }
 
@@ -827,6 +977,105 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         assert!(rv(&format!(r#"{{"type": "json_object", "schema": {{"anyOf": [{wide}]}}}}"#)).is_err());
         let defs = (0..100).map(|i| format!(r##""d{i}": {{"$ref": "#/$defs/d{}"}}"##, i + 1)).collect::<Vec<_>>().join(",");
         assert!(rv(&format!(r##"{{"type": "json_object", "schema": {{"$ref": "#/$defs/d0", "$defs": {{{defs}, "d100": {{"type": "null"}}}}}}}}"##)).is_err());
+    }
+
+    #[test]
+    fn response_format_additional_properties_tuples_empty_type_and_percent_refs() {
+        let rf = |v: &str| response_format(&serde_json::from_str(v).unwrap()).unwrap().unwrap();
+        let rv = |v: &str| response_format(&serde_json::from_str(v).unwrap());
+
+        // Empty `type: []` must be rejected rather than producing an empty-string grammar.
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": []}}}"#).is_err());
+
+        // Strict empty objects (`additionalProperties: false` with missing or empty `properties`).
+        for schema in [
+            r#"{"type": "object", "properties": {}, "additionalProperties": false}"#,
+            r#"{"type": "object", "additionalProperties": false}"#,
+            r#"{"additionalProperties": false}"#,
+        ] {
+            let g = rf(&format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {schema}}}}}"#));
+            assert!(full(&g, "{}") && full(&g, "{ }"), "{schema}");
+            assert!(!full(&g, r#"{"a": 1}"#) && !full(&g, "123"), "{schema}");
+        }
+
+        // Typed map / dictionary schemas (`additionalProperties: <schema>`).
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "additionalProperties": {"type": "integer"}}}}"#);
+        assert!(full(&g, "{}") && full(&g, r#"{"a": 1, "b": -2}"#));
+        assert!(!full(&g, r#"{"a": "no"}"#) && !full(&g, r#"{"a": 1.5}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"additionalProperties": {"type": "boolean"}}}}"#);
+        assert!(full(&g, "{}") && full(&g, r#"{"ok": true}"#));
+        assert!(!full(&g, r#"{"ok": 1}"#) && !full(&g, "true"));
+
+        // Declared `properties` combined with `additionalProperties` (schema or `true`).
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"],
+            "additionalProperties": {"type": "integer"}}}}"#);
+        assert!(full(&g, r#"{"id": "x"}"#) && full(&g, r#"{"id": "x", "a": 1, "b": 2}"#));
+        assert!(!full(&g, r#"{"a": 1}"#) && !full(&g, r#"{"id": "x", "a": "bad"}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"a": {"type": "boolean"}},
+            "additionalProperties": {"type": "integer"}}}}"#);
+        for ok in ["{}", r#"{"a": true}"#, r#"{"a": true, "x": 1}"#, r#"{"x": 1, "y": 2}"#] { assert!(full(&g, ok), "{ok}"); }
+        assert!(!full(&g, r#"{"x": "bad"}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": true}}}"#);
+        assert!(full(&g, r#"{"id": "x"}"#) && full(&g, r#"{"id": "x", "extra": [1, "a"]}"#) && !full(&g, r#"{"extra": 1}"#));
+
+        // Unsatisfiable `required` when `additionalProperties: false` must be rejected.
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {}, "required": ["a"], "additionalProperties": false}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a", "missing"], "additionalProperties": false}}}"#).is_err());
+
+        // `items: false` produces an empty-array grammar rather than failing on a false schema.
+        for schema in [r#"{"type": "array", "items": false}"#, r#"{"items": false}"#] {
+            let g = rf(&format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {schema}}}}}"#));
+            assert!(full(&g, "[]") && !full(&g, "[1]") && !full(&g, "{}"), "{schema}");
+        }
+
+        // Draft 2020-12 closed tuple (e.g. Pydantic `tuple[str, int]`) with `minItems`.
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "items": false, "minItems": 2}}}"#);
+        assert!(full(&g, r#"["a", 1]"#));
+        assert!(!full(&g, "[]") && !full(&g, r#"["a"]"#) && !full(&g, r#"[1, "a"]"#) && !full(&g, r#"["a", 1, true]"#));
+
+        // Closed tuple without `minItems`: any prefix up to `prefixItems.len()`, no extra items.
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "items": false}}}"#);
+        assert!(full(&g, "[]") && full(&g, r#"["a"]"#) && full(&g, r#"["a", 1]"#));
+        assert!(!full(&g, "[1]") && !full(&g, r#"["a", "b"]"#) && !full(&g, r#"["a", 1, 2]"#));
+
+        // Variadic tuple (`prefixItems` + typed `items`), open tuple, Draft-07 `items: [...]`, and `maxItems`.
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "boolean"}, "minItems": 1}}}"#);
+        assert!(full(&g, r#"["x"]"#) && full(&g, r#"["x", true, false]"#));
+        assert!(!full(&g, "[]") && !full(&g, "[true]") && !full(&g, r#"["x", 1]"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"prefixItems": [{"type": "integer"}, {"type": "boolean"}]}}}"#);
+        assert!(full(&g, "[]") && full(&g, "[1]") && full(&g, "[1, true]") && full(&g, r#"[1, true, "extra"]"#));
+        assert!(!full(&g, r#"["bad"]"#) && !full(&g, r#"[1, "bad"]"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "items": [{"type": "string"}, {"type": "number"}], "additionalItems": false, "minItems": 2}}}"#);
+        assert!(full(&g, r#"["k", 2.5]"#) && !full(&g, r#"["k"]"#) && !full(&g, r#"["k", 2.5, true]"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "maxItems": 1}}}"#);
+        assert!(full(&g, "[]") && full(&g, r#"["a"]"#) && !full(&g, r#"["a", 1]"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "integer"}, "minItems": 2, "maxItems": 3}}}"#);
+        assert!(full(&g, r#"["a", 1]"#) && full(&g, r#"["a", 1, 2]"#));
+        assert!(!full(&g, r#"["a"]"#) && !full(&g, r#"["a", 1, 2, 3]"#));
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": [{"type": "string"}], "items": false, "minItems": 2}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": [{"type": "string"}], "minItems": 2, "maxItems": 1}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "integer"}, "minItems": 100000}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "array", "prefixItems": "bad"}}}"#).is_err());
+        assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "additionalProperties": 123}}}"#).is_err());
+
+        // RFC 6901 URI fragment percent-decoding in local `$ref`s.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"u": {"$ref": "#/$defs/User%20Info"}, "c": {"$ref": "#/$defs/caf%C3%A9"}, "s": {"$ref": "#/$defs/a~1b"}},
+            "required": ["u", "c", "s"],
+            "$defs": {"User Info": {"type": "string"}, "café": {"type": "integer"}, "a/b": {"type": "boolean"}}}}}"##);
+        assert!(full(&g, r#"{"u": "hi", "c": 42, "s": true}"#) && !full(&g, r#"{"u": 1, "c": 42, "s": true}"#));
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/bad%2", "$defs": {"bad%2": {"type": "string"}}}}}"##).is_err());
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/bad%ZZ", "$defs": {"bad%ZZ": {"type": "string"}}}}}"##).is_err());
     }
 
     #[test]
