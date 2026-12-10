@@ -3438,7 +3438,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -4471,7 +4471,7 @@ impl<'a> GpuModel<'a> {
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
-            self.hits += c.n_expert_used * nt;
+            self.hits += c.n_expert_used;  // the last row's: the rows before it stop at their K and V (`mtp_forward`)
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
             let r = w.routing(c.n_layer);
@@ -4575,8 +4575,14 @@ impl<'a> GpuModel<'a> {
                 self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
             }
         }
-        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume)?;
-        if res != 0 { g.add(x, res, nt * ne)?; }
+        // Only the last row is read: by the head below, and by `spec_step` as the next draft's hidden state. The rows
+        // before it are accepted tokens the head had not seen, and all its cache needs of them is their K and V
+        // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
+        // about half of a three-row call's time.
+        let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
@@ -4613,8 +4619,9 @@ impl<'a> GpuModel<'a> {
     /// One decoder block on `nt` tokens at `x` (rows of n_embd); `step` points at [position, worker seq] per token.
     /// One layer on x, after adding `res` (the previous layer's pending FFN output, or 0) to it. Returns this
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
-    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
+    /// layer, one sequence): stop once the rows' K and V are in the cache.
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -4853,6 +4860,7 @@ impl<'a> GpuModel<'a> {
                         }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
+                    if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
