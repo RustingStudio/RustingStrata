@@ -670,6 +670,11 @@ impl Engine {
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
+    /// The n-gram table for `model`: the page's choice for it, else `--ple` (a `--router` section's `ple`).
+    fn ple_for(&self, model: &Path) -> Option<&Path> {
+        self.aux.get(model).and_then(|a| a.1.as_deref()).or(self.ple.as_deref())
+    }
+
     /// The projector for `model`: the page's choice for it, else `--mmproj`, else an `mmproj*.gguf` next to it, else
     /// the model itself when it embeds the vision tower; `none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
@@ -2328,7 +2333,7 @@ fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi:
         let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
         let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
         // The sampling flags that the command line, `[name]` or the lines above it set win over a request's own fields.
-        let forced = ["temp", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "penalty_last_n", "dry_multiplier", "dry_base", "dry_allowed_length"]
+        let forced = ["temp", "think_temp", "answer_temp", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "penalty_last_n", "dry_multiplier", "dry_base", "dry_allowed_length"]
             .into_iter().filter(|k| m.subcommand_matches("serve").is_some_and(|sm| sm.value_source(k) == Some(clap::parser::ValueSource::CommandLine))).map(String::from).collect();
         let Some(Cmd::Serve { engine, .. }) = <Cli as clap::FromArgMatches>::from_arg_matches(&m)?.cmd else { unreachable!("the arguments start with serve") };
         entries.push(RouterEntry { alias: alias.clone(), model, engine, ctx_given, forced });
@@ -3504,7 +3509,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 slot_dir: host.slot_save_path, routed };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.or(load).map(|p| (p, None));
-            // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
+            // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
@@ -3557,10 +3562,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                 }
-                // The n-gram table the page chose for this model, else `--ple`. `Gguf::open` and calibrate's runs read it.
+                // The n-gram table the page chose for this model, else its --ple (a --router section's), else STRATA_PLE. Gguf::open and calibrate's runs read it.
                 let aux = engine.set_aux(&o, &p);
                 // SAFETY: as `set_kv_env_for` above, between loads.
-                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
+                match engine.ple_for(&p).map(Path::as_os_str).or(ple0.as_deref()) {
                     Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                     None => unsafe { std::env::remove_var("STRATA_PLE") },
                 }
@@ -6818,7 +6823,7 @@ mod preset_tests {
     #[test]
     fn router_sections_override_shared_flags_and_the_command_line_overrides_both() {
         let p = std::env::temp_dir().join(format!("strata-router-{}.toml", std::process::id()));
-        std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\naddr = \"127.0.0.1:9000\"\ngpu = true\nvram-margin = 1024\n\n[small]\nmodel = \"s.gguf\"\nctx = 16384\nkv = \"q4\"\ntemp = 0.3\n\n[big]\nmodel = \"b.gguf\"\ndevice = [0, 1]\n").unwrap();
+        std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\naddr = \"127.0.0.1:9000\"\ngpu = true\nvram-margin = 1024\n\n[small]\nmodel = \"s.gguf\"\nctx = 16384\nkv = \"q4\"\ntemp = 0.3\nthink-temp = 0.9\nanswer-temp = 0.6\nple = \"t.gguf\"\n\n[big]\nmodel = \"b.gguf\"\ndevice = [0, 1]\n").unwrap();
         let f = p.to_str().unwrap();
         let args = |extra: &[&str]| ["rustingstrata", "serve", "--router", f].iter().chain(extra).map(std::ffi::OsString::from).collect::<Vec<_>>();
         let (out, r) = super::expand_router(args(&["--kv", "f16"])).unwrap();
@@ -6830,10 +6835,12 @@ mod preset_tests {
         let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
         assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
         assert_eq!((e[0].engine.temp, e[1].engine.temp), (0.3, 0.0), "a section's sampling flag reaches its model only");
-        assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
-        let mut req = super::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"temperature":1.0,"top_p":0.5}"#).unwrap();
+        assert_eq!((e[0].engine.ple.as_deref(), e[1].engine.ple.as_deref()), (Some(std::path::Path::new("t.gguf")), None), "a section's ple reaches its model only");
+        assert_eq!((e[0].engine.think_temp, e[0].engine.answer_temp, e[1].engine.think_temp), (Some(0.9), Some(0.6), None), "a section's think-temp and answer-temp reach its model only");
+        assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string(), "think_temp".to_string(), "answer_temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
+        let mut req = super::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"temperature":1.0,"top_p":0.5,"think_temperature":1.0,"answer_temperature":1.0}"#).unwrap();
         req.drop_sampling_of(&e[0].forced);
-        assert_eq!((req.temperature, req.top_p), (None, Some(0.5)), "a forced flag drops the request's value and no other");
+        assert_eq!((req.temperature, req.top_p, req.think_temperature, req.answer_temperature), (None, Some(0.5), None, None), "a forced flag drops the request's value and no other");
         assert!(e.iter().all(|e| e.engine.gpu && e.engine.vram_margin == ["1024"]), "the server's flags above the sections reach every model");
         std::fs::write(&p, "default_model = \"small\"\nctx = 4096\n[small]\nmodel = \"s.gguf\"\n").unwrap();
         let (out, _) = super::expand_router(args(&[])).unwrap();
@@ -7076,12 +7083,17 @@ mod flag_tests {
         std::fs::write(&other, b"hello").unwrap();
         let (a, b) = (dir.join("a.gguf"), dir.join("b.gguf"));
         let s = |p: &std::path::Path| p.display().to_string();
+        let flag = dir.join("flag.gguf");
+        e.ple = Some(flag.clone());
+        assert_eq!(e.ple_for(&b), Some(flag.as_path()), "no page choice gives the flag");
         e.set_aux(&serde_json::json!({"mmproj": s(&gguf), "ple": s(&gguf)}), &a).unwrap();
         e.set_aux(&serde_json::json!({"mmproj": "none"}), &b).unwrap();
         assert_eq!((e.mmproj_for(&a), e.mmproj_for(&b)), (Some(gguf.clone()), None));
         assert_eq!(e.aux[&a].1.as_ref(), Some(&gguf));
+        assert_eq!(e.ple_for(&a), Some(gguf.as_path()), "the page's choice wins");
         // Absent keeps, "" takes the default back, and an entry with nothing left goes.
         e.set_aux(&serde_json::json!({"ple": ""}), &a).unwrap();
+        assert_eq!(e.ple_for(&a), Some(flag.as_path()), "back to the flag");
         assert_eq!(e.aux[&a], (Some(gguf.clone()), None));
         e.set_aux(&serde_json::json!({"mmproj": ""}), &a).unwrap();
         assert!(!e.aux.contains_key(&a));
