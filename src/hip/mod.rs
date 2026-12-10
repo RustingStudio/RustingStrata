@@ -891,9 +891,8 @@ impl Gpu {
         (kn, ck)
     }
 
-    /// The merge kernel for the chunk partials: warp-strided on the fast decode path, the per-thread chunk order
-    /// (CUDA's, and HIP's before the GQA work) under `STRATA_DS_FAST_KERNELS=0` / `STRATA_DS_ATTN_OLD=1` /
-    /// `STRATA_DS_ATTN_G3=0`, which together keep the pre-RDNA3 greedy text.
+    /// The merge kernel for the chunk partials: warp-strided only with `STRATA_DS_ATTN_G3=1` on the fast decode
+    /// path; the per-thread chunk order (CUDA's, and HIP's default) keeps the pre-RDNA3 greedy text.
     fn ink_attn_merge_kernel(&self) -> &'static str {
         if self.flags.fast && !self.flags.attn_old && self.flags.attn_g3 { "ink_attn_merge_ws" } else { "ink_attn_merge" }
     }
@@ -2923,12 +2922,14 @@ mod tests {
         eprintln!("rms_norm n=2304 rows=1: {:.0} us a launch", 1e6 * t.elapsed().as_secs_f64() / launches as f64);
     }
 
-    /// `ink_attn_128_g3` (selected by `ink_attn` for nh = 3 nkv) against a CPU copy of the chunked softmax and
-    /// the merge combination (virtual sink logit 0; `gate` zero makes the sigmoid 0.5).
+    /// `ink_attn_128_g3` (selected by `ink_attn` for nh = 3 nkv with `STRATA_DS_ATTN_G3=1`, forced here) against a
+    /// CPU copy of the chunked softmax and the merge combination (virtual sink logit 0; `gate` zero makes the
+    /// sigmoid 0.5).
     #[test]
     fn ink_attn_decode_g3_matches_cpu() {
         use half::f16;
-        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let Ok(mut gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        gpu.flags.attn_g3 = true;
         let (km, vm) = (gpu.kv_k_mode, gpu.kv_v_mode);
         if km > 1 || vm > 1 { eprintln!("skipping: g3 does not run for KV modes K={km} V={vm}"); return; }
         let g: &dyn Backend = &gpu;
@@ -3060,13 +3061,15 @@ mod tests {
         }
     }
 
-    /// `ink_attn_prefill_128_wm` (selected by `ink_attn_prefill` on WMMA cards) against a two-pass CPU copy: the
-    /// new-row split (`kc_new` from `pos` on), the ring wrap and the causal/window edge all ride in it. 96 queries
-    /// start at pos 64, so the first tile is partial and the fresh span crosses a tile boundary.
+    /// `ink_attn_prefill_128_wm` (selected by `ink_attn_prefill` on WMMA cards with `STRATA_DS_ATTN_WM=1`, forced
+    /// here) against a two-pass CPU copy: the new-row split (`kc_new` from `pos` on), the ring wrap and the
+    /// causal/window edge all ride in it. 96 queries start at pos 64, so the first tile is partial and the fresh
+    /// span crosses a tile boundary.
     #[test]
     fn ink_attn_prefill_wm_matches_cpu() {
         use half::f16;
-        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let Ok(mut gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        gpu.flags.attn_wm = true;
         if !wmma_on(&gpu.arch) { eprintln!("skipping: no WMMA path on {}", gpu.arch); return; }
         let (km, vm) = (gpu.kv_k_mode, gpu.kv_v_mode);
         if km > 1 || vm > 1 { eprintln!("skipping: the WMMA prefill kernel covers f16 and q8 caches"); return; }
@@ -3149,8 +3152,8 @@ mod tests {
     }
 
     /// Decode attention at serve shapes (24 heads on 8 kv, 128-key chunks): the chunk-kernel + merge pair per
-    /// layer exec at 22.5k rows (full-attention layers) and at 1024 rows (windowed layers). `STRATA_DS_ATTN_G3=0`
-    /// runs the per-head kernel through the same trait call for the A/B.
+    /// layer exec at 22.5k rows (full-attention layers) and at 1024 rows (windowed layers). `STRATA_DS_ATTN_G3=1`
+    /// runs the g3 chunk kernel and the warp-strided merge through the same trait call for the A/B.
     #[test]
     #[ignore]
     fn bench_attn_decode_shapes() {
@@ -3188,7 +3191,7 @@ mod tests {
             for _ in 0..20 { go_(); }
             g.sync().unwrap();
             let us = 1e6 * t.elapsed().as_secs_f64() / 20.0;
-            let g3 = std::env::var("STRATA_DS_ATTN_G3").map_or(true, |v| v != "0");
+            let g3 = std::env::var("STRATA_DS_ATTN_G3").map_or(false, |v| v != "0");
             // A kv row is 2 x hd halves or 136 B on q8; g3 reads K once and V once, the per-head kernels a K and
             // a V walk per query head.
             let rowb = |m: u32| if m == 1 { hd + hd / 16 } else { 2 * hd };

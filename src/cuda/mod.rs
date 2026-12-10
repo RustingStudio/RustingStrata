@@ -52,11 +52,12 @@ pub(crate) struct InkFlags {
     /// `STRATA_DS_ATTN_Q8_HD128=0` disables specialized Q8 decode.
     attn_q8_hd128: bool,
     /// GQA-combined decode attention (`ink_attn_128_g3`) when `nh == 3 nkv`, and the warp-strided chunk merge
-    /// (`ink_attn_merge_ws`); `STRATA_DS_ATTN_G3=0` keeps the per-head kernel and the old merge order.
-    /// HIP only today (see `hip::ink_attn`), so this default is true everywhere.
+    /// (`ink_attn_merge_ws`); opt-in with `STRATA_DS_ATTN_G3=1`, unset keeps the per-head kernel and the old merge
+    /// order. HIP only today (see `hip::ink_attn`), so this default is false everywhere.
     pub(crate) attn_g3: bool,
-    /// Flash-style WMMA prefill attention (`ink_attn_prefill_128_wm`) on the f16 cache; `STRATA_DS_ATTN_WM=0`
-    /// keeps `ink_attn_prefill_128_kp16`. HIP only today (see `hip::ink_attn_prefill`), default true.
+    /// Flash-style WMMA prefill attention (`ink_attn_prefill_128_wm`) on the f16 cache; opt-in with
+    /// `STRATA_DS_ATTN_WM=1`, unset keeps `ink_attn_prefill_128_kp16`. HIP only today (see
+    /// `hip::ink_attn_prefill`), default false.
     pub(crate) attn_wm: bool,
 }
 
@@ -70,7 +71,7 @@ impl InkFlags {
             Some(_) => true,
         };
         Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_tc: std::env::var_os("STRATA_DS_ATTN_TC").is_some_and(|v| v != "0"), attn_q8_shared: false, attn_q8_hd128: false,
-               attn_g3: on(attn_g3, true), attn_wm: on(attn_wm, true) }
+               attn_g3: on(attn_g3, false), attn_wm: on(attn_wm, false) }
     }
     fn with_cuda_q8(mut self, shared: Option<&str>, decode: Option<&str>) -> Self {
         self.attn_q8_shared = shared != Some("0");
@@ -3105,7 +3106,7 @@ mod tests {
     fn ink_flags_parse_ctrl_tile() {
         // One card: the default is the old kernels (greedy output must match main).
         let one = super::InkFlags::from_parts(None, false, None, None, None, None, None);
-        assert!(!one.fast && !one.ctrl_tile && !one.attn_old && !one.attn_kp4 && one.attn_g3 && one.attn_wm);
+        assert!(!one.fast && !one.ctrl_tile && !one.attn_old && !one.attn_kp4 && !one.attn_g3 && !one.attn_wm);
         // Two cards: `auto` turns the fast kernels on.
         let two = super::InkFlags::from_parts(None, true, None, None, None, None, None);
         assert!(two.fast && two.ctrl_tile && !two.attn_old && !two.attn_kp4);
@@ -3117,6 +3118,8 @@ mod tests {
         assert!(old.attn_old && !old.attn_kp4);
         let kp4 = super::InkFlags::from_parts(None, true, None, None, Some("1"), None, None);
         assert!(kp4.attn_kp4 && !kp4.attn_old);
+        assert!(super::InkFlags::from_parts(None, true, None, None, None, Some("1"), None).attn_g3);
+        assert!(super::InkFlags::from_parts(None, true, None, None, None, None, Some("1")).attn_wm);
         assert!(!super::InkFlags::from_parts(None, true, None, None, None, Some("0"), None).attn_g3);
         assert!(!super::InkFlags::from_parts(None, true, None, None, None, None, Some("0")).attn_wm);
         let off = super::InkFlags::from_parts(None, true, Some("0"), Some("0"), Some("0"), None, None);
