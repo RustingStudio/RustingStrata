@@ -28,6 +28,33 @@ void ld(uint tok, uint kh, uint vh, uint j, uint s, out vec4 k4[NC], out vec4 q4
     g = GG.v[tok * p.nv + vh]; b = BT.v[tok * p.nv + vh]; v = Y.v[yt + 2 * p.nk * dk + vh * p.dv + j];
     if (uint64_t(p.dtb) != 0) { g = softplus(g + p.dtb.v[vh]) * p.ga.v[vh]; b = sigmoid(b); }
 }
+// The state update of token tok on this lane's state row chunk r (kk, qv: this lane's k and q chunks).
+float gr[4 * NC];  // this lane's chunks of the state row
+float gk[4 * NC], gq[4 * NC];  // and the k and q chunks of the token
+void step(uint tok, uint L, uint s, uint vh, uint j, uint dk, uint row, float decay, float bt, float vt) {
+    precise float sk = 0.0, oq = 0.0;
+    [[unroll]] for (uint e = 0; e < 4 * NC; e++) { gr[e] *= decay; sk = fma(gr[e], gk[e], sk); }
+    // One state row per subgroup (L == SGS): the native reduction instead of 4 dynamic shuffles (FAST_SUM, as warp_sum).
+    if (FAST_SUM && L == SGS) sk = subgroupAdd(sk);
+    else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) sk += subgroupShuffleXor(sk, off);
+    float d = bt * (vt - sk);
+    if (uint64_t(OO) != 0) {
+        [[unroll]] for (uint e = 0; e < 4 * NC; e++) { gr[e] = fma(d, gk[e], gr[e]); oq = fma(gr[e], gq[e], oq); }
+        if (FAST_SUM && L == SGS) oq = subgroupAdd(oq);
+        else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) oq += subgroupShuffleXor(oq, off);
+        if (s == 0) OO.v[tok * p.nv * p.dv + vh * p.dv + j] = oq * p.scale;
+    } else {
+        [[unroll]] for (uint e = 0; e < 4 * NC; e++) gr[e] = fma(d, gk[e], gr[e]);
+    }
+    if ((tok % SNAP_STRIDE) == 0u && tok + 1 < p.T && (tok / SNAP_STRIDE) < p.nsnap)
+        [[unroll]] for (uint i = 0; i < NC; i++) FV4(uint64_t(p.snap)).v[((tok / SNAP_STRIDE) * p.nv * p.dv * dk + row) / 4 + s + L * i] = vec4(gr[4 * i], gr[4 * i + 1], gr[4 * i + 2], gr[4 * i + 3]);
+}
+// Blocks of DB tokens: all subgroups of a workgroup share the value head, so its k, q, g and beta of a block are loaded once
+// by the whole workgroup (into registers one block ahead, then shared memory), v by each subgroup for its own row (R = 1).
+const uint DB = 8;
+shared vec4 skq[DB * 128];  // per token: k then q, dk / 4 vec4 each (dk <= 256)
+shared float sgb[DB][2];
+shared float svv[256 / SGS][DB];
 void main() {
     Y = p.y; SS = p.S; BT = p.beta; GG = p.g; OO = p.o;
     if (uint64_t(p.tab) != 0) {
@@ -35,37 +62,70 @@ void main() {
         SS = F32(p.tab.v[2 * z + 1]); Y = F32(uint64_t(p.y) + 4ul * z * p.ych);
         BT = F32(uint64_t(p.beta) + 4ul * z * p.nv); GG = F32(uint64_t(p.g) + 4ul * z * p.nv); OO = F32(uint64_t(p.o) + 4ul * z * p.nv * p.dv);
     }
-    uint dk = p.dk, L = dk / (4 * NC), R = SGS / L, lane = LANE, s = lane % L, vh = gl_WorkGroupID.x;
+    uint dk = p.dk, L = dk / (4 * NC), R = SGS / L, lane = LANE, s = lane % L, vh = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     uint kh = p.ilv != 0 ? vh / (p.nv / p.nk) : vh % p.nk;
     uint j0 = (gl_WorkGroupID.y * (256 / SGS) + WARP) * R, j = j0 + lane / L;
-    if (j0 >= p.dv) return;  // whole subgroup past the end (R divides dv)
+    // The blocked loop needs a uniform workgroup (barriers): one row per subgroup, no subgroup past the end, no step_batch tab.
+    bool blocked = R == 1 && p.dv % (256 / SGS) == 0 && uint64_t(p.tab) == 0 && p.T >= 2 * DB && dk <= 256;
+    if (!blocked && j0 >= p.dv) return;  // whole subgroup past the end (R divides dv)
     uint row = (vh * p.dv + j) * dk, ns = min(p.nsnap, p.T - 1);
-    precise float r[4 * NC];
-    [[unroll]] for (uint i = 0; i < NC; i++) { vec4 t = FV4(uint64_t(SS)).v[row / 4 + s + L * i]; [[unroll]] for (uint e = 0; e < 4; e++) r[4 * i + e] = t[e]; }
+    [[unroll]] for (uint i = 0; i < NC; i++) { vec4 t = FV4(uint64_t(SS)).v[row / 4 + s + L * i]; [[unroll]] for (uint e = 0; e < 4; e++) gr[4 * i + e] = t[e]; }
+    uint tok0 = 0;
+    if (blocked) {
+        uint nblk = p.T / DB, Q = dk / 2, NQ = dk / 4;  // vec4 of k and q per token; of k alone
+        bool need_q = uint64_t(OO) != 0;
+        vec4 pk[4]; float pg = 0.0, pb = 0.0, pv = 0.0;
+        for (uint blk = 0; blk <= nblk; blk++) {
+            // Store the block loaded one iteration ago (blk > 0), then load the next (blk < nblk) while the tokens run.
+            if (blk > 0) {
+                uint t0 = (blk - 1) * DB;
+                [[unroll]] for (uint c = 0; c < 4; c++) {
+                    uint idx = tid + 256 * c;
+                    if (idx < DB * Q) skq[(idx / Q) * 128 + idx % Q] = pk[c];
+                }
+                if (tid < DB) { sgb[tid][0] = pg; sgb[tid][1] = pb; }
+                if (lane < DB) svv[WARP][lane] = pv;
+                barrier();
+                [[unroll]] for (uint tt = 0; tt < DB; tt++) {
+                    float decay = expf_(sgb[tt][0]), bt = sgb[tt][1], vt = svv[WARP][tt];
+                    [[unroll]] for (uint i = 0; i < NC; i++) {
+                        vec4 k4 = skq[tt * 128 + s + L * i], q4 = need_q ? skq[tt * 128 + NQ + s + L * i] : vec4(0.0);
+                        [[unroll]] for (uint e = 0; e < 4; e++) { gk[4 * i + e] = k4[e]; gq[4 * i + e] = q4[e]; }
+                    }
+                    step(t0 + tt, L, s, vh, j, dk, row, decay, bt, vt);
+                }
+                barrier();
+            }
+            if (blk < nblk) {
+                uint t0 = blk * DB;
+                [[unroll]] for (uint c = 0; c < 4; c++) {
+                    uint idx = tid + 256 * c;
+                    if (idx < DB * Q) {
+                        uint tk = idx / Q, rr = idx % Q;
+                        bool isq = rr >= NQ;
+                        uint at = ((t0 + tk) * p.ych + (isq ? kh * dk : p.nk * dk + kh * dk)) / 4 + (isq ? rr - NQ : rr);
+                        pk[c] = (isq && !need_q) ? vec4(0.0) : FV4(uint64_t(Y)).v[at];
+                    }
+                }
+                if (tid < DB) {
+                    float g = GG.v[(t0 + tid) * p.nv + vh], b = BT.v[(t0 + tid) * p.nv + vh];
+                    if (uint64_t(p.dtb) != 0) { g = softplus(g + p.dtb.v[vh]) * p.ga.v[vh]; b = sigmoid(b); }
+                    pg = g; pb = b;
+                }
+                if (lane < DB) pv = Y.v[(t0 + lane) * p.ych + 2 * p.nk * dk + vh * p.dv + j];
+            }
+        }
+        tok0 = nblk * DB;
+    }
     // Token inputs do not depend on the state: token tok + 1's are loaded while token tok computes.
     vec4 nk4[NC], nq4[NC];
-    float ng, nb, nvv;
-    ld(0, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
-    for (uint tok = 0; tok < p.T; tok++) {
-        float kk[4 * NC], qv[4 * NC], decay = expf_(ng), bt = nb, vt = nvv;
-        [[unroll]] for (uint e = 0; e < 4 * NC; e++) { kk[e] = nk4[e / 4][e % 4]; qv[e] = nq4[e / 4][e % 4]; }
+    float ng = 0.0, nb = 0.0, nvv = 0.0;
+    if (tok0 < p.T) ld(tok0, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
+    for (uint tok = tok0; tok < p.T; tok++) {
+        float decay = expf_(ng), bt = nb, vt = nvv;
+        [[unroll]] for (uint e = 0; e < 4 * NC; e++) { gk[e] = nk4[e / 4][e % 4]; gq[e] = nq4[e / 4][e % 4]; }
         if (tok + 1 < p.T) ld(tok + 1, kh, vh, j, s, nk4, nq4, ng, nb, nvv);
-        precise float sk = 0.0, oq = 0.0;
-        [[unroll]] for (uint e = 0; e < 4 * NC; e++) { r[e] *= decay; sk = fma(r[e], kk[e], sk); }
-        // One state row per subgroup (L == SGS): the native reduction instead of 4 dynamic shuffles (FAST_SUM, as warp_sum).
-        if (FAST_SUM && L == SGS) sk = subgroupAdd(sk);
-        else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) sk += subgroupShuffleXor(sk, off);
-        float d = bt * (vt - sk);
-        if (uint64_t(OO) != 0) {
-            [[unroll]] for (uint e = 0; e < 4 * NC; e++) { r[e] = fma(d, kk[e], r[e]); oq = fma(r[e], qv[e], oq); }
-            if (FAST_SUM && L == SGS) oq = subgroupAdd(oq);
-            else [[unroll]] for (uint off = L >> 1; off > 0; off >>= 1) oq += subgroupShuffleXor(oq, off);
-            if (s == 0) OO.v[tok * p.nv * p.dv + vh * p.dv + j] = oq * p.scale;
-        } else {
-            [[unroll]] for (uint e = 0; e < 4 * NC; e++) r[e] = fma(d, kk[e], r[e]);
-        }
-        if ((tok % SNAP_STRIDE) == 0u && tok + 1 < p.T && (tok / SNAP_STRIDE) < p.nsnap)
-            [[unroll]] for (uint i = 0; i < NC; i++) FV4(uint64_t(p.snap)).v[((tok / SNAP_STRIDE) * p.nv * p.dv * dk + row) / 4 + s + L * i] = vec4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+        step(tok, L, s, vh, j, dk, row, decay, bt, vt);
     }
-    [[unroll]] for (uint i = 0; i < NC; i++) FV4(uint64_t(SS)).v[row / 4 + s + L * i] = vec4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+    [[unroll]] for (uint i = 0; i < NC; i++) FV4(uint64_t(SS)).v[row / 4 + s + L * i] = vec4(gr[4 * i], gr[4 * i + 1], gr[4 * i + 2], gr[4 * i + 3]);
 }
