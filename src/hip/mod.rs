@@ -774,10 +774,17 @@ impl Gpu {
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (mut c, mut rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
+        // The hyper-connection read's pair (`hsc`) on a quantized x runs one row a warp whatever the family is set
+        // to: its few wide rows (256 x 8192) are 16 blocks of work at 2 rows a warp, and a block no longer repeats
+        // the quantization, so twice the blocks is all gain. gfx1100, 3 tokens: 29.9 us a launch at 2 rows, 23.3 at 1.
+        if hsc != 0.0 && xq != 0 {
+            rpw = 1;
+            c.grid_dim.0 = w.rows.div_ceil(c.block_dim.0 as usize / 32) as u32;
+        }
         // gemvn caches one x row per token in shared memory; when that exceeds the block's limit, run a token at a time.
         if xq == 0 && c.shared_mem_bytes as usize > self.max_smem {
             c.shared_mem_bytes = per;
@@ -1466,12 +1473,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // `gemvq2` with hc_silu fused into the store of `a` (the kernels' hsc, blockIdx.z 0 only): the quantized
         // store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
         // The launch is sized for `a`, so it must be the larger matrix; the float GEMV has no hsc.
         if Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || sc == 0.0 { return Ok(false); }
-        self.gemvq_pair(a, x, a.cols, 0, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, sc)?;
+        self.gemvq_pair(a, x, a.cols, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, sc)?;
         Ok(true)
     }
 
@@ -1554,8 +1561,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, 0u64, hc as i32);
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
         Ok(())
     }
 
@@ -2013,14 +2020,16 @@ impl Backend for Gpu {
 
     // The two fused hyper-connection kernels of `kernels.cu` that CUDA uses, with the bits of the unfused pair: one
     // launch fewer each (~3.5 us of dispatch gap on gfx1151).
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         if cnt == 0 {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
-            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps);
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt);
+        launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
         Ok(())
     }
+
+    fn hc_norm_xq(&self) -> bool { true }
 
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }

@@ -4624,8 +4624,9 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
 // grid = (hc, tokens), block 512, block (c, t) on stream c of token t. It adds `out` to its stream, then runs
 // rms_norm's code on it. `out` is cleared (clear) by the last block of the token to finish (ticket counter `cnt`,
 // which that block puts back to 0), so no block clears it while another still reads it.
+// xq not null: the norm also goes there as quant_xq writes tokens of hc * n, with rms_norm's code for it.
 extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj, const float* w, float* xn, int n, int hc,
-                                         int clear, float eps, unsigned int* cnt) {
+                                         int clear, float eps, unsigned int* cnt, signed char* xq) {
     int c = blockIdx.x, t = blockIdx.y;
     float* xr = r + ((size_t)t * hc + c) * n;
     float* ot = out + (size_t)t * n;
@@ -4644,12 +4645,29 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         for (; i < n; i += 256) s += xr[i] * xr[i];
     }
     float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
-    int i = threadIdx.x, bd = blockDim.x;
-    for (; i + 3 * bd < n; i += 4 * bd) {
-        float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
-        o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+    if (xq) {
+        int row = t * hc + c;
+        signed char* q = xq + (size_t)row * n;
+        float* qd = (float*)(xq + (size_t)gridDim.y * hc * n) + row * (n / 32);
+        for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+            int i = i0 + threadIdx.x * 8;
+            unsigned m = __ballot_sync(0xffffffff, i < n);
+            if (i >= n) continue;
+            float4 a = *(const float4*)(xr + i), b = *(const float4*)(xr + i + 4);
+            float4 wa = *(const float4*)(w + i), wb = *(const float4*)(w + i + 4);
+            a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
+            b = make_float4(b.x * sc * wb.x, b.y * sc * wb.y, b.z * sc * wb.z, b.w * sc * wb.w);
+            *(float4*)(o + i) = a; *(float4*)(o + i + 4) = b;
+            quant8(a, b, i, q, qd, m);
+        }
+    } else {
+        int i = threadIdx.x, bd = blockDim.x;
+        for (; i + 3 * bd < n; i += 4 * bd) {
+            float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
+            o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+        }
+        for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
     }
-    for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
     if (!clear) return;
     __shared__ unsigned int ticket;
     __threadfence();
