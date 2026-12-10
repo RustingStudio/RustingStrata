@@ -7,7 +7,7 @@ use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -18,13 +18,13 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 95] = [
+pub(crate) const KERNELS: [&str; 98] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
-    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_q4", "ink_attn_merge",
-    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
+    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
+    "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
 
 pub use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, GEMM_BM, GpuTensor};
@@ -51,17 +51,27 @@ pub(crate) struct InkFlags {
     attn_q8_shared: bool,
     /// `STRATA_DS_ATTN_Q8_HD128=0` disables specialized Q8 decode.
     attn_q8_hd128: bool,
+    /// GQA-combined decode attention (`ink_attn_128_g3`) when `nh == 3 nkv`, and the warp-strided chunk merge
+    /// (`ink_attn_merge_ws`); opt-in with `STRATA_DS_ATTN_G3=1`, unset keeps the per-head kernel and the old merge
+    /// order. HIP only today (see `hip::ink_attn`), so this default is false everywhere.
+    pub(crate) attn_g3: bool,
+    /// Flash-style WMMA prefill attention (`ink_attn_prefill_128_wm`) on the f16 cache; opt-in with
+    /// `STRATA_DS_ATTN_WM=1`, unset keeps `ink_attn_prefill_128_kp16`. HIP only today (see
+    /// `hip::ink_attn_prefill`), default false.
+    pub(crate) attn_wm: bool,
 }
 
 impl InkFlags {
-    pub(crate) fn from_parts(fast: Option<&str>, multi: bool, ctrl: Option<&str>, attn_old: Option<&str>, attn_kp4: Option<&str>) -> Self {
+    pub(crate) fn from_parts(fast: Option<&str>, multi: bool, ctrl: Option<&str>, attn_old: Option<&str>,
+                             attn_kp4: Option<&str>, attn_g3: Option<&str>, attn_wm: Option<&str>) -> Self {
         let on = |v: Option<&str>, default: bool| v.map_or(default, |v| v != "0");
         let fast = match fast {
             None | Some("auto") => multi,
             Some("0") => false,
             Some(_) => true,
         };
-        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_tc: std::env::var_os("STRATA_DS_ATTN_TC").is_some_and(|v| v != "0"), attn_q8_shared: false, attn_q8_hd128: false }
+        Self { fast, ctrl_tile: on(ctrl, fast), attn_old: on(attn_old, false), attn_kp4: on(attn_kp4, false), attn_tc: std::env::var_os("STRATA_DS_ATTN_TC").is_some_and(|v| v != "0"), attn_q8_shared: false, attn_q8_hd128: false,
+               attn_g3: on(attn_g3, false), attn_wm: on(attn_wm, false) }
     }
     fn with_cuda_q8(mut self, shared: Option<&str>, decode: Option<&str>) -> Self {
         self.attn_q8_shared = shared != Some("0");
@@ -78,6 +88,8 @@ impl InkFlags {
             std::env::var("STRATA_CTRL_TILE").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_OLD").ok().as_deref(),
             std::env::var("STRATA_DS_ATTN_KP4").ok().as_deref(),
+            std::env::var("STRATA_DS_ATTN_G3").ok().as_deref(),
+            std::env::var("STRATA_DS_ATTN_WM").ok().as_deref(),
         );
         flags.with_cuda_q8(
             std::env::var("STRATA_DS_ATTN_Q8_SHARED").ok().as_deref(),
@@ -173,6 +185,8 @@ pub struct Gpu {
     tk_out: std::sync::OnceLock<CudaSlice<[i32; 2]>>,
     /// Recorded graphs by `Backend::graph` key.
     graphs: std::sync::Mutex<HashMap<u64, Graph>>,
+    /// Set while `graph` is recording `f` on the stream.
+    capturing: AtomicBool,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
@@ -237,9 +251,9 @@ pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_s
 fn parse_kv_mode(s: &str) -> u32 {
     match s {
         "q2" => 3, "q4" => 2, "q8" => 1,
-        "turbo4" | "turboquant" => 4,
-        "turbo3" => 5,
-        "turbo2" => 6,
+        "turbo4" | "turboquant" | "4" => 4,
+        "turbo3" | "3" => 5,
+        "turbo2" | "2" => 6,
         _ => 0,
     }
 }
@@ -248,9 +262,9 @@ pub fn kv_k_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_K") { return parse_kv_mode(&s); }
     if let Ok(s) = std::env::var("STRATA_KV") {
         return match s.as_str() {
-            "turbo4-3" | "turbo4v3" => 4, "turbo4-2" | "turbo4v2" => 4,
-            "turbo3-2" | "turbo3v2" => 5,
-            other => parse_kv_mode(other),
+            "turbo4v3" | "turbo4v2" => 4, "turbo3v2" => 5,
+            // "a-b" is a K/V pair ("f16-q8", the legacy "turbo4-3"): each side through the name table.
+            other => match other.split_once('-') { Some((k, _)) => parse_kv_mode(k), None => parse_kv_mode(other) },
         };
     }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
@@ -260,9 +274,8 @@ pub fn kv_v_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_V") { return parse_kv_mode(&s); }
     if let Ok(s) = std::env::var("STRATA_KV") {
         return match s.as_str() {
-            "turbo4-3" | "turbo4v3" => 5, "turbo4-2" | "turbo4v2" => 6,
-            "turbo3-2" | "turbo3v2" => 6,
-            other => parse_kv_mode(other),
+            "turbo4v3" | "turbo3v2" => 5, "turbo4v2" => 6,
+            other => match other.split_once('-') { Some((_, v)) => parse_kv_mode(v), None => parse_kv_mode(other) },
         };
     }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
@@ -419,7 +432,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
 fn attn_prefill_smem(hd: usize) -> usize { attn_prefill_smem_bk(hd, FA_BK) }
 
 /// `attn_prefill_smem` for a K/V tile depth of `bk` keys (16 on Turing at head_dim 256, else `FA_BK`).
-pub(crate) fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
+pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
     let pq = hd + ATTN_SMEM_PAD;
     2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
 }
@@ -441,6 +454,10 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
     const C: usize = 32;
     (g * hd + 4 * hd + g * C + 3 * g) * 4
 }
+
+/// Shared memory one `ink_attn_prefill_128_wm` launch requests: the FA tile at its fixed shapes (64 queries,
+/// 32 keys, head_dim 128) plus the f32 score staging and the 64 x 32 relative-bias rows.
+pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
@@ -515,11 +532,13 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
         else if name.starts_with("gemvn") || name.starts_with("gemvr") { "gemvn_*" }
         else if name.starts_with("mla_attn") { "mla_attn*" }
+        else if name.starts_with("ink_attn_prefill_128_wm") { "ink_attn_prefill_128_wm" }
         else { return None };
     let need = match family {
         // One entry point, hd 256, G up to 16 (32 KiB at 16).
         "attn_prefill_gather" => attn_prefill_gather_smem(16, 256),
         "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
+        "ink_attn_prefill_128_wm" => INK_WM_SMEM,
         "attn_decode_gqa*" => {
             let hd = name["attn_decode_gqa".len()..].trim_start_matches('4');
             let hd = hd.strip_prefix('_')?.parse::<usize>().ok()?;
@@ -849,7 +868,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1512,6 +1531,7 @@ impl Backend for Gpu {
             tk_part: Default::default(),
             tk_out: Default::default(),
             graphs: Default::default(),
+            capturing: Default::default(),
             ring,
             marks: Default::default(),
             done,
@@ -1777,7 +1797,9 @@ impl Backend for Gpu {
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        self.capturing.store(true, Relaxed);
         let r = f();
+        self.capturing.store(false, Relaxed);
         let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
         r?;
         let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
@@ -1791,6 +1813,7 @@ impl Backend for Gpu {
         self.graphs.lock().unwrap().insert(key, Graph(g));
         Ok(())
     }
+    fn capturing(&self) -> bool { self.capturing.load(Relaxed) }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         self.graphs.lock().unwrap().remove(&key);
         Ok(())
@@ -2876,12 +2899,12 @@ mod tests {
     }
 
     /// M1-T5, CPU-only: the loaded name list drops `gemmi_*`/`gemmis_*` only on a device where kernels.cu compiles
-    /// them out. 469 names today (sm_80), 397 on sm_70.
+    /// them out. 545 names today (sm_80), 473 on sm_70.
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 593);
-        assert_eq!(sm70.len(), 521);
+        assert_eq!(sm80.len(), 596);
+        assert_eq!(sm70.len(), 524);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2894,7 +2917,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 569);
+        assert_eq!(tu11x.len(), 572);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -2911,6 +2934,7 @@ mod tests {
         assert_eq!(super::dyn_shmem_need("attn_prefill_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
         // attn_prefill_gather: G * hd queries, four warp partials, G * 32 scores and weights, three G words.
         assert_eq!(super::dyn_shmem_need("attn_prefill_gather"), Some(("attn_prefill_gather", super::attn_prefill_gather_smem(16, 256))));
+        assert_eq!(super::dyn_shmem_need("ink_attn_prefill_128_wm"), Some(("ink_attn_prefill_128_wm", super::INK_WM_SMEM)));
         // attn_decode_gqa: 8 query slices per head group, plus 2 chunks of 32 K and V positions at head_dim 128/256.
         assert_eq!(super::dyn_shmem_need("attn_decode_gqa_64"), Some(("attn_decode_gqa*", 2048)));
         assert_eq!(super::dyn_shmem_need("attn_decode_gqa_128"), Some(("attn_decode_gqa*", 36864)));
@@ -3081,26 +3105,30 @@ mod tests {
     #[test]
     fn ink_flags_parse_ctrl_tile() {
         // One card: the default is the old kernels (greedy output must match main).
-        let one = super::InkFlags::from_parts(None, false, None, None, None);
-        assert!(!one.fast && !one.ctrl_tile && !one.attn_old && !one.attn_kp4);
+        let one = super::InkFlags::from_parts(None, false, None, None, None, None, None);
+        assert!(!one.fast && !one.ctrl_tile && !one.attn_old && !one.attn_kp4 && !one.attn_g3 && !one.attn_wm);
         // Two cards: `auto` turns the fast kernels on.
-        let two = super::InkFlags::from_parts(None, true, None, None, None);
+        let two = super::InkFlags::from_parts(None, true, None, None, None, None, None);
         assert!(two.fast && two.ctrl_tile && !two.attn_old && !two.attn_kp4);
         // Explicit opt-in/opt-out and per-kernel overrides.
-        assert!(super::InkFlags::from_parts(Some("1"), false, None, None, None).fast);
-        assert!(!super::InkFlags::from_parts(Some("0"), true, None, None, None).fast);
-        assert!(!super::InkFlags::from_parts(None, true, Some("0"), None, None).ctrl_tile);
-        let old = super::InkFlags::from_parts(None, true, None, Some("1"), None);
+        assert!(super::InkFlags::from_parts(Some("1"), false, None, None, None, None, None).fast);
+        assert!(!super::InkFlags::from_parts(Some("0"), true, None, None, None, None, None).fast);
+        assert!(!super::InkFlags::from_parts(None, true, Some("0"), None, None, None, None).ctrl_tile);
+        let old = super::InkFlags::from_parts(None, true, None, Some("1"), None, None, None);
         assert!(old.attn_old && !old.attn_kp4);
-        let kp4 = super::InkFlags::from_parts(None, true, None, None, Some("1"));
+        let kp4 = super::InkFlags::from_parts(None, true, None, None, Some("1"), None, None);
         assert!(kp4.attn_kp4 && !kp4.attn_old);
-        let off = super::InkFlags::from_parts(None, true, Some("0"), Some("0"), Some("0"));
+        assert!(super::InkFlags::from_parts(None, true, None, None, None, Some("1"), None).attn_g3);
+        assert!(super::InkFlags::from_parts(None, true, None, None, None, None, Some("1")).attn_wm);
+        assert!(!super::InkFlags::from_parts(None, true, None, None, None, Some("0"), None).attn_g3);
+        assert!(!super::InkFlags::from_parts(None, true, None, None, None, None, Some("0")).attn_wm);
+        let off = super::InkFlags::from_parts(None, true, Some("0"), Some("0"), Some("0"), None, None);
         assert!(!off.ctrl_tile && !off.attn_old && !off.attn_kp4);
     }
     #[test]
     fn ink_q8_dispatch_respects_formats_shapes_and_precedence() {
         use super::{InkFlags, InkPrefillKernel as P};
-        let mut flags = InkFlags::from_parts(None, false, None, None, None);
+        let mut flags = InkFlags::from_parts(None, false, None, None, None, None, None);
         assert!(!flags.attn_q8_shared && !flags.attn_q8_hd128);
         for (shared, decode, want_shared, want_decode) in [
             (None, None, true, true), (Some("1"), Some("1"), true, true),
