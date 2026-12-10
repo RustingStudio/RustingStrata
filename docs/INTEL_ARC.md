@@ -1,0 +1,54 @@
+# Intel Arc (Vulkan)
+
+Tested: Arc A770 16 GB (DG2, 512 EUs), Mesa 26.2.5 (also the system Mesa), Qwen3-class MoE `Qwen4-35B-A3B` (IQ2_S / IQ2_XXS /
+IQ3_XXS experts, Q4_K / Q6_K / Q8_0 dense, every expert in VRAM), `--backend vulkan`, `--gpu`.
+
+| | Before the Arc port | Now |
+|---|---|---|
+| Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
+| Decode | 9 tok/s | ~39 tok/s |
+
+llama.cpp (Vulkan, same GPU and model): decode 30-34 tok/s. KL divergence of this engine against llama.cpp on 3 x 512
+tokens: 0.0244 +- 0.0015.
+
+## What differs from the other Vulkan devices
+
+- No `shaderFloat64`: the kernels that use `double` have `_nofp64` variants (`tools/gen_spirv.sh` builds both).
+  The runtime picks them.
+- `gemmi_mm` / `gemm_f_mm`: llama.cpp-style tiled GEMMs (512 invocations, 4x4 per invocation, subgroup 8). Their summation
+  order equals `gemmi_dp` / `gemm_f_dp`, so results are the same.
+- Subgroup sizes: the GEMMs use the smallest (8), the deltanet 16 (a SIMD32 kernel spills), `rms_norm` etc. 32.
+- `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
+  indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
+  every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.
+- The MoE down projection and combine run as two dispatches (`fuse_down` off): the fused kernel was slower here.
+- The hyper-connection read norms and quantizes in one dispatch (`rms_norm_streams_xq`).
+
+## Environment flags
+
+| Flag | Default on Intel | |
+|---|---|---|
+| `STRATA_VK_FAST_SUM` | 1 | native `subgroupAdd` in `warp_sum`; 0 = CUDA butterfly order |
+| `STRATA_VK_MM` / `STRATA_VK_MM_SG` | 1 / 8 | llama.cpp-style GEMMs and their subgroup size |
+| `STRATA_VK_FUSE_DOWN` | 0 | fused MoE down + combine |
+| `STRATA_VK_NORM_STREAMS` / `STRATA_VK_NORM_XQ` | 1 / 1 | hyper-connection norm in one dispatch / with quantization |
+| `STRATA_VK_GEMV_WGS` | 128 | row splitting of short GEMVs |
+| `STRATA_VK_DELTA_SG` / `STRATA_VK_DELTA_NC` | 16 / 2 | deltanet subgroup size / chunks (1, 4 and 8 were slower) |
+| `STRATA_VK_SPV_DIR` | - | directory of `<kernel>.spv` that replace the built-in ones (kernel development) |
+
+Profiling: `STRATA_NO_GRAPH=1 STRATA_VK_PROF=1` prints per-kernel times; `STRATA_VK_TRACE=file` writes every dispatch
+of each flush (label, microseconds, gap before it, host wall clock per flush); `STRATA_VK_HOSTTIME=1` prints the time
+the host waited for the GPU and worked between flushes; `STRATA_VK_STATS=1` prints the compiler statistics (instructions,
+SENDs, spills) of every pipeline. `INTEL_DEBUG=cs MESA_SHADER_CACHE_DISABLE=true` dumps the ISA (over 100 MB).
+
+## Measured limits (do not retry)
+
+Decode on this GPU is a chain of ~1550 small dependent dispatches per token (about 2.5 us dispatch + barrier each, 1.5 ms
+in total) reading ~1.9 GB, at a third to a half of the memory bandwidth. Measured and not worth it: other row splits and
+workgroup sizes of `gemv_q` (128 / 256 / 512 lanes), more rows per subgroup, the llama.cpp Q4_K layout, 16-byte header
+loads, loop unrolling, shared-memory x, shuffle-free Q6_K loads, prefetching the next weights into L2 (slower), a fused
+hyper-connection mix + quantization (slower), MTP draft heads (slower), n-gram speculation (no gain on non-repeating text;
+70 tok/s on a repeating prompt).
+With a row of 2048 columns even llama.cpp's own Q4_K shader reaches only ~236 GB/s on this GPU (295 GB/s with 14336 columns).
+
+Known limit: `moe_mailbox_round_trip` (CPU expert mailbox) cannot work on Arc.
