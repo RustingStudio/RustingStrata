@@ -227,6 +227,8 @@ pub enum Template {
     /// Recursive Flint: `<|system|>`/`<|user|>`/`<|assistant|>`/`<|observation|>` turns and compact
     /// `<tool_call>name<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
     Flint,
+    /// MiniCPM5 uses a BOS token and `<function name="...">` calls with named `<param>` elements.
+    MiniCpm5,
     /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
     /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
     /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
@@ -239,6 +241,7 @@ const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the 
 const JSON_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const JSON_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 const TAG: &str = "<tool_call>";
+const MINICPM5_CALL: &str = "<function name=\"";
 
 const DS_TOOLS_HEAD: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
 const DS_TOOLS_TAIL: &str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
@@ -522,6 +525,155 @@ fn split_think<'a>(m: &'a Msg, c: &'a str) -> (&'a str, &'a str) {
     (r.trim_start_matches('\n'), c.rsplit("</think>").next().unwrap().trim_start_matches('\n'))
 }
 
+/// One native MiniCPM5 call. JSON-encode compound arguments to keep them intact in the conversation history.
+fn minicpm5_call(call: &Call) -> String {
+    let mut s = format!("<function name=\"{}\">", call.name);
+    if let Json::Obj(args) = &call.args {
+        for (key, val) in args {
+            let value = val.param();
+            s += &format!("<param name=\"{key}\">");
+            if value.contains(['<', '&', '\n']) || value.contains("]]>") {
+                s += "<![CDATA["; s += &value.replace("]]>", "]]]]><![CDATA[>"); s += "]]>";
+            } else { s += &value; }
+            s += "</param>";
+        }
+    }
+    s += "</function>";
+    s
+}
+
+/// Replace each separator with its call; retain text on both sides and append any remaining calls.
+fn minicpm5_content(content: &str, calls: &[Call]) -> String {
+    if calls.is_empty() { return content.to_string(); }
+    let mut parts = content.split("<tool_sep>");
+    let mut out = parts.next().unwrap_or("").to_string();
+    let mut remaining = calls.iter();
+    for part in parts {
+        if let Some(call) = remaining.next() { out += &minicpm5_call(call); }
+        out += part;
+    }
+    for call in remaining {
+        if !out.is_empty() { out.push('\n'); }
+        out += &minicpm5_call(call);
+    }
+    out
+}
+
+/// MiniCPM5's official template includes BOS and renders tool calls without a `<tool_call>` wrapper.
+fn render_minicpm5(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> String {
+    const HEAD: &str = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+    const TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
+    let mut s = String::from("<s>"); // Chat tokenization uses encode(), which does not add BOS.
+    let first_sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
+    if !tools.is_empty() {
+        let mut defs = HEAD.to_string();
+        for tool in tools { defs.push('\n'); defs += &tool.dump(); }
+        defs += TAIL;
+        let system = match first_sys {
+            Some(text) if text.contains("<tool_def_sep>") => text.replace("<tool_def_sep>", &defs),
+            Some(text) => format!("{text}\n\n{defs}"),
+            None => defs,
+        };
+        s += &format!("<|im_start|>system\n{system}<|im_end|>\n");
+    } else if let Some(text) = first_sys {
+        s += &format!("<|im_start|>system\n{text}<|im_end|>\n");
+    }
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role.as_str() {
+            "system" if i == 0 => {},
+            "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
+            "assistant" => {
+                let (reasoning, content) = split_think(m, &m.content);
+                let has_think_tags = content.contains("<think>") || content.contains("</think>");
+                let content = minicpm5_content(content, &m.calls);
+                s += "<|im_start|>assistant\n";
+                if !reasoning.is_empty() {
+                    s += &format!("<think>\n{}\n</think>\n\n{}", reasoning.trim_matches('\n'), content.trim_start_matches('\n'));
+                } else if !has_think_tags {
+                    s += "<think>\n\n</think>\n\n";
+                    s += content.trim_start_matches('\n');
+                } else { s += &content; }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                if i == 0 || msgs[i - 1].role != "tool" { s += "<|im_start|>user"; }
+                s += &format!("\n<tool_response>\n{}\n</tool_response>", m.content);
+                if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s += "<|im_end|>\n"; }
+            }
+            _ => {},
+        }
+    }
+    if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
+    s
+}
+
+fn parse_minicpm5_call<'a>(text: &'a str, tools: &[Json]) -> Option<((String, String), &'a str)> {
+    let (name, mut rest) = text.strip_prefix(MINICPM5_CALL)?.split_once("\">")?;
+    if name.is_empty() || name.contains(['<', '>', '"', '\r', '\n']) { return None; }
+    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
+        .map_or(&NULL, |f| f.get("parameters").get("properties"));
+    let mut args = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("</function>") {
+            return Some(((name.to_string(), Json::Obj(args).dump()), after));
+        }
+        let (key, raw) = rest.strip_prefix("<param name=\"")?.split_once("\">")?;
+        if key.is_empty() || key.contains(['<', '>', '"', '\r', '\n']) { return None; }
+        let prop = props.get(key);
+        let (parsed, after) = if raw.starts_with("<![CDATA[") {
+            let mut value = String::new();
+            let mut tail = raw;
+            while let Some(cdata) = tail.strip_prefix("<![CDATA[") {
+                let (part, after) = cdata.split_once("]]>")?;
+                value.push_str(part);
+                tail = after;
+            }
+            let parsed = if prop.get("type").as_str() == Some("string") {
+                Json::Str(value)
+            } else {
+                xml_value(&value, prop)
+            };
+            (parsed, tail.trim_start().strip_prefix("</param>")?)
+        } else {
+            let (value, after) = raw.split_once("</param>")?;
+            if value.contains("<param name=\"") || value.contains("</function>") { return None; }
+            (xml_value(value, prop), after)
+        };
+        args.push((key.to_string(), parsed));
+        rest = after;
+    }
+}
+
+fn minicpm5_calls(text: &str, tools: &[Json], finished_only: bool) -> Option<(String, Vec<(String, String)>)> {
+    // A leading reasoning block may contain examples of the tool syntax.
+    let from = if text.trim_start().starts_with("<think>") {
+        text.find("</think>")? + "</think>".len()
+    } else {
+        0
+    };
+    let mut content = text[..from].to_owned();
+    let mut rest = &text[from..];
+    let mut calls = Vec::new();
+    while let Some(start) = rest.find(MINICPM5_CALL) {
+        content.push_str(&rest[..start]);
+        match parse_minicpm5_call(&rest[start..], tools) {
+            Some((call, after)) => {
+                calls.push(call);
+                rest = after;
+            }
+            None if finished_only => {
+                rest = "";
+                break;
+            }
+            None => return None,
+        }
+    }
+    content.push_str(rest);
+    // The prefix may already have been sent in a stream. Preserve all text outside the tool markup.
+    (!calls.is_empty()).then_some((content, calls))
+}
+
 impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
@@ -530,6 +682,7 @@ impl Template {
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
             Some(s) if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") => Template::Qwen4 { effort: None },
+            Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
@@ -547,6 +700,7 @@ impl Template {
             if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { *s += "<|im_end|>\n"; }
         };
         match *self {
+            Template::MiniCpm5 => s += &render_minicpm5(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
@@ -667,13 +821,14 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { if let Template::Ds = self { DS_CALLS } else { TAG } }
+    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
 
-    /// Tool calls at the end of a reply: the text before them, and the name and arguments (JSON text) of each call.
+    /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
     // ponytail: a literal `<tool_call>` inside the thinking part makes the reply plain text; strip the think block
     // first if thinking with tools matters.
     pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+        if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
@@ -692,6 +847,7 @@ impl Template {
     /// The calls of a reply that broke off inside a later call (max_tokens, a stop string) or went on past its
     /// calls: those up to the last `</tool_call>`, the rest dropped. `None` when no call finished.
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+        if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
@@ -703,6 +859,7 @@ impl Template {
     /// when its `</parameter>` arrives. Other templates give finished calls only (DeepSeek and Flint none).
     // ponytail: rescans the whole reply each token (quadratic); fine for the size of a reply.
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
+        if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
@@ -902,6 +1059,11 @@ impl Hold {
     }
     /// The text not sent yet.
     pub fn rest(&self) -> &str { &self.text[self.sent..] }
+
+    /// Unsent text after complete tool markup was removed from a reply.
+    pub fn rest_of<'a>(&self, content: &'a str) -> &'a str {
+        content.strip_prefix(&self.text[..self.sent]).unwrap_or("")
+    }
 }
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
@@ -1115,6 +1277,86 @@ mod ds_tests {
         assert_eq!(c, vec![("f".to_string(), r#"{"s": "12", "n": [1, 2]}"#.to_string()), ("g".to_string(), "{}".to_string())]);
         assert!(Template::Ds.parse_calls("plain", &[]).is_none());
         assert!(Template::Ds.parse_calls("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod minicpm5_tests {
+    use super::*;
+
+    #[test]
+    fn render_includes_bos_and_the_requested_thinking_mode() {
+        let t = Template::MiniCpm5;
+        let m = [Msg::new("user", "Olá! 123456")];
+        assert_eq!(t.render(&m, &[], true, false, true), "<s><|im_start|>user\nOlá! 123456<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_eq!(t.render(&m, &[], false, false, true), "<s><|im_start|>user\nOlá! 123456<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    }
+
+    #[test]
+    fn parse_multiple_native_tool_calls_with_cdata() {
+        let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"},"n":{"type":"integer"}}}}}"#).unwrap();
+        let text = "First.\n<function name=\"run\"><param name=\"code\"><![CDATA[a < b\n</param>]]></param><param name=\"n\">3</param></function>\n<function name=\"run\"><param name=\"code\">second</param><param name=\"n\">7</param></function>";
+        let (content, calls) = Template::MiniCpm5.parse_calls(text, &[tool]).unwrap();
+        assert_eq!(content, "First.\n\n");
+        assert_eq!(calls.len(), 2);
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["code"], "a < b\n</param>");
+        assert_eq!(args["n"], 3);
+    }
+
+    #[test]
+    fn minicpm5_cdata_terminator_round_trips() {
+        let tool: Json = serde_json::from_str(r#"{"function":{"name":"run","parameters":{"properties":{"code":{"type":"string"}}}}}"#).unwrap();
+        let call = Call { name: "run".into(), args: Json::Obj(vec![("code".into(), Json::Str("a ]]> b <think>x</think>".into()))]) };
+        let xml = minicpm5_call(&call);
+        assert!(xml.contains("]]]]><![CDATA[>"));
+        let mut msg = Msg::new("assistant", "");
+        msg.calls.push(call);
+        let prompt = Template::MiniCpm5.render(&[msg], &[], false, false, false);
+        assert!(prompt.starts_with("<s><|im_start|>assistant\n<think>\n\n</think>\n\n<function"));
+        let text = format!("<think>ignore <function name=\"fake\"></function></think>\n{xml}");
+        let (_, calls) = Template::MiniCpm5.parse_calls(&text, &[tool]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["code"], "a ]]> b <think>x</think>");
+    }
+
+    #[test]
+    fn streaming_holds_native_function_markup() {
+        let t = Template::MiniCpm5;
+        let mut hold = Hold::new(true, vec![]).tagged(t.call_tag());
+        let mut visible = String::new();
+        for ch in "Hello\n<function name=\"run\"></function>".chars() { visible += hold.push(&ch.to_string()); }
+        assert_eq!(visible, "Hello\n");
+        assert!(hold.rest().starts_with("<function name=\""));
+        let (content, calls) = t.parse_calls(&hold.text, &[]).unwrap();
+        visible += hold.rest_of(&content);
+        assert_eq!(visible, content);
+        assert_eq!(calls[0].0, "run");
+    }
+
+    #[test]
+    fn minicpm5_keeps_prose_around_completed_calls() {
+        let template = Template::MiniCpm5;
+        let reply = "before\n<function name=\"first\"></function>\nmiddle\n<function name=\"second\"></function>\nafter";
+        let (content, calls) = template.parse_calls(reply, &[]).unwrap();
+        assert_eq!(content, "before\n\nmiddle\n\nafter");
+        assert_eq!(calls, [("first".into(), "{}".into()), ("second".into(), "{}".into())]);
+
+        let mut hold = Hold::new(true, vec![]).tagged(template.call_tag());
+        assert_eq!(hold.push(reply), "before\n");
+        assert_eq!(hold.rest_of(&content), "\nmiddle\n\nafter");
+        assert_eq!(template.partial_calls(&hold.text, &[]), calls);
+    }
+
+    #[test]
+    fn minicpm5_retains_finished_call_when_next_cdata_is_cut_off() {
+        let template = Template::MiniCpm5;
+        let reply = "<function name=\"first\"></function>\nlook\n<function name=\"second\"><param name=\"code\"><![CDATA[</function>";
+        assert!(template.parse_calls(reply, &[]).is_none());
+        let (content, calls) = template.finished_calls(reply, &[]).unwrap();
+        assert_eq!(content, "\nlook\n");
+        assert_eq!(calls, [("first".into(), "{}".into())]);
+        assert_eq!(template.partial_calls(reply, &[]), calls);
     }
 }
 

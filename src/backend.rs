@@ -773,6 +773,18 @@ pub trait Backend: Send {
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    /// MiniCPM5's biased selection and unbiased normalized weights for prefill rows.
+    fn minicpm5_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// MiniCPM5 selects sigmoid router scores plus bias, but weights the chosen experts with the unbiased scores.
+    fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
+    fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`

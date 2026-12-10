@@ -43,6 +43,22 @@ pub struct Model<'a> {
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
+/// Select with an optional ranking bias; the selected weights always use the unbiased probabilities.
+fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -> Vec<(usize, f32)> {
+    let top = match bias {
+        Some(bias) => {
+            assert_eq!(bias.len(), p.len(), "router bias length");
+            let selection: Vec<_> = p.iter().zip(bias).map(|(v, b)| v + b).collect();
+            ops::top_k(&selection, k)
+        }
+        None => ops::top_k(p, k),
+    };
+    let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103515625e-5);
+    let mut scale = 1.0 / sum;
+    if extra_scale != 0.0 { scale *= extra_scale; }
+    top.into_iter().map(|e| (e, p[e] * scale)).collect()
+}
+
 impl Model<'_> {
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
     /// evictable page cache and is not counted, so models larger than RAM still load.
@@ -212,10 +228,15 @@ impl<'a> Model<'a> {
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
-                let out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
+                let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
                 }).collect();
+                if self.cfg.arch == "minicpm5_moe" {
+                    for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
+                        for (v, g) in y.iter_mut().zip(gate) { *v *= ops::sigmoid(g); }
+                    }
+                }
                 self.mm(&self.t(il, "attn_output.weight"), &rot(&out), &OnceCell::new())
             }
         }
@@ -254,7 +275,8 @@ impl<'a> Model<'a> {
         if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
         let c = &self.cfg;
         let q = OnceCell::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter().map(|p| self.route_logits(p)).collect();
+        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
+            .map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -1157,7 +1179,10 @@ impl<'a> Model<'a> {
         let qg = self.mv(&self.t(il, "attn_q.weight"), h);
         let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
         let v = self.mv(&self.t(il, "attn_v.weight"), h);
-        let out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        if self.cfg.arch == "minicpm5_moe" {
+            for (v, g) in out.iter_mut().zip(self.mv(&self.t(il, "attn_gate.weight"), h)) { *v *= ops::sigmoid(g); }
+        }
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(&out))
     }
 
@@ -1175,17 +1200,19 @@ impl<'a> Model<'a> {
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
-        let (qn, kn) = (self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"));
+        let norms = if c.arch == "minicpm5_moe" { None } else { Some((self.f(il, "attn_q_norm.weight"), self.f(il, "attn_k_norm.weight"))) };
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
-            ops::rms_norm(&qg[i * qs..i * qs + hd], &qn, c.eps, qh);
+            if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
+            else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
             if use_rope { self.rope(qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
-            ops::rms_norm(&kraw[i * hd..(i + 1) * hd], &kn, c.eps, kh);
+            if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
+            else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
         kc.extend_from_slice(&k);
@@ -1252,7 +1279,7 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_logits(self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
     }
 
     /// `route` from the router's output `p`.
@@ -1263,11 +1290,16 @@ impl<'a> Model<'a> {
         } else {
             ops::softmax(&mut p);
         }
-        let top = ops::top_k(&p, c.n_expert_used);
-        let sum = top.iter().map(|&e| p[e]).sum::<f32>().max(6.103515625e-5);
-        let mut scale = 1.0 / sum;
-        if c.expert_weights_scale != 0.0 { scale *= c.expert_weights_scale; }
-        top.into_iter().map(|e| (e, p[e] * scale)).collect()
+        select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
+    }
+
+    /// MiniCPM5's selection bias is stored separately for each layer.
+    fn route_layer_logits(&self, il: usize, mut p: Vec<f32>) -> Vec<(usize, f32)> {
+        let c = &self.cfg;
+        if c.arch != "minicpm5_moe" { return self.route_logits(p); }
+        for v in &mut p { *v = ops::sigmoid(*v); }
+        let bias = self.f(il, "exp_probs_b.bias");
+        select_experts(&p, Some(&bias), c.n_expert_used, c.expert_weights_scale)
     }
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
@@ -1340,6 +1372,16 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
 mod tests {
     use super::*;
     use crate::testutil::make_qwen3;
+
+    #[test]
+    fn minicpm5_selection_bias_does_not_change_expert_weights() {
+        let route = select_experts(&[0.1, 0.8, 0.4], Some(&[1.0, 0.0, -0.2]), 2, 3.66);
+        assert_eq!(route.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((route[0].1 - 3.66 * 0.1 / 0.9).abs() < 1e-6);
+        assert!((route[1].1 - 3.66 * 0.8 / 0.9).abs() < 1e-6);
+        let plain = select_experts(&[0.1, 0.8, 0.4], None, 2, 0.0);
+        assert_eq!(plain.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2]);
+    }
 
     fn w_str(b: &mut Vec<u8>, s: &str) { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
 

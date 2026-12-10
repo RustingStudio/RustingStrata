@@ -812,7 +812,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2540,6 +2540,23 @@ impl Backend for Gpu {
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
         launch!(self, "router_topk", cfg((t as u32, 1), 32, 0), p, n as i32, k as i32, extra_scale, ids, wts, sigmoid as i32);
+        Ok(())
+    }
+
+    fn minicpm5_router_topk(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && k <= 32 && bias != 0, "MiniCPM5 router: {n} experts, top {k}, bias {bias}");
+        launch!(self, "minicpm5_router_topk", cfg((t as u32, 1), 32, 0), p, bias, n as i32, k as i32, extra_scale, ids, wts);
+        Ok(())
+    }
+
+    fn minicpm5_moe_route(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 512 && k <= 32 && bias != 0, "MiniCPM5 route: {n} experts, top {k}, bias {bias}");
+        launch!(self, "minicpm5_moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, 1i32, hid, hmin, bias);
+        Ok(())
+    }
+
+    fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "minicpm5_sigmoid_mul", cfg((n.div_ceil(256) as u32, 1), 256, 0), x, gate, n as i32);
         Ok(())
     }
 

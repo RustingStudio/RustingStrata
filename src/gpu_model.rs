@@ -139,7 +139,7 @@ enum Mixer {
         snap: Option<(Buf, Buf, Buf, Buf, Buf)>,
     },
     /// `kc`, `vc`: the KV cache per slot.
-    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: GpuTensor, kn: GpuTensor, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -174,7 +174,7 @@ struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
 
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
-    Moe { router: GpuTensor, shared: Option<Shared> },
+    Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
 }
 
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
@@ -988,6 +988,10 @@ impl<'a> GpuModel<'a> {
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
+        if m.cfg.arch == "minicpm5_moe" {
+            ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
+            ensure!(k == 0, "MiniCPM5 currently requires --mtp 0");
+        }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
@@ -1119,7 +1123,10 @@ impl<'a> GpuModel<'a> {
             } else {
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
-                    qn: lt(il, "attn_q_norm.weight")?, kn: lt(il, "attn_k_norm.weight")?, o: lt(il, "attn_output.weight")?,
+                    qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
+                    kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
+                    gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
+                    o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
@@ -1140,7 +1147,7 @@ impl<'a> GpuModel<'a> {
                         up: lt(il, "ffn_up_shexp.weight")?, down: lt(il, "ffn_down_shexp.weight")?,
                     })
                 } else { None };
-                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared }
+                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
             } else {
                 Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
             };
@@ -1286,8 +1293,9 @@ impl<'a> GpuModel<'a> {
                         q: lt(il, "attn_q.weight")?,
                         k: lt(il, "attn_k.weight")?,
                         v: lt(il, "attn_v.weight")?,
-                        qn: lt(il, "nextn.enorm.weight")?,
-                        kn: lt(il, "nextn.hnorm.weight")?,
+                        qn: Some(lt(il, "nextn.enorm.weight")?),
+                        kn: Some(lt(il, "nextn.hnorm.weight")?),
+                        gate: None,
                         o: lt(il, "attn_output.weight")?,
                         kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                         vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
@@ -1571,7 +1579,8 @@ impl<'a> GpuModel<'a> {
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
+            // MiniCPM5 interleaves independent slots without a shared row forward for prefill or decode.
+            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && c.arch != "minicpm5_moe" => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
                 let cap = ns.min(pf_rows).min(128);
                 let rows = pf_rows;
@@ -1785,6 +1794,8 @@ impl<'a> GpuModel<'a> {
     }
 
     fn verify_gemm(&self, nt: usize) -> bool {
+        // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
+        if self.serial_decode_only() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }
@@ -2029,6 +2040,9 @@ impl<'a> GpuModel<'a> {
     pub fn batch_cap(&self) -> usize { if self.parts().all(|p| p.bt.is_some()) { self.bt.as_ref().map_or(0, |b| b.cap) } else { 0 } }
 
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
+
+    /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
+    pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
 
 
 
@@ -4760,7 +4774,26 @@ impl<'a> GpuModel<'a> {
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
                 }
+                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                    ensure!(self.rows.is_empty() && nt == 1 && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "MiniCPM5 currently supports single-slot, non-speculative decode only");
+                    g.batch(&mut || {
+                        mv2(q, k, "qg", "kraw")?;
+                        mv(v, "h", ne, "v", kv)?;
+                        mv(gate, "h", ne, "q", nh * hd)
+                    })?;
+                    if use_rope {
+                        g.rope_neox(p("qg"), hd, nh, nh, c.n_rot, rope, c.rope_base)?;
+                        g.rope_neox(p("kraw"), hd, nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                    }
+                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, 1, step, hd)?;
+                    g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, 1, 0, 0, 0, 0, 0)?;
+                    g.sigmoid_mul(p("att"), p("q"), nh * hd)?;
+                    mv(o, "att", nh * hd, "mix", ne)?;
+                }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;
@@ -4937,7 +4970,7 @@ impl<'a> GpuModel<'a> {
                     }
                     return Ok(p("ye"));
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let kt = nt * k;
                     let ids = self.ids.addr();
@@ -4994,7 +5027,10 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     }
-                    let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin);
+                    let route = || match bias {
+                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
+                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
+                    };
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
                     // Gyro decode 33.6 -> 33.9 tok/s (6 alternated runs, all 6 won).
