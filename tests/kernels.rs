@@ -2364,6 +2364,60 @@ fn router_topk_sigmoid_matches_cpu() {
     }
 }
 
+/// MiniCPM5 ranks with a bias but weights with the unbiased sigmoid probabilities, and gates attention separately.
+#[test]
+fn minicpm5_cuda_router_and_gate_match_cpu() {
+    let (n, k, t) = (17usize, 4usize, 3usize);
+    let logits = xs(t * n);
+    let bias: Vec<f32> = (0..n).map(|i| ((i * 7 % n) as f32 - 8.0) * 0.12).collect();
+    for (bk, gpu) in common::backends() {
+        if bk != "cuda" { continue; }
+        let g = &*gpu;
+        let (dl, db) = (up(g, &logits), up(g, &bias));
+        let table = up(g, &(0..n as i32).collect::<Vec<_>>());
+        let step = up(g, &[0i32, 1]);
+        let (ids, slots) = (g.zeros::<i32>(t*k).unwrap(), g.zeros::<i32>(t*k).unwrap());
+        let (weights, wh) = (g.zeros::<f32>(t*k).unwrap(), g.zeros::<f32>(t*k).unwrap());
+        g.minicpm5_moe_route(dl.addr(), db.addr(), n, k, 1.5, table.addr(), ids.addr(), weights.addr(), slots.addr(), wh.addr(),
+                             0, 0, 0, 0, step.addr(), t, 0, 0, 0).unwrap();
+        let (got_ids, got_slots) = (down::<i32>(g, &ids), down::<i32>(g, &slots));
+        let (got_w, got_wh) = (down::<f32>(g, &weights), down::<f32>(g, &wh));
+        let (prefill_ids, prefill_w) = (g.zeros::<i32>(t*k).unwrap(), g.zeros::<f32>(t*k).unwrap());
+        g.minicpm5_router_topk(dl.addr(), db.addr(), n, k, 1.5, prefill_ids.addr(), prefill_w.addr(), t).unwrap();
+        assert_eq!(down::<i32>(g, &prefill_ids), got_ids);
+        for (a, b) in down::<f32>(g, &prefill_w).iter().zip(&got_w) { assert!((a-b).abs() < 1e-6); }
+        for row in 0..t {
+            let p: Vec<f32> = logits[row*n..(row+1)*n].iter().map(|&v| 1.0/(1.0+(-v).exp())).collect();
+            let mut top: Vec<usize> = (0..n).collect();
+            top.sort_by(|&a, &b| (p[b]+bias[b]).total_cmp(&(p[a]+bias[a])).then(a.cmp(&b)));
+            top.truncate(k);
+            let sum: f32 = top.iter().map(|&i| p[i]).sum();
+            let mut want: Vec<_> = top.into_iter().map(|i| (i as i32, 1.5*p[i]/sum)).collect();
+            let mut got: Vec<_> = (0..k).map(|j| (got_ids[row*k+j], got_w[row*k+j])).collect();
+            want.sort_by_key(|x| x.0);
+            got.sort_by_key(|x| x.0);
+            for ((gi, gw), (wi, ww)) in got.iter().zip(&want) {
+                assert_eq!(gi, wi, "expert id row {row}");
+                assert!((gw-ww).abs() < 1e-5, "weight row {row}");
+            }
+        }
+        assert_eq!(got_ids, got_slots);
+        assert_eq!(got_w, got_wh);
+        // A missing scale means 1.0, and tiny probabilities use the same denominator clamp as decode.
+        let tiny = up(g, &vec![-30.0f32; t*n]);
+        g.minicpm5_router_topk(tiny.addr(), db.addr(), n, k, 0.0, prefill_ids.addr(), prefill_w.addr(), t).unwrap();
+        let expected = (1.0f32 / (1.0 + 30.0f32.exp())) / 6.103515625e-5;
+        for w in down::<f32>(g, &prefill_w) { assert!((w-expected).abs() < expected*1e-4, "tiny probability: {w} vs {expected}"); }
+        let x = xs(33);
+        let gate = xs(37)[4..].to_vec();
+        let (dx, dg) = (up(g, &x), up(g, &gate));
+        g.sigmoid_mul(dx.addr(), dg.addr(), x.len()).unwrap();
+        for ((a, &v), &z) in down::<f32>(g, &dx).iter().zip(&x).zip(&gate) {
+            assert!((a - v / (1.0 + (-z).exp())).abs() < 1e-6);
+        }
+    }
+}
+
 /// `idx_score` (GigaChat 4 indexer) bit for bit against the host sum in the same order, on a shape with partial tiles.
 #[test]
 fn idx_score_matches_cpu() {

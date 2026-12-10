@@ -1,27 +1,63 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
 use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
-/// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
-/// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
+/// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
+/// intentional preservation cases below; a request llama.cpp rejects must be rejected too.
 #[test]
 fn prompts_match_llama_cpp() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
     // Json keeps key order, which the prompt depends on (serde_json's map sorts keys).
     let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
-    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next"] {
+    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next", "minicpm5"] {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
             // Qwen's own template drops a system message after the first two; ours keeps it in place (#143).
             if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
+            // Preserve structured MiniCPM5 arguments instead of llama.cpp's lossy Jinja string conversion.
+            if case == "value_types" && matches!(tpl, Template::MiniCpm5) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
-                Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }
+                // llama-server applies BOS when tokenizing, but MiniCPM5's renderer writes it explicitly.
+                Some(w) => { let q = q.unwrap(); let expected = if name == "minicpm5" { format!("<s>{w}") } else { w.to_owned() }; assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), expected, "{name} {case}") }
                 None => assert!(q.is_err(), "{name} {case} should be rejected"),
             }
         }
     }
+}
+
+#[test]
+fn minicpm5_tool_separators_preserve_history() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("minicpm5-extra-requests.json")).unwrap() else { panic!() };
+    let want: serde_json::Value = serde_json::from_str(&read("minicpm5-extra.json")).unwrap();
+    let tpl = Template::detect(Some(&read("minicpm5.jinja")));
+    for (case, body) in reqs {
+        let q = chat_request(body.dump().as_bytes()).unwrap();
+        let prompt = tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true);
+        // The reference drops `middle` and `after`; keep them around the two calls instead.
+        let reference = want[&case].as_str().unwrap();
+        assert!(!reference.contains("middle") && !reference.contains("after<|im_end|>"));
+        assert!(prompt.contains("before<function name=\"get_weather\">"), "{prompt}");
+        assert!(prompt.contains("</function>middle<function name=\"get_time\">"), "{prompt}");
+        assert!(prompt.contains("</function>after<|im_end|>"), "{prompt}");
+        assert!(!prompt.contains("<tool_sep>"));
+    }
+}
+
+#[test]
+fn minicpm5_structured_tool_arguments_survive_history() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    let body = &reqs.iter().find(|(name, _)| name == "value_types").unwrap().1;
+    let q = chat_request(body.dump().as_bytes()).unwrap();
+    let prompt = Template::MiniCpm5.render(&q.messages, &q.tools, false, false, true);
+    assert!(prompt.contains(r#"<param name="n">None</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="l">[1, "é\u0001"]</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="o">{"b": 1, "a": 2}</param>"#), "{prompt}");
 }
 
 #[test]
@@ -743,9 +779,8 @@ fn serve_slot_save_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
-/// GPU-gated: skipped unless `STRATA_MODEL` names a model and `STRATA_TEST_BACKENDS` asks for cuda (the GPU windows set
-/// both).
+/// Concurrent chat requests through the CUDA server. MiniCPM5 uses six slots to cover prompt admission above
+/// STEP_ROWS, and compares each reply against the same prompt sent on its own.
 #[test]
 fn serve_parallel_smoke() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -757,12 +792,22 @@ fn serve_parallel_smoke() {
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
+    let minicpm5 = {
+        let gguf = rusting_strata::gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
+        gguf.get("general.architecture").unwrap().as_str() == Some("minicpm5_moe")
+    };
+    let slots = if minicpm5 { 6 } else { 2 };
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+    command
         .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", &addr])
-        .spawn().unwrap();
-    let result = (|| -> Result<Vec<String>, String> {
+        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
+    if minicpm5 {
+        command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"])
+            .env("STRATA_VERIFY_GEMM", "1");
+    }
+    let mut p = command.spawn().unwrap();
+    let result = (|| -> Result<_, String> {
         // The listener opens before the model is loaded: wait until `/health` answers 200.
         let mut up = false;
         for _ in 0..3000 {
@@ -776,26 +821,56 @@ fn serve_parallel_smoke() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !up { return Err("server did not become healthy within 300 s".into()) }
-        let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
         let ask = |i: usize| -> String {
+            let body = if minicpm5 {
+                let start = 1 + 30 * i;
+                let end = start + 19;
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": format!("List the consecutive integers from {start} through {end}, separated by commas.")}],
+                    "chat_template_kwargs": {"enable_thinking": false},
+                    "temperature": 0,
+                    "max_tokens": 80,
+                }).to_string()
+            } else {
+                r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#.to_owned()
+            };
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
             write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut s = String::new();
             c.read_to_string(&mut s).unwrap();
-            format!("request {i}: {s}")
+            s
         };
-        Ok(std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
-            .into_iter().map(|t| t.join().unwrap()).collect()))
+        let serial: Vec<_> = if minicpm5 { (0..slots).map(ask).collect() } else { Vec::new() };
+        let start = std::sync::Barrier::new(slots);
+        let concurrent: Vec<_> = std::thread::scope(|sc| {
+            let start = &start;
+            (0..slots).map(|i| sc.spawn(move || {
+                start.wait();
+                ask(i)
+            })).collect::<Vec<_>>().into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        Ok((serial, concurrent))
     })();
     #[cfg(unix)]
     let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
     let _ = p.kill();
     let _ = p.wait();
-    let replies = result.unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(replies.len(), 2);
-    for r in replies {
+    let (serial, concurrent) = result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(concurrent.len(), slots);
+    for r in serial.iter().chain(&concurrent) {
         assert!(r.contains("200 OK"), "{r}");
         assert!(r.contains("\"choices\""), "{r}");
+    }
+    let content = |reply: &str| -> String {
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let response: serde_json::Value = serde_json::from_str(body).unwrap();
+        response["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+    };
+    for (i, (single, grouped)) in serial.iter().zip(&concurrent).enumerate() {
+        let expected = content(single);
+        assert!(!expected.is_empty(), "slot {i} returned no text");
+        assert_eq!(content(grouped), expected, "slot {i}");
     }
 }
 

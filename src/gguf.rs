@@ -1084,6 +1084,59 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
 mod tests {
     use super::*;
 
+    #[test]
+    fn minicpm5_rejects_incompatible_gate_router_and_bias_at_load() {
+        use crate::config::ModelConfig;
+
+        const GATE: &str = "blk.0.attn_gate.weight";
+        const ROUTER: &str = "blk.0.ffn_gate_inp.weight";
+        const BIAS: &str = "blk.0.exp_probs_b.bias";
+        let meta = [
+            ("general.architecture", Value::Str("minicpm5_moe".into())),
+            ("minicpm5_moe.block_count", Value::U32(1)),
+            ("minicpm5_moe.embedding_length", Value::U32(64)),
+            ("minicpm5_moe.attention.head_count", Value::U32(1)),
+            ("minicpm5_moe.attention.head_count_kv", Value::U32(1)),
+            ("minicpm5_moe.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("minicpm5_moe.expert_count", Value::U32(4)),
+            ("minicpm5_moe.expert_used_count", Value::U32(2)),
+            ("minicpm5_moe.expert_gating_func", Value::U32(2)),
+            ("minicpm5_moe.expert_weights_norm", Value::Bool(true)),
+        ].into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let tensors = [
+            ("token_embd.weight", vec![64, 8]),
+            ("blk.0.attn_norm.weight", vec![64]),
+            (GATE, vec![64, 64]),
+            (ROUTER, vec![64, 4]),
+            (BIAS, vec![4]),
+        ].into_iter().map(|(name, dims)| {
+            (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
+        }).collect();
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None };
+        assert!(ModelConfig::from_gguf(&gguf).is_ok());
+
+        let bias = gguf.tensors.get_mut(BIAS).unwrap();
+        bias.dims[0] = 3;
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert selection bias has shape [3], expected [4]"), "{error}");
+
+        let bias = gguf.tensors.get_mut(BIAS).unwrap();
+        bias.dims[0] = 4;
+        bias.ty = 30; // BF16 is not uploaded as F32 for the CUDA router.
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert selection bias must be F32 or F16"), "{error}");
+
+        gguf.tensors.get_mut(BIAS).unwrap().ty = 0;
+        gguf.tensors.get_mut(ROUTER).unwrap().dims[1] = 3;
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("expert router has shape [64, 3], expected [64, 4]"), "{error}");
+
+        gguf.tensors.get_mut(ROUTER).unwrap().dims[1] = 4;
+        gguf.tensors.get_mut(GATE).unwrap().dims[1] = 32;
+        let error = ModelConfig::from_gguf(&gguf).unwrap_err().to_string();
+        assert!(error.contains("attention gate has shape [64, 32], expected [64, 64]"), "{error}");
+    }
+
     /// A GGUF v3 file of F32 tensors of `bytes` bytes each, laid out in `order`, as `(name, bytes)`.
     fn write_gguf(path: &Path, tensors: &[(&str, usize)]) {
         let mut b = Vec::new();

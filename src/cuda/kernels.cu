@@ -6395,6 +6395,54 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 // j < k gets the j-th expert's id and weight. The n <= 32 * TOPK_R logits stay in registers (lane holds
 // i = lane + 32 r).
 #define TOPK_R 16
+// MiniCPM5 ranks sigmoid(logit)+bias but combines experts with sigmoid(logit), without the bias.
+__device__ void minicpm5_topk_warp(const float* p, const float* bias, int n, int k, float extra_scale, int lane, int& id, float& w) {
+    float prob[TOPK_R], score[TOPK_R];
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        prob[r] = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        score[r] = i < n ? prob[r] + bias[i] : -INFINITY;
+    }
+    unsigned taken = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0;
+    for (int j = 0; j < k; j++) {
+        unsigned bk = 0, bi = 0xffffffffu;
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            unsigned key = ink_f2key(score[r]);
+            if (i < n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        unsigned mk = warp_max_u(bk);
+        bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+#else
+        unsigned mk = __reduce_max_sync(0xffffffff, bk);
+        bi = __reduce_min_sync(0xffffffff, bk == mk ? bi : 0xffffffffu);
+#endif
+        float selected = 0.0f;
+        if ((bi & 31) == lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        selected = __shfl_sync(0xffffffff, selected, bi & 31);
+        if (lane == j) { id = bi; mine = selected; }
+        sum += selected;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+extern "C" __global__ void minicpm5_sigmoid_mul(float* x, const float* gate, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= sigmoid(gate[i]);
+}
+
+extern "C" __global__ void minicpm5_router_topk(const float* p, const float* bias, int n, int k, float extra_scale, int* ids, float* wts) {
+    int row = blockIdx.x, lane = threadIdx.x & 31, id;
+    float weight;
+    minicpm5_topk_warp(p + (size_t)row * n, bias, n, k, extra_scale, lane, id, weight);
+    if (lane < k) { ids[(size_t)row * k + lane] = id; wts[(size_t)row * k + lane] = weight; }
+}
+
 __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int lane, int& id, float& w, int sigmoid) {
     float v[TOPK_R];
 #pragma unroll
@@ -6472,6 +6520,43 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
         int id;
         float w;
         topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
+        if (lane < k) {
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (pid && t == T - 1) pid[lane] = id;
+            if (s < 0) miss = 1;
+        }
+    }
+    __syncthreads();
+    // No CPU part and so no flag to raise: nobody reads this layer's words (R2 of issue #34).
+    if (!mb) return;
+    if (threadIdx.x == 0) mb[1] = T;  // also read by routing() after the token
+    // No miss: nobody waits on this layer. Raise only the skip flag, without the ~4 us system fence.
+    if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
+    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
+}
+
+// Same mailbox and host-share path with MiniCPM5 biased expert selection.
+extern "C" __global__ void minicpm5_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
+                                     float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
+                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin, const float* bias) {
+    __shared__ int miss;
+    int lane = threadIdx.x & 31, kt = k * T;
+    unsigned int seq = step[1];
+    if (threadIdx.x == 0) miss = 0;
+    __syncthreads();
+    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
+        int id;
+        float w;
+        minicpm5_topk_warp(p + (size_t)t * n, bias, n, k, extra_scale, lane, id, w);
         int s = lane < k ? table[id] : 0;
         unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
         int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;

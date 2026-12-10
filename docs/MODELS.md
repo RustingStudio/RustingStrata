@@ -11,6 +11,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | Qwen3-Next | `qwen3next` | same | sampling | |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same | sampling | |
 | Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same | sampling | pass the first shard |
+| [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
@@ -29,7 +30,7 @@ The rows from Gemma 4 down have their own forward:
 - The chat page of one server loads them like the other models.
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
-Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, Kolibri 1.1,
+Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
 GigaChat 4 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
@@ -62,6 +63,19 @@ types.
 - `Gyro-S-TQ1_0` (TQK6, TQK7) is tested on CPU, CUDA and Vulkan. `Qwen3.8-Flash-Next-Gyro-S-TQ1_0` is a 58 GB file.
 - `Gyro-M-TQ2_0` (TQ2_T) has the same layout but was not run here.
 - Gyro-L (TQP5 to TQP7) is not supported yet.
+
+## MiniCPM5-15B-A2.5B
+
+Download a GGUF from [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and start, for example:
+
+```bash
+rustingstrata serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf --ctx 8192 --mtp 0
+```
+
+The current MiniCPM5 GPU implementation requires CUDA; Vulkan and HIP are not implemented for this architecture.
+The model is text-only. The server processes each slot's prompt separately and interleaves individual decode steps. Speculative
+decoding (MTP, n-grams or the separate DSpark draft model) is not implemented for MiniCPM5. For split GGUFs, pass the
+first shard.
 
 ## Qwen models
 
