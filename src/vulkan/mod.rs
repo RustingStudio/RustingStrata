@@ -1167,8 +1167,7 @@ impl Backend for Vk {
         let margin = self.0.margin.load(std::sync::atomic::Ordering::Relaxed);
         if margin > 0 && bytes >= 1 << 20 && !self.0.igpu {
             let (free, _) = self.mem_info()?;
-            ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into the \
-                {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+            crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(self.buf(bytes, DEVICE)?.0)
     }
@@ -1263,11 +1262,22 @@ impl Backend for Vk {
     }
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
-        let mut st = self.0.st();
-        let (b, _) = st.find(dst.addr(), dst.len())?;
-        let cb = self.0.cb(&mut st)?;
-        unsafe { self.0.dev.cmd_fill_buffer(cb, b, 0, vk::WHOLE_SIZE, 0) };
-        self.0.barrier(cb, false);
+        // Only `dst`'s own bytes: it may be a slice of a larger buffer (the prefill slab at the top of the expert
+        // arena under --chunk dynamic), and filling the whole buffer wiped the resident experts.
+        let len = dst.len();
+        if len == 0 { return Ok(()); }
+        let tail = len % 4;
+        {
+            let mut st = self.0.st();
+            let (b, o) = st.find(dst.addr(), len)?;
+            ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
+            if len >= 4 {
+                let cb = self.0.cb(&mut st)?;
+                unsafe { self.0.dev.cmd_fill_buffer(cb, b, o, (len - tail) as u64, 0) };
+                self.0.barrier(cb, false);
+            }
+        }
+        if tail > 0 { self.htod(&[0u8; 3][..tail], dst, len - tail)?; }
         Ok(())
     }
 

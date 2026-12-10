@@ -204,8 +204,7 @@ impl Gpu {
         let margin = self.margin.load(std::sync::atomic::Ordering::Relaxed);
         if margin > 0 && bytes >= 1 << 20 {
             let (free, _) = self.mem_info()?;
-            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
-                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+            crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(())
     }
@@ -1742,7 +1741,7 @@ impl Backend for Gpu {
         let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
         anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
-                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, 0i32);  // no tile skip on HIP
         Ok(())
     }
 

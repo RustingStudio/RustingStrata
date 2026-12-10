@@ -1092,6 +1092,14 @@ impl Gpu {
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
+            // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
+            // new allocation (which may reuse it in stream order): holding both while growing (a short prompt, then
+            // a full chunk) needs old + new above the margin, more than the lazy scratch reserve leaves. No sync, so
+            // this also holds inside a graph capture.
+            if self.margin.load(Relaxed) > 0 && q8.0.len() >= 1 << 20 {
+                q8.0 = self.stream.alloc_zeros::<u8>(1)?;
+                q8.1 = None;
+            }
             self.check_floor(need)?;  // grows with the prompt: rows x (cols + scales)
             q8.0 = self.stream.alloc_zeros::<u8>(need)?;
         }
@@ -1280,8 +1288,7 @@ impl Gpu {
         let margin = self.margin.load(Relaxed);
         if margin > 0 && bytes >= 1 << 20 {
             let (free, _) = self.mem_info()?;
-            anyhow::ensure!(bytes + margin <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would \
-                cut into the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+            crate::backend::check_margin(bytes, free, margin)?;
         }
         Ok(())
     }
@@ -2338,8 +2345,12 @@ impl Backend for Gpu {
         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
         let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
+        // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
+        // launch so one process (and the kernel test) can compare both.
+        let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
-            q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
+            q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }
 

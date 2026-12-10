@@ -140,12 +140,14 @@ pub(crate) mod dev {
     /// Frees the GPUs and everything uploaded to them; the next `get` opens them again from the environment. For a
     /// server that changes models: call it once the model that used them is dropped.
     pub fn free() {
-        let mut on = OPEN.lock().unwrap();
-        *DEV.lock().unwrap() = Dev::default();
+        // Runs from `Drop` too: after a worker panicked (a lost device) the locks are poisoned, and a second panic
+        // here would abort the process instead of letting the first error end it.
+        let mut on = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        *DEV.lock().unwrap_or_else(|e| e.into_inner()) = Dev::default();
         *on = None;
         // A load that never sets one (before the architecture is known) keeps the other families' old budget.
-        MARGIN.lock().unwrap().clear();
-        *RESERVE.lock().unwrap() = 0;
+        MARGIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     }
     /// The share of `free` bytes of VRAM that `STRATA_DS_GPU_FRACTION` gives to the weights: one value, or
     /// `small,large` with `small` for a card that has less than 8 GB free.

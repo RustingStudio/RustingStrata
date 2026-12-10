@@ -179,6 +179,18 @@ pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Or
 /// See `set_margin_floor`.
 pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
 
+/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
+/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
+/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
+    if bytes + margin <= free { return Ok(()) }
+    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+        the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
+    Ok(())
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -845,7 +857,17 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, device_order};
+    use super::{check_devices, check_margin, device_order};
+
+    /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
+    #[test]
+    fn margin_floor_lets_small_buffers_dip_into_half_the_margin() {
+        const M: usize = 1 << 20;
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
 
     #[test]
     fn hip_refuses_a_device_split_and_nothing_else() {

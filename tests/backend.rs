@@ -14,6 +14,12 @@ fn memory_ops_round_trip() {
         assert_eq!(g.get::<f32>(&b, 0, 4).unwrap(), [0.0, 1.0, 2.0, 3.0]);
         g.memset(&a).unwrap();
         assert_eq!(g.get::<f32>(&a, 0, 8).unwrap(), [0.0; 8]);
+        // A slice clears only its own bytes (issue 348: Vulkan cleared the whole buffer and wiped the experts).
+        g.put(&[1u8; 32], &a, 0).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 8, 14, a.clone())).unwrap();
+        let mut want = [1u8; 32];
+        want[8..22].fill(0);
+        assert_eq!(g.get::<u8>(&a, 0, 32).unwrap(), want, "{bk}");
         assert!(g.put(&[0f32; 9], &a, 0).is_err(), "a copy past the end must fail");
         let (free, total) = g.mem_info().unwrap();
         assert!(free > 0 && free <= total);
