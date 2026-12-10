@@ -1541,6 +1541,10 @@ impl Vk {
                     format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
                 "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                "gemm_f_mm" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64)
+                }
                 "gemmi_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
