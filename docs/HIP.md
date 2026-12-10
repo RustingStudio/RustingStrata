@@ -357,6 +357,7 @@ Environment variables for tests and tuning.
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
+| `STRATA_KPROF=1` | Times every launch (no capture, one wait per launch) and prints the per-kernel table at exit. |
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
