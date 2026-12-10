@@ -141,6 +141,12 @@ struct Engine {
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
     temp: f32,
+    /// Sampling temperature while the model is inside `<think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    think_temp: Option<f32>,
+    /// Sampling temperature after `</think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    answer_temp: Option<f32>,
     /// Sample only from the K most likely tokens (0 = all).
     #[arg(long, default_value_t = 0)]
     top_k: usize,
@@ -1050,7 +1056,7 @@ impl Engine {
         })
     }
     fn sampler(&self) -> Sampler {
-        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed),
+        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
             presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: self.repeat_penalty,
             last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
@@ -4660,6 +4666,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
     let (mut saw_close, mut tail) = (false, String::new());
+    // A dynamic temperature follows the think/answer phase even without a budget.
+    let base_temp = smp.temp;
+    // Restore the request/base temperature even if any error path returns from the body.
+    let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
+    let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
+    smp.temp = smp.phase_temp(in_think, base_temp);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
@@ -4667,14 +4679,16 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let s = tok.decode(&out[start..])?;
         let mut stop = false;
         if !s.ends_with('\u{fffd}') {
-            if budget > 0 && !saw_close {
+            if track_think && !saw_close {
                 tail.push_str(&s);
                 while tail.len() > 64 {
                     let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
                     tail.drain(..c);
                 }
+                let was = in_think;
                 if !in_think && tail.contains("<think>") { in_think = true; }
                 if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+                if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
             }
             stop = emit(&s)?;
             start = out.len();
@@ -4777,6 +4791,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             in_think = false;
             saw_close = true;
+            smp.temp = smp.phase_temp(false, base_temp);
         }
     }
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
@@ -4791,6 +4806,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
+    })();
+    // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
+    // must start again from the request/server temperature, not the last phase temperature.
+    smp.temp = base_temp;
+    result
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
@@ -6115,6 +6135,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
+            smp.think_temp = req.think_temperature.or(smp.think_temp);
+            smp.answer_temp = req.answer_temperature.or(smp.answer_temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
             smp.top_p = req.top_p.unwrap_or(smp.top_p);
             smp.min_p = req.min_p.unwrap_or(smp.min_p);
@@ -6127,7 +6149,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             smp.dry_allowed = req.dry_allowed_length.unwrap_or(smp.dry_allowed);
             if smp.dry_mult > 0.0 { smp.dry_breakers = dry_breakers(tok, name); }
             smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
-            say!("sampling: temp={} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.top_k, smp.top_p, smp.min_p,
+            say!("sampling: temp={} think_temp={:?} answer_temp={:?} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.think_temp, smp.answer_temp, smp.top_k, smp.top_p, smp.min_p,
                 smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
             if req.seed.is_some() { smp.rng = seed(req.seed); }
             smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {

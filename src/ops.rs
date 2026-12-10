@@ -151,6 +151,11 @@ pub struct Sampler {
     pub in_tool: bool,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
+    /// Temperature while inside `<think>` and after `</think>`; `None` keeps `temp` for that phase.
+    #[doc(hidden)]
+    pub think_temp: Option<f32>,
+    #[doc(hidden)]
+    pub answer_temp: Option<f32>,
 }
 
 /// DRY looks back this many reply tokens, and matches at most this long.
@@ -161,7 +166,12 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None }
+            hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None }
+    }
+
+    /// The temperature for the current phase: the phase's own value, else `base` (the request's or the server's).
+    pub fn phase_temp(&self, in_think: bool, base: f32) -> f32 {
+        if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
@@ -369,6 +379,20 @@ mod tests {
         assert_eq!(Sampler { temp: 1.0, top_k: 1, min_p: 0.01, ..Sampler::greedy() }.cands(&l).len(), 1);
         let mut s = Sampler { temp: 1.0, min_p: 0.3, rng: 7, ..Sampler::greedy() };
         assert!((0..200).all(|_| s.pick(&l).unwrap() < 2));
+    }
+
+    #[test]
+    fn phase_temperature_follows_the_think_state() {
+        let mut s = Sampler::greedy();
+        s.temp = 0.2;
+        assert_eq!(s.phase_temp(true, 0.2), 0.2);
+        assert_eq!(s.phase_temp(false, 0.2), 0.2);
+        s.think_temp = Some(0.9);
+        s.answer_temp = Some(0.6);
+        assert_eq!(s.phase_temp(true, 0.2), 0.9);
+        assert_eq!(s.phase_temp(false, 0.2), 0.6);
+        s.think_temp = None;
+        assert_eq!(s.phase_temp(true, 0.2), 0.2);
     }
 
     #[test]

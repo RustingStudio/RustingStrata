@@ -713,6 +713,9 @@ pub struct ChatRequest {
     /// `chat_template_kwargs.preserve_thinking`; the server's `--preserve-thinking` when absent.
     pub preserve_thinking: Option<bool>,
     pub temperature: Option<f32>,
+    /// Temperature inside `<think>` / after `</think>` (OpenAI extension; overrides the server's flags).
+    pub think_temperature: Option<f32>,
+    pub answer_temperature: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
@@ -817,7 +820,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
-        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
+        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
         min_p: num("min_p", |f| (0.0..=1.0).contains(&f), "a number in [0, 1]")?,
         presence_penalty: num("presence_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
@@ -1704,5 +1707,16 @@ mod stats_tests {
         s.efforts = vec!["none".into(), "low".into()];
         s.unload(None);
         assert!(s.efforts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod phase_request_tests {
+    #[test]
+    fn chat_request_parses_phase_temperatures() {
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"think_temperature":0.9,"answer_temperature":0.6}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
     }
 }
