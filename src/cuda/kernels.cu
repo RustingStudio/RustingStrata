@@ -5737,8 +5737,8 @@ extern "C" __global__ void __launch_bounds__(128) ink_attn_128_q4(const float*, 
 #endif
 
 // The merge sums the chunk partials of one head, in the per-thread chunk order CUDA's greedy outputs are pinned
-// to. It stays live on CUDA and on HIP's old-kernel paths (STRATA_DS_FAST_KERNELS=0, STRATA_DS_ATTN_OLD=1,
-// STRATA_DS_ATTN_G3=0); HIP's fast decode runs the scan warp-strided in ink_attn_merge_ws below.
+// to. It is the default on all backends, CUDA's and HIP's old-kernel paths alike; HIP runs the scan warp-strided
+// in ink_attn_merge_ws below only with STRATA_DS_ATTN_G3=1.
 extern "C" __global__ void ink_attn_merge(const float* sc, const float* gate, float* out, int chunks, int hd) {
     int h = blockIdx.x, t = threadIdx.x;
     const float* p = sc + (size_t)h * chunks * (hd + 2);
@@ -5754,8 +5754,8 @@ extern "C" __global__ void ink_attn_merge(const float* sc, const float* gate, fl
 }
 
 // ink_attn_merge with the chunk scan warp-strided: four warps, a quarter of the chunks each, four dims a thread.
-// The same partials in another summation order, so another last-bit result: HIP's fast decode default, off with
-// STRATA_DS_ATTN_G3=0.
+// The same partials in another summation order, so another last-bit result: HIP's fast decode only with
+// STRATA_DS_ATTN_G3=1.
 extern "C" __global__ void ink_attn_merge_ws(const float* sc, const float* gate, float* out, int chunks, int hd) {
     int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
     __shared__ float red[4], oacc[4][128];
