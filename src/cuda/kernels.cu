@@ -8497,6 +8497,112 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_select(const float* score
     }
 }
 
+#if STRATA_HIP
+// ---- qsa_select's cell lists for a decode or verify step, on every CU ----
+// qsa_select is one block a row, so a step of 1 to 3 rows selects on 1 to 3 CUs and its time grows with the context.
+// Here block (g, r) of a (G, rows) grid, G <= QSEL_G, owns slice g of row r's competing blocks [lo, nb). A block
+// cannot wait for another one, so every round of the radix select that the slices must agree on is a launch:
+// qsa_sel_hist with d = 0, 1, 2 (digits of 10, 11 and 11 bits from the top), qsa_sel_count, qsa_sel_write, all with
+// the same grid and block = 1024. thr, kk and the cells are qsa_select's, whatever the digit widths.
+// `scr`: QSEL_ROW ints a row.
+// - [d * 2048 ..): the row's histogram of digit d. All zero between calls: qsa_sel_write clears them.
+// - [QSEL_PUB + 2 * d ..): (thr, kk) once digit d is known.
+// - [QSEL_CNT + 2 * g ..): how many of slice g's scores are above thr, and how many equal it.
+constexpr int QSEL_G = 256, QSEL_PUB = 3 * 2048, QSEL_CNT = QSEL_PUB + 8, QSEL_ROW = QSEL_CNT + 2 * QSEL_G;
+
+// The row of this block (blockIdx.y): its position, its competing blocks [lo, *nb) as qsa_select has them, and this
+// block's slice [*i0, *i1) of them. False for a dense row.
+__device__ __forceinline__ bool qsel_slice(const int* step, int r0, int top, int win, int* pos, int* nb, int* i0, int* i1) {
+    *pos = step[0] + r0 + blockIdx.y; *nb = (*pos + 1) / 4;
+    int lo = win > 0 && *pos + 1 > win ? (*pos + 1 - win + 3) / 4 : 0, n = *nb - lo, sl = (n + gridDim.x - 1) / gridDim.x;
+    *i0 = min(*nb, lo + blockIdx.x * sl); *i1 = min(*nb, *i0 + sl);
+    return n > top;
+}
+
+// thr and *kk of the radix select once digit d is known, from the row's finished histogram of that digit: the highest
+// bin whose count, with the bins above it, reaches kk (qsa_select's walk). Every block of the row computes the same
+// values; block 0 leaves them in `row` for the next launch, which starts from them.
+__device__ unsigned qsel_digit(int* row, int d, int top, int* kk) {
+    __shared__ int sbin, skk;
+    unsigned thr = d ? (unsigned)row[QSEL_PUB + 2 * d - 2] : 0u;
+    int k = d ? row[QSEL_PUB + 2 * d - 1] : top;
+    const int* h = row + d * 2048;
+    int b = 2047 - 2 * threadIdx.x, tot, e = block_scan(h[b] + h[b - 1], &tot);  // 2 bins a thread, from the top
+    if (e < k && e + h[b] + h[b - 1] >= k) {  // true for one thread
+        bool first = e + h[b] >= k;
+        sbin = first ? b : b - 1; skk = k - (first ? e : e + h[b]);
+    }
+    __syncthreads();
+    thr |= (unsigned)sbin << (22 - 11 * d); *kk = skk;
+    if (blockIdx.x == 0 && threadIdx.x == 0) { row[QSEL_PUB + 2 * d] = thr; row[QSEL_PUB + 2 * d + 1] = skk; }
+    return thr;
+}
+
+// Adds this slice's histogram of digit d, over the scores that match the digits above it, to the row's.
+extern "C" __global__ void __launch_bounds__(1024) qsa_sel_hist(const float* score, int* scr, const int* step, int r0, int nbs, int top,
+                                                                int win, int d) {
+    __shared__ int hist[2048];
+    int pos, nb, i0, i1, kk, tid = threadIdx.x, sh = 22 - 11 * d;
+    if (!qsel_slice(step, r0, top, win, &pos, &nb, &i0, &i1)) return;
+    const unsigned* u = (const unsigned*)score + (size_t)blockIdx.y * nbs;
+    int* row = scr + blockIdx.y * QSEL_ROW;
+    unsigned thr = d ? qsel_digit(row, d - 1, top, &kk) : 0u, hi = d ? ~0u << (sh + 11) : 0u;
+    for (int b = tid; b < 2048; b += blockDim.x) hist[b] = 0;
+    __syncthreads();
+    for (int i = i0 + tid; i < i1; i += blockDim.x) if ((u[i] & hi) == thr) atomicAdd(&hist[(u[i] >> sh) & 2047], 1);
+    __syncthreads();
+    for (int b = tid; b < 2048; b += blockDim.x) if (hist[b]) atomicAdd(&row[d * 2048 + b], hist[b]);
+}
+
+// Counts this slice's scores above and equal to the final thr.
+extern "C" __global__ void __launch_bounds__(1024) qsa_sel_count(const float* score, int* scr, const int* step, int r0, int nbs, int top,
+                                                                 int win) {
+    int pos, nb, i0, i1, kk, gt = 0, eq = 0, tg, te;
+    if (!qsel_slice(step, r0, top, win, &pos, &nb, &i0, &i1)) return;
+    const unsigned* u = (const unsigned*)score + (size_t)blockIdx.y * nbs;
+    int* row = scr + blockIdx.y * QSEL_ROW;
+    unsigned thr = qsel_digit(row, 2, top, &kk);
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) { gt += u[i] > thr; eq += u[i] == thr; }
+    block_scan(gt, &tg);
+    block_scan(eq, &te);
+    if (threadIdx.x == 0) { row[QSEL_CNT + 2 * blockIdx.x] = tg; row[QSEL_CNT + 2 * blockIdx.x + 1] = te; }
+}
+
+// Writes this slice's selected cells where qsa_select puts them (its mw = 0 output; block 0 adds the tail and the
+// count), and clears the row's histograms for the next call.
+extern "C" __global__ void __launch_bounds__(1024) qsa_sel_write(const float* score, int* sel, int* scr, const int* step, int r0, int nbs,
+                                                                 int top, int sst, int win) {
+    int pos, nb, s0, s1, tid = threadIdx.x, g = blockIdx.x, bg, be, tg, te;
+    sel += (size_t)blockIdx.y * sst;
+    if (!qsel_slice(step, r0, top, win, &pos, &nb, &s0, &s1)) {
+        if (g == 0 && tid == 0) sel[0] = -1;
+        return;
+    }
+    const unsigned* u = (const unsigned*)score + (size_t)blockIdx.y * nbs;
+    int* row = scr + blockIdx.y * QSEL_ROW;
+    unsigned thr = (unsigned)row[QSEL_PUB + 4];
+    int kk = row[QSEL_PUB + 5];
+    // The selections of the slices before this one, then qsa_select's ordered compaction inside the slice.
+    block_scan(tid < g ? row[QSEL_CNT + 2 * tid] : 0, &bg);
+    block_scan(tid < g ? row[QSEL_CNT + 2 * tid + 1] : 0, &be);
+    int cs = (s1 - s0 + blockDim.x - 1) / blockDim.x, i0 = min(s1, s0 + tid * cs), i1 = min(s1, i0 + cs), gt = 0, eq = 0;
+    for (int i = i0; i < i1; i++) { gt += u[i] > thr; eq += u[i] == thr; }
+    gt = bg + block_scan(gt, &tg);
+    eq = be + block_scan(eq, &te);
+    for (int i = i0; i < i1; i++) {
+        if (u[i] > thr || (u[i] == thr && eq < kk)) {
+            int o = gt + min(eq, kk);
+            for (int m = 0; m < 4; m++) sel[1 + 4 * o + m] = 4 * i + m;
+        }
+        gt += u[i] > thr; eq += u[i] == thr;
+    }
+    if (g) return;
+    for (int p = 4 * nb + tid; p <= pos; p += blockDim.x) sel[1 + 4 * top + p - 4 * nb] = p;
+    if (tid == 0) sel[0] = 4 * top + pos + 1 - 4 * nb;
+    for (int i = tid; i < QSEL_PUB; i += blockDim.x) row[i] = 0;
+}
+#endif
+
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
 // ha_post copies the queries and positions into mapped memory, then raises the request (word 0) with a fresh
 // sequence number and the layer's context address (words 4-5). The CPU worker spins on it, computes, writes the

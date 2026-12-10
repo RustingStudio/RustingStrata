@@ -703,9 +703,14 @@ pub trait Backend: Send {
     /// `attn_decode_q`, or block masks into `mask` (rows of `mw` words) for `attn_prefill_m`. `top`: blocks kept.
     /// `win` > 0: a sliding K/V window (`kv_reserve`); only the blocks inside a row's last `win` positions compete. An SWA
     /// layer's window is not passed: selection ignores it, as before the K/V window existed.
-    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize) -> anyhow::Result<()> {
+    /// `par` (see `qsa_par_min`): the backend may select with its multi-block kernels. The output is the same either
+    /// way; the launches are not, so a caller that records a graph keys it by `par`.
+    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
+    /// Positions from which a decode or verify step whose rows select may pass `par` to `qsa_select`.
+    /// `usize::MAX`: never (the backend has only the one-block kernel).
+    fn qsa_par_min(&self) -> usize { usize::MAX }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`

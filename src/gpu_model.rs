@@ -3426,13 +3426,24 @@ impl<'a> GpuModel<'a> {
     /// prefill then extends it with the prompt, so its drafts see the whole context.
     fn mtp_synced(&self) -> bool { let t = self.tail(); t.mtp.as_ref().is_some_and(|h| h.pend.is_empty() && h.pos + 1 == t.pos.max(1)) }
 
+    /// Whether the QSA rows of a forward of `nt` tokens select with the backend's multi-block kernels: from
+    /// `Backend::qsa_par_min` positions on, counted as the positions the rows reach or the K/V window they select in,
+    /// and only once the last row has more than `top` blocks (a dense row would pay the extra launches for nothing).
+    /// It changes the launches of the forward, so `run` keys its graph by it. The draft head's layer and `step_rows`
+    /// do not ask.
+    fn qsa_par(&self, nt: usize) -> bool {
+        let kw = self.kv_window().0;
+        let n = if kw > 0 { kw } else { self.pos + nt };
+        self.qsa.as_ref().is_some_and(|b| n >= self.gpu.qsa_par_min().max(4 * (b.top + 1)))
+    }
+
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
         if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
-            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
+            self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
         } else { self.forward(nt, gq, None) }
     }
 
@@ -4876,7 +4887,7 @@ impl<'a> GpuModel<'a> {
                                     // rope_neox turns row t by position step[0] + t: one call a row, each at its own slot's.
                                     g.rope_neox(at("iqn", r, QSA_H * QSA_D), QSA_D, QSA_H, QSA_H, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
                                     g.qsa_select(at("iqn", r, QSA_H * QSA_D), a.pool[sl].addr(), b.score.addr() + (4 * r * b.nbs) as u64, b.sel.addr() + (4 * r * b.sst) as u64,
-                                                 0, step + 8 * r as u64, 0, 1, b.nbs, b.top, b.sst, 0, 0)?;
+                                                 0, step + 8 * r as u64, 0, 1, b.nbs, b.top, b.sst, 0, 0, false)?;
                                 }
                                 (b.sel.addr(), b.sst)
                             }
@@ -4925,7 +4936,7 @@ impl<'a> GpuModel<'a> {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
                                 _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
-                            g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, kw)?;
+                            g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, kw, il < c.n_layer && self.qsa_par(nt))?;
                             (b.sel.addr(), b.sst)
                         }
                         _ => (0, 0),

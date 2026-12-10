@@ -2142,7 +2142,7 @@ fn qsa_selection_orders_tied_blocks() {
         let scores = g.zeros::<f32>(nbs).unwrap();
         let selected = g.zeros::<i32>(sst).unwrap();
         let step = up(g, &[(4 * nbs - 1) as i32, 0]);
-        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0, 0).unwrap();
+        g.qsa_select(q.addr(), pool.addr(), scores.addr(), selected.addr(), 0, step.addr(), 0, 1, nbs, top, sst, 0, 0, false).unwrap();
         let mut blocks: Vec<usize> = (0..nbs).collect();
         blocks.sort_by_key(|b| (std::cmp::Reverse(b % 50), *b));
         blocks.truncate(top);
@@ -2227,11 +2227,11 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
             let q = up(g, &q_all[..rows * 512]);
             let step = up(g, &[p0 as i32, 0]);
             let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
-            g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0).unwrap();
+            g.qsa_select(q.addr(), pool.addr(), s_chunk.addr(), l_chunk.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0, false).unwrap();
             let (s_row, l_row) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
             for i in 0..rows {
                 g.qsa_select(q.addr() + (4 * 512 * i) as u64, pool.addr(), s_row.addr() + (4 * nbs * i) as u64,
-                    l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0).unwrap();
+                    l_row.addr() + (4 * sst * i) as u64, 0, step.addr(), i, 1, nbs, top, sst, 0, 0, false).unwrap();
             }
             let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
             let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
@@ -2242,6 +2242,49 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
                 let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
                 let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
                 assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
+            }
+        }
+    }
+}
+
+/// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell
+/// lists must be the one-block `qsa_select`'s, cell for cell. Random scores at two depths, 1 and 3 rows, a depth that
+/// is not a multiple of the slice size; scores tied in groups; a threshold of exactly 0, with its ties in every slice;
+/// a K/V window that moves the first competing block; rows at `top` blocks or fewer next to one past it.
+#[test]
+fn qsa_parallel_select_matches_single_block() {
+    let top = 512usize;
+    let sst = 1 + 4 * top + 4;
+    let q_rand = xs(3 * 512 + 7)[7..].to_vec();
+    let keys = xs(16384 * 128 + 13)[13..].to_vec();
+    let ones = vec![1.0f32; 3 * 512];
+    let tied: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n((b % 50) as f32, 128)).collect();
+    let zeros: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n(if b % 16 == 0 { 1.0f32 } else { -1.0 }, 128)).collect();
+    // (name, queries, pooled keys, blocks, first position, rows, window, rows that select)
+    let cases: [(&str, &[f32], &[f32], usize, usize, usize, usize, usize); 9] = [
+        ("random 4096", &q_rand, &keys, 4096, 4 * 4096 - 1, 1, 0, 1),
+        ("random 4096, 3 rows", &q_rand, &keys, 4096, 4 * 4096 - 3, 3, 0, 3),
+        ("random 16384", &q_rand, &keys, 16384, 4 * 16384 - 1, 1, 0, 1),
+        ("random 16384, 3 rows", &q_rand, &keys, 16384, 4 * 16384 - 3, 3, 0, 3),
+        ("random 4001", &q_rand, &keys, 4096, 4 * 4001 + 1, 3, 0, 3),
+        ("tied", &ones, &tied, 4096, 4 * 4096 - 3, 3, 0, 3),
+        ("zero threshold", &ones, &zeros, 4096, 4 * 4096 - 3, 3, 0, 3),
+        ("window", &q_rand, &keys, 4096, 4 * 4096 - 3, 3, 4 * 3000 + 2, 3),
+        ("dense rows", &q_rand, &keys, 4096, 4 * top + 1, 3, 0, 1),
+    ];
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        for &(name, qv, kv, nbs, p0, rows, win, sparse) in &cases {
+            let (q, pool, step) = (up(g, &qv[..rows * 512]), up(g, &kv[..nbs * 128]), up(g, &[p0 as i32, 0]));
+            let lists = |par: bool| {
+                let (score, sel) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());
+                g.qsa_select(q.addr(), pool.addr(), score.addr(), sel.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, win, par).unwrap();
+                down::<i32>(g, &sel)
+            };
+            let (one, par) = (lists(false), lists(true));
+            assert_eq!((0..rows).filter(|r| one[r * sst] >= 0).count(), sparse, "{bk}: {name}: rows that select");
+            for r in 0..rows {
+                assert_eq!(&par[r * sst..(r + 1) * sst], &one[r * sst..(r + 1) * sst], "{bk}: {name}: row {r} selects other cells");
             }
         }
     }

@@ -1105,10 +1105,10 @@ impl GpuModel<'_> {
                                     let rows = super::QSA_ROWS.min(t - r0);
                                     if gather {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
-                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw, false)?;
                                     } else {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw, false)?;
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
