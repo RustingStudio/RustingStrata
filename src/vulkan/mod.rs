@@ -220,6 +220,8 @@ struct Inner {
     rcp_d: bool,
     /// warp_sum uses the native subgroup add (spec constant FAST_SUM; default Intel, STRATA_VK_FAST_SUM overrides).
     fast_sum: bool,
+    abl: Option<(String, Option<u32>)>,
+    abl_skip: bool,
     /// deltanet: 4-float chunks of a state row per lane (4 by default; STRATA_VK_DELTA_NC overrides: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -636,6 +638,13 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = tune_flag("STRATA_VK_RCP_D", dev_props.vendor_id == 0x1002);
         let fast_sum = tune_flag("STRATA_VK_FAST_SUM", dev_props.vendor_id == 0x8086);
+        // STRATA_VK_ABL=kernel[:ggml type id]: every such dispatch is issued twice (results are identical); the growth of
+        // the token time is that kernel class's real cost. A measurement tool, never a default.
+        let abl_skip = tune_flag("STRATA_VK_ABL_SKIP", false);
+        let abl = std::env::var("STRATA_VK_ABL").ok().map(|v| match v.split_once(':') {
+            Some((k, t)) => (k.to_string(), t.parse().ok()),
+            None => (v, None),
+        });
         let prefetch = tune_flag("STRATA_VK_PREFETCH", !gfx11 && !igpu);
         let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if dev_props.vendor_id == 0x8086 { 128 } else { 0 });
         let mb_spins = std::env::var("STRATA_VK_MB_SPINS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(1 << 19);
@@ -647,7 +656,7 @@ impl Vk {
         let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, fast_sum, delta_nc, mm, fuse_down, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, fast_sum, abl, abl_skip, delta_nc, mm, fuse_down, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1111,7 +1120,10 @@ impl Vk {
             if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
-            d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
+            let hit = self.0.abl.as_ref().is_some_and(|(k, t)| k == name && t.map_or(true, |t| spec.get(1) == Some(&t)));
+            // STRATA_VK_ABL_SKIP=1: the matching dispatch is left out instead of doubled (output is garbage, timing is cold).
+            if !(hit && self.0.abl_skip) { d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32); }
+            if hit && !self.0.abl_skip { d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32); }
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {

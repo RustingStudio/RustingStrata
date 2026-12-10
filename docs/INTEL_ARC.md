@@ -42,6 +42,12 @@ of each flush (label, microseconds, gap before it, host wall clock per flush); `
 the host waited for the GPU and worked between flushes; `STRATA_VK_STATS=1` prints the compiler statistics (instructions,
 SENDs, spills) of every pipeline. `INTEL_DEBUG=cs MESA_SHADER_CACHE_DISABLE=true` dumps the ISA (over 100 MB).
 
+Cost of a kernel class (measurement tool): `STRATA_VK_ABL=<kernel>[:<ggml type id>]` issues every matching dispatch twice,
+with `STRATA_VK_ABL_SKIP=1` it leaves them out (output is garbage, so use a fixed-length bench). The change of the
+"waiting for the GPU" time (`STRATA_VK_HOSTTIME=1`) is the real wall-clock cost of that class; the per-kernel times of
+`STRATA_VK_PROF` overstate it (each dispatch carries ~7 us of timestamp overhead and overlaps are not counted).
+Arc A770, 27.4 ms per token: Q4_K `gemv_q` 3.5-4.4 ms, `moe_gemv_q` (all types) 4.7 ms, Q8_0 `gemv_q` >= 0.7 ms.
+
 ## Measured limits (do not retry)
 
 Decode on this GPU is a chain of ~1550 small dependent dispatches per token (about 2.5 us dispatch + barrier each, 1.5 ms
