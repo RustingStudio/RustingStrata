@@ -4416,6 +4416,9 @@ mod tests {
                         // Q2_K keeps d and dmin at 80 and 82, Q3_K its d at 108: finite ones.
                         if ty == GgmlType::Q2K { b[80..84].copy_from_slice(&[(i * 7) as u8, 0x2C, (i * 13) as u8, 0x30 + if (i + rep) % 2 == 0 { 0x80 } else { 0 }]); }
                         if ty == GgmlType::Q3K { b[108..110].copy_from_slice(&[(i * 7) as u8, 0x2C + if (i + rep) % 3 == 0 { 0x80 } else { 0 }]); }
+                        // Q6_K keeps its f16 d at 208, after the scales: a finite one too (random bits or the 0xFF fill
+                        // make it NaN, and the two paths may then return different NaN payloads).
+                        if ty == GgmlType::Q6K { b[208..210].copy_from_slice(&[(i * 7) as u8, 0x2C + if (i + rep) % 3 == 0 { 0x80 } else { 0 }]); }
                         // IQ1_M keeps its f16 d in the top nibbles of its four scale words: a finite one.
                         if ty == GgmlType::IQ1M { b[55] = (b[55] & 0x0F) | if (i + rep) % 2 == 0 { 0xB0 } else { 0x30 }; }
                     }
