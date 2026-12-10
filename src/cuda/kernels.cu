@@ -979,8 +979,8 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
-// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K and Q6_K split, so a warp's NR
-// rows of loads go out together. The decode is QI<T>::get's, bit for bit.
+// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS split, so a warp's
+// NR rows of loads go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
     static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (an unsplit Q6_K head: 1871 -> 2123 us)
     const u8* b;
@@ -1050,6 +1050,20 @@ template <> struct QR<14> {  // Q6_K: ld8a2's three words for ql and for qh, the
         u32 c = ((__funnelshift_r(l1, l2, sh) >> ns) & 0x0F0F0F0Fu) | (((__funnelshift_r(h1, h2, sh) >> hs) & 0x03030303u) << 4);
         dd = h2f((u16)d) * (float)sc;
         lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
+    }
+};
+template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the header and the lane's quants
+    static constexpr bool SPLIT = true;
+    uint2 hd, w;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        hd = *(const uint2*)p; w = *(const uint2*)(p + 8 + 16 * (sub >> 2) + ((sub & 1) * 8));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float&) const {
+        int ib = sub >> 2, r = (sub & 3) * 8;
+        int ls = ((hd.y >> (4 * ib)) & 0xF) | (((hd.x >> (16 + 2 * ib)) & 3) << 4);
+        d = h2f((u16)hd.x) * (float)(ls - 32);
+        int2 a = iq4nl_lut(w.x), c = iq4nl_lut(w.y);
+        lo = r < 16 ? a.x : a.y; hi = r < 16 ? c.x : c.y;
     }
 };
 
@@ -1326,9 +1340,9 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K too: its split */ \
-            /* read came later and no Q6_K expert matrix has been timed with it. */                             \
-            if (STRATA_HIP && QR<T>::SPLIT && T != 14) {                                                        \
+            /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
+            /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
+            if (STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) {                                             \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
