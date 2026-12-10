@@ -449,7 +449,7 @@ fn stats_add_drafts_accumulates_and_resets_on_unload() {
 
     let j = serde_json::to_value(&s).unwrap();
     assert_eq!(j["drafts"], serde_json::json!([200, 164]));
-    assert!(j.get("draft_kind").is_none());
+    assert_eq!(j["draft_kind"], "speculative ngram");
 
     s.unload(Some("next".into()));
     assert_eq!(s.drafts, None);
