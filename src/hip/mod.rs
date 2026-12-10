@@ -518,6 +518,10 @@ impl Gpu {
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
             if let Some((_, need)) = dyn_shmem_need(&name) {
+                // An `attn_prefill_{hd}` launch asks for more here than on CUDA (`attn_prefill_smem_hip`). With CUDA's
+                // size as the limit, head_dim 64 and 128 were refused as an invalid argument; 256 passed because its
+                // CUDA size is already above the device ceiling.
+                let need = name.strip_prefix("attn_prefill_").and_then(|hd| hd.parse().ok()).map_or(need, attn_prefill_smem_hip);
                 let mut want = need.min(max_smem);
                 loop {
                     let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
@@ -1004,6 +1008,17 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize
         }
     }
     Ok(Buf::new(p as u64, bytes.max(1), DevAlloc { hip: hip.clone(), p, bytes: bytes.max(1), freed: freed.cloned() }))
+}
+
+/// The dynamic shared memory an `attn_prefill_{hd}` launch requests on HIP; the load opts the kernel in to the same.
+fn attn_prefill_smem_hip(hd: usize) -> usize {
+    // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
+    // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
+    // while 16 keys need 58 KiB. A smaller depth here would under-allocate what the kernel addresses.
+    let bk = if hd == 256 { 16 } else { FA_BK };
+    // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
+    // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
+    attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)
 }
 
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
@@ -1737,13 +1752,7 @@ impl Backend for Gpu {
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                       scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
-        // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
-        // while 16 keys need 58 KiB. A smaller depth here would under-allocate what the kernel addresses.
-        let bk = if hd == 256 { 16 } else { FA_BK };
-        // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
-        // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
-        let smem = (attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)) as u32;
+        let smem = attn_prefill_smem_hip(hd) as u32;
         // The V-turbo inverse-rotation tile is static shared memory in the compiled kernel (`__shared__ float
         // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
         // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
