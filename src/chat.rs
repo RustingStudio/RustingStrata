@@ -417,6 +417,11 @@ fn flint_arg(raw: &str) -> String {
     serde_json::from_str::<serde_json::Value>(raw).map_or_else(|_| serde_json::to_string(raw).unwrap(), |v| v.to_string())
 }
 
+/// Whether `name` is a plausible unquoted tool/function name (non-empty, no whitespace or angle-bracket markup).
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>'))
+}
+
 /// Run `parse(from)` after skipping any leading think block delimited by `open`/`close`.
 ///
 /// `parse` receives the byte offset `from` in `text` to begin scanning from, and returns
@@ -427,10 +432,11 @@ fn flint_arg(raw: &str) -> String {
 ///   with whitespace, as in Flint's `" thinking"`), requires a matching `close` and runs
 ///   `parse` only after that first `close` so unclosed thinking never fires tool calls and a
 ///   later `close` inside a tool argument never hides the calls.
-/// - Otherwise, when `close` appears in `text`, tries `parse` after the first `close` first
-///   (covering prompt-opened think blocks that omit `open`), and falls back to `parse(0)` only
-///   when that `close` lies strictly inside `call_start..call_end` (literal text inside a tool
-///   argument rather than a think-block terminator).
+/// - Otherwise, when `close` appears in `text`, first tries `parse(0)` and accepts it only
+///   when `close` lies strictly inside `call_start..call_end` (literal text inside a tool
+///   argument rather than a think-block terminator, preserving earlier calls when later calls
+///   follow); otherwise runs `parse` after that first `close` (covering prompt-opened think
+///   blocks that omit `open`).
 pub fn parse_after_think<T>(
     text: &str,
     open: &str,
@@ -451,13 +457,13 @@ pub fn parse_after_think<T>(
         return parse(from).map(|(_, _, v)| v);
     }
     if let Some(close_pos) = text.find(close) {
-        let from = close_pos + close.len();
-        if let Some((_, _, v)) = parse(from) {
+        if let Some((_, _, v)) = parse(0)
+            .filter(|&(start, end, _)| start < close_pos && close_pos + close.len() <= end)
+        {
             return Some(v);
         }
-        return parse(0)
-            .filter(|&(start, end, _)| start < close_pos && end > close_pos)
-            .map(|(_, _, v)| v);
+        let from = close_pos + close.len();
+        return parse(from).map(|(_, _, v)| v);
     }
     parse(0).map(|(_, _, v)| v)
 }
@@ -477,7 +483,7 @@ fn flint_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
             rest = tail;
             let at = body.find("<arg_key>").unwrap_or(body.len());
             let name = body[..at].trim();
-            if name.is_empty() { return None; }
+            if !valid_tool_name(name) { return None; }
             let mut args = String::from("{");
             let mut b = &body[at..];
             let mut first = true;
@@ -767,33 +773,37 @@ fn json_call_value(v: &Json) -> Option<(String, String)> {
 }
 
 fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
-    let start = text.find(TAG)?;
-    let mut rest = &text[start..];
-    let mut calls = Vec::new();
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() { break; }
-        let Some(after_open) = rest.strip_prefix(TAG) else {
-            if allow_trailing { break; }
-            return None;
-        };
-        let mut de = serde_json::Deserializer::from_str(after_open).into_iter::<Json>();
-        let Some(Ok(v)) = de.next() else {
-            if allow_trailing { break; }
-            return None;
-        };
-        let Some(after_close) = after_open[de.byte_offset()..].trim_start().strip_prefix("</tool_call>") else {
-            if allow_trailing { break; }
-            return None;
-        };
-        let Some(call) = json_call_value(&v) else {
-            if allow_trailing { break; }
-            return None;
-        };
-        calls.push(call);
-        rest = after_close;
-    }
-    (!calls.is_empty()).then(|| (text[..start].trim_end().to_string(), calls))
+    parse_after_think(text, "<think>", "</think>", |from| {
+        let start = from + text[from..].find(TAG)?;
+        let mut rest = &text[start..];
+        let mut calls = Vec::new();
+        let mut end = start;
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() { break; }
+            let Some(after_open) = rest.strip_prefix(TAG) else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let mut de = serde_json::Deserializer::from_str(after_open).into_iter::<Json>();
+            let Some(Ok(v)) = de.next() else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let Some(after_close) = after_open[de.byte_offset()..].trim_start().strip_prefix("</tool_call>") else {
+                if allow_trailing { break; }
+                return None;
+            };
+            let Some(call) = json_call_value(&v) else {
+                if allow_trailing { break; }
+                return None;
+            };
+            end = text.len() - after_close.len();
+            calls.push(call);
+            rest = after_close;
+        }
+        (!calls.is_empty()).then(|| (start, end, (text[..start].trim_end().to_string(), calls)))
+    })
 }
 
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema

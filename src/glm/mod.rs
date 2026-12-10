@@ -326,7 +326,7 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
             rest = r;
             let p = inner.find("<arg_key>").unwrap_or(inner.len());
             let (name, mut a) = (inner[..p].trim(), &inner[p..]);
-            if name.is_empty() { return None; }
+            if !crate::chat::valid_tool_name(name) { return None; }
             let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name)).map_or(&Json::Null, |f| f.get("parameters").get("properties"));
             let mut args = vec![];
             while let Some(x) = a.strip_prefix("<arg_key>") {
@@ -517,5 +517,11 @@ mod chat_tests {
         assert_eq!(parse_calls(with_close, &tools), Some(("<think>plan</think>ok".into(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into())])));
         assert_eq!(parse_calls("<think>plan <tool_call>f</tool_call>", &tools), None);
         assert_eq!(parse_calls("<tool_call></tool_call>", &tools), None);
+        // Literal </think> in the first of multiple calls without a think block keeps every call,
+        // while a prompt-opened think block mentioning an unclosed <tool_call> still parses the real call after </think>.
+        let multi = "<tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call><tool_call>g</tool_call>";
+        assert_eq!(parse_calls(multi, &tools), Some((String::new(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())])));
+        let prompt_tag = "a <tool_call> b</think>ok <tool_call>f<arg_key>s</arg_key><arg_value>12</arg_value></tool_call>";
+        assert_eq!(parse_calls(prompt_tag, &tools), Some(("a <tool_call> b</think>ok".into(), vec![("f".into(), r#"{"s": "12"}"#.into())])));
     }
 }

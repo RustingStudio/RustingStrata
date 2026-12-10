@@ -125,16 +125,19 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
         let start = from + text[from..].find(CALL_TAG)?;
         let mut rest = &text[start..];
         let mut calls = Vec::new();
-        let mut last_end = start;
-        while let Some(pos) = rest.find(CALL_TAG) {
-            let after_open = &rest[pos + CALL_TAG.len()..];
-            let Some((inner, tail)) = after_open.split_once("</tool_call>") else { break; };
+        let mut valid_start = None;
+        let mut valid_end = start;
+        while !rest.trim_start().is_empty() {
+            let trimmed = rest.trim_start();
+            let block_start = text.len() - trimmed.len();
+            let after_open = trimmed.strip_prefix(CALL_TAG)?;
+            let (inner, tail) = after_open.split_once("</tool_call>")?;
             let block_end = text.len() - tail.len();
             rest = tail;
-            let Some((_, after_fn)) = inner.split_once("<function=") else { continue; };
+            let Some(after_fn) = inner.trim_start().strip_prefix("<function=") else { continue; };
             let Some((name, fn_rest)) = after_fn.split_once('>') else { continue; };
             let name = name.trim();
-            if name.is_empty() { continue; }
+            if !crate::chat::valid_tool_name(name) { continue; }
             let Some((body, fn_tail)) = fn_rest.split_once("</function>") else { continue; };
             if !fn_tail.trim().is_empty() { continue; }
             let mut args = serde_json::Map::new();
@@ -143,16 +146,19 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
             while !p_rest.trim_start().is_empty() {
                 let Some(after_p) = p_rest.trim_start().strip_prefix("<parameter=") else { ok = false; break; };
                 let Some((k, vrest)) = after_p.split_once('>') else { ok = false; break; };
+                let k = k.trim();
+                if k.is_empty() { ok = false; break; }
                 let Some((val, next_p)) = vrest.split_once("</parameter>") else { ok = false; break; };
                 let val = val.trim();
-                args.insert(k.trim().to_string(), serde_json::from_str(val).unwrap_or_else(|_| val.into()));
+                args.insert(k.to_string(), serde_json::from_str(val).unwrap_or_else(|_| val.into()));
                 p_rest = next_p;
             }
             if !ok { continue; }
+            valid_start.get_or_insert(block_start);
+            valid_end = block_end;
             calls.push((name.to_string(), serde_json::Value::Object(args).to_string()));
-            last_end = block_end;
         }
-        (!calls.is_empty()).then(|| (start, last_end, (text[from..start].trim().to_string(), calls)))
+        valid_start.map(|vs| (vs, valid_end, (text[from..start].trim().to_string(), calls)))
     })
 }
 

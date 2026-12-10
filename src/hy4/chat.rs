@@ -95,7 +95,7 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
             rest = next;
             let at = c.find(KEY).unwrap_or(c.len());
             let name = c[..at].trim();
-            if name.is_empty() { return None; }
+            if !crate::chat::valid_tool_name(name) { return None; }
             let mut a = &c[at..];
             let mut args = serde_json::Map::new();
             while !a.trim_start().is_empty() {

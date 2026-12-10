@@ -187,6 +187,142 @@ fn parses_tool_calls_think_and_unclosed_tags() {
 }
 
 #[test]
+fn parses_tool_calls_multi_call_think_and_raon_boundaries() {
+    let js = Template::Json { reasoning: true, hybrid: false };
+
+    // 1. Template::Json respects think boundaries in parse_calls, finished_calls, and partial_calls.
+    for unclosed in [
+        "<think>plan <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+        "\n<think>\nplan <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+    ] {
+        assert_eq!(js.parse_calls(unclosed, &[]), None, "unclosed parse_calls: {unclosed}");
+        assert_eq!(js.finished_calls(unclosed, &[]), None, "unclosed finished_calls: {unclosed}");
+        assert!(js.partial_calls(unclosed, &[]).is_empty(), "unclosed partial_calls: {unclosed}");
+    }
+    let js_fake_in_think = "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\nplain";
+    assert_eq!(js.parse_calls(js_fake_in_think, &[]), None);
+    assert_eq!(js.finished_calls(js_fake_in_think, &[]), None);
+    assert!(js.partial_calls(js_fake_in_think, &[]).is_empty());
+
+    let js_prompt_think_plain = "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nplain";
+    assert_eq!(js.parse_calls(js_prompt_think_plain, &[]), None);
+    assert_eq!(js.finished_calls(js_prompt_think_plain, &[]), None);
+    assert!(js.partial_calls(js_prompt_think_plain, &[]).is_empty());
+
+    let js_think_then_real = "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\n\nok\n\
+        <tool_call>{\"name\":\"echo\",\"arguments\":{\"s\":\"a</think>b</tool_call>c\"}}</tool_call>\n\
+        <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
+    let want_js_think = Some((
+        "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\n\nok".into(),
+        vec![
+            ("echo".into(), r#"{"s": "a</think>b</tool_call>c"}"#.into()),
+            ("ping".into(), "{}".into()),
+        ],
+    ));
+    assert_eq!(js.parse_calls(js_think_then_real, &[]), want_js_think);
+    assert_eq!(js.finished_calls(js_think_then_real, &[]), want_js_think);
+    let close_end = js_think_then_real.find("</think>").unwrap() + "</think>".len();
+    for (p, _) in js_think_then_real.char_indices() {
+        let partial = js.partial_calls(&js_think_then_real[..p], &[]);
+        if p < close_end {
+            assert!(partial.is_empty(), "emitted call inside think at byte {p}: {partial:?}");
+        }
+        for (k, call) in partial.iter().enumerate() {
+            assert_eq!(call, &want_js_think.as_ref().unwrap().1[k], "byte {p} idx {k}");
+        }
+    }
+    assert_eq!(js.partial_calls(js_think_then_real, &[]), want_js_think.unwrap().1);
+
+    let js_prompt_think_real = "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nok\n\
+        <tool_call>{\"name\":\"echo\",\"arguments\":{\"x\":1}}</tool_call>";
+    assert_eq!(
+        js.parse_calls(js_prompt_think_real, &[]),
+        Some((
+            "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nok".into(),
+            vec![("echo".into(), r#"{"x": 1}"#.into())],
+        ))
+    );
+
+    // 2. Literal </think> inside an earlier call's argument must keep all calls when later calls follow.
+    let flint_multi = "<tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call><tool_call>g</tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint_multi, &[]),
+        Some((String::new(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let js_multi = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>";
+    let want_js_multi = vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())];
+    assert_eq!(js.parse_calls(js_multi, &[]), Some(("ok".into(), want_js_multi.clone())));
+    let js_multi_cut = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"argu";
+    assert_eq!(js.parse_calls(js_multi_cut, &[]), None);
+    assert_eq!(js.finished_calls(js_multi_cut, &[]), Some(("ok".into(), vec![want_js_multi[0].clone()])));
+    assert_eq!(js.partial_calls(js_multi_cut, &[]), vec![want_js_multi[0].clone()]);
+
+    let kolibri_multi = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let raon_multi = "ok\n<tool_call>\n<function=f>\n<parameter=s>\na</think>b\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let hy4_multi = "ok<tool_calls:opensource><tool_call:opensource>f<arg_key:opensource>s</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource><tool_call:opensource>g</tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think:opensource>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let ds_multi = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds_multi, &[]),
+        Some(("ok".into(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+
+    // Prompt-opened think mentioning an unclosed call tag before </think> must still parse the real call after </think>.
+    let flint_prompt_tag = "note <tool_call> format\n</think>\nok <tool_call>echo<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint_prompt_tag, &[]),
+        Some(("note <tool_call> format\n</think>\nok".into(), vec![("echo".into(), r#"{"x":1}"#.into())]))
+    );
+    let raon_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>\n<function=echo>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+    let kolibri_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>{\"name\":\"echo\",\"arguments\":{}}</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+    let hy4_prompt_tag = "note <tool_calls:opensource><tool_call:opensource> format\n</think:opensource>\nok<tool_calls:opensource><tool_call:opensource>echo</tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+
+    // 3. Raon: reject truncated trailing calls and unexpected non-whitespace separators/trailing text,
+    // while keeping closed malformed sibling tolerance intact.
+    for bad in [
+        "<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n<parameter=k>\nhalf",
+        "<tool_call>\n<function=f>\n</function>\n</tool_call> separator <tool_call>\n<function=g>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n</function>\n</tool_call> trailing",
+        "<tool_call>junk <function=echo></function></tool_call>",
+    ] {
+        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon strict: {bad}");
+    }
+    let raon_prompt_fake_then_real = "plan <tool_call>\n<function=fake>\n</function>\n</tool_call> done</think>\nok\n<tool_call>\n<function=real>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_prompt_fake_then_real),
+        Some(("ok".into(), vec![("real".into(), "{}".into())]))
+    );
+    let raon_closed_malformed_sibling = "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_closed_malformed_sibling),
+        Some((String::new(), vec![("ping".into(), "{}".into())]))
+    );
+}
+
+#[test]
 fn hold_never_streams_a_call() {
     let reply = "Sure <tool <tool_call>\n<function=f>\n</function>\n</tool_call>";
     for step in 1..6 {
