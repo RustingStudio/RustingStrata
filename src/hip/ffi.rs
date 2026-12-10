@@ -5,7 +5,7 @@ use anyhow::{Context, bail};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub type Stream = *mut c_void;
 pub type Module = *mut c_void;
@@ -260,14 +260,20 @@ pub struct Hip {
     _lib: Library,
 }
 
+/// The runtime, once it has loaded. Kept for the process: after the library has been unloaded, `hipInit` in a fresh
+/// copy finds no device. Dropping the last handle left the library mapped, and the next `dlclose` of any other
+/// library took it out, such as a Vulkan device closing.
+static HIP: OnceLock<Arc<Hip>> = OnceLock::new();
+
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
-    pub fn open() -> anyhow::Result<Hip> {
+    pub fn open() -> anyhow::Result<Arc<Hip>> {
+        if let Some(h) = HIP.get() { return Ok(h.clone()) }
         let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { load(path) } {
-                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(h); }
+                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(HIP.get_or_init(|| Arc::new(h)).clone()); }
                 tried.push(format!("{}: missing symbols", path.display()));
             } else {
                 tried.push(format!("{}: not loadable", path.display()));

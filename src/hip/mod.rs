@@ -451,7 +451,7 @@ impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
-        let hip = Arc::new(ffi::Hip::open()?);
+        let hip = ffi::Hip::open()?;
         hip.check(unsafe { (hip.init)(0) }, "hipInit")
             .map_err(|e| anyhow::anyhow!("{e} (check that `rocminfo` lists the card and that this user can open /dev/kfd)"))?;
         let n = {
@@ -2070,6 +2070,18 @@ mod tests {
     fn opens_through_backend_open() {
         let Ok(b) = crate::backend::open(Some("hip"), 0) else { eprintln!("skipping: no HIP device"); return };
         assert_eq!(b.name(), "hip");
+    }
+
+    /// The backend opens again after a Vulkan device has come and gone. Each open is on its own thread, as the test
+    /// harness runs each test: closing Vulkan used to unload the HIP runtime no handle held, and the next `hipInit`
+    /// found no device.
+    #[test]
+    fn opens_again_after_vulkan_closes() {
+        let open = || std::thread::spawn(|| Gpu::new(0).map(drop)).join().unwrap();
+        if let Err(e) = open() { eprintln!("skipping: HIP unavailable: {e:#}"); return }
+        let Ok(vk) = crate::vulkan::Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        drop(vk);
+        open().unwrap();
     }
 
     /// `norm_gate` with the quantize-to-int8 epilogue: the first kernel of the qwen35 attention layer, and the one
