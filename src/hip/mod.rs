@@ -49,6 +49,8 @@ pub struct Gpu {
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
     beside_lag: Mutex<Option<usize>>,
+    /// The loaded kernels: `fns` point into it.
+    module: ffi::Module,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -546,7 +548,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
@@ -908,6 +910,14 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.wait();
         for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
+        // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
+        // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        unsafe {
+            (self.hip.module_unload)(self.module);
+            (self.hip.stream_destroy)(self.side);
+            (self.hip.stream_destroy)(self.stream);
+        }
     }
 }
 
