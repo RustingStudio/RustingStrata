@@ -46,7 +46,10 @@ Cost of a kernel class (measurement tool): `STRATA_VK_ABL=<kernel>[:<ggml type i
 with `STRATA_VK_ABL_SKIP=1` it leaves them out (output is garbage, so use a fixed-length bench). The change of the
 "waiting for the GPU" time (`STRATA_VK_HOSTTIME=1`) is the real wall-clock cost of that class; the per-kernel times of
 `STRATA_VK_PROF` overstate it (each dispatch carries ~7 us of timestamp overhead and overlaps are not counted).
-Arc A770, 27.4 ms per token: Q4_K `gemv_q` 3.5-4.4 ms, `moe_gemv_q` (all types) 4.7 ms, Q8_0 `gemv_q` >= 0.7 ms.
+Prefer the skip: doubling under-reports small matrices that stay in the 16 MB L2 (Q8_0: +0.7 ms doubled, -3.0 ms skipped).
+Arc A770, Qwen3-MoE 35B/3B, 27.4 ms per token, skipped class -> time saved: `moe_gemv_q` 4.7 ms, Q4_K `gemv_q` 3.5 ms,
+Q6_K `gemv_q` (output projection) 3.1 ms, Q8_0 `gemv_q` 3.0 ms, `deltanet` 1.8 ms, `gemv_f` 1.1 ms (together 17.2 ms);
+doubled: `attn_decode` and `rms_norm` +0.0 ms at short context.
 
 ## Measured limits (do not retry)
 
