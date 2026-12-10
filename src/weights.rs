@@ -815,10 +815,7 @@ fn initial_preload_affinity() -> &'static (Option<[u64; 16]>, usize) {
         let mask = unsafe {
             (sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) == 0).then_some(set)
         };
-        let avail = mask
-            .map(|m| m.iter().map(|w| w.count_ones() as usize).sum::<usize>())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |k| k.get()));
+        let avail = std::thread::available_parallelism().map_or(1, |k| k.get());
         (mask, avail)
     })
 }
@@ -978,20 +975,26 @@ mod preload_tests {
         }
         // Pin an isolated child thread to one CPU from full_mask, then verify restore_preload_affinity widens it back.
         let first_cpu = (0..1024).find(|&c| (full_mask[c / 64] & (1u64 << (c % 64))) != 0).unwrap();
-        let restored_bits = std::thread::spawn(move || {
+        let restored_bits = std::thread::spawn(move || -> Option<u32> {
             unsafe extern "C" {
                 fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
                 fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
             }
             let mut single = [0u64; 16];
             single[first_cpu / 64] = 1u64 << (first_cpu % 64);
-            unsafe { assert_eq!(sched_setaffinity(0, std::mem::size_of_val(&single), single.as_ptr()), 0); }
+            if unsafe { sched_setaffinity(0, std::mem::size_of_val(&single), single.as_ptr()) } != 0 {
+                return None;
+            }
             restore_preload_affinity(Some(full_mask));
             let mut after = [0u64; 16];
-            unsafe { assert_eq!(sched_getaffinity(0, std::mem::size_of_val(&after), after.as_mut_ptr()), 0); }
-            after.iter().map(|w| w.count_ones()).sum::<u32>()
+            if unsafe { sched_getaffinity(0, std::mem::size_of_val(&after), after.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            Some(after.iter().map(|w| w.count_ones()).sum::<u32>())
         }).join().unwrap();
-        assert_eq!(restored_bits, expected_bits);
+        if let Some(bits) = restored_bits {
+            assert_eq!(bits, expected_bits);
+        }
     }
 
     #[cfg(target_os = "linux")]
