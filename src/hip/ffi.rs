@@ -43,6 +43,14 @@ pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
 /// The architecture name is found by shape (`find_gfx`), and `STRATA_HIP_ARCH` overrides it.
 const PROP_BUF: usize = 16 << 10;
 
+/// The hiprtc options that shape the generated code; `cache_key` hashes them, so a change compiles again.
+/// `-ffp-contract=on`: clang's default for HIP fuses a multiply with an add from another statement, and which ones
+/// it fuses depends on the code around them. A kernel for one token and its multi-token twin then rounded the same
+/// sums differently (1 ULP after the first layer, a different argmax 40 layers later), so a verify forward did not
+/// reproduce the steps and a drafted decode left the greedy text. `on` fuses within an expression only, the same
+/// way wherever the expression is compiled. Decode speed does not change (gfx1100); `off` is slower.
+pub const CODEGEN_OPTS: [&str; 3] = ["-O3", "--std=c++17", "-ffp-contract=on"];
+
 /// The first `gfxNNNN`-looking string at a 4-byte offset in `bytes` (at least 6 characters, at most 16), read only
 /// within `bytes`.
 fn find_gfx(bytes: &[u8]) -> Option<String> {
@@ -479,9 +487,8 @@ impl Rtc {
         let guard = ProgGuard { prog, destroy: self.destroy };
         let mut opts: Vec<std::ffi::CString> = vec![
             std::ffi::CString::new(format!("--offload-arch={arch}"))?,
-            std::ffi::CString::new("-O3")?,
-            std::ffi::CString::new("--std=c++17")?,
         ];
+        for o in CODEGEN_OPTS { opts.push(std::ffi::CString::new(o)?); }
         if arch.starts_with("gfx10") {
             opts.push(std::ffi::CString::new("-mno-wavefrontsize64")?);
         }

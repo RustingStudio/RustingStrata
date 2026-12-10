@@ -189,11 +189,11 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     )
 }
 
-/// Cache key for a compiled code object: the source, the target and the hiprtc version.
+/// Cache key for a compiled code object: the source, the target, the hiprtc version and the code generation options.
 fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (src, arch, rtc).hash(&mut h);
+    (src, arch, rtc, ffi::CODEGEN_OPTS).hash(&mut h);
     h.finish()
 }
 
