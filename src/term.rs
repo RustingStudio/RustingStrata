@@ -207,6 +207,10 @@ pub fn prefilled(n: usize) {
     PREFILLED.fetch_add(n, Relaxed);
 }
 
+/// The number of prompt tokens processed so far (`prefilled`'s counter), for live per-request progress.
+pub fn prefilled_count() -> usize { PREFILLED.load(Relaxed) }
+
+
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) {
     let before = DECODED.fetch_add(n, Relaxed);

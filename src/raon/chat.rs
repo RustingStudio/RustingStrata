@@ -121,24 +121,45 @@ pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: Option<bool>)
 
 /// Parse `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>` blocks.
 pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
-    let from = text.rfind(THINK_END).map_or(0, |p| p + THINK_END.len());
-    let start = from + text[from..].find(CALL_TAG)?;
-    let mut calls = Vec::new();
-    for block in text[start..].split(CALL_TAG).skip(1) {
-        let Some(inner) = block.split("</tool_call>").next() else { continue; };
-        let Some((_, after_fn)) = inner.split_once("<function=") else { continue; };
-        let Some((name, rest)) = after_fn.split_once('>') else { continue; };
-        let Some(body) = rest.split("</function>").next() else { continue; };
-        let mut args = serde_json::Map::new();
-        for part in body.split("<parameter=").skip(1) {
-            let Some((k, vrest)) = part.split_once('>') else { continue; };
-            let Some(val) = vrest.split("</parameter>").next() else { continue; };
-            let val = val.trim();
-            args.insert(k.trim().to_string(), serde_json::from_str(val).unwrap_or_else(|_| val.into()));
+    crate::chat::parse_after_think(text, "<think>", THINK_END, |from| {
+        let start = from + text[from..].find(CALL_TAG)?;
+        let mut rest = &text[start..];
+        let mut calls = Vec::new();
+        let mut valid_start = None;
+        let mut valid_end = start;
+        while !rest.trim_start().is_empty() {
+            let trimmed = rest.trim_start();
+            let block_start = text.len() - trimmed.len();
+            let after_open = trimmed.strip_prefix(CALL_TAG)?;
+            let (inner, tail) = after_open.split_once("</tool_call>")?;
+            let block_end = text.len() - tail.len();
+            rest = tail;
+            let Some(after_fn) = inner.trim_start().strip_prefix("<function=") else { continue; };
+            let Some((name, fn_rest)) = after_fn.split_once('>') else { continue; };
+            let name = name.trim();
+            if !crate::chat::valid_tool_name(name) { continue; }
+            let Some((body, fn_tail)) = fn_rest.split_once("</function>") else { continue; };
+            if !fn_tail.trim().is_empty() { continue; }
+            let mut args = serde_json::Map::new();
+            let mut p_rest = body;
+            let mut ok = true;
+            while !p_rest.trim_start().is_empty() {
+                let Some(after_p) = p_rest.trim_start().strip_prefix("<parameter=") else { ok = false; break; };
+                let Some((k, vrest)) = after_p.split_once('>') else { ok = false; break; };
+                let k = k.trim();
+                if k.is_empty() { ok = false; break; }
+                let Some((val, next_p)) = vrest.split_once("</parameter>") else { ok = false; break; };
+                let val = val.trim();
+                args.insert(k.to_string(), serde_json::from_str(val).unwrap_or_else(|_| val.into()));
+                p_rest = next_p;
+            }
+            if !ok { continue; }
+            valid_start.get_or_insert(block_start);
+            valid_end = block_end;
+            calls.push((name.to_string(), serde_json::Value::Object(args).to_string()));
         }
-        calls.push((name.trim().to_string(), serde_json::Value::Object(args).to_string()));
-    }
-    (!calls.is_empty()).then(|| (text[from..start].trim().to_string(), calls))
+        valid_start.map(|vs| (vs, valid_end, (text[from..start].trim().to_string(), calls)))
+    })
 }
 
 fn decode(

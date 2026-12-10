@@ -3,6 +3,7 @@
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
 use super::{Ffn, GpuModel, HcAt, Mixer};
+use anyhow::Context;
 use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS};
@@ -138,7 +139,9 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
     let mut total = at.max(mix_end);
-    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
+    let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
     if c.hc_n > 0 {
         at = base;
@@ -476,7 +479,7 @@ impl GpuModel<'_> {
     }
 
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
-    fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
+    pub(super) fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
         if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
             self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
         }
@@ -804,15 +807,9 @@ impl GpuModel<'_> {
         };
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read h read its rotation (`hm`, region
         // hr), except ssm_beta and ssm_alpha; the attention and ssm_out outputs and the SwiGLU output are rotated
-        // before their matrices. SAME_X never spans h and hr.
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
-        let hm = if dense.is_some() { at(l.hr) } else { h };
-        let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
-            let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(src, 0, s[if n == ne { 0 } else { 1 }].addr(), perm, at(l.hr), n, r.block, t)?;
-            Ok(at(l.hr))
-        };
-        let sx = if dense.is_some() { 0 } else { SAME_X };
+        // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
+        // n_layer) is stored plain (`config::Hadamard::from_gguf`).
+        let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
@@ -853,6 +850,14 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            let dense = file_dense.filter(|_| il < c.n_layer);
+            let hm = if dense.is_some() { at(l.hr) } else { h };
+            let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
+                let Some((s, r)) = dense else { return Ok(src) };
+                g.hadamard(src, 0, s[if n == ne { 0 } else { 2 }].addr(), perm, at(l.hr), n, r.block, t)?;
+                Ok(at(l.hr))
+            };
+            let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -1025,7 +1030,25 @@ impl GpuModel<'_> {
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
+                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                    anyhow::ensure!(rows.is_none(), "MiniCPM5 prefill currently supports one sequence");
+                    let (kk, vv) = (at(l.c), at(l.c + 2 * n * kv));
+                    g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, 0)?;
+                    g.gemm_dense(k, t, hm, ne, kk, kv, SAME_X)?;
+                    g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                    g.gemm_dense(gate, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
+                    if c.rope_layer.get(il).copied().unwrap_or(true) {
+                        self.rope_chunk(at(l.b), hd, t, nh, rope)?;
+                        self.rope_chunk(kk, hd, t, nkv, rope)?;
+                    }
+                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
+                        1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
+                    g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
+                    g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
+                }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
@@ -1040,7 +1063,8 @@ impl GpuModel<'_> {
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
                     let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
@@ -1165,7 +1189,7 @@ impl GpuModel<'_> {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let ids_d = pf.ints.addr();
                     let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
@@ -1177,7 +1201,11 @@ impl GpuModel<'_> {
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
                         Ok(())
                     })?;
-                    g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    if let Some(bias) = bias {
+                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
+                    } else {
+                        g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    }
                     let (sh, sg) = match shared {
                         Some(s) => {
                             g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
@@ -1673,6 +1701,7 @@ impl GpuModel<'_> {
             let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
             for (i, ly) in self.layers.iter().enumerate() {
                 let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
+                let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                 let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
                 g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
                 g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;

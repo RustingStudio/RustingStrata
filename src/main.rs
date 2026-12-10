@@ -141,6 +141,12 @@ struct Engine {
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
     temp: f32,
+    /// Sampling temperature while the model is inside `<think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    think_temp: Option<f32>,
+    /// Sampling temperature after `</think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    answer_temp: Option<f32>,
     /// Sample only from the K most likely tokens (0 = all).
     #[arg(long, default_value_t = 0)]
     top_k: usize,
@@ -234,8 +240,9 @@ struct Engine {
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16).
-    #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
+    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
+    /// cache types independently.
+    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -276,13 +283,18 @@ struct Engine {
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
+fn parse_kv_arg(s: &str) -> Result<String, String> {
+    let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
+    else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+}
+
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
-        "turbo4-3" => ("turbo4", "turbo3"),
-        "turbo4-2" => ("turbo4", "turbo2"),
-        "turbo3-2" => ("turbo3", "turbo2"),
-        other => (other, other),
+        // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
+        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
     };
     let (k, v) = match (k, v) {
         (None, None) => base,
@@ -884,6 +896,10 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
+        if m.cfg.arch == "minicpm5_moe" {
+            anyhow::ensure!(!ngram_cfg.is_enabled() && self.draft_model.is_none() && self.mtp_model.is_none(),
+                "MiniCPM5 speculative decoding is not implemented; use --spec-type none without a draft model");
+        }
         let auto_given = self.chunk == Some(ChunkArg::Dynamic);
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
@@ -1050,7 +1066,7 @@ impl Engine {
         })
     }
     fn sampler(&self) -> Sampler {
-        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed),
+        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
             presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: self.repeat_penalty,
             last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
@@ -3313,11 +3329,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
-                        let (model, loading, slots, unloaded) = { let g = st.lock().unwrap(); (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded) };
+                        let (model, loading, slots, unloaded, name, max_context) = { let g = st.lock().unwrap();
+                            (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded,
+                             g.model.clone().unwrap_or_else(|| g.file.clone()), g.ctx) };
                         let waiting = oc.load(Relaxed) - 1;
                         // A model that `--auto-unload` freed still answers chats (after its load), so it is "ok".
-                        return if unloaded { reply(json!({"status": "ok", "unloaded": true, "waiting": waiting}), "200 OK") }
-                            else if model { reply(json!({"status": "ok", "waiting": waiting, "slots": slots}), "200 OK") }
+                        return if unloaded { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
+                            else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
                     // The page's side panel is answered here, so it stays current while a reply is generated or a
@@ -3330,7 +3348,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
-                        let mut v = json!(*st.lock().unwrap());
+                        let mut g = st.lock().unwrap();
+                        g.refresh_live();
+                        let mut v = json!(*g);
+                        drop(g);
                         (v["system"], v["uptime_s"]) = (serve::system(), t0.elapsed().as_secs().into());
                         return reply(v, "200 OK");
                     }
@@ -3972,6 +3993,9 @@ struct CalibSettings {
     pp: Vec<usize>,
     tg: usize,
     chunk_values: Vec<usize>,
+    /// The default chunk failed its baseline (a small card cannot hold its prefill buffer, and a `--chunk` given on
+    /// the command line is not halved the way the default is): the smaller chunks cannot tie it and are searched.
+    small_chunks: bool,
     tasks: Vec<String>,
     seed: u64,
     dry_run: bool,
@@ -3992,7 +4016,7 @@ impl CalibSettings {
         Self {
             model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
@@ -4037,7 +4061,7 @@ struct BenchSample {
 }
 
 struct CappedOutput {
-    success: bool,
+    status: std::process::ExitStatus,
     stdout: String,
     stderr: String,
 }
@@ -4068,7 +4092,7 @@ fn run_capped(mut c: Command, secs: u64, dir: &Path, id: usize) -> anyhow::Resul
     let stderr = std::fs::read_to_string(&err).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&err);
-    Ok(CappedOutput { success: status.success(), stdout, stderr })
+    Ok(CappedOutput { status, stdout, stderr })
 }
 
 /// Draft counts are in the main engine's bench JSON; the arch-specific benchners print them. Accept both.
@@ -4131,6 +4155,14 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     args
 }
 
+/// Why a bench child failed, first line first: the sample line prints only that line, and the child's first line is
+/// the device banner. Its own `error:` message when it printed one; otherwise how it ended (a kill by the system
+/// prints nothing) and the last thing it said.
+fn bench_failure(output: &str, status: &str) -> String {
+    if let Some(i) = output.rfind("error: ") { return output[i + 7..].trim().to_string(); }
+    format!("{status}, last output: {}", output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("none"))
+}
+
 /// One measurement sample: run `bench` as a child process with the candidate knobs applied, then read its JSON.
 /// Using the public bench command as the measurement channel is what makes calibration work with every architecture:
 /// there is one code path that times a prompt and a decode, and calibration never duplicates it.
@@ -4153,9 +4185,9 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     };
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
     let out = run_capped(build(s.reps), s.timeout, &dir, id + 1)?;
-    if !out.success {
+    if !out.status.success() {
         let _ = std::fs::remove_file(&json);
-        anyhow::bail!("bench failed: {}{}", out.stdout, out.stderr);
+        anyhow::bail!("bench failed: {}", bench_failure(&format!("{}{}", out.stdout, out.stderr), &out.status.to_string()));
     }
     let text = std::fs::read_to_string(&json).with_context(|| format!("reading {}", json.display()))?;
     let v: serde_json::Value = match serde_json::from_str(&text) {
@@ -4214,8 +4246,8 @@ fn measure_fn<'a>(s: &'a CalibSettings, backend: &'a RefCell<String>) -> impl Fn
 
 /// A failed baseline (typically OOM at the default chunk) must not abort the run: the search can still find a
 /// working point. Returning no baseline makes `search` use its neutral fallback for scoring.
-fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, bool) {
-    match r { Ok(v) => (v, true), Err(_) => (vec![], false) }
+fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, Option<String>) {
+    match r { Ok(v) => (v, None), Err(e) => (vec![], Some(format!("{e:#}").lines().next().unwrap_or("").to_string())) }
 }
 
 /// Whether the model has a draft head: an MTP head in the file, a DFlash/EAGLE3 head, or an auxiliary draft.
@@ -4319,7 +4351,7 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
         // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
         chunks.retain(|&c| {
-            if c == d || p >= d && (c < d || p > d) { return true; }
+            if c == d || c < d && s.small_chunks || p >= d && (c < d || p > d) { return true; }
             if c < d {
                 drop(c, format!("no --pp is {d} or longer, so each ties the default {d} on every prompt"));
             } else {
@@ -4621,7 +4653,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         None => s,
     };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
-    let space = build_space(&arch, s, has_mtp);
+    let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
@@ -4643,7 +4675,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
-    let (baseline, ok) = baseline_samples(measure(&base_knobs, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
@@ -4653,7 +4685,14 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
-    if !ok { say!("warning: baseline failed (e.g. OOM at the default chunk); searching from a neutral reference"); }
+    if let Some(e) = &failed {
+        say!("warning: baseline failed: {e}");
+        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp);
+        if wider.first().map(|k| &k.values) != space.first().map(|k| &k.values) {
+            say!("the default chunk did not run, so the smaller chunks are searched too");
+            space = wider;
+        }
+    }
     let backend_name = calib_backend_name(s, &backend);
     let gpu = calib_gpu_name(s, &backend_name);
     if space.is_empty() {
@@ -4740,14 +4779,14 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
-    let (baseline, ok) = baseline_samples(measure(&base, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
         say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
     }
-    if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
+    if let Some(e) = &failed { say!("warning: baseline failed: {e}"); }
     say!("baseline (current defaults): {}", base.label());
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
@@ -4825,6 +4864,12 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
     let (mut saw_close, mut tail) = (false, String::new());
+    // A dynamic temperature follows the think/answer phase even without a budget.
+    let base_temp = smp.temp;
+    // Restore the request/base temperature even if any error path returns from the body.
+    let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
+    let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
+    smp.temp = smp.phase_temp(in_think, base_temp);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
@@ -4832,14 +4877,16 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let s = tok.decode(&out[start..])?;
         let mut stop = false;
         if !s.ends_with('\u{fffd}') {
-            if budget > 0 && !saw_close {
+            if track_think && !saw_close {
                 tail.push_str(&s);
                 while tail.len() > 64 {
                     let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
                     tail.drain(..c);
                 }
+                let was = in_think;
                 if !in_think && tail.contains("<think>") { in_think = true; }
                 if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+                if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
             }
             stop = emit(&s)?;
             start = out.len();
@@ -4942,6 +4989,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             in_think = false;
             saw_close = true;
+            smp.temp = smp.phase_temp(false, base_temp);
         }
     }
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
@@ -4956,6 +5004,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
+    })();
+    // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
+    // must start again from the request/server temperature, not the last phase temperature.
+    smp.temp = base_temp;
+    result
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
@@ -5401,9 +5454,9 @@ impl Sched {
         let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
-        // ponytail: a slot that holds an image prompt (RoPE offset from its KV rows) steps alone; give the batched
-        // forwards per-row offsets if image chats under --parallel get common.
-        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.slot_shifted(b.0));
+        // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
+        // may still serve multiple requests, interleaving their independent slot states.
+        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
             let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
@@ -5793,6 +5846,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
+        st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
@@ -5868,6 +5922,7 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
+    s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -6354,6 +6409,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
+            smp.think_temp = req.think_temperature.or(smp.think_temp);
+            smp.answer_temp = req.answer_temperature.or(smp.answer_temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
             smp.top_p = req.top_p.unwrap_or(smp.top_p);
             smp.min_p = req.min_p.unwrap_or(smp.min_p);
@@ -6366,7 +6423,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             smp.dry_allowed = req.dry_allowed_length.unwrap_or(smp.dry_allowed);
             if smp.dry_mult > 0.0 { smp.dry_breakers = dry_breakers(tok, name); }
             smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
-            say!("sampling: temp={} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.top_k, smp.top_p, smp.min_p,
+            say!("sampling: temp={} think_temp={:?} answer_temp={:?} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.think_temp, smp.answer_temp, smp.top_k, smp.top_p, smp.min_p,
                 smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
             if req.seed.is_some() { smp.rng = seed(req.seed); }
             smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {
@@ -6383,9 +6440,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
+            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
+            let call_start = |text: &str| {
+                if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
+                    text.find("</think>").map(|end| end + "</think>".len())
+                } else {
+                    Some(0)
+                }
+            };
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
@@ -6409,6 +6474,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
+                let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
+                s.stats.lock().unwrap().start_prefill(live_prompt_len);
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
@@ -6423,6 +6490,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
+                s.stats.lock().unwrap().finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
                     if anth {
@@ -6449,8 +6517,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             w.write_all(b": keep-alive\n\n")?;
                             last_stream_activity = Instant::now();
                         }
-                        if tools && !anth {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text, &req.tools), &mut streamed, i) {
+                        if tools && !anth && let Some(at) = call_start(&hold.text)
+                            && at <= hold.text.len() - hold.rest().len() {
+                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
                                 write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                                 last_stream_activity = Instant::now();
                             }
@@ -6464,6 +6533,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }
+                st.finish_request();
                 gpu_stats(r, &mut st);
             }
             let experts = match (h0, hits(r)) {
@@ -6504,12 +6574,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
-            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
-            // drops the rest. One cut by max_tokens still says "length".
-            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
-            let whole = full.is_some();
-            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            // Fall back to completed tool calls when the reply was cut off in a later call. A malformed first call
+            // goes out as plain text. An incomplete reply can still finish with "length".
+            let (whole, calls) = if tools && let Some(at) = call_start(&hold.text) {
+                let answer = &hold.text[at..];
+                let full = tpl.parse_calls(answer, &req.tools);
+                let whole = full.is_some();
+                let calls = full.or_else(|| tpl.finished_calls(answer, &req.tools)).map(|(mut content, calls)| {
+                    content.insert_str(0, &hold.text[..at]);
+                    (content, calls)
+                });
+                (whole, calls)
+            } else {
+                (false, None)
+            };
+            let unsent_text = match &calls {
+                Some((content, _)) if tpl == Template::MiniCpm5 => hold.rest_of(content),
+                Some(_) => "",
+                None => hold.rest(),
+            };
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
@@ -6544,8 +6627,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                // A parsed call's text stays held back: only the text before it (already sent) goes out.
-                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
+                blocks.finish(&mut w, unsent_text)?;
                 for (k, u) in uses.iter().enumerate() {
                     let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
@@ -6558,6 +6640,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
+            if req.stream && tpl == Template::MiniCpm5 && calls.is_some() {
+                send_split(&mut w, &chunk, think.feed(unsent_text))?;
+                send_split(&mut w, &chunk, think.finish())?;
+            }
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
@@ -7334,11 +7420,19 @@ mod calibrate_cli_tests {
     #[test]
     fn a_failing_baseline_does_not_abort_the_search_setup() {
         let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }]));
-        assert!(ok);
+        assert!(ok.is_none());
         assert_eq!(ms.len(), 1);
-        let (ms, ok) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory")));
-        assert!(!ok);
+        let (ms, failed) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory\nmore")));
+        assert_eq!(failed.as_deref(), Some("out of memory"));
         assert!(ms.is_empty());
+    }
+
+    #[test]
+    fn a_failed_bench_reports_its_error_not_its_banner() {
+        let out = "[23:37:48] cuda device 0: RTX, sm_86\n[23:37:49] error: out of memory\n";
+        assert_eq!(bench_failure(out, "exit status: 1"), "out of memory");
+        assert_eq!(bench_failure("[23:37:48] cuda device 0: RTX, sm_86\n\n", "signal: 9 (SIGKILL)"),
+                   "signal: 9 (SIGKILL), last output: [23:37:48] cuda device 0: RTX, sm_86");
     }
 
     #[test]
@@ -7774,6 +7868,8 @@ mod calibrate_cli_tests {
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        (s.pp, s.small_chunks) = (vec![512], true);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
     }
 
     #[test]
@@ -7910,6 +8006,10 @@ mod kv_type_tests {
     fn symmetric_flag_and_overrides() {
         assert_eq!(pair("f16", None, None), ("f16".into(), "f16".into()));
         assert_eq!(pair("turbo4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("3", None, None), ("turbo3".into(), "turbo3".into()));
+        assert_eq!(pair("2", None, None), ("turbo2".into(), "turbo2".into()));
+        assert_eq!(pair("4-3", None, None), ("turbo4".into(), "turbo3".into()));
         assert_eq!(pair("f16", Some("turbo4"), None), ("turbo4".into(), "f16".into()));
         assert_eq!(pair("f16", None, Some("q8")), ("f16".into(), "q8".into()));
     }

@@ -81,7 +81,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -127,9 +127,17 @@ impl Hadamard {
         let dense = !inverse.is_empty();
         if dense {
             // ponytail: all of a dense file rotated or none (true for the Bonsai files); a per-tensor table if a file
-            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts.
+            // ever mixes, and the MoE shared expert / router rules if a rotated dense file has experts. The one
+            // exception is the MTP draft block (the last nextn_predict_layers blocks): Ternary Bonsai 2.5's -mtp files
+            // store it plain (Q4_0 beside the ternary trunk), and the forward runs it without the rotation.
             anyhow::ensure!(inverse == ["token_embd.weight"] && want.is_empty(), "unsupported prism.hadamard.inverse_weight_names {inverse:?} (only token_embd.weight of a dense model)");
-            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n)).collect();
+            let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+            let meta_n = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let nextn = meta_n("nextn_predict_layers");
+            let first_draft = if nextn > 0 { meta_n("block_count").saturating_sub(nextn) } else { usize::MAX };
+            let draft = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split('.').next()?.parse::<usize>().ok()).is_some_and(|b| b >= first_draft);
+            anyhow::ensure!(!named.iter().any(|n| draft(n)), "prism.hadamard.weight_names lists matrices of the MTP draft block: only a plain draft block is supported");
+            want = g.tensors.keys().map(|n| n.as_str()).filter(|n| foldable(n) && !draft(n)).collect();
         } else {
             anyhow::ensure!(!tied, "prism.hadamard.tied_output needs a rotated token_embd.weight");
         }
@@ -239,6 +247,58 @@ fn hadamard_ssm_out_regroups_the_value_heads() {
     assert!(h.ssm_out_perm(8, 4, 4).is_none());
 }
 
+/// A dense rotated file with an MTP draft block (Ternary Bonsai 2.5 `-mtp`): the trunk's matrices are listed, the
+/// draft block's are not. Without `nextn_predict_layers` that block is trunk and the list is short; a list that names
+/// the draft block is refused, since the forward runs it plain.
+#[test]
+fn hadamard_dense_draft_block_is_plain() {
+    let mats = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"];
+    let write = |tag: &str, nextn: u32, listed: &[String]| -> std::path::PathBuf {
+        let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+        let st = |v: &str| { let mut p = Vec::new(); s(&mut p, v); p };
+        let strs = |vs: &[String]| { let mut p = 8u32.to_le_bytes().to_vec(); p.extend((vs.len() as u64).to_le_bytes()); for v in vs { s(&mut p, v); } p };
+        let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+        let mut put = |k: &str, t: u32, p: Vec<u8>| { s(&mut kv, k); kv.extend(t.to_le_bytes()); kv.extend(p); n_kv += 1; };
+        put("general.architecture", 8, st("qwen3"));
+        put("qwen3.block_count", 4, 2u32.to_le_bytes().to_vec());
+        put("qwen3.nextn_predict_layers", 4, nextn.to_le_bytes().to_vec());
+        put("prism.hadamard.version", 4, 1u32.to_le_bytes().to_vec());
+        put("prism.hadamard.transform", 8, st("normalized-sylvester-walsh-hadamard"));
+        put("prism.hadamard.axis", 8, st("input-last-dimension"));
+        put("prism.hadamard.block_size", 4, 8u32.to_le_bytes().to_vec());
+        put("prism.hadamard.sign_mode", 8, st("identity"));
+        put("prism.hadamard.weight_names", 9, strs(listed));
+        put("prism.hadamard.inverse_weight_names", 9, strs(&["token_embd.weight".to_string()]));
+        let names: Vec<String> = ["token_embd.weight", "output.weight"].map(String::from).into_iter()
+            .chain((0..2).flat_map(|b| mats.map(|m| format!("blk.{b}.{m}.weight")))).collect();
+        let mut g = b"GGUF".to_vec();
+        g.extend(3u32.to_le_bytes());
+        g.extend((names.len() as u64).to_le_bytes());
+        g.extend(n_kv.to_le_bytes());
+        g.extend(kv);
+        for (i, n) in names.iter().enumerate() {
+            s(&mut g, n);
+            g.extend(2u32.to_le_bytes());
+            for d in [16u64, 16] { g.extend(d.to_le_bytes()); }
+            g.extend(0u32.to_le_bytes());
+            g.extend((i as u64 * 1024).to_le_bytes());
+        }
+        while g.len() % 32 != 0 { g.push(0); }
+        g.resize(g.len() + names.len() * 1024, 0);
+        let p = std::env::temp_dir().join(format!("strata-hadamard-draft-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&p, g).unwrap();
+        p
+    };
+    let check = |p: std::path::PathBuf| { let r = Hadamard::from_gguf(&crate::gguf::Gguf::open(&p).unwrap()).map(|h| h.is_some()); std::fs::remove_file(&p).ok(); r };
+    let trunk: Vec<String> = std::iter::once("output.weight".to_string()).chain(mats.map(|m| format!("blk.0.{m}.weight"))).collect();
+    assert!(check(write("plain", 1, &trunk)).unwrap());
+    let e = check(write("no-nextn", 0, &trunk)).unwrap_err().to_string();
+    assert!(e.contains("lists 8 tensors, the file has 15"), "{e}");
+    let all: Vec<String> = trunk.iter().cloned().chain(mats.map(|m| format!("blk.1.{m}.weight"))).collect();
+    let e = check(write("listed", 1, &all)).unwrap_err().to_string();
+    assert!(e.contains("MTP draft block"), "{e}");
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub arch: String,
@@ -315,7 +375,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -351,6 +411,33 @@ impl ModelConfig {
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
         let n_dense = opt("leading_dense_block_count");
         anyhow::ensure!(n_dense <= n_layer, "{n_dense} leading dense blocks for {n_layer} layers");
+        if arch == "minicpm5_moe" {
+            anyhow::ensure!(opt("expert_gating_func") == 2, "MiniCPM5 requires sigmoid expert gating");
+            anyhow::ensure!(opt("expert_count") > 0 && opt("expert_used_count") > 0, "MiniCPM5 requires routed experts");
+            anyhow::ensure!(opt("expert_used_count") <= n_expert.min(32),
+                "MiniCPM5 selects {} experts per token, at most {} supported", opt("expert_used_count"), n_expert.min(32));
+            anyhow::ensure!(g.meta.get(&format!("{arch}.expert_weights_norm")).and_then(|v| v.as_u64()) == Some(1), "MiniCPM5 requires normalized expert weights");
+            anyhow::ensure!(opt("attention.value_length") == 0 || opt("attention.value_length") == head_dim, "MiniCPM5 requires equal key and value head sizes");
+            let gate_width = n_head.checked_mul(head_dim).context("MiniCPM5 attention gate width overflow")?;
+            for il in 0..n_layer {
+                let gate = g.tensors.get(&format!("blk.{il}.attn_gate.weight"))
+                    .with_context(|| format!("MiniCPM5 layer {il} lacks its attention gate"))?;
+                ensure!(gate.dims == [n_embd as u64, gate_width as u64],
+                    "MiniCPM5 layer {il} attention gate has shape {:?}, expected [{n_embd}, {gate_width}]", gate.dims);
+                if il < n_dense { continue; }
+                let router = g.tensors.get(&format!("blk.{il}.ffn_gate_inp.weight"))
+                    .with_context(|| format!("MiniCPM5 layer {il} lacks its expert router"))?;
+                ensure!(router.dims == [n_embd as u64, n_expert as u64],
+                    "MiniCPM5 layer {il} expert router has shape {:?}, expected [{n_embd}, {n_expert}]", router.dims);
+                let bias = g.tensors.get(&format!("blk.{il}.exp_probs_b.bias"))
+                    .with_context(|| format!("MiniCPM5 layer {il} lacks its expert selection bias"))?;
+                ensure!(bias.dims == [n_expert as u64],
+                    "MiniCPM5 layer {il} expert selection bias has shape {:?}, expected [{n_expert}]", bias.dims);
+                use crate::quant::GgmlType::{F16, F32, self};
+                ensure!(matches!(GgmlType::from_u32(bias.ty)?, F32 | F16),
+                    "MiniCPM5 layer {il} expert selection bias must be F32 or F16");
+            }
+        }
         let mhc_streams = opt("mhc.streams");
         let loop_start = opt("loop.start");
         let loop_end = opt("loop.end");
@@ -423,10 +510,10 @@ impl ModelConfig {
             n_expert,
             n_expert_used: opt("expert_used_count"),
             n_ff_exp: opt("expert_feed_forward_length"),
-            n_ff_shexp: opt("expert_shared_feed_forward_length"),
+            n_ff_shexp: if arch == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: arch == "flint" && opt("expert_gating_func") == 2,
+            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe") && opt("expert_gating_func") == 2,
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,

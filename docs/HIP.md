@@ -257,6 +257,22 @@ By default HIP runs Inkling 2 on the faster attention and controller kernels. Th
 text can differ from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels.
 `STRATA_DS_FAST_KERNELS=0` selects the older kernels, and `1` the faster ones under `--fixed-experts` too.
 
+On WMMA cards `STRATA_DS_ATTN_WM=1` runs the prompt attention as `ink_attn_prefill_128_wm` and
+`STRATA_DS_ATTN_G3=1` the decode attention as `ink_attn_128_g3` (three query heads sharing a KV head in one block),
+with the decode chunk partials merged warp-strided (`ink_attn_merge_ws`). Both run the `q8` cache format on either
+side, so `--kv` pairs like `f16-q8` and `q8` work with them: q8 K rows ride through shared memory as packed 8-byte
+units and are expanded there, halving the KV memory for 1038 pp / 48.1 tok/s against f16's 1200 / 50.4. The two sum
+in another order than the kernels before this RDNA3 work, and the default path must not change greedy output, so
+both are opt-in: unset, greedy text and speed stay as they were. With both on, `Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S`
+on a 7800 XT gains with the context length (`bench --pp 512,4096,20480 --tg 64`, means; prefill / decode tok/s):
+
+| | pp 512 | pp 4096 | pp 20480 |
+|---|---|---|---|
+| off (default) | 1256 / 58.3 | 1501 / 52.4 | 811 / 42.4 |
+| both on | 1258 / 60.5 | 1693 / 57.3 | 1460 / 52.8 |
+
+Turn them on for long prompts and long contexts: +13% prefill and +9% decode at 4096, +80% and +25% at 20480.
+
 `bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
 
 | | pp 4096 | decode |
@@ -355,6 +371,7 @@ Environment variables for tests and tuning.
 | `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: MLA attention on the CPU. Output matches the GPU until the first near-tie. |
 | `STRATA_DS_FAST_KERNELS` | Inkling 2: `0` older kernels, `1` faster kernels. |
 | `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: per-kernel overrides. See [USAGE.md](USAGE.md). |
+| `STRATA_DS_ATTN_G3=1`, `STRATA_DS_ATTN_WM=1` | Inkling 2 on WMMA cards: GQA-combined decode and WMMA prefill attention. Off by default; the win grows with context, +80% pp / +25% decode at 20k. |
 | `STRATA_INK_SLABS=1` | Inkling 2: slabs, and a pool only for the layers they leave out. |
 | `STRATA_INK_PIN=1` | Inkling 2: page-locks the pooled experts. |
 | `STRATA_DS_PF_TOKENS=N` | Inkling 2: rows of a prompt chunk. |
