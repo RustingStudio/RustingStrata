@@ -440,8 +440,15 @@ __device__ __forceinline__ int2 lut16(u32 q, u32 t0, u32 t1, u32 t2, u32 t3) {
 // One half of lut16 for a caller that uses 4 of the 8 values: .x of lut16(q) with sh = 0, .y with sh = 4.
 __device__ __forceinline__ int lut16h(u32 q, u32 sh, u32 t0, u32 t1, u32 t2, u32 t3) {
     q = (q >> sh) & 0x0F0F0F0Fu;
+#if STRATA_HIP
+    // v_perm_b32 selects by byte, which the 4 nibbles already are: no packing into a __byte_perm selector and no
+    // unpacking of it again. Bit 3 of a nibble picks the upper half of the table.
+    u32 sel = q & 0x07070707u, up = ((q >> 3) & 0x01010101u) * 0xFFu;
+    return (int)((__builtin_amdgcn_perm(t1, t0, sel) & ~up) | (__builtin_amdgcn_perm(t3, t2, sel) & up));
+#else
     q = __byte_perm(q | (q >> 4), 0, 0x4420);  // the 4 nibbles in the low 16 bits
     return (int)__byte_perm(__byte_perm(t0, t1, q), __byte_perm(t2, t3, q), 0x3210u | ((q & 0x8888u) >> 1));
+#endif
 }
 #define IQ4NL_T 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u  // -127 .. -65, ..., 53 .. 113
 __device__ __forceinline__ int2 iq4nl_lut(u32 q) { return lut16(q, IQ4NL_T); }
@@ -1062,8 +1069,8 @@ template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the head
         int ib = sub >> 2, r = (sub & 3) * 8;
         int ls = ((hd.y >> (4 * ib)) & 0xF) | (((hd.x >> (16 + 2 * ib)) & 3) << 4);
         d = h2f((u16)hd.x) * (float)(ls - 32);
-        int2 a = iq4nl_lut(w.x), c = iq4nl_lut(w.y);
-        lo = r < 16 ? a.x : a.y; hi = r < 16 ? c.x : c.y;
+        u32 sh = r < 16 ? 0 : 4;  // the half of iq4nl_lut this lane uses: QI<23>::get looks up both and drops one
+        lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
 
