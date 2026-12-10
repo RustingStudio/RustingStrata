@@ -279,6 +279,16 @@ struct DFlash2Selector {
     top_k: usize,
 }
 
+struct DSparkMarkov {
+    w1_ty: GgmlType,
+    w1_raw: Vec<u8>,
+    w2: GpuTensor,
+    rank: usize,
+    w1buf: Buf,
+    bias: Buf,
+    amax: Buf,
+}
+
 impl DFlash2Selector {
     fn dequant_codebook_row(raw: &[u8], ty: GgmlType, tok: u32, rank: usize, dst: &mut [f32]) {
         let rb = ty.row_bytes(rank as u64);
@@ -485,6 +495,7 @@ struct DFlashGpu {
     step_swa: Buf,
     step_full: Buf,
     selector: Option<DFlash2Selector>,
+    markov: Option<DSparkMarkov>,
     /// Number of verified target tokens already committed into `layers[*].kc/vc`.
     pos: usize,
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
@@ -1219,7 +1230,25 @@ impl<'a> GpuModel<'a> {
                     });
                 }
                 let swa_cnt = dl_layers.iter().filter(|l| l.is_swa).count();
-                let short = build_shortlist(m, &*gpu, output.as_ref())?;
+                let markov = if dc.sample_from_anchor && m.w.get("dflash.markov_w1.weight").is_ok() && m.w.get("dflash.markov_w2.weight").is_ok() {
+                    let w1t = m.w.get("dflash.markov_w1.weight")?;
+                    let w2t = m.w.get("dflash.markov_w2.weight")?;
+                    anyhow::ensure!(w1t.ty == w2t.ty && w1t.cols == w2t.cols && w1t.rows == w2t.rows && w2t.rows == c.n_vocab,
+                        "DSpark markov weights: w1 {}x{} {}, w2 {}x{} {}, target vocab {}", w1t.cols, w1t.rows, w1t.ty.name(), w2t.cols, w2t.rows, w2t.ty.name(), c.n_vocab);
+                    let rank = w1t.cols;
+                    Some(DSparkMarkov {
+                        w1_ty: w1t.ty,
+                        w1_raw: w1t.data.to_vec(),
+                        w2: up("dflash.markov_w2.weight")?,
+                        rank,
+                        w1buf: gpu.zeros::<f32>(rank)?,
+                        bias: gpu.zeros::<f32>(c.n_vocab)?,
+                        amax: gpu.zeros::<i32>(1)?,
+                    })
+                } else { None };
+                // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
+                // logits: with a markov head the shortlist stays off.
+                let short = if markov.is_some() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 let selector = if dc.selector_rank > 0 {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
@@ -1239,13 +1268,14 @@ impl<'a> GpuModel<'a> {
                     TMAX * 2 * dc.conv_kernel_size * (dc.n_embd / dc.conv_group_size)
                 } else { 1 };
                 crate::detail!(
-                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}",
+                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}, markov_rank={}",
                     if selector.is_some() { "2" } else { "" },
                     dc.n_layer,
                     dc.n_layer - swa_cnt,
                     dc.block_size,
                     dl_layers.first().map_or("?", |l| l.q.ty.name()),
                     dc.target_layer_ids,
+                    markov.as_ref().map_or(0, |mk| mk.rank),
                 );
                 Some(DFlashGpu {
                     fc: up("dflash.fc.weight")?,
@@ -1274,6 +1304,7 @@ impl<'a> GpuModel<'a> {
                     step_swa: gpu.zeros::<i32>(2 * TMAX)?,
                     step_full: gpu.zeros::<i32>(2 * TMAX)?,
                     selector,
+                    markov,
                     pos: 0,
                     pend_ctx: 0,
                     short,
@@ -3792,8 +3823,13 @@ impl<'a> GpuModel<'a> {
         }
 
         let n_draft = b_len - 1;
-        let x_draft = df.x.addr() + 4 * ne as u64;
-        let res_draft = if res != 0 { res + 4 * ne as u64 } else { 0 };
+        // A DSpark draft (markov head present => sample_from_anchor training) puts the first draft token at slot 0
+        // (the anchor position) and draft i+1 at mask slot i, so its logits start at row 0; classic DFlash skips the
+        // anchor slot and reads the mask slots from row 1. Gate on the markov head, not the raw metadata flag: the
+        // flag defaults to true when absent, which classic DFlash files also lack.
+        let row_off = if df.markov.is_some() { 0 } else { 4 * ne as u64 };
+        let x_draft = df.x.addr() + row_off;
+        let res_draft = if res != 0 { res + row_off } else { 0 };
         let out_w = self.output.as_ref().unwrap();
         let use_short = greedy && df.use_short.get() && df.short.is_some();
         let out_gemm = !use_short
@@ -3970,10 +4006,29 @@ impl<'a> GpuModel<'a> {
             q_dists = sel_qdists;
         } else if greedy {
             let tail = self.tail();
-            let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
+            let mk = tail.dflash.as_ref().and_then(|d| d.markov.as_ref());
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
-            for x in am {
-                toks.push(short_ids.map_or(x as u32, |ids| ids[x as usize]));
+            if let Some(mk) = mk {
+                let mut prev = t;
+                let mut row = vec![0f32; mk.rank];
+                for i in 0..k_eff {
+                    let rb = mk.w1_ty.row_bytes(mk.rank as u64);
+                    let off = prev as usize * rb;
+                    crate::quant::dequant_row(mk.w1_ty, &mk.w1_raw[off..off + rb], &mut row);
+                    tail.gpu.put(&row, &mk.w1buf, 0)?;
+                    tail.gpu.gemvq(&mk.w2, mk.w1buf.addr(), mk.rank, 0, mk.bias.addr(), n_voc, 1)?;
+                    let row_ptr = tail.logits.addr() + (i * n_voc * 4) as u64;
+                    tail.gpu.add(row_ptr, mk.bias.addr(), n_voc)?;
+                    tail.gpu.argmax_rows(row_ptr, n_voc, 1, mk.amax.addr())?;
+                    let idx = tail.gpu.get::<i32>(&mk.amax, 0, 1)?[0] as u32;
+                    toks.push(idx);
+                    prev = idx;
+                }
+            } else {
+                let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
+                for x in am {
+                    toks.push(short_ids.map_or(x as u32, |ids| ids[x as usize]));
+                }
             }
         } else {
             let tail = self.tail();
