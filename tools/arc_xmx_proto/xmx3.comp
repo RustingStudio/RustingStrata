@@ -1,0 +1,65 @@
+#version 460
+// XMX int8 GEMM with per-32 scales (Q8_0-like): C[m][n] = sum_kb dx[m][kb] dw[n][kb] sum_k A[m][kb 32 + k] B[n][kb 32 + k].
+// Tile in SLM (K stages of 64), scales in SLM; per 32 block an exact int32 product sum, then fma(float(int), dx dw, acc) per element.
+// Intel dpas accumulator layout assumed: component e of lane l = C[row e][column l].
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifndef SGX
+#define SGX 4
+#endif
+#ifndef SGY
+#define SGY 2
+#endif
+#ifndef MMX
+#define MMX 2
+#endif
+#ifndef MMN
+#define MMN 2
+#endif
+const uint NT = 8 * SGX * SGY;
+layout(local_size_x = 8 * SGX * SGY) in;
+layout(binding = 0) readonly buffer A { uvec4 a4[]; };
+layout(binding = 1) readonly buffer B { uvec4 b4[]; };
+layout(binding = 2) readonly buffer DX { vec2 dx2[]; };
+layout(binding = 3) readonly buffer DW { vec2 dw2[]; };
+layout(binding = 4) writeonly buffer C { float c[]; };
+layout(push_constant) uniform P { uint M, N, K; } p;
+const uint TM = SGY * MMX * 8, TN = SGX * MMN * 8, PITCH = 5;
+shared uvec4 sa[TM * PITCH], sb[TN * PITCH];
+shared vec2 sdx[TM], sdw[TN];
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, sx = sg % SGX, sy = sg / SGX, lane = gl_SubgroupInvocationID;
+    uint gm = gl_WorkGroupID.y * TM, gn = gl_WorkGroupID.x * TN;
+    uint lm = sy * MMX * 8, ln = sx * MMN * 8;
+    float acc[MMX][MMN][8];
+    for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) for (uint e = 0; e < 8; e++) acc[i][j][e] = 0.0;
+    uint kq = p.K / 16, kb2 = p.K / 64;  // uvec4 per row; vec2 (two 32-blocks) per row
+    for (uint k = 0; k < p.K; k += 64) {
+        for (uint idx = tid; idx < TM * 4; idx += NT) { uint r = idx / 4, cc = idx % 4; sa[r * PITCH + cc] = a4[(gm + r) * kq + k / 16 + cc]; }
+        for (uint idx = tid; idx < TN * 4; idx += NT) { uint r = idx / 4, cc = idx % 4; sb[r * PITCH + cc] = b4[(gn + r) * kq + k / 16 + cc]; }
+        for (uint idx = tid; idx < TM; idx += NT) sdx[idx] = dx2[(gm + idx) * kb2 + k / 64];
+        for (uint idx = tid; idx < TN; idx += NT) sdw[idx] = dw2[(gn + idx) * kb2 + k / 64];
+        barrier();
+        for (uint kk = 0; kk < 2; kk++) {
+            coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma[MMX];
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 8, gl_MatrixUseB> mb[MMN];
+            for (uint i = 0; i < MMX; i++) coopMatLoad(ma[i], sa, (lm + i * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint j = 0; j < MMN; j++) coopMatLoad(mb[j], sb, (ln + j * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) {
+                coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> t = coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0);
+                t = coopMatMulAdd(ma[i], mb[j], t);
+                float w = kk == 0 ? sdw[ln + j * 8 + lane].x : sdw[ln + j * 8 + lane].y;
+                for (uint e = 0; e < 8; e++) {
+                    float x = kk == 0 ? sdx[lm + i * 8 + e].x : sdx[lm + i * 8 + e].y;
+                    acc[i][j][e] = fma(float(t[e]), x * w, acc[i][j][e]);
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) for (uint e = 0; e < 8; e++)
+        c[(gm + lm + i * 8 + e) * p.N + gn + ln + j * 8 + lane] = acc[i][j][e];
+}

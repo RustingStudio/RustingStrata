@@ -1,0 +1,55 @@
+#version 460
+// f16 XMX (8x8x16, f32 accumulate) expert GEMM over a tile list: tile = (expert, first position, count, output slice).
+// Position blocks of 8 past the tile's count are skipped. Weights and positions are f16, staged in SLM (K stages of 64).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifndef SGX
+#define SGX 4
+#endif
+#ifndef SGY
+#define SGY 2
+#endif
+#ifndef MMX
+#define MMX 2
+#endif
+#ifndef MMN
+#define MMN 2
+#endif
+const uint NT = 8 * SGX * SGY;
+layout(local_size_x = 8 * SGX * SGY) in;
+layout(binding = 0) readonly buffer A { uvec4 a4[]; };
+layout(binding = 1) readonly buffer W { uvec4 w4[]; };
+layout(binding = 2) readonly buffer T { uvec4 tl[]; };
+layout(binding = 3) writeonly buffer C { float c[]; };
+layout(push_constant) uniform P { uint rows, K; } p;
+const uint TM = SGY * MMX * 8, TN = SGX * MMN * 8, PITCH = 9;
+shared uvec4 sa[TM * PITCH], sb[TN * PITCH];
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, sx = sg % SGX, sy = sg / SGX;
+    uvec4 t = tl[gl_WorkGroupID.y];
+    uint expert = t.x, m0 = t.y, cnt = t.z, slice = t.w, n0 = gl_WorkGroupID.x * TN;
+    uint lm = sy * MMX * 8, ln = sx * MMN * 8;
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[MMX][MMN];
+    for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    uint kq = p.K / 8;  // uvec4 (8 halves) per row
+    for (uint k = 0; k < p.K; k += 64) {
+        for (uint idx = tid; idx < TM * 8; idx += NT) { uint r = idx / 8, cc = idx % 8; sa[r * PITCH + cc] = r < cnt ? a4[(m0 + r) * kq + k / 8 + cc] : uvec4(0); }
+        for (uint idx = tid; idx < TN * 8; idx += NT) { uint r = idx / 8, cc = idx % 8; sb[r * PITCH + cc] = w4[((expert * p.rows + n0 + r) * kq) + k / 8 + cc]; }
+        barrier();
+        for (uint kk = 0; kk < 4; kk++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma[MMX];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> mb[MMN];
+            for (uint j = 0; j < MMN; j++) coopMatLoad(mb[j], sb, (ln + j * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0; i < MMX; i++) if (lm + i * 8 < cnt) {
+                coopMatLoad(ma[i], sa, (lm + i * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint j = 0; j < MMN; j++) acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0; i < MMX; i++) if (lm + i * 8 < cnt) for (uint j = 0; j < MMN; j++)
+        coopMatStore(acc[i][j], c, (slice * TM + lm + i * 8) * p.rows + n0 + ln + j * 8, p.rows, gl_CooperativeMatrixLayoutRowMajor);
+}

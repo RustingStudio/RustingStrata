@@ -1,0 +1,49 @@
+#version 460
+// XMX int8 GEMM with the tile staged in shared memory: coalesced 16-byte global loads, K stages of 64, row pitch 5 uvec4 (80 B).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifndef SGX
+#define SGX 4
+#endif
+#ifndef SGY
+#define SGY 4
+#endif
+#ifndef MMX
+#define MMX 4
+#endif
+#ifndef MMN
+#define MMN 2
+#endif
+const uint NT = 8 * SGX * SGY;
+layout(local_size_x = 8 * SGX * SGY) in;
+layout(binding = 0) readonly buffer A { uvec4 a4[]; };
+layout(binding = 1) readonly buffer B { uvec4 b4[]; };
+layout(binding = 2) writeonly buffer C { int32_t c[]; };
+layout(push_constant) uniform P { uint M, N, K; } p;
+const uint TM = SGY * MMX * 8, TN = SGX * MMN * 8, PITCH = 5;
+shared uvec4 sa[TM * PITCH], sb[TN * PITCH];
+void main() {
+    uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, sx = sg % SGX, sy = sg / SGX;
+    uint gm = gl_WorkGroupID.y * TM, gn = gl_WorkGroupID.x * TN;
+    uint lm = sy * MMX * 8, ln = sx * MMN * 8;
+    coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc[MMX][MMN];
+    for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) acc[i][j] = coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0);
+    uint kq = p.K / 16;  // uvec4 per row
+    for (uint k = 0; k < p.K; k += 64) {
+        for (uint idx = tid; idx < TM * 4; idx += NT) { uint r = idx / 4, cc = idx % 4; sa[r * PITCH + cc] = a4[(gm + r) * kq + k / 16 + cc]; }
+        for (uint idx = tid; idx < TN * 4; idx += NT) { uint r = idx / 4, cc = idx % 4; sb[r * PITCH + cc] = b4[(gn + r) * kq + k / 16 + cc]; }
+        barrier();
+        for (uint kk = 0; kk < 2; kk++) {
+            coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma[MMX];
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 8, gl_MatrixUseB> mb[MMN];
+            for (uint i = 0; i < MMX; i++) coopMatLoad(ma[i], sa, (lm + i * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint j = 0; j < MMN; j++) coopMatLoad(mb[j], sb, (ln + j * 8) * PITCH + kk * 2, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+        }
+        barrier();
+    }
+    for (uint i = 0; i < MMX; i++) for (uint j = 0; j < MMN; j++) coopMatStore(acc[i][j], c, (gm + lm + i * 8) * p.N + gn + ln + j * 8, p.N, gl_CooperativeMatrixLayoutRowMajor);
+}
