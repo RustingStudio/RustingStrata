@@ -283,6 +283,8 @@ struct Inner {
     rcp_d: bool,
     /// warp_sum uses the native subgroup add (spec constant FAST_SUM; on Intel).
     fast_sum: bool,
+    abl: Option<(String, Option<u32>)>,
+    abl_skip: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -942,6 +944,13 @@ impl Vk {
         let intel = dev_props.vendor_id == 0x8086;
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
+        // STRATA_VK_ABL=kernel[:ggml type id]: every such dispatch is issued twice (results are identical); the growth of
+        // the token time is that kernel class's real cost. A measurement tool, never a default.
+        let abl_skip = tune_flag("STRATA_VK_ABL_SKIP", false);
+        let abl = std::env::var("STRATA_VK_ABL").ok().map(|v| match v.split_once(':') {
+            Some((k, t)) => (k.to_string(), t.parse().ok()),
+            None => (v, None),
+        });
         let gemv_wgs = if intel { 128 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
@@ -952,7 +961,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, abl, abl_skip, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1505,7 +1514,10 @@ impl Vk {
             if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
-            d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
+            let hit = self.0.abl.as_ref().is_some_and(|(k, t)| k == name && t.map_or(true, |t| spec.get(1) == Some(&t)));
+            // STRATA_VK_ABL_SKIP=1: the matching dispatch is left out instead of doubled (output is garbage, timing is cold).
+            if !(hit && self.0.abl_skip) { d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32); }
+            if hit && !self.0.abl_skip { d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32); }
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
