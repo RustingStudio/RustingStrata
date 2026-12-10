@@ -161,15 +161,6 @@ impl Gguf {
             for i in 1..n {
                 let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
                 let missing = !p.exists();
-                // No `--ple` and the last shard is not there, and the header says it held one tensor (all others are
-                // in): it held only the n-gram table, which is then looked up like one that a `-noPLE` file lacks
-                // (`add_ple`: a "PLE" file next to the model), else that fails. Otherwise the missing shard fails below.
-                if missing && ple.is_none() && i + 1 == n && !g.tensors.contains_key(PLE_TENSOR)
-                    && g.meta.get("split.tensors.count").and_then(Value::as_u64) == Some(g.tensors.len() as u64 + 1)
-                    && g.meta.get("general.architecture").and_then(Value::as_str).is_some_and(|a| g.meta.contains_key(&format!("{a}.ple.heads_per_ngram"))) {
-                    crate::say!("shard {} of {n} is missing, skipped", i + 1);
-                    continue;
-                }
                 // If `--ple` is given and this sibling shard holds only the n-gram table (and no later shard is
                 // missing), load the table straight from `--ple` without mapping or preloading the sibling copy.
                 let replace_ple_shard = !missing && ple.is_some()

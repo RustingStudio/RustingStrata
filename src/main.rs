@@ -3560,7 +3560,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The n-gram table the page chose for this model, else `--ple`. `Gguf::open` and calibrate's runs read it.
                 let aux = engine.set_aux(&o, &p);
                 // SAFETY: as `set_kv_env_for` above, between loads.
-                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(engine.ple.as_deref().map(|p| p.as_os_str())).or(ple0.as_deref()) {
+                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
                     Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                     None => unsafe { std::env::remove_var("STRATA_PLE") },
                 }
