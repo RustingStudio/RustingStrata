@@ -791,8 +791,8 @@ impl Drop for PreloadPermit {
 }
 
 /// Worker thread count for file-backed page-cache preloading on Linux.
-/// Bounded to 2 by default so synchronous `read_at` keeps <= 2 I/Os in flight on NVMe `none` queues
-/// instead of saturating all `blk_mq` tags and starving foreground startup reads (`token_embd`, GPU upload).
+/// Bounded to 4 by default so synchronous `read_at` saturates NVMe / compressed-FS reads without
+/// flooding all `blk_mq` tags and starving foreground startup reads (`token_embd`, GPU upload).
 /// `STRATA_PRELOAD_THREADS=<n>` overrides (clamped to `1..=avail`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> usize {
@@ -800,7 +800,35 @@ pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> u
     if let Some(n) = env_override.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
         return n.min(avail);
     }
-    avail.min(2)
+    avail.min(4)
+}
+
+/// Initial CPU affinity mask and parallelism captured before `--pin` calls `pin_host()` on the main thread.
+/// Without this, `start_deferred_preload()` running after `pin_host()` would see `available_parallelism() == 1`
+/// (on non-SMT hosts) and inherit Core 0's single-core affinity mask onto every `strata-preload` worker thread.
+#[cfg(target_os = "linux")]
+fn initial_preload_affinity() -> &'static (Option<[u64; 16]>, usize) {
+    static AFFINITY: std::sync::OnceLock<(Option<[u64; 16]>, usize)> = std::sync::OnceLock::new();
+    AFFINITY.get_or_init(|| {
+        unsafe extern "C" { fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32; }
+        let mut set = [0u64; 16];
+        let mask = unsafe {
+            (sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) == 0).then_some(set)
+        };
+        let avail = mask
+            .map(|m| m.iter().map(|w| w.count_ones() as usize).sum::<usize>())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |k| k.get()));
+        (mask, avail)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn restore_preload_affinity(mask: Option<[u64; 16]>) {
+    if let Some(set) = mask {
+        unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
+        unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()); }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -811,12 +839,13 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
     let permit = permit.unwrap_or_else(PreloadPermit::acquire);
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = std::sync::Arc::clone(&cancel);
-    let avail = std::thread::available_parallelism().map_or(1, |k| k.get());
+    let &(affinity_mask, avail) = initial_preload_affinity();
     let env_k = std::env::var("STRATA_PRELOAD_THREADS").ok();
     let k = preload_threads_for(avail, env_k.as_deref());
     let spawn = std::thread::Builder::new().name("strata-preload".into()).spawn(move || {
         use std::os::unix::fs::FileExt;
         let _permit = permit;
+        restore_preload_affinity(affinity_mask);
         let Ok(f) = std::fs::File::open(&path) else { return };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let piece = 2usize << 20;
@@ -848,7 +877,14 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
         });
     });
     match spawn {
-        Ok(_) => Some(PreloadHandle { cancel }),
+        Ok(_) => {
+            #[cfg(test)]
+            THREAD_PRELOAD.with(|c| {
+                let (total, reads, starts) = c.get();
+                c.set((total, reads, starts + 1));
+            });
+            Some(PreloadHandle { cancel })
+        }
         Err(_) => None,
     }
 }
@@ -859,6 +895,8 @@ pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<P
 pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<PreloadHandle> {
     #[cfg(target_os = "linux")]
     {
+        // Snapshot the unpinned affinity mask before `--pin` later restricts the main thread to Core 0.
+        let _ = initial_preload_affinity();
         #[cfg(test)]
         THREAD_PRELOAD.with(|c| {
             let (total, reads, starts) = c.get();
@@ -866,11 +904,6 @@ pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<Prel
         });
         MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if read && fits_ram() {
-            #[cfg(test)]
-            THREAD_PRELOAD.with(|c| {
-                let (total, reads, starts) = c.get();
-                c.set((total, reads, starts + 1));
-            });
             return spawn_file_preload(path.to_path_buf(), b.len(), None);
         }
         None
@@ -924,12 +957,41 @@ mod preload_tests {
 
     #[test]
     fn preload_threads_clamps_default_and_override() {
-        assert_eq!(preload_threads_for(16, None), 2);
+        assert_eq!(preload_threads_for(16, None), 4);
+        assert_eq!(preload_threads_for(2, None), 2);
         assert_eq!(preload_threads_for(1, None), 1);
-        assert_eq!(preload_threads_for(16, Some("4")), 4);
+        assert_eq!(preload_threads_for(16, Some("2")), 2);
         assert_eq!(preload_threads_for(4, Some("16")), 4);
-        assert_eq!(preload_threads_for(8, Some("0")), 2);
-        assert_eq!(preload_threads_for(8, Some("bad")), 2);
+        assert_eq!(preload_threads_for(8, Some("0")), 4);
+        assert_eq!(preload_threads_for(8, Some("bad")), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_preload_affinity_unpins_child_thread() {
+        let &(mask, avail) = initial_preload_affinity();
+        assert!(avail >= 1);
+        let Some(full_mask) = mask else { return };
+        let expected_bits: u32 = full_mask.iter().map(|w| w.count_ones()).sum();
+        if expected_bits <= 1 {
+            return;
+        }
+        // Pin an isolated child thread to one CPU from full_mask, then verify restore_preload_affinity widens it back.
+        let first_cpu = (0..1024).find(|&c| (full_mask[c / 64] & (1u64 << (c % 64))) != 0).unwrap();
+        let restored_bits = std::thread::spawn(move || {
+            unsafe extern "C" {
+                fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+                fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+            }
+            let mut single = [0u64; 16];
+            single[first_cpu / 64] = 1u64 << (first_cpu % 64);
+            unsafe { assert_eq!(sched_setaffinity(0, std::mem::size_of_val(&single), single.as_ptr()), 0); }
+            restore_preload_affinity(Some(full_mask));
+            let mut after = [0u64; 16];
+            unsafe { assert_eq!(sched_getaffinity(0, std::mem::size_of_val(&after), after.as_mut_ptr()), 0); }
+            after.iter().map(|w| w.count_ones()).sum::<u32>()
+        }).join().unwrap();
+        assert_eq!(restored_bits, expected_bits);
     }
 
     #[cfg(target_os = "linux")]

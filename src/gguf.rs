@@ -1580,10 +1580,14 @@ mod tests {
             assert!(!crate::weights::preloaded(), "preloaded() must stay false while deferred preload is pending");
             assert_eq!(g.preloads.lock().unwrap().deferred_files.len(), 1);
             g.start_deferred_preload();
+            let (_, _, s2) = crate::weights::thread_preload_counts();
+            assert_eq!(s2, s1 + 1, "start_deferred_preload must record the spawned preload in THREAD_PRELOAD");
             assert!(g.preloads.lock().unwrap().deferred_files.is_empty());
             // Calling start_deferred_preload a second time must be a no-op.
             let handles_n = g.preloads.lock().unwrap().handles.len();
             g.start_deferred_preload();
+            let (_, _, s3) = crate::weights::thread_preload_counts();
+            assert_eq!(s3, s2, "second start_deferred_preload must not record another spawn");
             assert_eq!(g.preloads.lock().unwrap().handles.len(), handles_n);
         }
         drop(g);
