@@ -1643,10 +1643,26 @@ impl Backend for Vk {
         pos: usize, nt: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize,
     ) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill: unsupported hd={hd}");
-        self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
-            &q, &r, &sink, &gate, &kc, &vc, &kc_new, &vc_new, &bias, &out,
-            &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
-        ])
+        // A full layer (no kc_new) costs nt * (pos + nt) query-key pairs and grows past amdgpu's job timeout at a deep
+        // context (#338). Cut it into query slices, each its own submit, the way attn_prefill_m does; every query is
+        // independent, so the output is the same. kc_new reads rows relative to pos, so SWA chunks stay whole (their
+        // window bounds them anyway). STRATA_VK_ATTN_BUDGET overrides the pairs per slice, 0 turns slicing off.
+        let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
+        let per_slice = if budget == 0 || kc_new != 0 { nt } else { (budget / pos.saturating_add(nt).max(1)).max(1).min(nt) };
+        let sliced = per_slice < nt;
+        for t0 in (0..nt.max(1)).step_by(per_slice.max(1)) {
+            let n = per_slice.min(nt - t0);
+            let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
+            self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
+                &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd),
+                &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+            ])?;
+            if sliced {
+                let mut st = self.0.st();
+                self.0.submit(&mut st, None, false)?;
+            }
+        }
+        Ok(())
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
