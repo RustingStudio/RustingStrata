@@ -294,14 +294,17 @@ impl<'a> Schema<'a> {
             Json::Leaf(Value::Null) => &[],
             _ => bail!("response_format: properties must be an object"),
         };
-        if matches!(add_prop, Some(Json::Leaf(Value::Bool(false)))) {
-            for &r in &req {
-                ensure!(props.iter().any(|(k, _)| k == r),
-                    "response_format: required property {r:?} is disallowed by additionalProperties: false");
+        let mut extra_req: Vec<&str> = vec![];
+        for &r in &req {
+            if !props.iter().any(|(k, _)| k == r) && !extra_req.contains(&r) {
+                extra_req.push(r);
             }
         }
+        if matches!(add_prop, Some(Json::Leaf(Value::Bool(false)))) && let Some(&r) = extra_req.first() {
+            bail!("response_format: required property {r:?} is disallowed by additionalProperties: false");
+        }
         let extra_val = match add_prop {
-            None => None,
+            None => (props.is_empty() && !extra_req.is_empty()).then(|| "value".into()),
             Some(Json::Leaf(Value::Bool(false))) => {
                 if props.is_empty() { return self.add("\"{\" ws \"}\" ws".into()); }
                 None
@@ -310,7 +313,7 @@ impl<'a> Schema<'a> {
             Some(ap @ Json::Map(_)) => Some(self.rule(ap)?),
             Some(_) => bail!("response_format: additionalProperties must be a boolean or an object"),
         };
-        if props.is_empty() {
+        if props.is_empty() && extra_req.is_empty() {
             return match extra_val {
                 Some(val) if val != "value" => self.add(format!("\"{{\" ws (string \":\" ws {val} (\",\" ws string \":\" ws {val})*)? \"}}\" ws")),
                 _ => Ok("object".into()),
@@ -320,6 +323,10 @@ impl<'a> Schema<'a> {
         for (k, v) in props {
             let val = self.rule(v)?;
             kv.push((req.contains(&k.as_str()), format!("{} \":\" ws {val}", Self::lit(&Json::Leaf(k.as_str().into())))));
+        }
+        let req_extra_val = extra_val.as_deref().unwrap_or("value");
+        for &k in &extra_req {
+            kv.push((true, format!("{} \":\" ws {req_extra_val}", Self::lit(&Json::Leaf(k.into())))));
         }
         let extra = match extra_val {
             Some(val) => {
@@ -1009,6 +1016,31 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         // Unsatisfiable `required` when `additionalProperties: false` must be rejected.
         assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {}, "required": ["a"], "additionalProperties": false}}}"#).is_err());
         assert!(rv(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a", "missing"], "additionalProperties": false}}}"#).is_err());
+
+        // `required` keys outside `properties` must still be required when allowed by `additionalProperties`.
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"id": {"type": "string"}}, "required": ["id", "extra", "extra"],
+            "additionalProperties": {"type": "integer"}}}}"#);
+        assert!(full(&g, r#"{"id": "x", "extra": 1}"#) && full(&g, r#"{"id": "x", "extra": 1, "more": 2}"#));
+        assert!(!full(&g, r#"{"id": "x"}"#) && !full(&g, r#"{"id": "x", "extra": "bad"}"#) && !full(&g, r#"{"extra": 1}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"opt": {"type": "boolean"}}, "required": ["extra"],
+            "additionalProperties": {"type": "integer"}}}}"#);
+        for ok in [r#"{"extra": 1}"#, r#"{"extra": 1, "more": 2}"#, r#"{"opt": true, "extra": 1}"#, r#"{"opt": true, "extra": 1, "more": 2}"#] {
+            assert!(full(&g, ok), "{ok}");
+        }
+        assert!(!full(&g, "{}") && !full(&g, r#"{"opt": true}"#) && !full(&g, r#"{"more": 2}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "required": ["a", "b"], "additionalProperties": {"type": "integer"}}}}"#);
+        assert!(full(&g, r#"{"a": 1, "b": 2}"#) && full(&g, r#"{"a": 1, "b": 2, "c": 3}"#));
+        assert!(!full(&g, "{}") && !full(&g, r#"{"a": 1}"#) && !full(&g, r#"{"a": 1, "b": "bad"}"#) && !full(&g, r#"{"a": 1, "b": 2, "c": "bad"}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "required": ["a"], "additionalProperties": true}}}"#);
+        assert!(full(&g, r#"{"a": 1}"#) && full(&g, r#"{"a": "ok", "b": true}"#));
+        assert!(!full(&g, "{}") && !full(&g, r#"{"b": 1}"#));
+        let g = rf(r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object", "required": ["a"]}}}"#);
+        assert!(full(&g, r#"{"a": 1}"#) && full(&g, r#"{"a": null, "b": 2}"#));
+        assert!(!full(&g, "{}") && !full(&g, r#"{"b": 1}"#));
 
         // `items: false` produces an empty-array grammar rather than failing on a false schema.
         for schema in [r#"{"type": "array", "items": false}"#, r#"{"items": false}"#] {
