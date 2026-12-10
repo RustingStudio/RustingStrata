@@ -863,6 +863,11 @@ impl Gpu {
         let group = nh / nkv;
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+        // Fewer blocks than CUs: half the heads a block, once. The kernel is bound by a CU's ALUs, not by the reads
+        // (two blocks then read each K/V row), and each head's sums do not depend on its block, so the output keeps
+        // its bits. gfx1100 (96 CUs), 16 heads on 2 KV heads of 256, one token, 8 against 4 heads a block: 58 and
+        // 58 us at 4K positions, 177 and 144 at 32K, 1048 and 861 at 229K. Halving again loses (1500 us at 229K).
+        let g = if g >= 2 && nh / g * nt * ns < self.n_cu() { g / 2 } else { g };
         let pz = (nh * ns * (hd + 2)) as i32;
         if gq_min != 0 {
             launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32),
@@ -1877,7 +1882,11 @@ impl Backend for Gpu {
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        // A decode or verify step (one CTA row): about 2 blocks per CU, as `rpw_dense` sizes a GEMV. The kernel's warps
+        // stride by the grid width, so the scores are the same; 64 blocks leave a third of a 96-CU card idle
+        // (gfx1100, 57K pooled keys: 90 us at 64 blocks, 51 at 192). Prefill chunks keep 64.
+        let gx = if rows <= 8 { 2 * self.n_cu() as u32 } else { 64 };
+        launch!(self, "qsa_score", cfg((gx, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
     }
