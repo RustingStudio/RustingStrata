@@ -28,32 +28,16 @@ void main() {
     if (gl_LocalInvocationID.x == 0) miss = false;
     barrier();
     if (!W64 && p.T == 1 && p.n <= 256 && p.sigmoid == 0) {
-        // One token, softmax: the 256 invocations each do one expf_ and one fdiv (the subgroup loop does R of each, one lane
-        // each), then subgroup 0 sums and picks as topk does: the sum runs r = 0 .. R - 1 per lane, then the butterfly, so the bits are the same.
-        uint tid = gl_LocalInvocationID.x;
-        float x = tid < p.n ? p.p.v[tid] : -1.0 / 0.0;
-        float mx = subgroupMax(x);
-        if (lane == 0) tk_m[WARP] = mx;
-        barrier();
-        mx = tk_m[0];
-        for (uint i = 1; i < 8; i++) mx = max(mx, tk_m[i]);
-        float e = tid < p.n ? expf_(x - mx) : 0.0;
-        tk_v[tid] = e;
-        barrier();
+        // One token, softmax: subgroup 0 alone, each lane holding its R values (lane + 32 r) in registers, so the softmax and
+        // the pick need no workgroup barrier. The sum runs r = 0 .. R - 1 per lane, then warp_sum, as before; max is exact.
         if (WARP == 0) {
+            float v[R], m = -1.0 / 0.0;
+            for (uint r = 0; r < R; r++) { uint i = lane + 32 * r; v[r] = i < p.n ? p.p.v[i] : -1.0 / 0.0; m = max(m, v[r]); }
+            m = subgroupMax(m);
             float s = 0.0;
-            for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) s += tk_v[lane + 32 * r];
+            for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) { v[r] = expf_(v[r] - m); s += v[r]; }
             s = warp_sum(s);
-            if (lane == 0) tk_s = s;
-        }
-        barrier();
-        float q = tid < p.n ? fdiv(e, tk_s) : -1.0 / 0.0;
-        barrier();
-        tk_v[tid] = q;
-        barrier();
-        if (WARP == 0) {
-            float v[R];
-            for (uint r = 0; r < R; r++) v[r] = tk_v[lane + 32 * r];
+            for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) v[r] = fdiv(v[r], s);
             int id;
             float w;
             topk_pick(v, p.n, p.k, p.extra_scale, lane, id, w);
