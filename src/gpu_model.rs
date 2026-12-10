@@ -601,13 +601,34 @@ struct MtpHead {
     pend: Vec<u32>,
     /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
     adapt_window: u16,
-    /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
+    /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
     short_oob: std::cell::Cell<usize>,
     use_short: std::cell::Cell<bool>,
+}
+
+/// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
+/// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
+fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
+    if k <= 1 { return k; }
+    let low = if partially_resident {
+        hits12 < if is_eagle { 7 } else { 11 }
+    } else {
+        hits12 <= 2 && hits6 == 0
+    };
+    if low { 1 } else { k }
+}
+
+/// Whether a rejected speculative step should be followed by plain/one-token bypass steps.
+fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
+    if partially_resident {
+        if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }
+    } else {
+        adaptive_draft_len(2, hits12, hits6, false, is_eagle) == 1
+    }
 }
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
@@ -4141,8 +4162,8 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
-        let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
-            && std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
+        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
@@ -4152,7 +4173,7 @@ impl<'a> GpuModel<'a> {
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
         // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || partial_moe && h.adapt_skip > 0 {
+        if k == 0 || adaptive && h.adapt_skip > 0 {
             if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
@@ -4165,7 +4186,11 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
-        let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
+        let k_eff = if adaptive {
+            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
+        } else {
+            k
+        };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
@@ -4192,7 +4217,9 @@ impl<'a> GpuModel<'a> {
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
         h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
-        if partial_moe && n == 0 && (if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }) {
+        if adaptive && n == 0
+            && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
+        {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
         toks.truncate(n + 1);
@@ -5215,7 +5242,10 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally, KV_START};
+    use super::{
+        adaptive_draft_len, adaptive_pause_after_miss, GpuModel, split_ends, split_shares, tally,
+        KV_START,
+    };
     use crate::gguf::Gguf;
     use crate::model::Model;
 
@@ -5412,6 +5442,24 @@ mod tests {
     fn routing_tally_of_a_resident_layer_has_no_miss() {
         let r: Vec<(i32, f32, i32)> = (0..8).map(|e| (e, 0.125, e)).collect();
         assert_eq!(tally(&r), (8, 0));
+    }
+
+    #[test]
+    fn adaptive_spec_keeps_depth_until_acceptance_collapses() {
+        // Cold start has a full 12-step window (adapt_window initializes to 0x0FFF).
+        assert_eq!(adaptive_draft_len(4, 12, 6, false, false), 4);
+        // Fully resident: one bad step does not throw away MTP depth.
+        assert_eq!(adaptive_draft_len(4, 11, 5, false, false), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 2, false, false), 4);
+        // Fully resident, sustained collapse: one draft, then pause.
+        assert_eq!(adaptive_draft_len(4, 2, 0, false, false), 1);
+        assert!(adaptive_pause_after_miss(2, 0, false, false));
+        // Partial MoE keeps the stricter threshold; no draft slot stays no draft.
+        assert_eq!(adaptive_draft_len(4, 10, 6, true, false), 1);
+        assert_eq!(adaptive_draft_len(4, 11, 5, true, false), 4);
+        assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
+        assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
+        assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
