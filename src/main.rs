@@ -6170,7 +6170,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
-                let live_prompt_len = match &vision_prompt { Some(p) => p.ids.len(), None => ids.len() };
+                let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
                 s.stats.lock().unwrap().start_prefill(live_prompt_len);
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
