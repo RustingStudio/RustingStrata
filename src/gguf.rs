@@ -44,6 +44,9 @@ pub struct MoeOptions {
     pub cpu_frac: Option<f64>,
     pub host_share: i32,
     pub no_fused: bool,
+    /// Defer background page-cache preloading until the caller invokes `Gguf::start_deferred_preload`
+    /// (used by `serve` so GPU init, weight upload and warm-up do not contend for NVMe I/O).
+    pub defer_preload: bool,
 }
 
 pub struct Gguf {
@@ -54,6 +57,26 @@ pub struct Gguf {
     files: Vec<(Map, usize)>,
     /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
     ple_preload: Option<PlePreload>,
+    /// Active / deferred background page-cache preload handles, cancelled non-blockingly on drop.
+    preloads: std::sync::Mutex<PreloadState>,
+}
+
+#[derive(Default)]
+struct PreloadState {
+    handles: Vec<crate::weights::PreloadHandle>,
+    deferred_files: Vec<(PathBuf, usize, crate::weights::PreloadPermit)>,
+    deferred_ple: Option<(PathBuf, usize)>,
+    deferred_ple_handle: Option<PlePreload>,
+    deferred_log: Option<(PathBuf, usize)>,
+}
+
+/// Whether `serve` defers background page-cache preloading until GPU load and warm-up finish.
+/// Enabled by default on Linux (`STRATA_PRELOAD_DEFER=0` disables it).
+pub fn preload_defer_in_serve() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    std::env::var("STRATA_PRELOAD_DEFER").as_deref() != Ok("0")
 }
 
 /// Cancellable background sequential page-cache reader for a separate PLE shard (`STRATA_PRELOAD_PLE=1`).
@@ -191,14 +214,25 @@ impl Gguf {
                     crate::say!("n-gram table: {PLE_TENSOR} from {}", p.display());
                 }
                 g.files.append(&mut s.files);
+                {
+                    let mut dst = g.preloads.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut src = s.preloads.lock().unwrap_or_else(|e| e.into_inner());
+                    dst.handles.append(&mut src.handles);
+                    dst.deferred_files.append(&mut src.deferred_files);
+                }
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
         }
         g.add_ple(path, ple)?;
+        let defer = cfg!(target_os = "linux") && moe.defer_preload;
         if let Some(t) = g.tensors.get(PLE_TENSOR) {
             let (m, _) = &g.files[t.file];
             if !m.2 && matches!(m.0, Bytes::File(_)) {
-                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
+                if defer {
+                    g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
+                } else {
+                    g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
+                }
             }
         }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
@@ -211,25 +245,56 @@ impl Gguf {
             if crate::weights::fits_ram() { g.mlock_experts(); }
             else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
         }
-        // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
-        // pages are not mapped into the process, so its resident size does not grow. Files already copied into
-        // anonymous memory (`--arena`) are skipped because `preload` did not queue page-cache reads for them.
+        // The reads are queued by `weights::preload_file`, one call per file. Said here because nothing else shows it:
+        // the pages are not mapped into the process, so its resident size does not grow. Files already copied into
+        // anonymous memory (`--arena`) are skipped because `preload_file` did not queue page-cache reads for them.
         #[cfg(target_os = "linux")]
         {
             let file_preload_bytes: usize = g.files.iter()
                 .filter(|(m, _)| m.2 && matches!(m.0, Bytes::File(_)))
                 .map(|(m, _)| m.0.len())
                 .sum();
-            if file_preload_bytes > 0 && crate::weights::fits_ram() && !crate::weights::net_fs(path) && {
-                // A command can open the file twice (once to look at the architecture): say it once per file.
-                static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-                SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
-            } {
-                crate::say!("reading {} MB of {} into the page cache in the background",
-                    file_preload_bytes >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+            if file_preload_bytes > 0 && crate::weights::fits_ram() && !crate::weights::net_fs(path) {
+                if defer {
+                    g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_log =
+                        Some((path.to_path_buf(), file_preload_bytes));
+                } else if {
+                    // A command can open the file twice (once to look at the architecture): say it once per file.
+                    static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+                    SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
+                } {
+                    crate::say!("reading {} MB of {} into the page cache in the background",
+                        file_preload_bytes >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+                }
             }
         }
         Ok(g)
+    }
+
+    /// Starts any background page-cache preloads that were deferred by `STRATA_PRELOAD_DEFER=1|2`.
+    pub fn start_deferred_preload(&self) {
+        let mut st = self.preloads.lock().unwrap_or_else(|e| e.into_inner());
+        let files = std::mem::take(&mut st.deferred_files);
+        let ple = st.deferred_ple.take();
+        let log = st.deferred_log.take();
+        #[cfg(target_os = "linux")]
+        for (p, len, permit) in files {
+            if let Some(h) = crate::weights::spawn_file_preload(p, len, Some(permit)) {
+                st.handles.push(h);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = files;
+        if let Some((p, len)) = ple {
+            st.deferred_ple_handle = preload_ple_page_cache(&p, len);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((p, total_bytes)) = log {
+            crate::say!("reading {} MB of {} into the page cache in the background (deferred)",
+                total_bytes >> 20, p.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = log;
     }
 
     /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
@@ -400,10 +465,20 @@ impl Gguf {
         if read { crate::weights::ram_budget(); }
         let ple_only = Self::is_ple_only(&tensors);
         let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
+        let mut preload_state = PreloadState::default();
         if !ple_only {
             // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without
-            // spawning background `MADV_WILLNEED` threads that would race `read_anon`'s `pread` + `POSIX_FADV_DONTNEED`.
-            crate::weights::preload(&mmap.0, read && !use_arena && !crate::weights::net_fs(path));
+            // spawning background file-preload threads that would race `read_anon`'s `pread` + `POSIX_FADV_DONTNEED`.
+            let want_read = read && !use_arena && !crate::weights::net_fs(path);
+            if cfg!(target_os = "linux") && want_read && moe.defer_preload {
+                // Count mapped bytes now so `fits_ram()` stays accurate; defer NVMe I/O until GPU upload finishes.
+                crate::weights::preload_file(&mmap.0, path, false);
+                if crate::weights::fits_ram() {
+                    preload_state.deferred_files.push((path.to_path_buf(), mmap.0.len(), crate::weights::PreloadPermit::acquire()));
+                }
+            } else if let Some(h) = crate::weights::preload_file(&mmap.0, path, want_read) {
+                preload_state.handles.push(h);
+            }
             mmap.2 = true;
         }
         #[cfg(target_os = "linux")]
@@ -411,7 +486,7 @@ impl Gguf {
         if use_arena {
             mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -1123,7 +1198,7 @@ mod tests {
         ].into_iter().map(|(name, dims)| {
             (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
         }).collect();
-        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None };
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 
         let bias = gguf.tensors.get_mut(BIAS).unwrap();
@@ -1459,8 +1534,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// When `--arena` copies a weight file into anonymous memory, `weights::preload` must still count its bytes
-    /// toward mapped RAM (`mmap.2 = true`) without spawning background page-cache `MADV_WILLNEED` threads.
+    /// When `--arena` copies a weight file into anonymous memory, `weights::preload_file` must still count its bytes
+    /// toward mapped RAM (`mmap.2 = true`) without spawning background page-cache preload threads.
     #[test]
     fn arena_skips_background_file_preload() {
         let _env = PleEnvGuard::set(None);
@@ -1473,12 +1548,50 @@ mod tests {
         let g = Gguf::open_with_moe_options(&weights, MoeOptions { arena: true, ..MoeOptions::default() }).unwrap();
         let (t1, r1, s1) = crate::weights::thread_preload_counts();
         assert!(g.files[0].0.2, "arena weight file must still count toward mapped RAM");
-        assert_eq!(t1, t0 + 1, "arena weight file must still register mapped bytes via weights::preload");
+        assert_eq!(t1, t0 + 1, "arena weight file must still register mapped bytes via weights::preload_file");
         if !g.anon_spans().is_empty() {
-            assert_eq!(r1, r0, "arena weight file must call weights::preload with read=false");
+            assert_eq!(r1, r0, "arena weight file must call weights::preload_file with read=false");
             assert_eq!(s1, s0, "arena weight file must not spawn background file preload threads");
         }
         drop(g);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_preload_waits_for_start_and_releases_preloading() {
+        let d = std::env::temp_dir().join(format!("strata-{}-defer-preload", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let weights = d.join("m.gguf");
+        write_gguf(&weights, &[("blk.0.attn_norm.weight", 4096)]);
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g = Gguf::open_with_moe_options(
+            &weights,
+            MoeOptions { defer_preload: true, ..MoeOptions::default() },
+        ).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert!(g.files[0].0.2, "deferred file must still count toward mapped RAM");
+        assert_eq!((t1, r1, s1), (t0 + 1, r0, s0), "deferred open must not start background reads yet");
+        if crate::weights::fits_ram() {
+            assert!(!crate::weights::preloaded(), "preloaded() must stay false while deferred preload is pending");
+            assert_eq!(g.preloads.lock().unwrap().deferred_files.len(), 1);
+            g.start_deferred_preload();
+            assert!(g.preloads.lock().unwrap().deferred_files.is_empty());
+            // Calling start_deferred_preload a second time must be a no-op.
+            let handles_n = g.preloads.lock().unwrap().handles.len();
+            g.start_deferred_preload();
+            assert_eq!(g.preloads.lock().unwrap().handles.len(), handles_n);
+        }
+        drop(g);
+
+        // Dropping a deferred Gguf without ever starting it must still release its PreloadPermit cleanly.
+        let g2 = Gguf::open_with_moe_options(
+            &weights,
+            MoeOptions { defer_preload: true, ..MoeOptions::default() },
+        ).unwrap();
+        drop(g2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

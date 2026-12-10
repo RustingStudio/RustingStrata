@@ -759,6 +759,129 @@ pub(crate) fn thread_preload_counts() -> (usize, usize, usize) {
     THREAD_PRELOAD.with(std::cell::Cell::get)
 }
 
+/// Cancellable handle for a background page-cache preload thread group; dropping cancels non-blockingly.
+pub struct PreloadHandle {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PreloadHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Decrements `PRELOADING` on drop, ensuring `preloaded()` never gets stuck false on early exit or panic.
+pub struct PreloadPermit {
+    armed: bool,
+}
+
+impl PreloadPermit {
+    pub fn acquire() -> Self {
+        PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { armed: true }
+    }
+}
+
+impl Drop for PreloadPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Worker thread count for file-backed page-cache preloading on Linux.
+/// Bounded to 2 by default so synchronous `read_at` keeps <= 2 I/Os in flight on NVMe `none` queues
+/// instead of saturating all `blk_mq` tags and starving foreground startup reads (`token_embd`, GPU upload).
+/// `STRATA_PRELOAD_THREADS=<n>` overrides (clamped to `1..=avail`).
+pub(crate) fn preload_threads_for(avail: usize, env_override: Option<&str>) -> usize {
+    let avail = avail.max(1);
+    if let Some(n) = env_override.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n.min(avail);
+    }
+    avail.min(2)
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {
+    if len == 0 || !fits_ram() {
+        return None;
+    }
+    let permit = permit.unwrap_or_else(PreloadPermit::acquire);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = std::sync::Arc::clone(&cancel);
+    let avail = std::thread::available_parallelism().map_or(1, |k| k.get());
+    let env_k = std::env::var("STRATA_PRELOAD_THREADS").ok();
+    let k = preload_threads_for(avail, env_k.as_deref());
+    let spawn = std::thread::Builder::new().name("strata-preload".into()).spawn(move || {
+        use std::os::unix::fs::FileExt;
+        let _permit = permit;
+        let Ok(f) = std::fs::File::open(&path) else { return };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let piece = 2usize << 20;
+        let buf_len = (1usize << 20).min(len.max(4096));
+        std::thread::scope(|s| {
+            for _ in 0..k {
+                let f = &f;
+                let next = &next;
+                let cancel_bg = &cancel_bg;
+                s.spawn(move || {
+                    let mut buf = vec![0u8; buf_len];
+                    while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        let start = next.fetch_add(piece, std::sync::atomic::Ordering::Relaxed);
+                        if start >= len {
+                            break;
+                        }
+                        let mut off = start;
+                        let end = (start + piece).min(len);
+                        while off < end && !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            let take = (end - off).min(buf.len());
+                            match f.read_at(&mut buf[..take], off as u64) {
+                                Ok(0) | Err(_) => return,
+                                Ok(got) => off += got,
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    });
+    match spawn {
+        Ok(_) => Some(PreloadHandle { cancel }),
+        Err(_) => None,
+    }
+}
+
+/// Counts a newly mapped model file and, when `read` is set and the files fit in RAM (`fits_ram`), warms it into
+/// the page cache in the background without starving foreground NVMe reads (Linux uses bounded synchronous `read_at`
+/// instead of `N_cpu` async `MADV_WILLNEED` threads; other platforms fall back to `will_need`).
+pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<PreloadHandle> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        THREAD_PRELOAD.with(|c| {
+            let (total, reads, starts) = c.get();
+            c.set((total + 1, reads + usize::from(read), starts));
+        });
+        MAPPED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if read && fits_ram() {
+            #[cfg(test)]
+            THREAD_PRELOAD.with(|c| {
+                let (total, reads, starts) = c.get();
+                c.set((total, reads, starts + 1));
+            });
+            return spawn_file_preload(path.to_path_buf(), b.len(), None);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        preload(b, read);
+        None
+    }
+}
+
 /// Counts a newly mapped model file; with `read`, when the files fit in RAM (`fits_ram`), a background thread starts
 /// reading it into the page cache, so experts that run on the CPU do not wait for the drive on their first use
 /// (issue #49).
@@ -777,8 +900,9 @@ pub fn preload(b: &[u8], read: bool) {
             let (total, reads, starts) = c.get();
             c.set((total, reads, starts + 1));
         });
-        PRELOADING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let permit = PreloadPermit::acquire();
         std::thread::spawn(move || {
+            let _permit = permit;
             // One reader per CPU, taking 2 MB pieces in file order. A page cache page lands on the NUMA node of the
             // thread that reads it, so on a two-socket host the model spreads over both nodes instead of filling the
             // first. Not measured on two nodes; `numactl --interleave=all` is the sure way (docs/DEEPSEEK_L40S.md).
@@ -789,8 +913,44 @@ pub fn preload(b: &[u8], read: bool) {
                 if a >= n { break; }
                 will_need(p + a, (2 << 20).min(n - a));
             }); });
-            PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+
+    #[test]
+    fn preload_threads_clamps_default_and_override() {
+        assert_eq!(preload_threads_for(16, None), 2);
+        assert_eq!(preload_threads_for(1, None), 1);
+        assert_eq!(preload_threads_for(16, Some("4")), 4);
+        assert_eq!(preload_threads_for(4, Some("16")), 4);
+        assert_eq!(preload_threads_for(8, Some("0")), 2);
+        assert_eq!(preload_threads_for(8, Some("bad")), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_file_preload_completes_and_releases_permit() {
+        let path = std::env::temp_dir().join(format!("strata-preload-test-{}", std::process::id()));
+        let bytes = vec![0x5Au8; 3 * (1 << 20) + 123];
+        std::fs::write(&path, &bytes).unwrap();
+        let before = PRELOADING.load(std::sync::atomic::Ordering::Relaxed);
+        let handle = spawn_file_preload(path.clone(), bytes.len(), None);
+        if fits_ram() {
+            assert!(handle.is_some());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while PRELOADING.load(std::sync::atomic::Ordering::Relaxed) > before
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(PRELOADING.load(std::sync::atomic::Ordering::Relaxed), before);
+        }
+        drop(handle);
+        std::fs::remove_file(&path).ok();
     }
 }
 
