@@ -692,17 +692,23 @@ template <> struct QI<143> {  // PTQ1_0 (56 bytes: rows 4-aligned, so are the 8 
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
         m = 0.0f;
         int e = (sub & 15) * 8;
+        const u8* r = b + (sub >> 4) * 28;
+        u32 wl, wh, p;
         if (e < 120) {
-            const u8* r = b + (sub >> 4) * 28;
             int n = e < 80 ? e >> 4 : (e - 80) >> 3;
-            u32 p = (u8)(0x511B090301ull >> (8 * n));
+            p = (u8)(0x511B090301ull >> (8 * n));
             const u8* w = r + (e < 80 ? (e & 15) : 16);
-            lo = (int)__vsub4(trit4(ldu32(w), p), 0x01010101u); hi = (int)__vsub4(trit4(ldu32(w + 4), p), 0x01010101u);
-            d = ldh(r + 26);
+            wl = ldu32(w); wh = ldu32(w + 4);
         } else {
-            int q[8]; d = ptq1_vals(b, sub, q);
-            lo = pack4(q[0], q[1], q[2], q[3]); hi = pack4(q[4], q[5], q[6], q[7]);
+            // Elements 120..127 are trits 0..3 of bytes 24 and 25, interleaved. Each byte is multiplied by its 3^n
+            // here (mod 256, as trit4's product is), so trit4 runs with p = 1: the same integers as ptq1_vals without
+            // its eight scalar trits, which every other lane of the warp waited for.
+            u32 v = ldu32(r + 24), a = v & 0xffu, c = (v >> 8) & 0xffu;
+            auto two = [&](u32 pa, u32 pb) { return ((a * pa) & 0xffu) | (((c * pa) & 0xffu) << 8) | (((a * pb) & 0xffu) << 16) | (((c * pb) & 0xffu) << 24); };
+            wl = two(1, 3); wh = two(9, 27); p = 1;
         }
+        lo = (int)__vsub4(trit4(wl, p), 0x01010101u); hi = (int)__vsub4(trit4(wh, p), 0x01010101u);
+        d = ldh(r + 26);
     }
 };
 template <> struct QI<35> {  // TQ2_0 (66 bytes: rows 2-aligned)

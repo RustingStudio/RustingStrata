@@ -281,13 +281,21 @@ void qi8(U8 w, uint b, uint sub, out int q[8], out float d, out float m) {
     } else if (T == 143) {  // PTQ1_0, 2 blocks of 28: qs[24] five trits a byte, qh[2] four, f16 d at 26
         uint p = b + 28 * (sub >> 4), e = (sub & 15) * 8;
         d = ldh(w, p + 26);
+        uint wl, wh, pw;
         if (e < 120) {
-            uint n = e < 80 ? e >> 4 : (e - 80) >> 3, o = p + (e < 80 ? (e & 15) : 16), pw = tq_pow3(n);
-            uint lo = trit4(ld32(w, o), pw), hi = trit4(ld32(w, o + 4), pw);
-            [[unroll]] for (uint i = 0; i < 8; i++) q[i] = int(((i < 4 ? lo : hi) >> (8 * (i & 3))) & 3u) - 1;
+            uint n = e < 80 ? e >> 4 : (e - 80) >> 3, o = p + (e < 80 ? (e & 15) : 16);
+            pw = tq_pow3(n); wl = ld32(w, o); wh = ld32(w, o + 4);
         } else {
-            [[unroll]] for (uint i = 0; i < 8; i++) q[i] = tq1_trit(u8_(w, p + 24 + (i & 1)), i >> 1);
+            // Elements 120..127: trits 0..3 of bytes 24 and 25, interleaved. Each byte is multiplied by its 3^n here
+            // (mod 256, as trit4's product is), so trit4 runs with p = 1 and the invocation does not decode eight
+            // scalar trits while the rest of its subgroup waits.
+            uint v = ld16(w, p + 24), a = v & 255u, c = v >> 8;
+            wl = a | (c << 8) | (((3u * a) & 255u) << 16) | (((3u * c) & 255u) << 24);
+            wh = ((9u * a) & 255u) | (((9u * c) & 255u) << 8) | (((27u * a) & 255u) << 16) | (((27u * c) & 255u) << 24);
+            pw = 1u;
         }
+        uint lo = trit4(wl, pw), hi = trit4(wh, pw);
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = int(((i < 4 ? lo : hi) >> (8 * (i & 3))) & 3u) - 1;
     } else if (T == 35) {  // TQ2_0: 64 bytes of 2-bit codes, f16 d at 64; value (code - 1) d
         uint e = sub * 8, j = e >> 7, l = (e >> 5) & 3, m = e & 31;
         d = ldh(w, b + 64);
