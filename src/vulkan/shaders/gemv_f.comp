@@ -8,6 +8,10 @@ layout(local_size_x_id = 6) in;
 
 layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; } p;
 layout(constant_id = 5) const uint NT = 1;
+// SPLIT subgroups share one row (each takes every SPLIT-th super-block; the partial sums are added in order): the few-row matrices
+// (router, gates, alpha / beta) then fill the GPU. 1 is the original single-subgroup loop and sum.
+layout(constant_id = 7) const uint SPLIT = 1;
+shared float gf_red[32 * NT];
 
 void step(uint row, uint lane, uint s, inout float acc[NT]) {
     float v[8];
@@ -20,17 +24,40 @@ void step(uint row, uint lane, uint s, inout float acc[NT]) {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32) + WARP, lane = LANE;
-    if (row >= p.rows) return;
+    uint part = WARP % SPLIT, row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32 / SPLIT) + WARP / SPLIT, lane = LANE;
+    bool live = row < p.rows;
+    if (SPLIT == 1 && !live) return;
     float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
-    // Four super-blocks per step so their loads overlap; the sums keep their order.
-    uint s = 0, nsb = p.cols >> 8;
-    for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(row, lane, s + j, acc);
-    for (; s < nsb; s++) step(row, lane, s, acc);
-    if ((p.cols & 255) > lane * 8) step(row, lane, nsb, acc);
-    [[unroll]] for (uint t = 0; t < NT; t++) {
-        float a = warp_sum(acc[t]);
-        if (lane == 0) p.y.v[t * p.ys + row] = a * p.sc;
+    uint nsb = p.cols >> 8;
+    if (live) {
+        uint s = part;
+        if (SPLIT == 1) {
+            // Four super-blocks per step so their loads overlap; the sums keep their order.
+            for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(row, lane, s + j, acc);
+        } else {
+            for (; s + 2 * SPLIT <= nsb; s += 2 * SPLIT) [[unroll]] for (uint j = 0; j < 2; j++) step(row, lane, s + j * SPLIT, acc);
+        }
+        for (; s < nsb; s += SPLIT) step(row, lane, s, acc);
+        if (part == 0 && (p.cols & 255) > lane * 8) step(row, lane, nsb, acc);
+    }
+    if (SPLIT == 1) {
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float a = warp_sum(acc[t]);
+            if (lane == 0) p.y.v[t * p.ys + row] = a * p.sc;
+        }
+    } else {
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float a = warp_sum(acc[t]);
+            if (lane == 0) gf_red[WARP * NT + t] = a;
+        }
+        barrier();
+        if (live && part == 0 && lane == 0) {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = gf_red[WARP * NT + t];
+                for (uint k = 1; k < SPLIT; k++) a += gf_red[(WARP + k) * NT + t];
+                p.y.v[t * p.ys + row] = a * p.sc;
+            }
+        }
     }
 }

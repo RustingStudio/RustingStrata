@@ -42,6 +42,11 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
   on the matrix units with the accumulators in registers. K and V are read as 16-byte vectors (reading them half by half was 2x slower).
   Close to `attn_prefill_tile`, not the same bits (f16 Q and P): KL divergence against llama.cpp unchanged at 4096 context (0.0213). Prefill at
   16K of context 773 -> 884 tok/s. `STRATA_VK_NO_XMX_ATTN=1` runs `attn_prefill_tile`. Other KV types and turbo caches use the old kernel.
+- Small float GEMVs (`gemv_f`: the router, the shared-expert gate, alpha / beta, ...): below 4096 rows one subgroup took a row (256 rows of
+  32 invocations for the router), so the matrix used a few percent of the GPU's threads. 4 subgroups now share a row (every 4th super-block,
+  the partial sums added in order through shared memory; `STRATA_VK_GF_SPLIT` 1 / 2 / 4 / 8, 4 on Intel). The sum order differs from
+  the single subgroup's, the decode-path KL divergence against llama.cpp is unchanged (0.0254 vs 0.0249). Decode 26.73 -> 25.97 ms per token
+  (alternating A/B, 4 pairs; 8 was 0.13 ms better but its KL divergence was within noise of worse).
 - `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
   indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
   every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.
