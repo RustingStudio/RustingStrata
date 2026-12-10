@@ -1128,7 +1128,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0"].map(String::from));
     v
 }
 
@@ -2026,6 +2026,15 @@ impl Backend for Gpu {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
         launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
         Ok(())
+    }
+
+    // The `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch (`hc_up_mix_q8_0`), with the bits of the
+    // two: a block owns 32 mixed values of one token and computes the hc * 32 rows of `up` they need.
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+        let smem = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
+        if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
+        launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);
+        Ok(true)
     }
 
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {

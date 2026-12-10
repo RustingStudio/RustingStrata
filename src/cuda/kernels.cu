@@ -4661,6 +4661,17 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
     if (threadIdx.x == 0) cnt[t] = 0;
 }
 
+// One stream's term of hc_mix for 8 values: a, c += x * sigmoid(g) / hc. hc_mix_q and hc_up_mix_q8_0 both mix through
+// it, so the two round alike.
+__device__ __forceinline__ void hc_mix8(float4& a, float4& c, const float* x, const float* g, int hc) {
+    float4 xa = *(const float4*)x, xc = *(const float4*)(x + 4);
+    float4 ga = *(const float4*)g, gc = *(const float4*)(g + 4);
+    a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
+    a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
+    c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
+    c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
+}
+
 // hc_mix (plain streams) and then quant_xq of its output in one launch, with the bits of the two: each thread mixes 8
 // values and quantizes them as quant_x maps them (4 threads a 32-value scale). grid = (n / 256 rounded up, tokens),
 // one warp a block; the int8 rows of the nt tokens then their scales at xq, as quant_xq writes them.
@@ -4670,18 +4681,46 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
     if (i >= n) return;
     size_t b = (size_t)t * hc * n + i;
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
-    for (int k = 0; k < hc; k++) {
-        float4 xa = *(const float4*)(xn + b + (size_t)k * n), xc = *(const float4*)(xn + b + (size_t)k * n + 4);
-        float4 ga = *(const float4*)(g + b + (size_t)k * n), gc = *(const float4*)(g + b + (size_t)k * n + 4);
-        a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
-        a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
-        c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
-        c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
-    }
+    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, g + b + (size_t)k * n, hc);
     float* o = out + (size_t)t * n + i;
     *(float4*)o = a; *(float4*)(o + 4) = c;
     quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), m);
 }
+
+#if STRATA_HIP
+// The Q8_0 `up` GEMV of a hyper-connection read (g = W lo) and then hc_mix_q in one launch, with the bits of the two
+// (HIP: one launch fewer a read). grid = (n / 32, tokens): a block owns 32 mixed values of one token. It quantizes the
+// token's lo as gemv_q8_0 does, computes rows c * n + i0 .. + 32 of each stream c with gemv_q8_0's row helpers into
+// shared memory, where hc_mix_q reads g, then 4 lanes mix 8 values each and quantize the 32 as hc_mix_q does.
+// Shared memory: cols + cols / 8 bytes (x and its scales), then hc * 32 floats. cols % 256 == 0, n % 32 == 0.
+extern "C" __global__ void hc_up_mix_q8_0(const u8* w, const float* lo, int cols, float sc, const float* xn, float* out,
+                                          int n, int hc, signed char* xq, int nt) {
+    extern __shared__ __align__(16) signed char sx[];
+    const float* xd = (const float*)(sx + cols);
+    float* sg = (float*)(sx + cols + cols / 8);
+    int t = blockIdx.y, i0 = blockIdx.x * 32;
+    quant_x<false>(lo + (size_t)t * cols, cols, sx, (float*)(sx + cols));
+    int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;
+    size_t rb = ROWB(cols, 272);
+    for (int k = 0; k < hc; k++) {
+        const u8* wk = w + ((size_t)k * n + i0) * rb;
+        float* yk = sg + k * 32;
+        int row = warp;
+        for (; row + 3 * nw < 32; row += 4 * nw) gemv_rows_q<8, 272, false, QS<8>, 4>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+        for (; row + nw < 32; row += 2 * nw) gemv_rows_q<8, 272, false, QS<8>, 2>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+        for (; row < 32; row += nw) gemv_row_q<8, 272, false, QS<8>>(wk + row * rb, sx, xd, yk, row, cols, sc);
+    }
+    __syncthreads();
+    if (threadIdx.x >= 4) return;
+    int i = i0 + threadIdx.x * 8;
+    size_t b = (size_t)t * hc * n + i;
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
+    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, sg + k * 32 + threadIdx.x * 8, hc);
+    float* o = out + (size_t)t * n + i;
+    *(float4*)o = a; *(float4*)(o + 4) = c;
+    quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), 0xFu);
+}
+#endif
 
 // grid.y = tokens: stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc); clear: out[t] = 0 afterwards (or mHC enter/merge/leave when hc & 0x100).
 extern "C" __global__ void hc_write(float* r, float* out, const float* inj, int n, int hc, int clear) {

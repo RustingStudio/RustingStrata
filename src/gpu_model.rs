@@ -3567,8 +3567,10 @@ impl<'a> GpuModel<'a> {
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
-        self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
-        g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+        if a.gemm || !g.hc_up_mix_q(&hr.up, a.lo, a.xn, a.h, ne, hc, nt, a.hq)? {
+            self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
+            g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+        }
         Ok(())
     }
 

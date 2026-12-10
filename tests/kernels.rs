@@ -2129,6 +2129,32 @@ fn hc_fused_kernels_match_unfused_bits() {
     }
 }
 
+/// `hc_up_mix_q` (the `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch) gives the bits of the GEMV
+/// then `hc_mix_q`, the mixed rows and their quantized copy, for 1 and 3 tokens and a tensor scale other than 1.
+#[test]
+fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
+    let (n, hc, rank, q) = (2048, 4, 256, 2048 + 2048 / 8);
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let data = random_tensor(GgmlType::Q8_0, hc * n, rank, 31);
+        let w = gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows: hc * n, cols: rank, data: &data, scale: 0.375 }).unwrap();
+        for nt in [1, 3] {
+            let lo = up(gpu, &xs(nt * rank + 3)[3..]);
+            let xn = up(gpu, &xs(nt * hc * n + 7)[7..]);
+            let (ob, qb) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q"); break; }
+            let (g, oa, qa) = (gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+            if nt == 1 { gpu.gemv(&w, lo.addr(), g.addr()).unwrap(); } else { gpu.gemvn(&w, lo.addr(), rank, g.addr(), hc * n, nt).unwrap(); }
+            gpu.hc_mix_q(xn.addr(), g.addr(), oa.addr(), n, hc, nt, qa.addr()).unwrap();
+            let gv = down::<f32>(gpu, &g);
+            eprintln!("{bk} {nt} tokens: g in [{:.2}, {:.2}]", gv.iter().cloned().fold(f32::MAX, f32::min), gv.iter().cloned().fold(f32::MIN, f32::max));
+            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_up_mix_q out ({nt} tokens)");
+            assert_eq!(down::<u8>(gpu, &qa), down::<u8>(gpu, &qb), "{bk} hc_up_mix_q xq ({nt} tokens)");
+        }
+    }
+}
+
 /// An F16 weight (InstinctRazor-Qwen3.5-122B has two, `blk.0.attn_gate` and `blk.0.ssm_out`) uploads as F32 and gives
 /// the products of the F16 values through the decode and prefill paths.
 #[test]
