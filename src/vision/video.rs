@@ -62,15 +62,16 @@ pub struct VideoInput {
     pub groups: Vec<VideoGroup>,
 }
 
-/// `"a/b"` as a fraction; a plain float otherwise; 0.0 when neither parses.
+/// `"a/b"` as a fraction; a plain float otherwise; 0.0 when neither parses or the result is non-finite.
 pub fn parse_rational(s: &str) -> f32 {
-    match s.split_once('/') {
+    let v = match s.split_once('/') {
         Some((a, b)) => match (a.parse::<f32>(), b.parse::<f32>()) {
-            (Ok(a), Ok(b)) if b > 0.0 => a / b,
+            (Ok(a), Ok(b)) if b.is_finite() && b > 0.0 => a / b,
             _ => s.parse::<f32>().unwrap_or(0.0),
         },
         None => s.parse::<f32>().unwrap_or(0.0),
-    }
+    };
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// Parse `ffprobe -of default=noprint_wrappers=1` output for one video stream.
@@ -93,18 +94,18 @@ pub fn parse_probe(text: &str) -> anyhow::Result<StreamInfo> {
                 }
             }
             "r_frame_rate" => fps = parse_rational(v),
-            "nb_frames" => if v != "N/A" { n_frames = v.parse().ok(); },
-            "duration" => if v != "N/A" { duration = v.parse().ok(); },
+            "nb_frames" => if v != "N/A" { n_frames = v.parse::<i32>().ok().filter(|&n| n > 0); },
+            "duration" => if v != "N/A" { duration = v.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0); },
             "rotation" => rotation = v.parse().unwrap_or(0),
             _ => {}
         }
     }
     anyhow::ensure!(width > 0 && height > 0, "ffprobe: the stream has no frame size");
-    anyhow::ensure!(fps > 0.0, "ffprobe: the stream has no frame rate");
+    anyhow::ensure!(fps.is_finite() && fps > 0.0, "ffprobe: the stream has no frame rate");
     let (mut enc_width, mut enc_height) = (width, height);
     let (mut width, mut height) = (width, height);
     if (0.1..=10.0).contains(&sar) {
-        width = (width as f64 * sar).round_ties_even() as u32;
+        width = ((width as f64 * sar).round_ties_even() as u32).max(1);
     }
     if matches!(rotation % 180, 90 | -90) {
         std::mem::swap(&mut enc_width, &mut enc_height);
@@ -162,7 +163,10 @@ pub fn smart_resize_video(
 
 /// Sample a stream: frame indices and the size each frame is resized to.
 pub fn plan(info: &StreamInfo, factor: u32) -> anyhow::Result<VideoPlan> {
-    let n_frames = info.n_frames.context("no frame count from ffprobe (nb_frames, nb_read_packets)")?;
+    let n_frames = info.n_frames.filter(|&n| n > 0).context("no frame count from ffprobe (nb_frames, nb_read_packets)")?;
+    anyhow::ensure!(factor > 0, "video: invalid merge alignment 0");
+    anyhow::ensure!(info.width > 0 && info.height > 0, "video: invalid frame size {}x{}", info.width, info.height);
+    anyhow::ensure!(info.fps.is_finite() && info.fps > 0.0, "video: invalid frame rate {}", info.fps);
     let n = sample_count(n_frames, info.fps);
     let indices = sample_indices(n_frames, n);
     let (width, height) = smart_resize_video(info.width, info.height, factor, 4096, 25165824, n, 2);
@@ -184,14 +188,15 @@ pub fn group_stamps(indices: &[i32], src_fps: f64) -> Vec<String> {
 }
 
 /// A local file as a canonical absolute path. A URL or a protocol prefix (`concat:`, `file:`) is refused before
-/// ffmpeg ever sees it.
+/// ffmpeg ever sees it; Windows drive-letter paths (`C:\...`, `C:/...`) are allowed.
 pub fn check_local_path(s: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(!s.contains("://"), "video: {s} is a URL, not a local file");
     let b = s.as_bytes();
     if b.first().is_some_and(|c| c.is_ascii_alphabetic()) {
         let mut i = 1;
         while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'.' | b'-')) { i += 1; }
-        anyhow::ensure!(b.get(i) != Some(&b':'), "video: {s} names a protocol, not a local file");
+        let win_drive = i == 1 && matches!(b.get(2), Some(b'\\' | b'/'));
+        anyhow::ensure!(b.get(i) != Some(&b':') || win_drive, "video: {s} names a protocol, not a local file");
     }
     let p = std::fs::canonicalize(s).with_context(|| format!("video {s}"))?;
     anyhow::ensure!(p.is_file(), "video {} is not a file", p.display());
@@ -253,7 +258,18 @@ pub fn ffmpeg_args(src: &VideoSource, enc: (u32, u32), out: (u32, u32)) -> Vec<S
 
 fn input_arg(src: &VideoSource) -> String {
     match src {
-        VideoSource::Path(p) => format!("file:{}", p.display()),
+        VideoSource::Path(p) => {
+            let s = p.to_string_lossy();
+            // `std::fs::canonicalize` on Windows returns verbatim `\\?\C:\...` or `\\?\UNC\server\share\...`,
+            // which ffmpeg's `file:` protocol rejects.
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                format!(r"file:\\{unc}")
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                format!("file:{rest}")
+            } else {
+                format!("file:{s}")
+            }
+        }
         VideoSource::Bytes(_) => "cache:pipe:0".into(),
     }
 }
@@ -521,6 +537,48 @@ mod tests {
         for s in ["http://x", "concat:a|b", "file:/x", "-i"] {
             assert!(check_local_path(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn windows_paths_and_malformed_probe_values() {
+        // Windows drive-letter paths (C:\... and C:/...) must not be misclassified as URL/ffmpeg protocols.
+        for s in [r"C:\nonexistent\strata-clip.mp4", "D:/nonexistent/strata-clip.mp4"] {
+            let err = check_local_path(s).unwrap_err().to_string();
+            assert!(!err.contains("protocol"), "Windows path {s} rejected as protocol: {err}");
+        }
+        // Drive-relative syntax without separator (C:clip.mp4) and real schemes stay rejected as protocols.
+        for s in ["C:clip.mp4", "concat:a|b", "file:/x", "pipe:0"] {
+            let err = check_local_path(s).unwrap_err().to_string();
+            assert!(err.contains("protocol"), "expected protocol rejection for {s}, got: {err}");
+        }
+
+        // Canonicalized Windows verbatim paths (\\?\C:\... and \\?\UNC\...) must strip \\?\ for ffmpeg `file:`.
+        let win_arg = ffprobe_args(&VideoSource::Path(PathBuf::from(r"\\?\C:\clips\a.mp4")));
+        assert_eq!(win_arg.last().unwrap(), r"file:C:\clips\a.mp4");
+        let unc_arg = ffprobe_args(&VideoSource::Path(PathBuf::from(r"\\?\UNC\server\share\a.mp4")));
+        assert_eq!(unc_arg.last().unwrap(), r"file:\\server\share\a.mp4");
+
+        // nb_frames=0 and non-positive/non-finite duration are treated as missing so probe() falls back to packet count.
+        let zero = parse_probe("width=64\nheight=64\nr_frame_rate=10/1\nnb_frames=0\nduration=0\n").unwrap();
+        assert_eq!(zero.n_frames, None);
+        assert_eq!(zero.duration, None);
+        let neg = parse_probe("width=64\nheight=64\nr_frame_rate=10/1\nnb_frames=-5\nduration=inf\n").unwrap();
+        assert_eq!(neg.n_frames, None);
+        assert_eq!(neg.duration, None);
+        // Direct plan() with non-positive n_frames must error instead of producing u32::MAX dimensions.
+        let mut bad_info = zero.clone();
+        bad_info.n_frames = Some(0);
+        assert!(plan(&bad_info, 32).is_err());
+
+        // Non-finite frame rates (inf or rational overflow) must be rejected.
+        assert_eq!(parse_rational("inf"), 0.0);
+        assert_eq!(parse_rational("1e38/1e-5"), 0.0);
+        assert!(parse_probe("width=64\nheight=64\nr_frame_rate=inf\n").is_err());
+        assert!(parse_probe("width=64\nheight=64\nr_frame_rate=1e38/1e-5\n").is_err());
+
+        // Extreme SAR must never round displayed width down to 0.
+        let narrow = parse_probe("width=1\nheight=64\nsample_aspect_ratio=1:10\nr_frame_rate=10/1\n").unwrap();
+        assert_eq!(narrow.width, 1);
     }
 
     #[test]
