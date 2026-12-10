@@ -1,0 +1,138 @@
+#version 460
+// gemmi_mm on the XMX matrix units (cooperative matrix 8 x 8 x 32, int8 products summed exactly in int32), for Intel Arc
+// (subgroup size 8). Same push constants, tile lists, q8 activations and, per output, the same scale_add roundings in the same
+// order as gemmi_mm (each KS-deep int32 sum is exact, whatever sums it). Same 512 invocations and 128 position x 64 row tile,
+// so each weight is decoded as often as in gemmi_mm; 64 subgroups of 8 take 8 positions x 16 rows each.
+// A KS = 16 type (one scale per 16) runs the 32-deep matrix operation twice on a 32-value x slice: the weights come in two
+// copies, the first 16 values with zeros after them and zeros before the second 16, so each product sum covers one block.
+// Accumulator layout of the Intel units: component e of lane l is C[row e][column l].
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+#include "common.glsl"
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer UV2 { uvec2 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; U32 x; I32 xrow; F32 y; uint nd; uint ys; uint rows; uint nk; uint act; float sc; } p;
+const uint XM = 128, TN = 64;  // positions of a tile; rows of a workgroup
+const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
+const uint NB = 64 / KS;                 // scale blocks of a 64-deep step
+const uint PX = 5;                       // uvec4 of an x row of a step: 4 parts of 16 bytes + 1 against bank conflicts
+const uint PW = KS == 16 ? 9 : 5;        // the same for a weight row (KS = 16: 2 slices x 2 masked copies x 32 bytes)
+shared uvec4 xq[2 * XM * PX], wq[2 * TN * PW];
+shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][TN][4], wmn[2][TN][4];
+uint wslot(uint wi) { return KS == 16 ? (wi >> 1) * 4 + (wi & 1) * 3 : wi; }  // KS = 16: part wi of slice wi / 2 in the copy it belongs to
+// acc += dx dw c - sx mw for the biased sum bc, rounded as in kernels.cu (scale_add of gemmi_mm.comp, verbatim).
+const int I2F_BIAS = 0x4B400000;
+float i2f_small(int bc) { return intBitsToFloat(bc) - 12582912.0; }
+void scale_add(inout precise float acc, int bc, float dx, float dw, float sx, float mw) {
+    precise float s = dx * dw;
+    if (MIN) {
+        precise float f = fma(i2f_small(bc), s, -(sx * mw));
+        acc = acc + f;
+    } else {
+        acc = fma(i2f_small(bc), s, acc);
+    }
+}
+// The 16 weights (subs 2 wi, 2 wi + 1 of step kb) of row n0 + wr, packed, with the first sub's scale and min.
+void ldw(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, out float d, out float m) {
+    float d1, m1;
+    d = 0.0; m = 0.0; wv = uvec4(0);
+    if (wok) {
+        uint b = (n0 + wr) * rowb(p.nk * 64) + kb / 4 * SBB, sub = (kb & 3) * 8 + 2 * wi;
+        qw(wt, b, sub, wv.x, wv.y, d, m);
+        qw(wt, b, sub + 1, wv.z, wv.w, d1, m1);
+    }
+}
+// Step kb of x row xr: invocation xs of 4 copies 16 int8 of the row's 64, xs = 0 also its scales, xs = 1 the sums.
+void ldx(uint xr, uint xs, bool xok, uint xo, uint cols, uint kb, uint b) {
+    uvec4 v = xok ? UV4(uint64_t(p.x)).v[(xo + kb * 16) / 4 + xs] : uvec4(0);
+    xq[(b * XM + xr) * PX + xs] = v;
+    if (xs == 0) { vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4) / 2 + kb]) : vec2(0.0); xd[b][xr][0] = d.x; xd[b][xr][1] = d.y; }
+    else if (xs == 1) { vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4 + cols / 32) / 4 + kb]) : vec4(0.0); for (uint j = 0; j < 4; j++) xsum[b][xr][j] = sm[j]; }
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x, n0 = gl_WorkGroupID.x * TN, m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint64_t t = p.tiles.v[2 * gl_WorkGroupID.y + 1];
+        wt = U8(p.tiles.v[2 * gl_WorkGroupID.y]); m0 = uint(t); cnt = uint(t >> 32);
+    } else {
+        wt = U8(p.wd); m0 = gl_WorkGroupID.y * XM; cnt = min(XM, p.nd - m0);
+    }
+    uint cols = p.nk * 64;
+    load_tables();
+    barrier();
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, lm = (sg >> 2) * 8, ln = (sg & 3u) * 16;
+    uint xr = tid >> 2, xs = tid & 3, xo = 0;
+    bool xok = xr < cnt;
+    if (xok) xo = (uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + xr]) : m0 + xr) * (cols + cols / 8 + cols / 4) / 4;
+    bool wdec = tid < 256;  // the first 256 invocations decode W: 16 weights of row wr each
+    uint wr = (tid >> 2) & 63, wi = tid & 3;
+    bool wok = wdec && n0 + wr < p.rows;
+    if (KS == 16 && wdec && wi == 0) {  // the zero parts of the masked copies stay zero
+        [[unroll]] for (uint b = 0; b < 2; b++) [[unroll]] for (uint sl = 0; sl < 2; sl++) {
+            wq[(b * TN + wr) * PW + sl * 4 + 1] = uvec4(0);
+            wq[(b * TN + wr) * PW + sl * 4 + 2] = uvec4(0);
+        }
+    }
+    precise float acc[2][8];
+    [[unroll]] for (uint j = 0; j < 2; j++) [[unroll]] for (uint e = 0; e < 8; e++) acc[j][e] = 0.0;
+    uvec4 wv; float d, m;
+    ldw(wt, wr, wi, wok, n0, 0, wv, d, m);
+    ldx(xr, xs, xok, xo, cols, 0, 0);
+    if (wdec) {
+        wq[wr * PW + wslot(wi)] = wv;
+        wsc[0][wr][wi] = d; wmn[0][wr][wi] = m;
+    }
+    for (uint kb = 0; kb < p.nk; kb++) {
+        uint xb = kb & 1;
+        barrier();
+        if (kb + 1 < p.nk) {
+            ldx(xr, xs, xok, xo, cols, kb + 1, xb ^ 1);
+            ldw(wt, wr, wi, wok, n0, kb + 1, wv, d, m);
+        }
+        if (lm < cnt) {
+            [[dont_unroll]] for (uint h = 0; h < NB; h++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> ma;
+                coopmat<int8_t, gl_ScopeSubgroup, 32, 8, gl_MatrixUseB> mb0, mb1;
+                coopMatLoad(ma, xq, (xb * XM + lm) * PX + (KS == 16 ? h >> 1 : h) * 2, PX, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb0, wq, (xb * TN + ln) * PW + h * 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mb1, wq, (xb * TN + ln + 8) * PW + h * 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+                coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> z = coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0);
+                coopmat<int32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> t0 = coopMatMulAdd(ma, mb0, z), t1 = coopMatMulAdd(ma, mb1, z);
+                float db0 = wsc[xb][ln + lane][h * KS / 16], db1 = wsc[xb][ln + 8 + lane][h * KS / 16];
+                float mb_0 = MIN ? wmn[xb][ln + lane][h * KS / 16] : 0.0, mb_1 = MIN ? wmn[xb][ln + 8 + lane][h * KS / 16] : 0.0;
+                [[unroll]] for (uint e = 0; e < 8; e++) {
+                    uint r = lm + e;
+                    float da = xd[xb][r][h * KS / 32];
+                    float sa = MIN ? (KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h]) : 0.0;
+                    scale_add(acc[0][e], I2F_BIAS + t0[e], da, db0, sa, mb_0);
+                    scale_add(acc[1][e], I2F_BIAS + t1[e], da, db1, sa, mb_1);
+                }
+            }
+        }
+        if (kb + 1 < p.nk && wdec) {
+            wq[((xb ^ 1) * TN + wr) * PW + wslot(wi)] = wv;
+            wsc[xb ^ 1][wr][wi] = d; wmn[xb ^ 1][wr][wi] = m;
+        }
+    }
+    if (lm < cnt) {
+        [[unroll]] for (uint e = 0; e < 8; e++) {
+            uint r = lm + e;
+            if (r >= cnt) continue;
+            [[unroll]] for (uint j = 0; j < 2; j++) {
+                uint n = n0 + ln + j * 8 + lane;
+                if (n >= p.rows) continue;
+                uint o = (m0 + r) * p.ys + n;
+                float v = acc[j][e] * p.sc;
+                p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+            }
+        }
+    }
+}

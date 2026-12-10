@@ -98,7 +98,7 @@ impl Vk {
             if !float {
                 if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }
                 else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
-                else if !no_i8 { push(if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
+                else if !no_i8 { push(if self.0.xmx_i8 { "gemmi_xmx" } else if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
                 for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
                 for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
                 push("dequant", ws.clone());
