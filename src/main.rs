@@ -897,8 +897,8 @@ impl Engine {
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
         if m.cfg.arch == "minicpm5_moe" {
-            anyhow::ensure!(!ngram_cfg.is_enabled() && self.draft_model.is_none() && self.mtp_model.is_none(),
-                "MiniCPM5 speculative decoding is not implemented; use --spec-type none without a draft model");
+            anyhow::ensure!(m.cfg.dflash.is_some() || (!ngram_cfg.is_enabled() && self.draft_model.is_none() && self.mtp_model.is_none()),
+                "MiniCPM5 speculative decoding supports only a DFlash draft model (--draft-model); n-grams, MTP and standalone draft models are not implemented for it");
         }
         let auto_given = self.chunk == Some(ChunkArg::Dynamic);
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);

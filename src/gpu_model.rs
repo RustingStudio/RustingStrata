@@ -996,7 +996,7 @@ impl<'a> GpuModel<'a> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
-            ensure!(k == 0, "MiniCPM5 currently requires --mtp 0");
+            ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
