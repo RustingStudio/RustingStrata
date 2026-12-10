@@ -93,7 +93,7 @@ impl Vk {
             let no_i8 = self.0.coop_i8 == 0 && !self.0.dp4;
             if float || !crate::cuda::Gpu::mmq(ty) || no_i8 {
                 if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
-                else { push(if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" }, ws.clone()); }
+                else if self.0.xmx { push("gemm_f_xmx", ws.clone()); } else { push(if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" }, ws.clone()); }
             }
             if !float {
                 if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }

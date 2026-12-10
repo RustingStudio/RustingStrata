@@ -5,7 +5,7 @@ IQ3_XXS experts, Q4_K / Q6_K / Q8_0 dense, every expert in VRAM), `--backend vul
 
 | | Before the Arc port | Now |
 |---|---|---|
-| Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
+| Prefill (1024 tokens) | 31 tok/s | ~690 tok/s |
 | Decode | 9 tok/s | ~39 tok/s |
 
 llama.cpp (Vulkan, same GPU and model): decode 30-34 tok/s. KL divergence of this engine against llama.cpp on 3 x 512
@@ -19,6 +19,13 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
 - `gemmi_mm` / `gemm_f_mm`: llama.cpp-style tiled GEMMs (512 invocations, 4x4 per invocation, subgroup 8). Their summation
   order equals `gemmi_dp` / `gemm_f_dp`, so results are the same.
 - Subgroup sizes: the GEMMs use the smallest (8), the deltanet 16 (a SIMD32 kernel spills), `rms_norm` etc. 32.
+- `gemm_f_xmx`: the f16 GEMM (the MoE expert matrices of IQ2_S / IQ2_XXS / IQ3_XXS and the other float-path types) runs on the XMX
+  matrix units through `VK_KHR_cooperative_matrix` (8 x 8 x 16 f16, f32 accumulate, subgroup size 8). It takes `gemm_f_mm`'s
+  push constants and tile lists, splits each position tile of up to 128 into four workgroups of 32 positions (an expert tile holds
+  about 40) and 64 weight rows, dequantizes the weights with `deq8` into SLM as f16 and sums 16 products per matrix operation in
+  hardware, so the bits differ slightly from `gemm_f_mm`'s fma order (KL divergence against llama.cpp unchanged:
+  0.027 vs 0.024-0.030). Prefill 462 -> 692 tok/s. `STRATA_VK_XMX=0` runs the old kernel. Accumulators are 8 GRFs each, so more than
+  2 x 2 per subgroup spill. The Intel accumulator layout is: component e of lane l = C[row e][column l].
 - `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
   indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
   every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.
@@ -31,6 +38,7 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
 |---|---|---|
 | `STRATA_VK_FAST_SUM` | 1 | native `subgroupAdd` in `warp_sum`; 0 = CUDA butterfly order |
 | `STRATA_VK_MM` / `STRATA_VK_MM_SG` | 1 / 8 | llama.cpp-style GEMMs and their subgroup size |
+| `STRATA_VK_XMX` | 1 | `gemm_f_xmx` on the XMX units (Intel, 8x8x16 cooperative matrix); 0 = `gemm_f_mm` |
 | `STRATA_VK_FUSE_DOWN` | 0 | fused MoE down + combine |
 | `STRATA_VK_NORM_STREAMS` / `STRATA_VK_NORM_XQ` | 1 / 1 | hyper-connection norm in one dispatch / with quantization |
 | `STRATA_VK_GEMV_WGS` | 128 | row splitting of short GEMVs |
