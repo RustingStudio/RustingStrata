@@ -1948,9 +1948,9 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
-        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
-        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
+        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;

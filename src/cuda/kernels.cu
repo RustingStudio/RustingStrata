@@ -1114,7 +1114,7 @@ __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t row
 // gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
 template <int T, int SBB, bool P, int NT>
 __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int ys,
-                                            int row, int cols, float sc = 1.0f) {
+                                            int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc[NT] = {};
     auto sb = [&](int s) {
@@ -1134,7 +1134,7 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
 #pragma unroll
     for (int t = 0; t < NT; t++) {
         float a = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t)t * ys + row] = a * sc;
+        if (lane == 0) { float v = a * sc; y[(size_t)t * ys + row] = hsc != 0.0f ? silu(v * hsc) : v; }  // hsc: as gemv_row_q
     }
 }
 
@@ -1145,7 +1145,7 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
 // and GEMVN_ROWS are preprocessed out of the CUDA build, whose source is unchanged by them.
 template <int T, int SBB, bool P, int NR, int NT>
 __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
-                                             float* y, int ys, int row, int cols, float sc = 1.0f) {
+                                             float* y, int ys, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc[NR][NT] = {};
     auto sb = [&](int s) {
@@ -1178,15 +1178,15 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #pragma unroll
         for (int t = 0; t < NT; t++) {
             float a = warp_sum(acc[r][t]);
-            if (lane == 0) y[(size_t)t * ys + row + r * nw] = a * sc;
+            if (lane == 0) { float v = a * sc; y[(size_t)t * ys + row + r * nw] = hsc != 0.0f ? silu(v * hsc) : v; }
         }
 }
 // In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
 // after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
 // and so does an nt outside 2 to 4, which that loop runs as one input.
 #define GEMVN_ROWS_(T, SBB, P, NT) {                                                                            \
-            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
-            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
+            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
         if constexpr (QR<T>::SPLIT) {                                                                           \
@@ -1215,7 +1215,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
     }
 QTYPES(DEF_DEQUANT)
 
-// HIP's single-token gemv_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
+// HIP's gemv_* and gemvn_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
 // keeps its signatures; its float GEMV fuses the silu through `act` instead.
 #if STRATA_HIP
 #define GEMV_ACT_PARAM , float hsc
@@ -1282,7 +1282,7 @@ QTYPES(DEF_DEQUANT)
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
-                                            float sc1, float sc2, long long) {                                  \
+                                            float sc1, float sc2, long long GEMV_ACT_PARAM) {                   \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1374,7 +1374,7 @@ ITYPES(DEF_IGEMV)
 #define DEF_IGEMVN_(T, NAME, SBB, P)                                                                                  \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs_, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
-                                            int rows2, float sc1, float sc2, long long xdo) {                   \
+                                            int rows2, float sc1, float sc2, long long xdo GEMV_ACT_PARAM) {    \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1386,10 +1386,10 @@ ITYPES(DEF_IGEMV)
             GEMVN_ROWS(T, SBB, P)                                                                               \
             for (int row = r0; row < r1; row += nw) {                                                           \
                 const u8* wr = w + row * ROWB(cols, SBB);                                                       \
-                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                       \
-                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                  \
-                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                  \
-                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                               \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);             \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);                     \
             }                                                                                                   \
         };                                                                                                      \
         if (xq) run(xq, (const float*)(xq + xdo)); else run(sx, (const float*)(sx + (long long)nt * cols));     \

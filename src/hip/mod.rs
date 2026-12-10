@@ -752,9 +752,9 @@ impl Gpu {
     }
 
     /// `gemvq`; with z = 2 also the matrix of `pair.2` rows at byte offset `pair.0` into the output at byte offset
-    /// `pair.1` (token stride `pair.2`).
+    /// `pair.1` (token stride `pair.2`). `hsc` != 0: hc_silu fused into the store of `w` (the kernels' hsc).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize,
-                  pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
+                  pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
         // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
         if nt > 4 {
@@ -763,15 +763,15 @@ impl Gpu {
                 // The second matrix writes at y + pair.1 with a token stride of its own row count.
                 let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
                 let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
-                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z, hsc)?;
             }
             return Ok(());
         }
-        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
+        self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z, hsc)
     }
 
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
-    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
+    fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32, hsc: f32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
@@ -783,16 +783,16 @@ impl Gpu {
             c.shared_mem_bytes = per;
             for t in 0..nt {
                 let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
-                launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, 0.0f32);
+                launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, hsc);
             }
             return Ok(());
         }
         if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
-            launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, 0.0f32);
+            launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3, hsc);
             return Ok(());
         }
         let kn = k1.replacen("gemv", "gemvn", 1);
-        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo, hsc);
         Ok(())
     }
 
@@ -1466,15 +1466,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
-        // `gemvq2` of one token with hc_silu fused into the store of `a` (the kernel's hsc, blockIdx.z 0 only): the
-        // quantized store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        // `gemvq2` with hc_silu fused into the store of `a` (the kernels' hsc, blockIdx.z 0 only): the quantized
+        // store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
         // The launch is sized for `a`, so it must be the larger matrix; the float GEMV has no hsc.
         if Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || sc == 0.0 { return Ok(false); }
-        let (ncols, kn) = Self::gemv_cols("gemv", a.ty, a.cols)?;
-        let (mut c, rpw) = self.gemv_cfg(a.ty, a.rows, a.cols, 1);
-        c.grid_dim.2 = 2;
-        launch!(self, &kn, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 0u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, a.scale, b.scale, sc);
+        self.gemvq_pair(a, x, a.cols, 0, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, sc)?;
         Ok(true)
     }
 
@@ -1483,7 +1480,7 @@ impl Backend for Gpu {
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
+        self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1, 0.0)
     }
 
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
@@ -1492,7 +1489,7 @@ impl Backend for Gpu {
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
         let ((a, ya), (b, yb)) = if a.rows >= b.rows { ((a, ya), (b, yb)) } else { ((b, yb), (a, ya)) };
-        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2)
+        self.gemvq_pair(a, x, x_stride, xq, ya, a.rows, nt, (b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, b.scale), 2, 0.0)
     }
 
     fn supports_gemv_rows(&self) -> bool { true }
