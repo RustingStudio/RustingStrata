@@ -1151,6 +1151,10 @@ impl Vk {
                     Box::leak(format!("gemv_q{ty} {}x{}", rd(52), rd(60)).into_boxed_str())
                 }
                 "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
+                "gemm_f_mm" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    Box::leak(format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64).into_boxed_str())
+                }
                 "gemmi_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     Box::leak(format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64).into_boxed_str())
