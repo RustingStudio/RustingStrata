@@ -1035,6 +1035,8 @@ impl Inner {
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
+        // STRATA_VK_PIPE_LOG: a marker line before each compile, so a compiler dump (INTEL_DEBUG=cs) can be matched to the kernel.
+        if std::env::var_os("STRATA_VK_PIPE_LOG").is_some() { eprintln!("PIPELINE_MARK {name} {spec:?}"); }
         let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
             &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
                 .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
