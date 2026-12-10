@@ -979,10 +979,10 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
-// held. The default keeps QS<T>::get whole (dec does the loads); Q4_K and Q5_K split, so a warp's NR rows of loads
-// go out together. The decode is QI<T>::get's, bit for bit.
+// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K and Q6_K split, so a warp's NR
+// rows of loads go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
-    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (Q6_K head: 1871 -> 2123 us)
+    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (an unsplit Q6_K head: 1871 -> 2123 us)
     const u8* b;
     __device__ __forceinline__ void load(const u8* p, int) { b = p; }
     __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const { QS<T>::get(b, sub, lo, hi, d, m); }
@@ -1027,6 +1027,29 @@ template <> struct QR<13> {
         k4_dm_w(dm, w0, w1, w2, bit, d, m);
         lo = (int)(((q0 >> (4 * h)) & 0x0F0F0F0Fu) | (((h0 >> bit) & 0x01010101u) << 4));
         hi = (int)(((q1 >> (4 * h)) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4));
+    }
+};
+template <> struct QR<14> {  // Q6_K: ld8a2's three words for ql and for qh, the scale byte and d
+    static constexpr bool SPLIT = true;
+    u32 l0, l1, l2, h0, h1, h2, d, sh; int sc;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int e = sub * 8, n = e >> 7, r = e & 127, qt = r >> 5, l = r & 31;
+        const u8* ql = p + 64 * n + (qt & 1) * 32 + l;
+        // ql and qh are a multiple of 32 apart, so one align offset serves both. Off as pointer arithmetic: see ld8a2.
+        size_t off = (size_t)ql & 3;
+        const u8 *a = ql - off, *c = p + 128 + 32 * n + l - off;
+        sh = (u32)off * 8;
+        l0 = ldu32(a); l1 = ldu32(a + 4); l2 = ldu32(a + (off ? 8 : 4));
+        h0 = ldu32(c); h1 = ldu32(c + 4); h2 = ldu32(c + (off ? 8 : 4));
+        sc = ((const signed char*)p)[192 + 8 * n + (l >> 4) + 2 * qt];
+        d = ld16(p + 208);  // not a word: 4 bytes at 208 end 2 past the last row
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int qt = ((sub * 8) & 127) >> 5, ns = 4 * (qt >> 1), hs = 2 * qt;
+        u32 a = ((__funnelshift_r(l0, l1, sh) >> ns) & 0x0F0F0F0Fu) | (((__funnelshift_r(h0, h1, sh) >> hs) & 0x03030303u) << 4);
+        u32 c = ((__funnelshift_r(l1, l2, sh) >> ns) & 0x0F0F0F0Fu) | (((__funnelshift_r(h1, h2, sh) >> hs) & 0x03030303u) << 4);
+        dd = h2f((u16)d) * (float)sc;
+        lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
     }
 };
 
@@ -1303,7 +1326,9 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */ \
+            /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K too: its split */ \
+            /* read came later and no Q6_K expert matrix has been timed with it. */                             \
+            if (STRATA_HIP && QR<T>::SPLIT && T != 14) {                                                        \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
