@@ -421,11 +421,16 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
         uint align_sh = uint(addr & 2ul) * 8u;
         uint raw0 = U32(base4).v[sub], raw1 = U32(base4).v[min(sub + 32u, 52u)];
-        uint s0 = shfl32(raw0, min(sub + 1u, 31u)), s1 = shfl32(raw1, 0u);
-        uint next0 = sub < 31u ? s0 : s1;
-        uint next1 = shfl32(raw1, min(sub + 1u, 20u));
-        uint w0 = align_sh == 0u ? raw0 : ((raw0 >> 16) | (next0 << 16));
-        uint w1 = align_sh == 0u ? raw1 : ((raw1 >> 16) | (next1 << 16));
+        // A block on a 4-byte boundary (every other one of a row) needs no realignment: the three shuffles are for the odd blocks only
+        // (align_sh is the same for the whole subgroup: one row, one block).
+        uint w0 = raw0, w1 = raw1;
+        if (align_sh != 0u) {
+            uint s0 = shfl32(raw0, min(sub + 1u, 31u)), s1 = shfl32(raw1, 0u);
+            uint next0 = sub < 31u ? s0 : s1;
+            uint next1 = shfl32(raw1, min(sub + 1u, 20u));
+            w0 = (raw0 >> 16) | (next0 << 16);
+            w1 = (raw1 >> 16) | (next1 << 16);
+        }
         uint n = sub >> 4, qt = (sub >> 2) & 3u, kw = (sub & 3u) * 2u, ns = 4u * (qt >> 1), hs = 2u * qt;
         uint sc_idx = 8u * n + ((sub >> 1) & 1u) + 2u * qt;
         uint sc_w = shfl32(w1, 16u + (sc_idx >> 2));
