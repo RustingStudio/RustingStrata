@@ -244,6 +244,8 @@ impl<'a> Weights<'a> {
                     "output_norm.weight" => "dflash.norm.weight".to_string(),
                     "markov_w1.weight" => "dflash.markov_w1.weight".to_string(),
                     "markov_w2.weight" => "dflash.markov_w2.weight".to_string(),
+                    "conf_proj.weight" => "dflash.conf_proj.weight".to_string(),
+                    "conf_proj.bias" => "dflash.conf_proj.bias".to_string(),
                     "selector_hidden.weight" => "dflash.selector.hidden_proj.weight".to_string(),
                     "selector_predecessor.weight" => "dflash.selector.pred_codebook.weight".to_string(),
                     "selector_successor.weight" => "dflash.selector.succ_codebook.weight".to_string(),

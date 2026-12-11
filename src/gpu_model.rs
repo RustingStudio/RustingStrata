@@ -287,6 +287,10 @@ struct DSparkMarkov {
     w1buf: Buf,
     bias: Buf,
     amax: Buf,
+    /// Dequantized DSpark confidence head: `conf_proj.weight` as `[n_embd + rank]` f32 + its bias.
+    /// `None` when the draft ships no confidence head. Feature per position:
+    /// `[normalized draft hidden(i); markov_w1[prev(i)]]`, conf = sigmoid(w · feat + b).
+    conf: Option<(Vec<f32>, f32)>,
 }
 
 impl DFlash2Selector {
@@ -1236,6 +1240,26 @@ impl<'a> GpuModel<'a> {
                     anyhow::ensure!(w1t.ty == w2t.ty && w1t.cols == w2t.cols && w1t.rows == w2t.rows && w2t.rows == c.n_vocab,
                         "DSpark markov weights: w1 {}x{} {}, w2 {}x{} {}, target vocab {}", w1t.cols, w1t.rows, w1t.ty.name(), w2t.cols, w2t.rows, w2t.ty.name(), c.n_vocab);
                     let rank = w1t.cols;
+                    let conf = match m.w.get("dflash.conf_proj.weight") {
+                        Ok(ct) => {
+                            let mut cw = vec![0f32; ct.cols];
+                            let rb = ct.row_bytes();
+                            anyhow::ensure!(ct.rows == 1 && rb <= ct.data.len() && cw.len() == dc.n_embd + rank,
+                                "DSpark conf_proj.weight: {}x{} {}, expected {} features (n_embd {} + rank {})",
+                                ct.cols, ct.rows, ct.ty.name(), dc.n_embd + rank, dc.n_embd, rank);
+                            crate::quant::dequant_row(ct.ty, &ct.data[..rb], &mut cw);
+                            let cb = match m.w.get("dflash.conf_proj.bias") {
+                                Ok(bt) => {
+                                    anyhow::ensure!(bt.ty == GgmlType::F32 && bt.data.len() >= 4,
+                                        "DSpark conf_proj.bias: {} {} bytes", bt.ty.name(), bt.data.len());
+                                    f32::from_le_bytes(bt.data[..4].try_into().unwrap())
+                                }
+                                Err(_) => 0.0,
+                            };
+                            Some((cw, cb))
+                        }
+                        Err(_) => None,
+                    };
                     Some(DSparkMarkov {
                         w1_ty: w1t.ty,
                         w1_raw: w1t.data.to_vec(),
@@ -1244,6 +1268,7 @@ impl<'a> GpuModel<'a> {
                         w1buf: gpu.zeros::<f32>(rank)?,
                         bias: gpu.zeros::<f32>(c.n_vocab)?,
                         amax: gpu.zeros::<i32>(1)?,
+                        conf,
                     })
                 } else { None };
                 // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
@@ -1268,7 +1293,7 @@ impl<'a> GpuModel<'a> {
                     TMAX * 2 * dc.conv_kernel_size * (dc.n_embd / dc.conv_group_size)
                 } else { 1 };
                 crate::detail!(
-                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}, markov_rank={}",
+                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}, markov_rank={}, conf_head={}",
                     if selector.is_some() { "2" } else { "" },
                     dc.n_layer,
                     dc.n_layer - swa_cnt,
@@ -1276,6 +1301,7 @@ impl<'a> GpuModel<'a> {
                     dl_layers.first().map_or("?", |l| l.q.ty.name()),
                     dc.target_layer_ids,
                     markov.as_ref().map_or(0, |mk| mk.rank),
+                    markov.as_ref().is_some_and(|mk| mk.conf.is_some()),
                 );
                 Some(DFlashGpu {
                     fc: up("dflash.fc.weight")?,
@@ -4009,12 +4035,33 @@ impl<'a> GpuModel<'a> {
             let mk = tail.dflash.as_ref().and_then(|d| d.markov.as_ref());
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
             if let Some(mk) = mk {
+                // Confidence-head gating (llama.cpp's --spec-draft-p-min, greedy only): gate each proposed
+                // position on sigmoid(conf_proj·[h(i); markov_w1[prev(i)]] + b) and truncate the block below
+                // the threshold. h = the draft's normalized hidden rows the logits came from (read back once
+                // per step); STRATA_DFLASH_PMIN=0 (default) keeps the gate off.
+                let p_min = std::env::var("STRATA_DFLASH_PMIN").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let conf_h = if p_min > 0.0 && mk.conf.is_some() {
+                    let df = tail.dflash.as_ref().unwrap();
+                    Some(tail.gpu.get::<f32>(&df.h, 0, k_eff * t_emb.len())?)
+                } else {
+                    None
+                };
                 let mut prev = t;
                 let mut row = vec![0f32; mk.rank];
                 for i in 0..k_eff {
                     let rb = mk.w1_ty.row_bytes(mk.rank as u64);
                     let off = prev as usize * rb;
                     crate::quant::dequant_row(mk.w1_ty, &mk.w1_raw[off..off + rb], &mut row);
+                    if let (Some(h), Some((cw, cb))) = (conf_h.as_ref(), mk.conf.as_ref()) {
+                        let ne_df = t_emb.len();
+                        let dot = cw.iter()
+                            .zip(h[i * ne_df..(i + 1) * ne_df].iter().chain(row.iter()))
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>();
+                        if 1.0 / (1.0 + (-(dot + cb)).exp()) < p_min {
+                            break;
+                        }
+                    }
                     tail.gpu.put(&row, &mk.w1buf, 0)?;
                     tail.gpu.gemvq(&mk.w2, mk.w1buf.addr(), mk.rank, 0, mk.bias.addr(), n_voc, 1)?;
                     let row_ptr = tail.logits.addr() + (i * n_voc * 4) as u64;
