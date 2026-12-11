@@ -295,9 +295,15 @@ fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<cr
     let resident = if mib > 0 { mib * (1 << 20) } else { be.mem_info().map_or(0, |m| m.0) / 4 };
     let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row));
     if n_slots == 0 { return None; }
-    // The ring slots hold the attended non-resident pages a ubatch streams; sizing to the non-resident page span
-    // avoids ring overflow on dense contexts > 64K while keeping VRAM tiny for short contexts.
-    let n_ring = n_pages.saturating_sub(n_slots).max(1);
+    // The ring slots hold the attended non-resident pages a ubatch streams; Inkling 2 uses QSA sparse attention
+    // on its full-attention layers, so the ring stays bounded at <= 256 pages (or smaller when max_ctx fits in fewer
+    // non-resident pages), tunable via STRATA_KV_RING_PAGES.
+    let default_ring = n_pages.saturating_sub(n_slots).clamp(1, 256);
+    let n_ring = std::env::var("STRATA_KV_RING_PAGES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_ring);
     // Two ping-pong ring banks: each layer streams its attended non-resident pages just before its own attention
     // (`layer_table`), so a bank's next writer is two layers back and its stream-in is queued after this layer's
     // attention is submitted ‒ the ordering `gpu_model`'s paged path relies on. One bank per layer would cost
