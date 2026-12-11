@@ -206,6 +206,10 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 |---|---|---|
 | `--kv TYPE` | `f16` | `f16`, `q8`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
 | `--k TYPE`, `--v TYPE` | from `--kv` | CUDA: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. |
+| `--kv-stream` | off | Pages the KV cache between pinned host RAM and a VRAM-resident pool, so a context far larger than VRAM runs. See [KV_STREAM.md](KV_STREAM.md). |
+| `--kv-resident-mib N` | `0` (auto-size) | VRAM MiB the paged pool keeps resident for prefill. A nonzero value also turns `--kv-stream` on. |
+| `--kv-resident-mib-decode N` | `0` (auto-size) | VRAM MiB kept resident for decode. The pool grows to the larger of the two budgets; prefill keeps the smaller active cap. |
+| `--kv-stream-mtp` | off | Pages the MTP draft head's KV into the pool too (it keeps its contiguous cache by default — faster at 450K+ context). Also turns `--kv-stream` on. See [KV_STREAM.md](KV_STREAM.md). |
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
@@ -263,6 +267,19 @@ that prompt, in tok/s:
 The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
 extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
 and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
+
+#### Paged KV streaming
+
+`--kv-stream`, or a nonzero `--kv-resident-mib` / `--kv-resident-mib-decode`, moves the full-attention
+layers' KV cache into a VRAM-resident pool backed by pinned host RAM: 256-token pages move between the
+two over the copy engine on a side queue that overlaps compute, and the two budgets size the pool for
+prefill and for decode. f16/q8/q4/q2 caches, QSA models and `--mtp` compose; the turbo modes are not
+paged yet, and a run that cannot use the pool says so and keeps the contiguous caches. Both model
+families page: `gpu_model`'s dense/MoE layers and Inkling 2's full-attention layers (whose clip, decode and
+prefill kernels exist on Vulkan, HIP and CUDA). On an RX 9070
+XT (gfx1201), prefill beats the Vulkan backend at 64K and 128K contexts by +17–55% and +40–56%
+respectively, and a long-running serve decodes 51% faster than the stock path. The mechanism, the
+fallbacks, what is not paged and every measured number: [KV_STREAM.md](KV_STREAM.md).
 
 ### Sampling
 

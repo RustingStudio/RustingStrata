@@ -222,6 +222,13 @@ pub(super) struct Device {
     /// Positions whose rows both sides hold, and whether the device has run tokens after them.
     synced: usize,
     ahead: bool,
+    /// The paged KV streaming pool for the full-attention layer-executions (`Some` when `--kv-stream` is on). `None`
+    /// otherwise, when the contiguous `DSlot.k`/`v` caches are used. Step B wires the paged attention through it.
+    kvrt: Option<crate::kv_runtime::KvRuntime>,
+    /// One page-table buffer per full-attention layer-execution (n_pages I32s each), when `kvrt` is `Some`: each
+    /// layer's table is uploaded just before that layer's own store + attention (`layer_table`), so no layer's
+    /// upload can overwrite another's before it is read. Allocated once at the context's full page count.
+    ptables: Vec<Buf>,
 }
 
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
@@ -262,6 +269,49 @@ fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt:
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
     2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+}
+
+/// The paged KV streaming pool for the full-attention layer-executions, when `--kv-stream` is on
+/// (`STRATA_KV_STREAM`); `None` otherwise (the contiguous `DSlot.k`/`v` caches are used). The pool keeps `n_slots`
+/// resident pages per full-attention layer in VRAM (sized from `--kv-resident-mib`, the K+V of every layer per cell;
+/// 0 = a quarter of the free VRAM) + one ring slot of `n_ring` pages per layer the attended non-resident pages stream through.
+/// `k_row`/`v_row` are the bytes one cell's K (or V) row takes in the active KV format, so the pool is laid out like
+/// `DSlot` (value offset `(pos * nkv + kh) * hd + col`). Step B drives it per layer.
+fn kv_stream_enabled() -> bool {
+    std::env::var("STRATA_KV_STREAM")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
+fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<crate::kv_runtime::KvRuntime> {
+    if !kv_stream_enabled() { return None; }
+    let kw = c.n_head_kv * c.head_dim;
+    let (k_row, v_row) = (be.kv_words(kw, c.head_dim) * 2, be.kv_words_v(kw, c.head_dim) * 2);
+    let n_layers = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
+    if n_layers == 0 { return None; }
+    let page_size = crate::kv_stream::PAGE_SIZE;
+    let n_pages = max_ctx.div_ceil(page_size);
+    let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let resident = if mib > 0 { mib * (1 << 20) } else { be.mem_info().map_or(0, |m| m.0) / 4 };
+    let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row));
+    if n_slots == 0 { return None; }
+    // The ring slots hold the attended non-resident pages a ubatch streams; Inkling 2 uses QSA sparse attention
+    // on its full-attention layers, so the ring stays bounded at <= 256 pages (or smaller when max_ctx fits in fewer
+    // non-resident pages), tunable via STRATA_KV_RING_PAGES.
+    let default_ring = n_pages.saturating_sub(n_slots).clamp(1, 256);
+    let n_ring = std::env::var("STRATA_KV_RING_PAGES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_ring);
+    // Two ping-pong ring banks: each layer streams its attended non-resident pages just before its own attention
+    // (`layer_table`), so a bank's next writer is two layers back and its stream-in is queued after this layer's
+    // attention is submitted ‒ the ordering `gpu_model`'s paged path relies on. One bank per layer would cost
+    // `n_layers` x the ring in VRAM (~4 GiB at 60 layers), defeating the pool's purpose.
+    match crate::kv_runtime::KvRuntime::new(be, n_layers, n_slots, 0, n_ring, 2, page_size, k_row, v_row, n_pages, k_row + v_row) {
+        Ok(rt) => Some(rt),
+        Err(e) => { crate::say!("inkling2: paged KV pool not allocated ({e:#}); the contiguous caches are used"); None }
+    }
 }
 
 /// Bytes of the attention partials for `rows` full-attention rows.
@@ -338,6 +388,19 @@ fn runs(from: usize, to: usize, ring: usize) -> impl Iterator<Item = (usize, usi
 
 impl Device {
     pub(super) fn slab_layers(&self) -> usize { self.layers.iter().filter(|l| l.full_exps.is_some()).count() }
+
+    /// The index of the full-attention layer-execution `il` among the full-attention layer-executions (its layer in the
+    /// paged pool), or `None` when `il` is not full-attention or the paged pool (`kvrt`) is off. The pool is laid out in
+    /// `il` order, so this is the count of full-attention executions before `il`.
+    fn paged_layer_of(&self, c: &Inkling2Config, il: usize) -> Option<usize> {
+        if self.kvrt.as_ref().is_none() || c.swa[layer_of(c, il)] { return None; }
+        Some((0..il).filter(|&j| !c.swa[layer_of(c, j)]).count())
+    }
+
+    /// Whether the paged KV pool is on (`--kv-stream`). When so, the full-attention layers read/write the pool through
+    /// the page table instead of the contiguous `DSlot.k`/`v`, + the decode runs one by one (out of the captured graphs;
+    /// `ink_attn_paged_pos`, paged decode inside graphs, is the perf follow-on).
+    fn paged(&self) -> bool { self.kvrt.as_ref().is_some() }
 
     /// None when a token cannot run on the device: no GPU or more than one, a dense matrix that is not in VRAM, a
     /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
@@ -527,7 +590,20 @@ impl Device {
                 && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
+            // The paged KV streaming pool (Some when --kv-stream is on), allocated beside the contiguous caches; Step B
+            // drives the full-attention layers through it. One page-table buffer per full-attention layer: each layer's
+            // table uploads just before its own attention, so the tables never collide.
+            let (kvrt, ptables) = {
+                let d = dev::get().unwrap().lock().unwrap();
+                let be = &*d.parts[0].be;
+                let kvrt = paged_kvrt(be, c, m.max_ctx);
+                let ptables = match &kvrt {
+                    Some(rt) => (0..rt.bus.n_layers()).map(|_| be.alloc(rt.pool.layout.n_pages * 4)).collect::<Result<Vec<Buf>>>(),
+                    None => Ok(Vec::new()),
+                }?;
+                (kvrt, ptables)
+            };
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, kvrt, ptables })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
@@ -535,6 +611,10 @@ impl Device {
     /// The model starts over: nothing is shared with the host's rows.
     pub(super) fn forget(&mut self) {
         (self.synced, self.ahead) = (0, false);
+        // Paged KV: the cache was cleared (a new conversation) ‒ forget every page + the ring state. The pool buffers
+        // and the per-layer page-table buffers stay allocated: the pages written next overwrite the slots they need,
+        // and every layer re-uploads its table before its attention reads it, so the stale contents are never read.
+        if let Some(rt) = self.kvrt.as_mut() { rt.clear(); }
     }
 
     /// Save conv histories and SWA ring buffers for fast prefix rollback (full-attention KV rows `< pos` are untouched by later tokens).
@@ -873,6 +953,9 @@ impl Device {
     /// positions (the attention's row bound) and when a buffer moves. False: the caller runs the layers one by one.
     fn core_graph(&mut self, m: &Inkling2Model, pos: usize, nb: &mut usize) -> bool {
         let c = &m.cfg;
+        // Paged KV: the core runs one by one (out of the graphs), the paged attention reading the pool through the page
+        // table; `ink_attn_paged_pos` (paged decode inside graphs) is the perf follow-on.
+        if self.paged() { return false; }
         if !(c.loop_start..c.loop_end).all(|ip| self.layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0)) { return false; }
         let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
         let n_pre = *nb;
@@ -947,6 +1030,23 @@ impl Device {
             if !self.ahead { self.to_device(m, be, pos).expect("inkling2 device state"); }
             be.put(&cur, &self.scr, ((self.s.cur - o) / 4) as usize).unwrap();
         }
+        // Paged KV: this decode step's placement (Step B4) ‒ the written cell's page resident under the decode budget
+        // (which promotes the last step's attended pages into the extra slots), the evicted victims' KV written back
+        // pool->host, and the re-promoted pages loaded host->pool, all before any layer's stream-in reads the host
+        // store. Each layer's attended pages stream just before that layer's attention (layer_attn → `layer_table`),
+        // which keeps the two ping-pong ring banks safe: a bank's next writer is two layers back, and its stream-in
+        // is queued after this layer's attention is submitted. The sync lands the previous step's attentions ‒ a
+        // bank must not be refilled while it still reads.
+        if self.paged() {
+            let written: Vec<usize> = vec![pos];
+            let d = lock();
+            let be = &*d.parts[0].be;
+            be.sync().expect("inkling2 paged decode sync");
+            let rt = self.kvrt.as_mut().unwrap();
+            let (victims, reloades) = rt.place(&written, true).expect("inkling2 paged decode place");
+            rt.write_back(be, &victims).expect("inkling2 paged decode write-back");
+            rt.load_page(be, &reloades).expect("inkling2 paged decode load");
+        }
         let mut nb = 0;
         for il in 0..c.loop_start { self.layer(m, il, il, false, pos, &mut nb); }
         // Every pass of the core starts from the prelude output.
@@ -997,7 +1097,7 @@ impl Device {
         let pos = m.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
-        if self.all_full || self.seg_graph {
+        if (self.all_full || self.seg_graph) && !self.paged() {
             let t = std::time::Instant::now();
             let (logits, _) = self.step_fast(m, tok, false);
             m.lap(10, t);
@@ -1021,7 +1121,7 @@ impl Device {
         let pos = m.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
-        if self.all_full || self.seg_graph {
+        if (self.all_full || self.seg_graph) && !self.paged() {
             let t = std::time::Instant::now();
             let (_, id) = self.step_fast(m, tok, true);
             m.lap(10, t);
@@ -1179,6 +1279,28 @@ impl Device {
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
+        // Optional prefill phase breakdown (STRATA_KV_PROF): time the paged placement coordination (place + write-back
+        // + load) against the layer compute. The per-layer stream-ins + table uploads ride inside the layers' time
+        // now (each streams just before its own attention). Gated, so it costs nothing normally.
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some();
+        let t_stream = std::time::Instant::now();
+        // Paged KV: place this chunk's written pages resident under the prefill budget, + write back the evicted
+        // victims (pool->host, before the stream-ins read them) + load the re-promoted pages, all before any layer's
+        // stream-in reads the host store (Step B3). The layers' attended pages stream per layer just before that
+        // layer's attention (prefill_layer → `layer_table`), which keeps the two ping-pong ring banks safe; the sync
+        // lands the previous chunk's attentions ‒ a bank must not be refilled while it still reads.
+        if self.kvrt.as_ref().is_some() {
+            let written: Vec<usize> = (pos0..pos0 + nt).collect();
+            let d = dev::get().unwrap().lock().unwrap();
+            let be = &*d.parts[0].be;
+            be.sync()?;
+            let rt = self.kvrt.as_mut().unwrap();
+            let (victims, reloades) = rt.place(&written, false)?;
+            rt.write_back(be, &victims)?;
+            rt.load_page(be, &reloades)?;
+        }
+        let stream_ms = t_stream.elapsed().as_secs_f64() * 1e3;
+        let t_compute = std::time::Instant::now();
         let mut nb = 0usize;
         let mut visit = 0usize;
         for il in 0..c.loop_start {
@@ -1226,6 +1348,10 @@ impl Device {
             if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
             visit += 1;
             self.prefill_layer(m, il, il, false, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
+        }
+        let compute_ms = t_compute.elapsed().as_secs_f64() * 1e3;
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt} tok: place {stream_ms:.2} ms, layers (incl. per-layer stream-ins) {compute_ms:.2} ms");
         }
         let dspark_feats = if capture_dspark {
             let d = dev::get().unwrap().lock().unwrap();
@@ -1529,6 +1655,28 @@ impl Device {
                         rows, at, nh, nkv, hd, nr, c.rel_extent,
                     )?;
                 }
+            } else if !ml.swa && self.kvrt.as_ref().is_some() {
+                // Paged KV: stream this layer's attended non-resident pages + upload its page table just before its
+                // store + attention (Step B3). The ping-pong banks are safe: a bank's next writer is two layers back,
+                // and its stream-in is queued after this layer's attention is submitted. Full attention attends every
+                // cell so far, so one representative cell per page is enough — pages are what stream, and the table is
+                // per-page. The clip/scale/quantize match the contiguous ink_clip_n/ink_clip_n_v below (log_alpha 0,
+                // as there), so the stored rows + the attention output are the same; only the addressing (pool via
+                // the page table) differs.
+                let pl = self.paged_layer_of(c, il).unwrap();
+                let rt = self.kvrt.as_ref().unwrap();
+                let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
+                let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl], rt.pool.layout.ring_v_base[pl]);
+                let page_size = rt.pool.layout.page_size;
+                let n_kv = pos0 + nt;
+                let attended: Vec<usize> = (0..n_kv.div_ceil(page_size)).map(|p| p * page_size).collect();
+                let table = rt.layer_table(be, pl, &attended, n_kv)?;
+                be.put(&table, &self.ptables[pl], 0)?;
+                let table = self.ptables[pl].addr();
+                be.ink_clip_paged(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, pool_k, table, pos0, 0.0, 1.0, 0, page_size)?;
+                be.ink_clip_paged(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, pool_v, table, pos0, 0.0, 1.0, 1, page_size)?;
+                be.ink_attn_prefill_paged(p.q, p.r, p.sink, p.og, pool_k, pool_v, ring_k, ring_v, table, l.rel_bias.addr(), p.att,
+                    pos0, nt, nh, nkv, hd, nr, c.rel_extent, page_size)?;
             } else {
                 let (kd, vd, at0, kvr) = if ml.swa {
                     (pf.kc_tmp.addr(), pf.vc_tmp.addr(), 0, nt)
@@ -1939,6 +2087,34 @@ impl Device {
                 be.ink_clip_pos(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)
             })?;
             be.ink_attn_pos(s.q, s.r, s.sink, s.og, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, max_rows, ring, s.pos, nh, nkv, hd, nr, c.rel_extent)?;
+        } else if !ml.swa && self.kvrt.as_ref().is_some() {
+            // Paged KV decode: stream this layer's attended non-resident pages + upload its page table just before
+            // its store + attention (Step B4), out of the captured graphs (the caller runs the paged layers one by
+            // one). The ping-pong banks are safe: a bank's next writer is two layers back, and its stream-in is
+            // queued after this layer's attention is submitted. Full attention attends every cell so far, so one
+            // representative cell per page is enough — pages are what stream, and the table is per-page. The
+            // clip/scale/quantize match the contiguous ink_clip_n/ink_clip_n_v below; ink_attn_paged merges the
+            // partialls with the gate into out.
+            let pl = self.paged_layer_of(c, il).unwrap();
+            let rt = self.kvrt.as_ref().unwrap();
+            let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
+            let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl], rt.pool.layout.ring_v_base[pl]);
+            let page_size = rt.pool.layout.page_size;
+            let n_kv = pos + 1;
+            let attended: Vec<usize> = (0..n_kv.div_ceil(page_size)).map(|p| p * page_size).collect();
+            let table = rt.layer_table(be, pl, &attended, n_kv)?;
+            be.put(&table, &self.ptables[pl], 0)?;
+            let table = self.ptables[pl].addr();
+            let (k_row, v_row) = (rt.pool.layout.k_row, rt.pool.layout.v_row);
+            let rows = pos + 1;
+            be.batch(&mut || {
+                be.ink_clip_n(s.q, l.q_clip.addr(), hd, nh, 1, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)?;
+                be.ink_clip_paged(s.k, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, pool_k, table, pos, 0.0, 1.0, 0, page_size)?;
+                be.ink_clip_paged(s.v, 0, hd, nkv, 1, 0.0, c.eps, 1.0, pool_v, table, pos, 0.0, 1.0, 1, page_size)?;
+                be.ink_clip_n(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)
+            })?;
+            be.ink_attn_paged(s.q, s.r, s.sink, s.og, pool_k, pool_v, ring_k, ring_v, table, l.rel_bias.addr(), self.sc_buf.addr(), s.att,
+                rows, pos, nh, nkv, hd, nr, c.rel_extent, page_size, k_row, v_row)?;
         } else {
             let (rows, at) = if ml.swa { ((pos + 1).min(c.n_swa), pos % c.n_swa) } else { (pos + 1, pos) };
             be.batch(&mut || {

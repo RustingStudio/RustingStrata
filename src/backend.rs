@@ -285,6 +285,11 @@ pub trait Backend: Send {
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Like `copy_join`, but the caller's CPU does not wait: the wait happens GPU-side (Vulkan: the pending
+    /// transfer queue's semaphore value joins the next compute submit's wait list, so the ops queued after this see
+    /// the copies when they run, while the CPU proceeds). Backends without async transfer semaphores fall back to
+    /// `copy_join`.
+    fn copy_wait(&self) -> anyhow::Result<()> { self.copy_join() }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
@@ -547,6 +552,20 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         self.ink_clip_pos(x, scale, w, rows, nt, thr, eps, mul, dst, dst_ring, pos_ptr, log_alpha, log_floor)
     }
+    /// Paged clip + store: the paged half of `ink_clip`. Clips + scales the K/V value (the block-sum norm + the
+    /// log-alpha position scaling), writes the clipped value back in place, then stores it quantized into the paged
+    /// pool at the row the page table resolves for the cell `pos0 + tok` (the written cells' pages are resident by
+    /// `prepare`), as `(phys * rows + row) * w + t` with `phys = slot * page_size + within` ‒ the same offset the
+    /// paged attention kernels read, so `kv_put` writes the bytes `ldkv` reads back. `dst` is the layer's pool K (or
+    /// V) base, `which` the K (0) or V (1) cache format, `page_table` the I32 page table. Supports KV_MODE 0/1/2/3;
+    /// the turbo modes are not in yet.
+    fn ink_clip_paged(
+        &self, _x: u64, _scale: u64, _w: usize, _rows: usize, _nt: usize,
+        _thr: f32, _eps: f32, _mul: f32, _dst: u64, _page_table: u64,
+        _pos0: usize, _log_alpha: f32, _log_floor: f32, _which: u32, _page_size: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV clip+store not implemented", self.name())
+    }
     /// Attention of one token over `rows` key and value rows (`nkv * hd` wide in active KV format; the token's own row is `at`, the
     /// row before it `at - 1` modulo `rows`). Logit: q.k / sqrt(hd) + r.bias[distance] (distance < `ext`) - sink, a
     /// softmax with one more logit of 0, times sigmoid(gate). `hd` divides 128. `sc`: `nh * rows.div_ceil(64) * (hd + 2)`
@@ -555,6 +574,17 @@ pub trait Backend: Send {
     /// Graph-capturable `ink_attn`: reads `pos` from device `i32` pointer `pos_ptr`, sets `rows = min(pos + 1, ring)` and `at = pos % ring`,
     /// dispatching `max_rows.div_ceil(64)` chunks.
     fn ink_attn_pos(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _k: u64, _v: u64, _bias: u64, _sc: u64, _out: u64, _max_rows: usize, _ring: usize, _pos_ptr: u64, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize) -> anyhow::Result<()> { anyhow::bail!("{}: Inkling 2 device decode not implemented", self.name()) }
+    /// Paged decode attention over the paged KV pool: one query token per head over `rows` key positions whose K/V rows
+    /// are resolved through `page_table` (`page_table[logical / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring`
+    /// a ring-slot page) instead of a contiguous ring. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring
+    /// slot bases, `k_row`/`v_row` the mode's bytes per K/V row. Partials land in `sc` as `ink_attn`'s
+    /// (`nh * rows.div_ceil(64) * (hd + 2)` floats); like `ink_attn`, the wrapper combines them with `gate` into `out`
+    /// via `ink_attn_merge`. The decode half of the paged KV stream.
+    fn ink_attn_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64,
+                      _page_table: u64, _bias: u64, _sc: u64, _out: u64, _rows: usize, _pos: usize, _nh: usize, _nkv: usize,
+                      _hd: usize, _nr: usize, _ext: usize, _page_size: usize, _k_row: usize, _v_row: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV decode attention not implemented", self.name())
+    }
     /// Batched causal Inkling 2 attention over `nt` query tokens starting at position `pos` (`hd` 32/64/128).
     /// When `kc_new != 0`, keys/values for `kp >= pos` read row `kp - pos` of `kc_new`/`vc_new` so SWA history `< pos` in `kc`/`vc` is preserved.
     /// `q`/`gate`/`out`: `[nt][nh][hd]`, `r`: `[nt][nh][nr]`, `sink`: `[nt][nh]`, `bias`: `[ext][nr]`.
@@ -563,6 +593,18 @@ pub trait Backend: Send {
         _pos: usize, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize, _ring: usize, _win: usize,
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: Inkling 2 prefill attention not implemented", self.name())
+    }
+    /// Paged causal prefill attention over the paged KV pool: `nt` query tokens at positions `pos .. pos + nt - 1`,
+    /// each attending to keys 0 .. its own position, with the K/V rows resolved through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring` a ring-slot page) instead of a
+    /// contiguous cache. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring slot bases. The online
+    /// softmax (virtual sink logit 0), rel-pos bias and gate-sigmoid output as `ink_attn_prefill`'s. The prefill half
+    /// of the paged KV stream.
+    fn ink_attn_prefill_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64,
+                              _ring_k: u64, _ring_v: u64, _page_table: u64, _bias: u64, _out: u64, _pos: usize,
+                              _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize,
+                              _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV prefill attention not implemented", self.name())
     }
     /// `acc[c] = (cpu ? cpu[c] : 0) + sum over e < ne of wts[e] * d[e * n + c]`.
     fn ink_ffn_sum(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, cpu: u64) -> anyhow::Result<()> {
@@ -756,6 +798,32 @@ pub trait Backend: Send {
         anyhow::ensure!(sel == 0, "{}: QSA sparse attention not implemented", self.name());
         self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, sink, win)?;
         Ok(0)
+    }
+    /// `kv_store` into the layer's paged pool: each written token's cell resolves through `page_table` (the written
+    /// pages are resident by `prepare`, so their entries are pool slots) and the K/V rows land at the pool's physical
+    /// rows, position-major like the contiguous cache. `pool_k`/`pool_v` the layer's K/V pool bases. Supports
+    /// KV_MODE 0..3; the turbo modes are not in yet (written pages never stream, so no ring side).
+    fn kv_store_paged(&self, _k: u64, _v: u64, _pool_k: u64, _pool_v: u64, _page_table: u64, _n: usize, _t: usize,
+                      _step: u64, _hd: usize, _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV store not implemented", self.name())
+    }
+    /// `attn_decode_q` over the paged KV pool: `pool_k`/`pool_v` the layer's K/V pool bases, a streamed page's rows
+    /// read from the ring slot bases `ring_k`/`ring_v`, and each key position resolves through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a pool slot, < 0 `-1 - ring` a ring-slot page). The query rows, gate,
+    /// partials, QSA cell lists, sink and window are as `attn_decode_q`'s; `attn_merge` combines the partials as there.
+    fn attn_decode_q_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                           _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize,
+                           _scale: f32, _gq_min: i32, _nt: usize, _page_size: usize, _xq: u64, _sel: u64,
+                           _sst: usize, _sink: u64, _win: usize) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: paged decode attention not implemented", self.name())
+    }
+    /// `attn_prefill_m` over the paged KV pool: `nt` query tokens at positions `step[0] .. step[0] + t - 1`, each
+    /// attending its causal keys through `page_table` (as `attn_decode_q_paged` resolves them). The QSA mask
+    /// (`qm`/`mw`), sink and window are as `attn_prefill_m`'s.
+    fn attn_prefill_m_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                            _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize,
+                            _scale: f32, _page_size: usize, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged prefill attention not implemented", self.name())
     }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }

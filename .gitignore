@@ -1,4 +1,5 @@
 /target
+/.glsld/
 
 /.omp
 /.claude/
@@ -7,3 +8,5 @@
 /docs/LOOP_LOG.md
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
+__pycache__/
+*.gpu

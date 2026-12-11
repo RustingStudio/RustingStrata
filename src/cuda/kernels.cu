@@ -4884,6 +4884,25 @@ extern "C" __global__ void kv_store(const float* k, const float* v, u16* kc, u16
     }
 }
 
+// kv_store into the layer's paged pool: each written cell's position resolves through the page table (the written
+// pages are resident by the host's placement, so their entries are pool slots; the resolver handles a streamed page's
+// entry too, and clamps the absent-page marker), and the K/V rows land at the pool's physical rows, position-major
+// like the contiguous cache (row `phys` at `phys * n`). The contiguous kernel's flat `pos * n + i` only works because
+// a ubatch's positions are consecutive; here each cell resolves its own row. Supports KV_MODE 0..3; the turbo modes
+// are not in yet (the host gate rejects them).
+extern "C" __global__ void kv_store_paged(const float* k, const float* v, u16* pool_k, u16* pool_v, int n, int total,
+                                          const int* step, int hd, const int* page_table, int page_size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        int pos = step[0] + i / n, val = i % n;
+        int slot = page_table[pos / page_size];
+        int sp = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+        size_t off = (size_t)(sp * page_size + pos % page_size) * n + val;
+        kv_store_one<K_MODE, TQ_KBITS>(pool_k, off, hd, k[i], 1.0f);
+        kv_store_one<V_MODE, TQ_VBITS>(pool_v, off, hd, v[i], 1.0f);
+    }
+}
+
 // One 128-value KV block per 128-thread block (2 blocks per 256-wide row): unit-L2 normalize, signed-Walsh
 // rotate, Lloyd-Max quantize. Each half uses its own mode and bit width; a non-turbo half stores its raw value.
 // Defined for every mode combination so the eager kernel loader always finds the symbol.
@@ -5250,6 +5269,43 @@ extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float t
     }
 }
 
+// Paged clip + store: the paged half of `ink_clip`. The same clip (block-sum norm + the log-alpha position scaling) +
+// the in-place write-back of the clipped value, but the KV row is resolved through the page table instead of a
+// contiguous ring: the cell this token writes is `pos0 + tok`, its page's pool slot is `page_table[page]` (>= 0, the
+// written cells' pages are resident by `prepare`), so the value offset is `(phys * rows + row) * w + t` with
+// `phys = slot * page_size + within` ‒ the same `(phys * nkv + kh) * hd + col` the paged attention kernels read, so
+// `kv_store_one` writes the bytes `ldkv1_at` reads back. `which` selects the K (0) or V (1) cache half. Supports
+// KV_MODE 0/1/2/3 (f16/q8/q4/q2); the turbo modes' rotation is not in here yet.
+extern "C" __global__ void ink_clip_paged(float* x, const float* scale, int w, float thr, float eps, float mul,
+                                          u16* dst, const int* page_table, int pos0, float log_alpha, float log_floor,
+                                          int which, const int* pos_ptr, int page_size) {
+    int t = threadIdx.x, row = blockIdx.x, tok = blockIdx.y, rows = gridDim.x;
+    size_t at = ((size_t)tok * rows + row) * w + t, sc_at = (size_t)row * w + t;
+    float v = 0.f;
+    if (t < w) { v = x[at]; if (scale) v *= scale[sc_at]; }
+    float ss = block_sum(v * v);
+    int eff_pos0 = pos_ptr ? *pos_ptr : pos0;
+    float eff_mul = mul;
+    if (log_alpha != 0.f) eff_mul *= 1.f + log_alpha * logf(fmaxf((float)(eff_pos0 + tok + 1) / log_floor, 1.f));
+    float f = (thr > 0.f ? fminf(thr / (sqrtf(ss) + 1e-6f), 1.f) : 1.f / sqrtf(ss / (float)w + eps)) * eff_mul;
+    if (t < w) { v *= f; x[at] = v; }
+    if (dst) {
+        // The cell this token writes, its page's pool slot through the page table, + the physical row in the pool.
+        int cell = eff_pos0 + tok;
+        int page = cell / page_size, within = cell % page_size;
+        int slot = page_table[page];
+        int phys = slot * page_size + within;   // the written cells' pages are resident (slot >= 0)
+        size_t dat = ((size_t)phys * rows + row) * w + t;
+        bool active = t < w;
+        // mode < 4 (f16/q8/q4/q2): kv_store_one quantizes + stores the clipped value; turbo is not in here yet.
+        if (which == 0) {
+            if (active) kv_store_one<K_MODE, TQ_KBITS>(dst, dat, w, v, 1.0f);
+        } else {
+            if (active) kv_store_one<V_MODE, TQ_VBITS>(dst, dat, w, v, 1.0f);
+        }
+    }
+}
+
 // Attention of one token in two launches. Supports KV_MODE 0/1/2/3 via ldkv1_at().
 template <int HEAD>
 __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, const float* sink, const u16* k, const u16* v,
@@ -5349,6 +5405,82 @@ extern "C" __global__ void ink_attn_q8_hd128(const float* q, const float* r, con
     ink_attn_scalar<128>(q, r, sink, k, v, bias, sc, rows, at, ring, nkv, hd, nr, ext, pos_ptr);
 }
 #endif
+
+// Resolve the cache row of kv head `kh` at logical position `logical` through the paged KV page table: a resident
+// page's row is in the device pool at physical position `slot * page_size + within`, a streamed page's in the layer's
+// ring slot at `(-1 - slot) * page_size + within`. `table[page]` is >= 0 for a pool slot and `-1 - ring` for a
+// streamed ring page (the fork's encoding, see KvBus::page_table); an absent page (i32::MIN) must not be attended, so
+// the host only ever points this at resident or streamed pages. Returns the u16* of the row's start, in the cache
+// mode's row format, for ldkv1_at to read with row 0; `row_bytes` is the mode's bytes per row (q8: hd + hd / 16).
+__device__ __forceinline__ const u16* paged_kv_row(const u16* pool, const u16* ring, const int* table,
+        int logical, int kh, int nkv, int page_size, int row_bytes) {
+    int page = logical / page_size;
+    int within = logical % page_size;
+    int slot = table[page];
+    // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+    // entry cannot overflow `-1 - slot` (signed-overflow UB) or compute a wild pointer: `slot < -2147483647` is exactly
+    // that marker (the only int below it), clamped to page 0, which is in bounds.
+    int slot_page = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+    int phys = slot_page * page_size + within;
+    const unsigned char* base = (const unsigned char*)(slot >= 0 ? pool : ring);
+    return (const u16*)(base + ((size_t)phys * nkv + kh) * (size_t)row_bytes);
+}
+
+// Paged decode attention: the two-launch attention of `ink_attn`, but its K/V rows are resolved through a page table
+// instead of a contiguous ring. A resident page's rows are in the device pool, a streamed page's in the layer's ring
+// slot, and `page_table[logical / page_size]` says where (>= 0 a pool slot, < 0 `-1 - ring` a ring-slot page). This is
+// the decode kernel of the paged KV stream (a ubatch up to decode_max_tokens): one query token per head, the keys
+// resolved a page at a time, with the online softmax and the partials exactly as `ink_attn`'s, so `ink_attn_merge`
+// combines them unchanged. Logit q.k / sqrt(hd) + r.bias[pos - i] (distance < `ext`) - sink. `sc`:
+// `nh * rows.div_ceil(64) * (hd + 2)` floats (mx, z, weighted V sum per (head, chunk)). Reads K/V mode < 4 (f16/q8);
+// the turbo modes' inverse-rotation path is not in here yet.
+extern "C" __global__ void ink_attn_paged(const float* q, const float* r, const float* sink,
+        const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v, const int* page_table,
+        const float* bias, float* sc, int rows, int pos, int nkv, int hd, int nr, int ext,
+        int page_size, int k_row, int v_row) {
+    __shared__ float qs[128], ps[64], acc[128];
+    int h = blockIdx.x, kh = h / (gridDim.x / nkv), t = threadIdx.x, lane = t & 31;
+    int i0 = blockIdx.y * 64, n = i0 < rows ? min(64, rows - i0) : 0;
+    if (t < hd) qs[t] = q[h * hd + t];
+    __syncthreads();
+    float scale = 1.f / sqrtf((float)hd);
+    for (int j = t >> 5; j < n; j += 4) {
+        int i = i0 + j, dist = pos - i;
+        const u16* krow = paged_kv_row(pool_k, ring_k, page_table, i, kh, nkv, page_size, k_row);
+        float d = 0.f;
+        for (int c = lane; c < hd; c += 32) d += qs[c] * ldkv1_at<K_MODE, TQ_KBITS>(krow, 0, c, hd);
+        d *= scale;
+        if (dist >= 0 && dist < ext) for (int c = lane; c < nr; c += 32) d += r[h * nr + c] * bias[dist * nr + c];
+        d = warp_sum(d);
+        if (lane == 0) ps[j] = d - sink[h];
+    }
+    __syncthreads();
+    float mx = -3.0e38f;
+    for (int j = 0; j < n; j++) mx = fmaxf(mx, ps[j]);
+    __syncthreads();
+    if (t < n) ps[t] = expf(ps[t] - mx);
+    __syncthreads();
+    int c = t % hd, parts = 128 / hd;
+    float a = 0.f;
+    for (int j = t / hd; j < n; j += parts) {
+        const u16* vrow = paged_kv_row(pool_v, ring_v, page_table, i0 + j, kh, nkv, page_size, v_row);
+        a += ps[j] * ldkv1_at<V_MODE, TQ_VBITS>(vrow, 0, c, hd);
+    }
+    acc[t] = a;
+    __syncthreads();
+    float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (hd + 2);
+    if (t < hd) {
+        float s = 0.f;
+        for (int p = 0; p < parts; p++) s += acc[p * hd + t];
+        o[2 + t] = s;
+    }
+    if (t == 0) {
+        float z = 0.f;
+        for (int j = 0; j < n; j++) z += ps[j];
+        o[0] = mx;
+        o[1] = z;
+    }
+}
 
 #if KV_MODE == 0
 // Decode attention for head_dim 128, one query per head, restructured for bandwidth. A 128-thread block owns 128 key
@@ -5897,6 +6029,87 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
         ink_attn_prefill_t<HD / 32>(q, r, sink, gate, kc, vc, kc_new, vc_new, bias, outp, pos, nt, nh, nkv, nr, ext, ring, win, blockIdx.x * 4); \
     }
 DEF_INK_PREFILL(32) DEF_INK_PREFILL(64) DEF_INK_PREFILL(128)
+
+// The u16 words one cache row of `hd` values occupies in mode `m` — the row stride `paged_kv_row` steps between
+// physical rows by (mirrors `cuda::kv_mode_words` on the host; q8's row is hd + hd / 16 bytes).
+__device__ __forceinline__ int kv_row_bytes(int m, int hd) {
+    switch (m) {
+        case 1: return 2 * (hd * 17 / 32);
+        case 2: case 4: case 6: return 2 * (hd * 9 / 32);
+        case 3: return 2 * (hd * 3 / 16);
+        case 5: return 2 * (3 * hd / 16 + (hd + 127) / 128);
+        default: return 2 * hd;
+    }
+}
+
+// Paged Inkling 2 causal prefill attention: `ink_attn_prefill_t` with each key's K/V row resolved through the page
+// table instead of read from a contiguous cache, and no sliding window (a paged layer is a full-attention one — the
+// host keeps the SWA layers on the contiguous caches, so `kc_new`/`vc_new` have nothing to stage here). Query token
+// t sits at position `pos + t` and attends to keys 0 .. pos + t. The online softmax starts from the virtual sink
+// logit 0 / value 0, the rel-pos bias (distance < `ext`) and the gate-sigmoid output are `ink_attn_prefill_t`'s, so
+// over the same bytes the two agree bit for bit. `page_table[key / page_size]` is >= 0 a pool slot, < 0 `-1 - ring`
+// a ring-slot page (see `paged_kv_row`). Non-turbo: the host gate rejects mode >= 4, as `ink_attn_paged` does — the
+// rotated halves' Q rotation and inverse-rotated output are not in here yet.
+template <int PER>
+__device__ void ink_attn_prefill_paged_t(const float* q, const float* r, const float* sink, const float* gate,
+                                         const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v,
+                                         const int* page_table, const float* bias, float* outp,
+                                         int pos, int nt, int nh, int nkv, int nr, int ext, int page_size, int tbase) {
+    int t = tbase + (threadIdx.x >> 5), h = blockIdx.y, lane = threadIdx.x & 31;
+    if (t >= nt) return;
+    constexpr int HD = 32 * PER;
+    int kh = h / (nh / nkv);
+    int q_pos = pos + t;
+    float scale = 1.f / sqrtf((float)HD);
+    // A non-turbo half indexes its row the legacy strided way, as `ink_attn_prefill_t` does.
+    auto kidx = [&](int j) { return lane + 32 * j; };
+    float qv[PER], acc[PER];
+    for (int j = 0; j < PER; j++) {
+        qv[j] = q[((size_t)t * nh + h) * HD + kidx(j)] * scale;
+        acc[j] = 0.f;
+    }
+    float sink_val = sink[(size_t)t * nh + h];
+    float r_reg = (nr <= 32 && lane < nr) ? r[((size_t)t * nh + h) * nr + lane] : 0.f;
+    int k_row = kv_row_bytes(K_MODE, HD), v_row = kv_row_bytes(V_MODE, HD);
+    float mx = 0.f, l = 1.f;
+    for (int kp = 0; kp <= q_pos; kp++) {
+        const u16* krow = paged_kv_row(pool_k, ring_k, page_table, kp, kh, nkv, page_size, k_row);
+        const u16* vrow = paged_kv_row(pool_v, ring_v, page_table, kp, kh, nkv, page_size, v_row);
+        float s = 0.f;
+        for (int j = 0; j < PER; j++) s += qv[j] * ldkv1<K_MODE, TQ_KBITS>(krow, kidx(j), HD);
+        s = warp_sum(s);
+        int dist = q_pos - kp;
+        float b = 0.f;
+        if (dist < ext) {
+            if (nr <= 32) {
+                b = lane < nr ? r_reg * bias[dist * nr + lane] : 0.f;
+            } else {
+                for (int c = lane; c < nr; c += 32) b += r[((size_t)t * nh + h) * nr + c] * bias[dist * nr + c];
+            }
+            b = warp_sum(b);
+        }
+        float logit = s + b - sink_val;
+        float mn = fmaxf(mx, logit), rc = expf(mx - mn), e = expf(logit - mn);
+        l = l * rc + e;
+        for (int j = 0; j < PER; j++) acc[j] = e * ldkv1<V_MODE, TQ_VBITS>(vrow, kidx(j), HD) + acc[j] * rc;
+        mx = mn;
+    }
+    float inv = 1.f / l;
+    for (int j = 0; j < PER; j++) {
+        size_t idx = ((size_t)t * nh + h) * HD + kidx(j);
+        outp[idx] = acc[j] * inv * sigmoid(gate[idx]);
+    }
+}
+#define DEF_INK_PREFILL_PAGED(HD) \
+    extern "C" __global__ void __launch_bounds__(128) ink_attn_prefill_paged_##HD( \
+            const float* q, const float* r, const float* sink, const float* gate, \
+            const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v, const int* page_table, \
+            const float* bias, float* outp, \
+            int pos, int nt, int nh, int nkv, int nr, int ext, int page_size) { \
+        ink_attn_prefill_paged_t<HD / 32>(q, r, sink, gate, pool_k, pool_v, ring_k, ring_v, page_table, bias, outp, \
+                                          pos, nt, nh, nkv, nr, ext, page_size, blockIdx.x * 4); \
+    }
+DEF_INK_PREFILL_PAGED(32) DEF_INK_PREFILL_PAGED(64) DEF_INK_PREFILL_PAGED(128)
 #if KV_MODE == 0
 // Key-parallel prefill attention for hd = 128 and an f16 cache, QPB queries a warp. The old kernel gave a warp one
 // (query, head) and walked the keys one at a time: two warp reductions and a dozen shuffles per key. Here the block's
@@ -6637,9 +6850,14 @@ __device__ void attn_decode_llama(const float* q, const u16* kc, const u16* vc, 
 // KV1: one chunk buffer, whose K and V halves each lane refills with the next chunk as soon as it has read them
 // into registers.
 // sel (QSA): when not null and sel[0] >= 0, the block attends to the sel[0] cells sel[1 ..] instead of 0 ..= step[0].
-template <int PER, int G, bool CP = false, bool KV1 = false>
+// PAGED: kc/vc are the layer's pool K/V bases and each key position resolves through the page table to a pool slot
+// (>= 0) or the ring slot (-1 - ring); the resolved physical position feeds the same flat (phys * nkv + kh) * hd
+// addressing, so only the row source differs (paged_kv_row's math, per position). A separate template instantiation,
+// so the contiguous codegen is untouched; the paged params are dead (and dropped) in the contiguous one.
+template <int PER, int G, bool CP = false, bool KV1 = false, bool PAGED = false>
 __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, float* part, const int* step,
-                              const int* sel, int nh, int nkv, float scale, int bx, int win) {
+                              const int* sel, int nh, int nkv, float scale, int bx, int win,
+                              const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) {
     constexpr int hd = PER * 32, C = 32, J = C / 8;  // positions per chunk, per warp
 #if LLAMA_Q8
     return attn_decode_llama<hd, G>(q, kc, vc, part, step, sel, nh, nkv, scale, bx, win);
@@ -6661,6 +6879,35 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     u16* kb = (u16*)(sq + 8 * hd);  // [ST][K, V][C][hd]
     __shared__ float ss[G][C], sc[G], sm[G], sl[G];
     int h0 = bx * G, g = h0 / (nh / nkv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    // The K / V row start of logical position `pos` for this block's KV head (`g`), as ldkv/cp_async take it:
+    // PAGED resolves the position through the page table to the pool (slot >= 0) or the ring slab (-1 - ring), and
+    // the physical position feeds the same flat (phys * nkv + g) row addressing; contiguous is the cache base at
+    // the logical position. The row stride is the side's KV mode's layout in u16 units (hd f16 values, hd i8 +
+    // hd/32 f16 scales, hd/2 nibbles + scales, 3hd/8 codes + scales + mins, or the turbo layout), so the returned
+    // base sits at the row's byte start and ldkv's within-row offset (lane * PER) lands on the right values — the
+    // flat-offset form ldkv's quantized branches expect, resolved per position for the paged case.
+    auto stride_u16 = [](int mode) {
+        if (mode == 0) return hd;
+        if (mode == 1) return (hd + hd / 16) / 2;
+        if (mode == 3) return 3 * hd / 16;
+        return (hd / 2 + hd / 16) / 2;  // modes 2 and the turbos: packed codes + scales
+    };
+    auto krow = [&](int pos) -> const u16* {
+        if constexpr (PAGED) {
+            int slot = page_table[pos / page_size];
+            int sp = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+            return (slot >= 0 ? kc : ring_k) + ((size_t)(sp * page_size + pos % page_size) * nkv + g) * stride_u16(K_MODE);
+        }
+        return kc + ((size_t)pos * nkv + g) * stride_u16(K_MODE);
+    };
+    auto vrow = [&](int pos) -> const u16* {
+        if constexpr (PAGED) {
+            int slot = page_table[pos / page_size];
+            int sp = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+            return (slot >= 0 ? vc : ring_v) + ((size_t)(sp * page_size + pos % page_size) * nkv + g) * stride_u16(V_MODE);
+        }
+        return vc + ((size_t)pos * nkv + g) * stride_u16(V_MODE);
+    };
     for (int i = threadIdx.x; i < G * hd; i += blockDim.x) sq[i] = q[h0 * hd + i];
 #if K_MODE >= 4
     __syncthreads();
@@ -6687,10 +6934,11 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
         if (c0 < p1)
 #pragma unroll
             for (int j = 0; j < J; j++) {
-                size_t r = ((size_t)cell(min(c0 + w * J + j, p1 - 1)) * nkv + g) * hd + lane * PER;
+                int pos = cell(min(c0 + w * J + j, p1 - 1));
+                const u16* sk = krow(pos) + lane * PER, *sv = vrow(pos) + lane * PER;
                 u16 *dk = kb + ((b * 2) * C + w * J + j) * hd + lane * PER, *dv = dk + C * hd;
-                if constexpr (PER == 8) { if (kv & 1) cp_async16(dk, kc + r, true); if (kv & 2) cp_async16(dv, vc + r, true); }
-                else { if (kv & 1) cp_async8(dk, kc + r, true); if (kv & 2) cp_async8(dv, vc + r, true); }
+                if constexpr (PER == 8) { if (kv & 1) cp_async16(dk, sk, true); if (kv & 2) cp_async16(dv, sv, true); }
+                else { if (kv & 1) cp_async8(dk, sk, true); if (kv & 2) cp_async8(dv, sv, true); }
             }
         cp_async_commit();
     };
@@ -6714,8 +6962,9 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
                 ldh_raw<PER>(sk, kr[j]);
                 if constexpr (!KV1) ldh_raw<PER>(sk + C * hd, vr[j]);
             } else {
-                size_t r = ((size_t)cell(min(t, p1 - 1)) * nkv + g) * hd + lane * PER;
-                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]); ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr[j]);
+                int pos = cell(min(t, p1 - 1));
+                ldkv<K_MODE, PER, TQ_KBITS>(krow(pos), lane * PER, hd, kr[j]);
+                ldkv<V_MODE, PER, TQ_VBITS>(vrow(pos), lane * PER, hd, vr[j]);
             }
             for (int d = 0; d < PER / 2; d++) if (t >= p1) kr[j][d] = vr[j][d] = 0;
         }
@@ -6827,10 +7076,10 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
 // kvt: token t reads its own sequence's caches, kvt[2t] and kvt[2t + 1] (see rms_norm_rope).
 #define ATT_TOK int t = blockIdx.x % nt; q += (size_t)t * nh * hd; part += (size_t)t * pz; step += 2 * t; if (sel) sel += (size_t)t * sst; \
                 if (kvt) { kc = (const u16*)kvt[2 * t]; vc = (const u16*)kvt[2 * t + 1]; }
-#define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+#define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win, nullptr, nullptr, nullptr, 0)
 // The HIP launcher has no cp.async staging and asks for no K/V shared chunks (src/hip/mod.rs), so the HIP build must
 // not instantiate them: a CP kernel would write past the end of that block's shared memory.
-#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win, nullptr, nullptr, nullptr, 0)
 #define DEF_ATT(HD)                                                                                          \
     extern "C" __global__ void attn_decode_##HD(ATT_ARGS) {                                                  \
         constexpr int PER = HD / 32; ATT_TOK                                                                 \
@@ -6847,6 +7096,29 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
         }                                                                                                    \
     }
 DEF_ATT(64) DEF_ATT(128) DEF_ATT(256) DEF_ATT(512)
+
+// The paged decode entries: kc/vc are the layer's pool bases, and each key position resolves through the page table
+// to a pool slot or the ring slab (attn_decode_t's PAGED instantiation). The two-launch shape, the QSA sel lists, the
+// splits and attn_merge are attn_decode's; kvt stays null (one sequence). Separate entry points, so the contiguous
+// codegen above is untouched.
+#define ATT_ARGS_PAGED ATT_ARGS, const u16* ring_k, const u16* ring_v, const int* page_table, int page_size
+#define ATT_RUN_P(G) attn_decode_t<PER, G, false, false, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win, ring_k, ring_v, page_table, page_size)
+#define DEF_ATT_PAGED(HD)                                                                                     \
+    extern "C" __global__ void attn_decode_paged_##HD(ATT_ARGS_PAGED) {                                     \
+        constexpr int PER = HD / 32; ATT_TOK                                                                 \
+        if (step[0] + 1 < gq_min) ATT_RUN_P(1);                                                              \
+    }                                                                                                       \
+    extern "C" __global__ void attn_decode_gqa_paged_##HD(ATT_ARGS_PAGED) {                                 \
+        constexpr int PER = HD / 32; ATT_TOK                                                                 \
+        if (step[0] + 1 < gq_min) return;                                                                    \
+        switch (nh * nt / gridDim.x) {                                                                       \
+            case 1: ATT_RUN_P(1); break;                                                                     \
+            case 2: ATT_RUN_P(2); break;                                                                     \
+            case 4: if constexpr (PER <= 16) ATT_RUN_P(4); break;                                           \
+            case 8: if constexpr (PER <= 8) ATT_RUN_P(8); break;                                            \
+        }                                                                                                   \
+    }
+DEF_ATT_PAGED(64) DEF_ATT_PAGED(128) DEF_ATT_PAGED(256) DEF_ATT_PAGED(512)
 // attn_decode_gqa for G = 4 at head_dim 128 with the f16 cache (Qwen3-4B and 8B, Llama 3 8B): one K/V stage
 // refilled as soon as a lane has read it, and 80 registers, so 3 blocks share an SM (72 to 61 us per layer for
 // Qwen3-4B at 4K on a 3060).
@@ -6854,7 +7126,7 @@ DEF_ATT(64) DEF_ATT(128) DEF_ATT(256) DEF_ATT(512)
 extern "C" __global__ void __launch_bounds__(256, 3) attn_decode_gqa4_128(ATT_ARGS) {
     constexpr int PER = 4; ATT_TOK
     if (step[0] + 1 < gq_min) return;
-    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
+    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win, nullptr, nullptr, nullptr, 0);
 }
 
 // grid = query heads: out = (sum of split partials) / (sum of split sums) * sigmoid(gate), gate skipped when qg is null. Split 0 is never empty.
@@ -7449,10 +7721,14 @@ static_assert(FA_BQ == 16 * (128 / 32), "FA_BQ must be 16 query rows per warp of
 __device__ __forceinline__ bool qsa_bit(const unsigned* qm, int mw, int t, int key) {
     return (qm[(size_t)t * mw + (key >> 7)] >> ((key >> 2) & 31)) & 1;
 }
-template <int HD>
+// PAGED: kc/vc are the layer's pool bases and each key position resolves through the page table to a pool slot
+// (>= 0) or the ring slab (-1 - ring) — the physical position feeds the same flat phys * kvd + kvh * HD addressing
+// (paged_kv_row's math); a separate instantiation, so the contiguous codegen is untouched.
+template <int HD, bool PAGED = false>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
-                                               const float* sink, int win, int ts) {
+                                               const float* sink, int win, int ts,
+                                               const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) {
     constexpr int PQ = HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
 #if V_MODE >= 4
@@ -7504,11 +7780,20 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // f16: copy the V tile while the scores use K, and the next K tile while the sums use V (one block per SM,
     // so nothing else hides the loads); cp.async on sm_80+, a blocking copy at the same program point on sm_70.
     // Rows past `last` are zero-filled (synchronous path: the source is not read at all).
-    auto ld = [&](int k0, u16* dst, const u16* src) {
+    auto ld = [&](int k0, u16* dst, const u16* poolb, const u16* ringb) {
 #pragma unroll
         for (int n = 0; n < N; n++) {
             int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
-            cp_async16(dst + r * PQ + c, src + (size_t)min(k0 + r, last) * kvd + kvh * HD + c, k0 + r <= last);
+            int pos = min(k0 + r, last);
+            const u16* src = poolb;
+            size_t off = (size_t)pos * kvd + kvh * HD + c;
+            if constexpr (PAGED) {
+                int slot = page_table[pos / page_size];
+                int sp = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+                src = slot >= 0 ? poolb : ringb;
+                off = (size_t)(sp * page_size + pos % page_size) * kvd + kvh * HD + c;
+            }
+            cp_async16(dst + r * PQ + c, src + off, k0 + r <= last);
         }
         cp_async_commit();
     };
@@ -7549,7 +7834,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     int k0 = 0;
 #endif
 #if K_MODE == 0 && V_MODE == 0
-    if (k0 <= last) { ld(k0, ks, kc); ld(k0, vs, vc); }  // no copy left in flight when no row sees any tile
+    if (k0 <= last) { ld(k0, ks, kc, ring_k); ld(k0, vs, vc, ring_v); }  // no copy left in flight when no row sees any tile
 #endif
     while (k0 <= last) {
 #if !STRATA_HIP
@@ -7565,8 +7850,16 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #pragma unroll
         for (int n = 0; n < N; n++) {
             int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
-            size_t off = (size_t)min(k0 + r, last) * kvd + kvh * HD + c;
-            ldkv<K_MODE, 8, TQ_KBITS>(kc, off, HD, (unsigned*)&kv[n]); ldkv<V_MODE, 8, TQ_VBITS>(vc, off, HD, (unsigned*)&vv[n]);
+            int pos = min(k0 + r, last);
+            size_t off = (size_t)pos * kvd + kvh * HD + c;
+            const u16* bkk = kc, *bvv = vc;
+            if constexpr (PAGED) {
+                int slot = page_table[pos / page_size];
+                int sp = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+                bkk = slot >= 0 ? kc : ring_k; bvv = slot >= 0 ? vc : ring_v;
+                off = (size_t)(sp * page_size + pos % page_size) * kvd + kvh * HD + c;
+            }
+            ldkv<K_MODE, 8, TQ_KBITS>(bkk, off, HD, (unsigned*)&kv[n]); ldkv<V_MODE, 8, TQ_VBITS>(bvv, off, HD, (unsigned*)&vv[n]);
         }
 #pragma unroll
         for (int n = 0; n < N; n++) {
@@ -7700,7 +7993,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (kn <= last) ld(kn, ks, kc);
+        if (kn <= last) ld(kn, ks, kc, ring_k);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
@@ -7920,7 +8213,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
 #if K_MODE == 0 && V_MODE == 0
         __syncthreads();
-        if (kn <= last) ld(kn, vs, vc);
+        if (kn <= last) ld(kn, vs, vc, ring_v);
         else cp_async_commit();  // keep one group per tile for the waits (sm_80+; nothing to commit on sm_70)
 #endif
         k0 = kn;
@@ -8188,9 +8481,20 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
             const float* sink, int win, int ts) { \
         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
-        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts);                   \
+        else attn_prefill_t<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ts, nullptr, nullptr, nullptr, 0); \
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
+
+// The paged prefill entries: kc/vc are the layer's pool bases, each key position resolving through the page table
+// (attn_prefill_t's PAGED instantiation); the QSA mask, sink and window are attn_prefill_'s. Llama numerics are not
+// paged (the host gate rejects them). Separate entry points, so the contiguous codegen above is untouched.
+#define DEF_FA_PAGED(HD) \
+    extern "C" __global__ void __launch_bounds__(128) attn_prefill_paged_##HD(const float* q, const u16* kc, const u16* vc, \
+            const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
+            const float* sink, int win, const u16* ring_k, const u16* ring_v, const int* page_table, int page_size) { \
+        attn_prefill_t<HD, true>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win, ring_k, ring_v, page_table, page_size); \
+    }
+DEF_FA_PAGED(64) DEF_FA_PAGED(128) DEF_FA_PAGED(256)
 
 // ---- QSA gather prefill (head_dim 256) ----
 // grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of

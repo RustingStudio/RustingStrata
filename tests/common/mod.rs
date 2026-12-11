@@ -119,6 +119,18 @@ pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
     rusting_strata::vulkan::Vk::new(0)
 }
 
+/// The backend the paged KV tests run on: `STRATA_TEST_BACKEND=hip` selects HIP when it opens, else Vulkan. The
+/// paged suites verify the page-table addressing + streaming coordination, which both backends implement.
+pub fn paged_backend_new() -> anyhow::Result<Box<dyn Backend>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var("STRATA_TEST_BACKEND").as_deref() == Ok("hip") {
+        rusting_strata::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn Backend>)
+    } else {
+        vk_new().map(|v| Box::new(v) as Box<dyn Backend>)
+    }
+}
+
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.
 pub fn backends_except(skip: &[&str]) -> Vec<(&'static str, Box<dyn Backend>)> {
     backends().into_iter().filter(|b| !skip.contains(&b.0)).collect()
