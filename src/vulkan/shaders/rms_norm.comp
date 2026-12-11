@@ -7,8 +7,12 @@ layout(local_size_x = 256) in;
 // r / per is a row of its own sequence at position step[2 (r / per)], and with v not null it stores into the caches
 // at kvt[2 (r / per)] and kvt[2 (r / per) + 1].
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
-layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 q; uint xs; uint os; uint n; float eps; I32 step; double ts; uint per; uint n_rot; F32 res;
+layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 q; uint xs; uint os; uint n; float eps; I32 step; TS_T ts; uint per; uint n_rot; F32 res;
                                    F32 v; U16 kc; U16 vc; U64 kvt; } p;
+// The host compiles only the parts a call uses (all on by default): a plain norm then carries no rope, kv store or residual code.
+layout(constant_id = 1) const bool HAS_RES = true;
+layout(constant_id = 2) const bool HAS_ROPE = true;
+layout(constant_id = 3) const bool HAS_KV = true;
 shared float tqk[512], tqv[512];
 void rotate(inout float s[512], uint base, uint lane, bool inv) {
     vec4 a = vec4(s[base + 4u * lane], s[base + 4u * lane + 1u], s[base + 4u * lane + 2u], s[base + 4u * lane + 3u]);
@@ -21,7 +25,7 @@ void main() {
     float s = 0.0;
     // Four loads in flight per step (the sum keeps its order).
     uint i = gl_LocalInvocationID.x;
-    if (uint64_t(p.res) != 0) {
+    if (HAS_RES && uint64_t(p.res) != 0) {
         // Each invocation reads back only its own x below; quant_x reads others', hence the buffer barrier.
         for (; i + 768 < p.n; i += 1024) {
             float v[4];
@@ -38,9 +42,9 @@ void main() {
     }
     for (; i < p.n; i += 256) s += p.x.v[xo + i] * p.x.v[xo + i];
     float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
-    if (uint64_t(p.step) != 0) {
+    if (HAS_ROPE && uint64_t(p.step) != 0) {
         h = p.n_rot / 2;
-        double pos = double(uint64_t(p.kvt) != 0 ? p.step.v[2 * (r / p.per)] : p.step.v[0] + int(r / p.per));
+        POS_T pos = POS_T(uint64_t(p.kvt) != 0 ? p.step.v[2 * (r / p.per)] : p.step.v[0] + int(r / p.per));
         for (uint i = gl_LocalInvocationID.x; i < h; i += 256) {
             float sn, cs, a = p.x.v[xo + i] * sc * p.w.v[i], b = p.x.v[xo + i + h] * sc * p.w.v[i + h];
             rope_cs(pos, p.ts, i, sn, cs);
@@ -61,7 +65,7 @@ void main() {
         for (; i < p.n; i += 256) p.o.v[oo + i] = p.x.v[xo + i] * sc * p.w.v[i];
     }
     bool rows = uint64_t(p.kvt) != 0;
-    if (uint64_t(p.kc) != 0 || (rows && uint64_t(p.v) != 0)) {
+    if (HAS_KV && (uint64_t(p.kc) != 0 || (rows && uint64_t(p.v) != 0))) {
         memoryBarrierBuffer();
         barrier();
         uint tok = r / p.per, e = rows ? (uint(p.step.v[2 * tok]) * p.per + r % p.per) * p.n : (uint(p.step.v[0]) * p.per + r) * p.n;
