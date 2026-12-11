@@ -691,6 +691,11 @@ pub trait Backend: Send {
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
+    /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
+            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).

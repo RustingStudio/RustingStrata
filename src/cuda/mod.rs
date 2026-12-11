@@ -447,6 +447,11 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 /// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
 pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
 
+fn cuda_qsa_gather_threshold(value: Option<&str>, supported_kv: bool) -> Option<usize> {
+    let min = value?.trim().parse::<usize>().ok()?;
+    (min > 0 && supported_kv).then_some(min)
+}
+
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
 /// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
 /// the kernel's `ga_sm` carves the same buffer in the same order.
@@ -2398,6 +2403,13 @@ impl Backend for Gpu {
         attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
     }
 
+    /// CUDA gather is experimental and opt-in. The numeric value is the prompt-position threshold; zero disables it.
+    /// The 64K default measured for Qwen4 is intentionally not implicit so the upstream default remains unchanged.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        let value = std::env::var("STRATA_CUDA_QSA_GATHER").ok();
+        cuda_qsa_gather_threshold(value.as_deref(), self.has_qsa_gather())
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
@@ -2703,6 +2715,15 @@ mod tests {
         for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    }
+
+    #[test]
+    fn cuda_qsa_gather_requires_a_positive_explicit_threshold() {
+        assert_eq!(super::cuda_qsa_gather_threshold(None, true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("0"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("no"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), true), Some(65536));
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), false), None);
     }
 
     #[test]
