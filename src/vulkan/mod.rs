@@ -1303,8 +1303,7 @@ impl Inner {
                         let us = |ticks: u64| ticks as f64 * self.ts_period as f64 / 1000.0;
                         // One line per flush: host wall clock (microseconds) when the results were read, and the GPU span of the flush.
                         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
-                        let n_last = names.len() - 1;
-                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(t[2 * n_last + 1].saturating_sub(t[0])), names.len());
+                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(flush_span(&t, names.len())), names.len());
                         for (i, n) in names.iter().enumerate() {
                             let gap = if i > 0 { t[2 * i].saturating_sub(t[2 * i - 1]) } else { 0 };
                             let _ = writeln!(o, "{f}\t{i}\t{n}\t{:.2}\t{:.2}", us(t[2 * i + 1].saturating_sub(t[2 * i])), us(gap));
@@ -1799,6 +1798,12 @@ fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
 
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
+
+/// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
+fn flush_span(t: &[u64], n: usize) -> u64 {
+    if n == 0 || t.len() < 2 * n { return 0 }
+    t[2 * n - 1].saturating_sub(t[0])
+}
 
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
@@ -3793,4 +3798,16 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     let got_l2 = read_f32(&vk, &acc_l, n_large);
     for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    #[test]
+    fn flush_span_of_no_dispatch_is_zero() {
+        assert_eq!(flush_span(&[], 0), 0);
+        assert_eq!(flush_span(&[5, 9], 0), 0);
+        assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
+        assert_eq!(flush_span(&[3, 4], 2), 0);
+    }
 }
