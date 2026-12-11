@@ -205,8 +205,12 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
     let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
+    saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+}
+
+/// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
+fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
-        .map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
@@ -622,10 +626,12 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
     if low { 1 } else { k }
 }
 
-/// Whether a rejected speculative step should be followed by plain/one-token bypass steps.
+/// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
+/// its acceptance has collapsed, with experts partly on the CPU too: a head that drafts 3 tokens in 4 right often has 8
+/// or fewer hits in a 12-step window, and pausing on that undrafted steps whose drafts paid. EAGLE3 keeps its threshold.
 fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
-    if partially_resident {
-        if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }
+    if partially_resident && is_eagle {
+        hits12 <= 3 && hits6 <= 1
     } else {
         adaptive_draft_len(2, hits12, hits6, false, is_eagle) == 1
     }
@@ -1929,8 +1935,8 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+            let (slot, kv) = (m.slot_lens(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
                 && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
         })
     }
@@ -2874,6 +2880,14 @@ impl<'a> GpuModel<'a> {
         v
     }
 
+    /// The lengths of `slot`'s buffers. A model that has not saved a state yet has no `saved` buffers (`save_state`
+    /// allocates them), so they count as `alloc_saved` will size them: a model just loaded then knows that a state
+    /// read from a prompt cache file fits it, as it will once `unpark` has made the buffers.
+    fn slot_lens(&self) -> Vec<usize> {
+        saved_lens(&self.layers).flat_map(|(c, s)| [c, s])
+            .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
+    }
+
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
@@ -3456,7 +3470,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -4489,7 +4503,7 @@ impl<'a> GpuModel<'a> {
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
-            self.hits += c.n_expert_used * nt;
+            self.hits += c.n_expert_used;  // the last row's: the rows before it stop at their K and V (`mtp_forward`)
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
             let r = w.routing(c.n_layer);
@@ -4593,8 +4607,14 @@ impl<'a> GpuModel<'a> {
                 self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
             }
         }
-        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume)?;
-        if res != 0 { g.add(x, res, nt * ne)?; }
+        // Only the last row is read: by the head below, and by `spec_step` as the next draft's hidden state. The rows
+        // before it are accepted tokens the head had not seen, and all its cache needs of them is their K and V
+        // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
+        // about half of a three-row call's time.
+        let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
@@ -4633,8 +4653,9 @@ impl<'a> GpuModel<'a> {
     /// One decoder block on `nt` tokens at `x` (rows of n_embd); `step` points at [position, worker seq] per token.
     /// One layer on x, after adding `res` (the previous layer's pending FFN output, or 0) to it. Returns this
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
-    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
+    /// layer, one sequence): stop once the rows' K and V are in the cache.
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -4893,6 +4914,7 @@ impl<'a> GpuModel<'a> {
                         }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
+                    if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
@@ -5503,6 +5525,12 @@ mod tests {
         assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
         assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
         assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
+        // Partial MoE, MTP: a miss pauses drafting only once acceptance has collapsed, as on a fully resident run.
+        assert!(!adaptive_pause_after_miss(8, 3, true, false));
+        assert!(adaptive_pause_after_miss(2, 0, true, false));
+        // Partial MoE, EAGLE3 keeps its own threshold.
+        assert!(adaptive_pause_after_miss(3, 1, true, true));
+        assert!(!adaptive_pause_after_miss(4, 1, true, true));
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

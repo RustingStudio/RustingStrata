@@ -54,6 +54,8 @@ pub struct Gpu {
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
     beside_lag: Mutex<Option<usize>>,
+    /// The loaded kernels: `fns` point into it.
+    module: ffi::Module,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -192,11 +194,11 @@ fn source(k_mode: u32, v_mode: u32, hip_wmma: bool) -> String {
     )
 }
 
-/// Cache key for a compiled code object: the source, the target and the hiprtc version.
+/// Cache key for a compiled code object: the source, the target, the hiprtc version and the code generation options.
 fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (src, arch, rtc).hash(&mut h);
+    (src, arch, rtc, ffi::CODEGEN_OPTS).hash(&mut h);
     h.finish()
 }
 
@@ -456,7 +458,7 @@ impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
-        let hip = Arc::new(ffi::Hip::open()?);
+        let hip = ffi::Hip::open()?;
         hip.check(unsafe { (hip.init)(0) }, "hipInit")
             .map_err(|e| anyhow::anyhow!("{e} (check that `rocminfo` lists the card and that this user can open /dev/kfd)"))?;
         let n = {
@@ -522,6 +524,10 @@ impl Gpu {
             // is the device's opt-in minus what the kernel already uses statically, which the runtime only checks
             // here, so an over-ask is halved instead of failing the backend.
             if let Some((_, need)) = dyn_shmem_need(&name) {
+                // An `attn_prefill_{hd}` launch asks for more here than on CUDA (`attn_prefill_smem_hip`). With CUDA's
+                // size as the limit, head_dim 64 and 128 were refused as an invalid argument; 256 passed because its
+                // CUDA size is already above the device ceiling.
+                let need = name.strip_prefix("attn_prefill_").and_then(|hd| hd.parse().ok()).map_or(need, attn_prefill_smem_hip);
                 let mut want = need.min(max_smem);
                 loop {
                     let r = unsafe { (hip.func_set_attribute)(f, ffi::ATTR_MAX_DYNAMIC_SHARED, want as i32) };
@@ -552,7 +558,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
@@ -954,6 +960,14 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.wait();
         for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
+        // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
+        // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        unsafe {
+            (self.hip.module_unload)(self.module);
+            (self.hip.stream_destroy)(self.side);
+            (self.hip.stream_destroy)(self.stream);
+        }
     }
 }
 
@@ -1040,6 +1054,17 @@ fn alloc_raw(hip: &Arc<ffi::Hip>, freed: Option<&Arc<RecentFrees>>, bytes: usize
         }
     }
     Ok(Buf::new(p as u64, bytes.max(1), DevAlloc { hip: hip.clone(), p, bytes: bytes.max(1), freed: freed.cloned() }))
+}
+
+/// The dynamic shared memory an `attn_prefill_{hd}` launch requests on HIP; the load opts the kernel in to the same.
+fn attn_prefill_smem_hip(hd: usize) -> usize {
+    // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
+    // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
+    // while 16 keys need 58 KiB. A smaller depth here would under-allocate what the kernel addresses.
+    let bk = if hd == 256 { 16 } else { FA_BK };
+    // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
+    // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
+    attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)
 }
 
 fn compile_cached(rtc: &ffi::Rtc, src: &str, arch: &str, tag: &str) -> anyhow::Result<Vec<u8>> {
@@ -1803,13 +1828,7 @@ impl Backend for Gpu {
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                       scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // The tile depth has to be the one the kernel picks for itself (`FA_BK_FOR(HD)`, which takes 16 keys rather than
-        // 32 at head_dim 256): 32 keys plus the score staging tile need 78 KiB, more than a 64 KiB workgroup may use,
-        // while 16 keys need 58 KiB. A smaller depth here would under-allocate what the kernel addresses.
-        let bk = if hd == 256 { 16 } else { FA_BK };
-        // The HIP kernel stages its matrix-core scores through an extra FA_BQ x (bk + 8) f32 tile (see attn_prefill_t);
-        // the qs/ks/vs/ps sizes the shared helper computes are the same as CUDA's.
-        let smem = (attn_prefill_smem_bk(hd, bk) + 4 * crate::cuda::FA_BQ * (bk + 8)) as u32;
+        let smem = attn_prefill_smem_hip(hd) as u32;
         // The V-turbo inverse-rotation tile is static shared memory in the compiled kernel (`__shared__ float
         // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
         // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
@@ -2146,6 +2165,18 @@ mod tests {
     fn opens_through_backend_open() {
         let Ok(b) = crate::backend::open(Some("hip"), 0) else { eprintln!("skipping: no HIP device"); return };
         assert_eq!(b.name(), "hip");
+    }
+
+    /// The backend opens again after a Vulkan device has come and gone. Each open is on its own thread, as the test
+    /// harness runs each test: closing Vulkan used to unload the HIP runtime no handle held, and the next `hipInit`
+    /// found no device.
+    #[test]
+    fn opens_again_after_vulkan_closes() {
+        let open = || std::thread::spawn(|| Gpu::new(0).map(drop)).join().unwrap();
+        if let Err(e) = open() { eprintln!("skipping: HIP unavailable: {e:#}"); return }
+        let Ok(vk) = crate::vulkan::Vk::new(0) else { eprintln!("skipping: no Vulkan device"); return };
+        drop(vk);
+        open().unwrap();
     }
 
     /// `norm_gate` with the quantize-to-int8 epilogue: the first kernel of the qwen35 attention layer, and the one

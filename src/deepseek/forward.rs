@@ -135,6 +135,9 @@ impl<'a> DsModel<'a> {
             });
         }
         let engram_tab = if cfg.engram.is_some() { Some(Mat::load(g, "per_layer_token_embd.weight")?) } else { None };
+        // A token reads a few scattered rows of this table: MADV_RANDOM, so a page fault reads its page and not a
+        // readahead window around it (as the n-gram table in `model.rs`). Nothing when the model fits in RAM.
+        if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
         // More of the expert cache in VRAM (as GigaChat4): 95% of free VRAM on a card with 8 GB or more free, the
         // 80% default below that so a smaller card keeps room to stage experts.
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.8,0.95") } }
