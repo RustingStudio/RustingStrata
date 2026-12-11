@@ -4091,13 +4091,14 @@ impl<'a> GpuModel<'a> {
             }
         }
 
+        let k_prop = toks.len() - 1;
         let (n, next) = if greedy {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy(&toks, |am| (0..k_prop).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
             loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
+                if n == k_prop { break (n, smp.pick(&l[n])? as u32); }
                 match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
                     None => n += 1,
                     Some(x) => break (n, x as u32),
@@ -4105,20 +4106,20 @@ impl<'a> GpuModel<'a> {
             }
         };
 
-        self.drafts.0 += k_eff;
+        self.drafts.0 += k_prop;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        if n < k_prop { self.rollback(start, n + 1)?; }
         if ov.is_none()
             && let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
             if cur <= 8 {
-                if n >= 6 || n == k_eff {
+                if n >= 6 || n == k_prop {
                     df.cur_block.set(12.min(df.cfg.block_size));
                 }
                 df.low_streak.set(0);
             } else if cur <= 12 {
-                if n >= 9 || n == k_eff {
+                if n >= 9 || n == k_prop {
                     df.cur_block.set(16.min(df.cfg.block_size));
                     df.low_streak.set(0);
                 } else if n <= 4 {
