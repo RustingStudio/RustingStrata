@@ -447,6 +447,11 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 /// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
 pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
 
+fn cuda_qsa_gather_threshold(value: Option<&str>, supported_kv: bool) -> Option<usize> {
+    let min = value?.trim().parse::<usize>().ok()?;
+    (min > 0 && supported_kv).then_some(min)
+}
+
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
 /// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
 /// the kernel's `ga_sm` carves the same buffer in the same order.
@@ -2379,6 +2384,32 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode),
+                        "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem as usize,
+                        "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+
+    /// Gather consumes the stored f16/Q8/Q4/Q2 KV layout; Turbo KV stores rotated rows and stays on masked attention.
+    fn has_qsa_gather(&self) -> bool {
+        attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
+    }
+
+    /// CUDA gather is experimental and opt-in. The numeric value is the prompt-position threshold; zero disables it.
+    /// The 64K default measured for Qwen4 is intentionally not implicit so the upstream default remains unchanged.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        let value = std::env::var("STRATA_CUDA_QSA_GATHER").ok();
+        cuda_qsa_gather_threshold(value.as_deref(), self.has_qsa_gather())
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
@@ -2643,6 +2674,8 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).
     #[cfg(target_os = "linux")]
@@ -2682,6 +2715,100 @@ mod tests {
         for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    }
+
+    #[test]
+    fn cuda_qsa_gather_requires_a_positive_explicit_threshold() {
+        assert_eq!(super::cuda_qsa_gather_threshold(None, true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("0"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("no"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), true), Some(65536));
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), false), None);
+    }
+
+    #[test]
+    fn cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA gather test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let (hd, nh, nkv, t) = (256usize, 32usize, 4usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Include the CUDA 64K opt-in boundary: the 65536-position threshold makes this chunk eligible while the
+        // rows still exercise causal gathering from the preceding context.
+        for step0 in [127usize, 4095, 65_535] {
+            let mut seed = 0x5eed_u32;
+            let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| random()).collect();
+            let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 2.0 * random()).collect();
+            let rows = (step0 + t) * nkv;
+            let q8 = kv_q8();
+            let row_w = if q8 { hd * 17 / 32 } else { hd };
+            let mut kc = vec![0u16; rows * row_w];
+            let mut vc = vec![0u16; rows * row_w];
+            for dst in [&mut kc, &mut vc] {
+                for r in 0..rows {
+                    if q8 {
+                        for b in 0..hd / 32 {
+                            dst[r * row_w + hd / 2 + b] = half::f16::from_f32(0.004 + random().abs() * 0.006).to_bits();
+                            for i in 0..16 {
+                                let lo = (random() * 24.0) as i8 as u8;
+                                let hi = (random() * 24.0) as i8 as u8;
+                                dst[r * row_w + b * 16 + i] = lo as u16 | ((hi as u16) << 8);
+                            }
+                        }
+                    } else {
+                        for d in 0..hd { dst[r * row_w + d] = half::f16::from_f32(random() * 0.08).to_bits(); }
+                    }
+                }
+            }
+
+            // Sparse four-token cells, including the first context boundary, a 4096-token chunk edge, and the 64K
+            // long-context dispatch boundary.
+            let top = 12usize;
+            let sst = 1 + top * 4 + 4;
+            let nblocks = (step0 + t).div_ceil(4);
+            let mw = (nblocks + 1).div_ceil(32);
+            let mut sel = vec![0i32; t * sst];
+            let mut mask = vec![0u32; t * mw];
+            for r in 0..t {
+                let pos = step0 + r;
+                let complete = pos / 4;
+                let chosen: Vec<usize> = (0..=complete).filter(|b| *b == 0 || b % 3 == r % 3).rev().take(top).collect();
+                let mut cells = Vec::new();
+                for block in chosen.into_iter().rev() {
+                    for key in block * 4..(block * 4 + 4).min(pos + 1) { cells.push(key); }
+                }
+                for key in complete * 4..=pos { cells.push(key); }
+                cells.sort_unstable(); cells.dedup();
+                sel[r * sst] = cells.len() as i32;
+                for (i, key) in cells.iter().copied().enumerate() {
+                    sel[r * sst + 1 + i] = key as i32;
+                    mask[r * mw + (key >> 7)] |= 1u32 << ((key >> 2) & 31);
+                }
+            }
+            let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+            let (gqg, gsel, gm, gs) = (g.alloc(4 * qg.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4 * mask.len()).unwrap(), g.alloc(4).unwrap());
+            let (gather_out, masked_out) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+            g.put(&q, &gq, 0).unwrap(); g.put(&qg, &gqg, 0).unwrap();
+            g.put(&kc, &gk, 0).unwrap(); g.put(&vc, &gv, 0).unwrap(); g.put(&sel, &gsel, 0).unwrap();
+            g.put(&mask, &gm, 0).unwrap(); g.put(&[step0 as i32], &gs, 0).unwrap();
+            g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), gqg.addr(), gather_out.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+            g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), gqg.addr(), masked_out.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+            g.sync().unwrap();
+            let gather: Vec<f32> = g.get(&gather_out, 0, q.len()).unwrap();
+            let masked: Vec<f32> = g.get(&masked_out, 0, q.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for (a, b) in gather.iter().zip(&masked) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite QSA attention result");
+                let d = (*a as f64) - (*b as f64);
+                max_abs = max_abs.max(d.abs()); diff_sq += d * d; ref_sq += (*b as f64) * (*b as f64);
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("CUDA QSA gather vs masked: Q8={q8}, ctx={}..{}, max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}", step0, step0 + t);
+            assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention: max_abs={max_abs}, rel_rms={rel_rms}");
+        }
     }
 
     #[test]

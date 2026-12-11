@@ -360,6 +360,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
+| `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. Not with a turbo K/V cache. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
@@ -378,6 +379,16 @@ Environment variables for tests and tuning.
 | `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. |
 | `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |
 | `STRATA_GEMV_LOADW` | Load width of the GEMV kernels, `0` or `1`. |
+
+### CUDA QSA gather numerics
+
+The opt-in CUDA gather and the default masked/tile attention are not expected to be byte-identical. Gather retains Q
+and softmax weights in FP32 and sums in a different order; the masked tensor-core path rounds those operands to
+FP16 for its MMAs. This can change low-order values and eventually a greedy token choice. With
+`STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route. The CUDA test
+`cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` compares both routes at sparse-selection
+and causal/chunk boundaries and currently requires relative RMS error below 0.02 and maximum absolute error below
+0.01. This is a numerical tolerance check, not a claim of bitwise parity.
 
 ## Credits
 
