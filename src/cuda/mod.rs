@@ -2735,7 +2735,9 @@ mod tests {
         let g: &dyn Backend = &gpu;
         let (hd, nh, nkv, t) = (256usize, 32usize, 4usize, 64usize);
         let scale = 1.0 / (hd as f32).sqrt();
-        for step0 in [127usize, 4095] {
+        // Include the CUDA 64K opt-in boundary: the 65536-position threshold makes this chunk eligible while the
+        // rows still exercise causal gathering from the preceding context.
+        for step0 in [127usize, 4095, 65_535] {
             let mut seed = 0x5eed_u32;
             let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
             let q: Vec<f32> = (0..t * nh * hd).map(|_| random()).collect();
@@ -2762,7 +2764,8 @@ mod tests {
                 }
             }
 
-            // Sparse four-token cells, including the first context boundary and a 4096-token prefill chunk edge.
+            // Sparse four-token cells, including the first context boundary, a 4096-token chunk edge, and the 64K
+            // long-context dispatch boundary.
             let top = 12usize;
             let sst = 1 + top * 4 + 4;
             let nblocks = (step0 + t).div_ceil(4);

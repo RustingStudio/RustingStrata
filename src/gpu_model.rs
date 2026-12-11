@@ -158,12 +158,10 @@ const QSA_H: usize = 4;
 const QSA_RING: usize = 32 * QSA_D;
 /// Query rows per `qsa_select` launch in prefill (score rows).
 const QSA_ROWS: usize = 64;
-/// Prompt length from which prefill attends the QSA rows with the gather kernel (`attn_prefill_gather`) instead of the
-/// tile sweep. The gather costs a fixed ~`idx_top_k` cells a query where the sweep costs depth/64, so it starts paying
-/// around 32K (+13.7% at 32K, +49% at 64K, +85% at 120K on Flash-Next) and costs 4-5% at 8K; 8K is the default anyway
-/// because real serve traffic mixes sizes and only the below-8K request keeps the sweep. `STRATA_QSA_GATHER=N` moves
-/// it and `STRATA_QSA_GATHER=0` turns it off, keeping the same binary as the A/B instrument. Only a backend whose
-/// `has_qsa_gather` is true (HIP) uses it at all; Vulkan has no gather kernel and keeps the sweep at every depth.
+/// CUDA and HIP backends can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
+/// backend without a compatible gather implementation stays on the masked/tile path. HIP retains its existing
+/// `STRATA_QSA_GATHER` policy and default. CUDA is experimental and opt-in through `STRATA_CUDA_QSA_GATHER`; unset
+/// or zero leaves masked attention as the default. Vulkan has no gather implementation and always uses the tile path.
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
