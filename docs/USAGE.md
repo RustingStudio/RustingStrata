@@ -271,19 +271,24 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 
 ### Sampling
 
-Decoding is greedy unless `--temp` is above 0. The penalties and DRY also need a temperature above 0. They count only
-the tokens of the reply, and not inside a tool call.
+The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
+`penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
+overrides both. Decoding is greedy only when the GGUF sets no `general.sampling.temp` and no `--temp` is given; the
+engine then warns that it has no sampling defaults and stays greedy. A bare `serve` on a model whose GGUF sets
+`temp` (Qwen4's sets 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily. The
+penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
+call.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--temp T` | 0 | Sampling temperature. |
-| `--top-k K` | 0 (all) | Samples only from the K most likely tokens. |
-| `--top-p P` | 1 | Top-p. |
-| `--min-p P` | 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
+| `--temp T` | the GGUF's, else 0 | Sampling temperature; 0 is greedy. |
+| `--top-k K` | the GGUF's, else 0 (all) | Samples only from the K most likely tokens. |
+| `--top-p P` | the GGUF's, else 1 | Top-p. |
+| `--min-p P` | the GGUF's, else 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
 | `--seed N` | from the clock | Random seed. |
 | `--presence-penalty X`, `--frequency-penalty X` | 0 | As in the OpenAI API, -2 to 2. |
-| `--repeat-penalty X` | 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
-| `--penalty-last-n N` | 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
+| `--repeat-penalty X` | the GGUF's, else 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
+| `--penalty-last-n N` | the GGUF's, else 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
 | `--dry-multiplier X` | 0 (off) | The DRY sampler, against repetition loops. |
 | `--dry-base X`, `--dry-allowed-length N` | 1.75, 2 | DRY base, and the repeat length that stays free. |
 | `--force-sampling` | off | `serve`: ignores the sampling fields of requests. |
@@ -446,7 +451,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | Field | What it does |
 |---|---|
 | `model` | A name from `/v1/models`: the file name without `.gguf`. Another name than the loaded one switches the model. |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. Greedy when left out. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling; overrides the flags and the GGUF's `general.sampling.*`. Left out, the flag's value applies, else the GGUF's. |
 | `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | As the flags in [Sampling](#sampling). |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length` | The DRY sampler. |
 | `max_tokens`, `max_completion_tokens` | Reply limit. Without it and `--max-tokens`, a reply runs until the model stops or the context is full. |
