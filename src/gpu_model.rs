@@ -626,10 +626,12 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
     if low { 1 } else { k }
 }
 
-/// Whether a rejected speculative step should be followed by plain/one-token bypass steps.
+/// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
+/// its acceptance has collapsed, with experts partly on the CPU too: a head that drafts 3 tokens in 4 right often has 8
+/// or fewer hits in a 12-step window, and pausing on that undrafted steps whose drafts paid. EAGLE3 keeps its threshold.
 fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
-    if partially_resident {
-        if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }
+    if partially_resident && is_eagle {
+        hits12 <= 3 && hits6 <= 1
     } else {
         adaptive_draft_len(2, hits12, hits6, false, is_eagle) == 1
     }
@@ -5523,6 +5525,12 @@ mod tests {
         assert_eq!(adaptive_draft_len(4, 7, 4, true, true), 4);
         assert_eq!(adaptive_draft_len(4, 6, 3, true, true), 1);
         assert_eq!(adaptive_draft_len(1, 0, 0, false, false), 1);
+        // Partial MoE, MTP: a miss pauses drafting only once acceptance has collapsed, as on a fully resident run.
+        assert!(!adaptive_pause_after_miss(8, 3, true, false));
+        assert!(adaptive_pause_after_miss(2, 0, true, false));
+        // Partial MoE, EAGLE3 keeps its own threshold.
+        assert!(adaptive_pause_after_miss(3, 1, true, true));
+        assert!(!adaptive_pause_after_miss(4, 1, true, true));
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
