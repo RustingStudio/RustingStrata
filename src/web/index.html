@@ -2600,7 +2600,7 @@ async function models() {
     // A loaded model's button frees it again: POST /api/unload, and the next message loads it back.
     const b = el('button', m.loaded && !asleep ? '' : 'primary', m.loaded && !asleep ? 'unload' : 'load');
     b.type = 'button';
-    if (m.loaded && !asleep) { b.title = 'Frees the model from memory once replies in progress finish; the next message loads it again'; b.onclick = () => unload(m.id); }
+    if (m.loaded && !asleep) { b.title = 'Frees the model from memory once replies in progress finish; the next message loads it again'; b.onclick = () => { $('dlg').close(); unload(m.id); }; }
     else { if (asleep) b.title = 'Freed from memory: the next message loads it again'; b.onclick = () => { $('dlg').close(); load(m.id); }; }
     d.append(b);
     return d;
@@ -2633,13 +2633,21 @@ async function load(id, calibrate, path) {
 }
 // Frees the loaded model via POST /api/unload: the reply comes once it is freed, running generations
 // finish first, and the next message loads the model again. The server needs its admin key for this route.
+let unloading = false;   // one unload at a time: the reply waits for the running generations
 async function unload(id) {
+  if (unloading) return;   // a second click while the model frees sends nothing
+  unloading = true;
   const label = modelLabel(id, known.map(x => x.id));
   status('Unloading ' + label + '… replies in progress finish first');
+  // No switch to another model until the server answers: a load now would come back as the pending-transition 409.
+  $('model').disabled = true; $('model').sync();
+  for (const b of $('local').querySelectorAll('button')) b.disabled = true;
   stats();
   try { await api('/api/unload', {}); status(''); }
   catch (e) { status(e.name === 'AbortError' ? 'Stopped waiting; the server still unloads ' + label + '.' : e.message, true); }
-  await models(); stats();
+  unloading = false;
+  $('model').disabled = false; $('model').sync();
+  await models(); stats();   // the rows rebuild from the server's state, their buttons enabled again
 }
 $('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.
