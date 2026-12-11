@@ -682,7 +682,8 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     let need = match family {
         // One entry point, hd 256, G up to 16 (32 KiB at 16).
         "attn_prefill_gather" => attn_prefill_gather_smem(16, 256),
-        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
+        // The paged instantiation shares the tile layout, so its name carries a `paged_` infix before the head_dim.
+        "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].trim_start_matches("paged_").parse::<usize>().ok()?),
         "ink_attn_prefill_128_wm" => INK_WM_SMEM,
         "attn_decode_gqa*" => {
             let hd = name["attn_decode_gqa".len()..].trim_start_matches('4');
@@ -3828,6 +3829,11 @@ mod tests {
         assert_eq!(super::dyn_shmem_need("attn_prefill_64"), Some(("attn_prefill_*", super::attn_prefill_smem(64))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_128"), Some(("attn_prefill_*", super::attn_prefill_smem(128))));
         assert_eq!(super::dyn_shmem_need("attn_prefill_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
+        // The paged instantiation carries a `paged_` infix before the head_dim and shares the tile layout, so it
+        // parses to the same figure and opts in to the same ceiling.
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_64"), Some(("attn_prefill_*", super::attn_prefill_smem(64))));
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_128"), Some(("attn_prefill_*", super::attn_prefill_smem(128))));
+        assert_eq!(super::dyn_shmem_need("attn_prefill_paged_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
         // attn_prefill_gather: G * hd queries, four warp partials, G * 32 scores and weights, three G words.
         assert_eq!(super::dyn_shmem_need("attn_prefill_gather"), Some(("attn_prefill_gather", super::attn_prefill_gather_smem(16, 256))));
         assert_eq!(super::dyn_shmem_need("ink_attn_prefill_128_wm"), Some(("ink_attn_prefill_128_wm", super::INK_WM_SMEM)));
