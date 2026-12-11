@@ -2206,6 +2206,8 @@ $('cmpon').onchange = () => { cmpA = $('model').value; cmpShow(); };
 $('form').onsubmit = e => {
   e.preventDefault();
   if (busy) { halt(); return; }
+  // Enter ignores a disabled submit button.
+  if (unloading) { status('Unloading: wait for it to finish before sending.'); return; }
   const t = $('input').value.trim();
   if (!t && !pendingImages.length) return;
   const c = parse(t);
