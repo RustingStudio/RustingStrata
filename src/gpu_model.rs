@@ -205,8 +205,12 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
     let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
+    saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+}
+
+/// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
+fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
-        .map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
@@ -1929,8 +1933,8 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+            let (slot, kv) = (m.slot_lens(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
                 && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
         })
     }
@@ -2872,6 +2876,14 @@ impl<'a> GpuModel<'a> {
         v.extend(self.ple_ring.as_ref().map(|pr| &pr[self.cur].1));
         v.extend(self.qsa.as_ref().map(|q| &q.saved[self.cur]));
         v
+    }
+
+    /// The lengths of `slot`'s buffers. A model that has not saved a state yet has no `saved` buffers (`save_state`
+    /// allocates them), so they count as `alloc_saved` will size them: a model just loaded then knows that a state
+    /// read from a prompt cache file fits it, as it will once `unpark` has made the buffers.
+    fn slot_lens(&self) -> Vec<usize> {
+        saved_lens(&self.layers).flat_map(|(c, s)| [c, s])
+            .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
     }
 
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
