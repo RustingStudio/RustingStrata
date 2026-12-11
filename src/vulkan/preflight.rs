@@ -45,6 +45,11 @@ impl Vk {
                     for nt in [1u32, 3, 5, 9, 17] {
                         let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt]].concat());
                     }
+                    if self.0.gemv_wgs > 0 {  // few-row matrices split each row over 2, 4 or 8 subgroups (`gemv_split`)
+                        for split in [2u32, 4, 8] {
+                            let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[1, split]].concat());
+                        }
+                    }
                     for nm in [1u32, 4, 8, 17] {
                         let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
                     }
@@ -57,11 +62,20 @@ impl Vk {
                     }
                 }
             }
-            for name in ["moe_combine", "deltanet", "conv_silu", "conv_seq", "conv_state", "l2_norm", "norm_gate", "moe_route", "argmax_rows", "attn_merge"] {
+            for name in ["moe_combine", "conv_silu", "conv_seq", "conv_state", "l2_norm", "norm_gate", "argmax_rows", "attn_merge"] {
                 let _ = self.0.pipeline(&mut st, name, &[]);
             }
-            let _ = self.0.pipeline(&mut st, "deltanet", &[0, 4]);
-            for name in ["rms_norm", "swiglu_q", "quant_xq"] {
+            // The router top-k (`topk_spec`: R = 8 up to 256 experts) and deltanet (`delta_spec`, the head dims 128 of
+            // the Qwen3.5 / Qwen3-Next models) as the forward passes specialize them.
+            for spec in [&[][..], &[0, 8]] { let _ = self.0.pipeline(&mut st, "moe_route", spec); }
+            if let Ok((nc, sgs, _)) = self.delta_cfg(128, 128) {
+                for strided in [false, true] { let _ = self.0.pipeline(&mut st, "deltanet", &self.delta_spec(4, nc, sgs, strided)); }
+            }
+            // rms_norm: (llama numerics, residual, RoPE, K/V store) as `rms_norm_q` and `rms_norm_rope_kv` pass them.
+            for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
+                let _ = self.0.pipeline(&mut st, "rms_norm", &[&[self.0.llama][..], &flags].concat());
+            }
+            for name in ["swiglu_q", "quant_xq"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
             }
         }

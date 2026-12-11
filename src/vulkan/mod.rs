@@ -115,6 +115,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("rms_norm", include_bytes!("spv/rms_norm_nofp64.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox_nofp64.spv")),
     ("situ_q", include_bytes!("spv/situ_q_nofp64.spv")),
+    ("swiglu_q", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope_nofp64.spv")),
 ];
 
@@ -213,20 +214,18 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
-    /// deltanet: 4-float chunks of a state row per lane (4 by default; STRATA_VK_DELTA_NC overrides: fewer registers per lane).
+    /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
-    /// Subgroup size of gemmi_mm (STRATA_VK_MM_SG: 8, 16 or 32; it uses no subgroup operation).
+    /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
-    /// deltanet subgroup size (32, 16 or 8; STRATA_VK_DELTA_SG overrides; the kernel needs dk / (4 NC) lanes at most).
+    /// deltanet subgroup size (32, or 16 on Intel; the kernel needs dk / (4 NC) lanes at most).
     delta_sg: u32,
-    /// Polls a MoE combine waits for the CPU worker (spec constant 12 of mb_wait.glsl; STRATA_VK_MB_SPINS overrides).
-    mb_spins: u32,
-    /// Next-layer MoE prefetch (STRATA_VK_PREFETCH overrides; off on gfx11 and iGPUs).
-    prefetch: bool,
+    /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
+    gfx11: bool,
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
-    /// (0 = never, the default except on Intel: 128, +7% decode on the A770; STRATA_VK_GEMV_WGS overrides).
+    /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
@@ -521,9 +520,9 @@ impl Vk {
             f.features.shader_float64 == vk::TRUE
         };
         let name_up = name.to_ascii_uppercase();
-        let gfx11 = tune_flag("STRATA_VK_GFX11", dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
+        let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
-                .iter().any(|k| name_up.contains(k))));
+                .iter().any(|k| name_up.contains(k)));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
@@ -621,18 +620,16 @@ impl Vk {
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
-        let rcp_d = tune_flag("STRATA_VK_RCP_D", dev_props.vendor_id == 0x1002);
-        let prefetch = tune_flag("STRATA_VK_PREFETCH", !gfx11 && !igpu);
-        let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if dev_props.vendor_id == 0x8086 { 128 } else { 0 });
-        let mb_spins = std::env::var("STRATA_VK_MB_SPINS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(1 << 19);
-        let mm = tune_flag("STRATA_VK_MM", dev_props.vendor_id == 0x8086) && limits.max_compute_work_group_invocations >= 512;
-        let mm_sg = std::env::var("STRATA_VK_MM_SG").ok().and_then(|v| v.parse::<u32>().ok())
-            .filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n))
-            .unwrap_or(if dev_props.vendor_id == 0x8086 && sg.min_subgroup_size <= 8 { 8 } else { 32 });  // Intel: the smallest size, as llama.cpp
-        let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
-        let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
-        let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let rcp_d = dev_props.vendor_id == 0x1002;
+        let intel = dev_props.vendor_id == 0x8086;
+        let gemv_wgs = if intel { 128 } else { 0 };
+        let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
+        let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
+        let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
+        let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
+        let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
+        let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -942,16 +939,8 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
-        // STRATA_VK_SPV_DIR: a kernel's `<name>[_nofp64].spv` found there replaces the built-in one (kernel development
-        // without rebuilding the crate: glslc, then restart).
-        let dir = std::env::var_os("STRATA_VK_SPV_DIR").map(std::path::PathBuf::from);
-        let file = dir.and_then(|d| (if self.fp64 { vec![name.to_string()] } else { vec![format!("{name}_nofp64"), name.to_string()] }).iter()
-            .find_map(|n| std::fs::read(d.join(format!("{n}.spv"))).ok()));
-        let code: &[u8] = match &file {
-            Some(f) => f,
-            None => (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
-                .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1,
-        };
+        let code: &[u8] = (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
+            .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
@@ -961,9 +950,8 @@ impl Inner {
             .chain([vk::SpecializationMapEntry::default().constant_id(15).offset(4 * n).size(4),
                     vk::SpecializationMapEntry::default().constant_id(16).offset(4 * n + 4).size(4),
                     vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n + 8).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(12).offset(4 * n + 16).size(4)]).collect();
-        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &self.mb_spins]).flat_map(|v| v.to_le_bytes()).collect();
+                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4)]).collect();
+        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
@@ -1146,6 +1134,11 @@ impl Vk {
     }
     /// deltanet: (chunks per lane, subgroup size, rows per 1/8 workgroup) for head dims dk/dv. A lane holds 4 NC floats of a state
     /// row, so a row takes L = dk / (4 NC) lanes; the subgroup must hold at least one row (else back to 32 lanes).
+    /// Specialization of `deltanet`: nothing for the defaults (NC 4, SGS 32), so those pipelines keep the keys `preflight` warms.
+    fn delta_spec(&self, snap_stride: usize, nc: u32, sgs: u32, strided: bool) -> Vec<u32> {
+        if (nc, sgs) != (4, 32) { vec![0, snap_stride.max(1) as u32, nc, sgs] }
+        else if strided && snap_stride > 1 { vec![0, snap_stride as u32] } else { vec![] }
+    }
     fn delta_cfg(&self, dk: usize, dv: usize) -> anyhow::Result<(u32, u32, usize)> {
         let nc = self.0.delta_nc;
         let l = dk / (4 * nc as usize).max(1);
@@ -1239,8 +1232,8 @@ impl Vk {
     }
 }
 
-/// Elements per lane of the router top-k kernels (32 lanes): enough for `n` experts, 8 up to 256 (topk.glsl).
-fn topk_r(n: usize) -> u32 { if n <= 256 { 8 } else { 16 } }
+/// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
+fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
@@ -1567,7 +1560,7 @@ impl Backend for Vk {
             self.1.addr()
         };
         let split = self.gemv_split(w.rows, w.cols);
-        let spec = [&spec[..], &[split]].concat();
+        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
@@ -1583,7 +1576,7 @@ impl Backend for Vk {
             self.1.addr()
         };
         let split = self.gemv_split(a.rows + b.rows, a.cols);
-        let spec = [&spec[..], &[split]].concat();
+        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
@@ -1826,7 +1819,7 @@ impl Backend for Vk {
     }
     fn deltanet_rows(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;
-        self.run("deltanet", &[0, 1, nc, sgs], [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
+        self.run("deltanet", &self.delta_spec(1, nc, sgs, false), [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &1u32, &(ych as u32), &0u32])
     }
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -1835,8 +1828,8 @@ impl Backend for Vk {
     fn delta_snap_stride(&self) -> usize { crate::gpu_model::SNAP_STRIDE }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;  // rows: state rows per workgroup / 8, as before
-        let spec: &[u32] = &[0, snap_stride.max(1) as u32, nc, sgs];
-        self.run("deltanet", spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
+        let spec = self.delta_spec(snap_stride, nc, sgs, true);
+        self.run("deltanet", &spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &(nsnap as u32)])
     }
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -1954,15 +1947,15 @@ impl Backend for Vk {
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
-        self.run("router_topk", &[0, topk_r(n)], [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
+        self.run("router_topk", topk_spec(n), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
     }
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", &[0, topk_r(n)], [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
     }
-    fn moe_prefetch_supported(&self) -> bool { self.0.prefetch }
+    fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let err = self.0.st().err.3;
         self.run("moe_combine", &[], [n.div_ceil(256), t, 1], &[&x, &ye, &w, &sh, &sg, &mb, &step, &slots, &err, &(k as u32), &(y_off as u32), &(n as u32)])?;

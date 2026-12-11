@@ -7,7 +7,7 @@
 // after 10 s) however long the worker reads experts from a cold drive. A poll can take far longer on other GPUs (RADV),
 // so the host also sets err[2] once it has waited too long for a submission (Vk::submit), and a waiting combine gives
 // up on it within 256 polls.
-layout(constant_id = 12) const uint SPINS = 1u << 19;  // the host passes its poll budget (STRATA_VK_MB_SPINS)
+const uint SPINS = 1u << 19;
 bool mb_wait(MB mb, uint seq, U32 err) {
     uint base = atomicLoad(err.v[1], gl_ScopeDevice, 0, 0), spins = base, v;
     for (;;) {
