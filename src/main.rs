@@ -1037,7 +1037,8 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
-        if let Some(p) = &self.prompt_cache {
+        let prompt_cache = self.prompt_cache.clone().or_else(|| std::env::var_os("STRATA_PROMPT_CACHE").map(PathBuf::from));
+        if let Some(p) = &prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }

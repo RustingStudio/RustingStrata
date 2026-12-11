@@ -23,6 +23,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+libc = "0.2"
 memmap2 = "0.9"
 rayon = "1"
 half = "2"
