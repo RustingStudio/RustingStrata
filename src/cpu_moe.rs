@@ -10,6 +10,7 @@ use half::f16;
 use rayon::prelude::*;
 
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
+#[derive(Clone)]
 pub struct Q8K { d: f32, qs: [i8; 256], bs: [i16; 16] }
 
 /// Signs of IQ2/IQ3 sub-blocks as ±1 bytes, indexed by the 7-bit sign field.
@@ -874,7 +875,16 @@ mod avx2 {
             let m4 = _mm256_set1_epi8(0xF);
             let pm = [iq4xs_pair_mask(0), iq4xs_pair_mask(1), iq4xs_pair_mask(2), iq4xs_pair_mask(3)];
             let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-            for ((b0, b1), y) in row0.chunks_exact(136).zip(row1.chunks_exact(136)).zip(xq) {
+            let nb = xq.len();
+            let (p0, p1) = (row0.as_ptr(), row1.as_ptr());
+            for (bi, ((b0, b1), y)) in row0.chunks_exact(136).zip(row1.chunks_exact(136)).zip(xq).enumerate() {
+                if bi + 1 < nb {
+                    let next_off = (bi + 1) * 136;
+                    _mm_prefetch(p0.add(next_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p0.add(next_off + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p1.add(next_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p1.add(next_off + 64) as *const i8, _MM_HINT_T0);
+                }
                 let sc0_all = iq4xs_scales(b0);
                 let sc1_all = iq4xs_scales(b1);
                 let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
@@ -904,6 +914,49 @@ mod avx2 {
                 acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(sumi1), acc1);
             }
             [hsum(acc0), hsum(acc1)]
+        }
+    }
+
+    /// One `IQ4_XS` row against `T` pair-packed `Iq4XsQ8` activations: reads & dequantizes the row once.
+    /// Bit-identical to `[dot_iq4xs_packed(row, xq[0]), ...]`.
+    #[inline(always)]
+    pub(crate) fn dot_iq4xs_packed_n<const T: usize>(row: &[u8], xq: [&[Iq4XsQ8]; T]) -> [f32; T] {
+        unsafe {
+            let values = _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
+            let m4 = _mm256_set1_epi8(0xF);
+            let pm = [iq4xs_pair_mask(0), iq4xs_pair_mask(1), iq4xs_pair_mask(2), iq4xs_pair_mask(3)];
+            let mut acc = [_mm256_setzero_ps(); T];
+            let nb = xq[0].len();
+            let rp = row.as_ptr();
+            for (i, b) in row.chunks_exact(136).enumerate() {
+                if i + 1 < nb {
+                    let next_off = (i + 1) * 136;
+                    _mm_prefetch(rp.add(next_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(rp.add(next_off + 64) as *const i8, _MM_HINT_T0);
+                }
+                let sc_all = iq4xs_scales(b);
+                let mut sumi = [_mm256_setzero_si256(); T];
+                for p in 0..4 {
+                    let bits = _mm256_loadu_si256(b.as_ptr().add(8 + 32 * p) as *const __m256i);
+                    let w_lo = _mm256_shuffle_epi8(values, _mm256_and_si256(bits, m4));
+                    let w_hi = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4));
+                    let aw_lo = _mm256_abs_epi8(w_lo);
+                    let aw_hi = _mm256_abs_epi8(w_hi);
+                    let sc = _mm256_shuffle_epi8(sc_all, pm[p]);
+                    for k in 0..T {
+                        let qp = xq[k][i].qs.as_ptr();
+                        let q_lo = _mm256_loadu_si256(qp.add(64 * p) as *const __m256i);
+                        let q_hi = _mm256_loadu_si256(qp.add(64 * p + 32) as *const __m256i);
+                        let p16_lo = _mm256_maddubs_epi16(aw_lo, _mm256_sign_epi8(q_lo, w_lo));
+                        let p16_hi = _mm256_maddubs_epi16(aw_hi, _mm256_sign_epi8(q_hi, w_hi));
+                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_add_epi32(_mm256_madd_epi16(p16_lo, sc), _mm256_madd_epi16(p16_hi, sc)));
+                    }
+                }
+                for k in 0..T {
+                    acc[k] = _mm256_fmadd_ps(ds(b, xq[k][i].d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
+                }
+            }
+            std::array::from_fn(|k| hsum(acc[k]))
         }
     }
 
@@ -1745,6 +1798,58 @@ mod avx2 {
     /// Q4_K with the integer sums of the scalar `dot_q4k` and its float steps per block in its order, so this,
     /// `dot4_q4k` and the 8-row prefill kernel `q4k_x8` give the same bits.
     pub fn dot_q4k(row: &[u8], xq: &[Q8K]) -> f32 { dot4_q4k_n(row, [xq])[0] }
+
+    /// Two `Q4_K` rows against the same `Q8K` activation, sharing activation loads and bit-identical to `dot_q4k`.
+    #[inline(always)]
+    pub(crate) fn dot2_rows_q4k(row0: &[u8], row1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let m4 = _mm256_set1_epi8(0xF);
+            let (mut sumf0, mut sumf1) = (0f32, 0f32);
+            let nb = xq.len();
+            let (p0, p1) = (row0.as_ptr(), row1.as_ptr());
+            for (i, ((b0, b1), y)) in row0.chunks_exact(144).zip(row1.chunks_exact(144)).zip(xq).enumerate() {
+                if i + 1 < nb {
+                    let next_off = (i + 1) * 144;
+                    _mm_prefetch(p0.add(next_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p0.add(next_off + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p1.add(next_off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(p1.add(next_off + 64) as *const i8, _MM_HINT_T0);
+                }
+                let (sc0, mn0) = unpack_k4_sm(&b0[4..16]);
+                let (sc1, mn1) = unpack_k4_sm(&b1[4..16]);
+                let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for j in 0..4 {
+                    let q0 = q8(y, 64 * j);
+                    let q1 = q8(y, 64 * j + 32);
+
+                    let bits0 = ld(b0, 16 + 32 * j);
+                    let s00 = ((sc0 >> (16 * j)) & 0xFF) as i32;
+                    let s01 = ((sc0 >> (16 * j + 8)) & 0xFF) as i32;
+                    let (w00, w01) = (_mm256_and_si256(bits0, m4), _mm256_and_si256(_mm256_srli_epi16(bits0, 4), m4));
+                    sumi0 = _mm256_add_epi32(sumi0, udot32_1(w00, q0, s00));
+                    sumi0 = _mm256_add_epi32(sumi0, udot32_1(w01, q1, s01));
+
+                    let bits1 = ld(b1, 16 + 32 * j);
+                    let s10 = ((sc1 >> (16 * j)) & 0xFF) as i32;
+                    let s11 = ((sc1 >> (16 * j + 8)) & 0xFF) as i32;
+                    let (w10, w11) = (_mm256_and_si256(bits1, m4), _mm256_and_si256(_mm256_srli_epi16(bits1, 4), m4));
+                    sumi1 = _mm256_add_epi32(sumi1, udot32_1(w10, q0, s10));
+                    sumi1 = _mm256_add_epi32(sumi1, udot32_1(w11, q1, s11));
+                }
+                let (d0, dm0) = (d16(b0), d16(&b0[2..]));
+                let (d1, dm1) = (d16(b1), d16(&b1[2..]));
+                sumf0 += d0 * y.d * hsum_i32(sumi0) as f32 - dm0 * y.d * k4_min_dot(mn0, y) as f32;
+                sumf1 += d1 * y.d * hsum_i32(sumi1) as f32 - dm1 * y.d * k4_min_dot(mn1, y) as f32;
+            }
+            [sumf0, sumf1]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn dot2_q4k(row: &[u8], xq: [&[Q8K]; 2]) -> [f32; 2] { dot4_q4k_n(row, xq) }
+
+    #[inline(always)]
+    pub(crate) fn dot3_q4k(row: &[u8], xq: [&[Q8K]; 3]) -> [f32; 3] { dot4_q4k_n(row, xq) }
 
     /// `dot_q4k` of one row with four activations (see `super::int_dot4`).
     #[inline(always)]
@@ -3715,7 +3820,29 @@ impl DecodeExpertScratch {
             while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
                 let de = down.expert(sel[j].0, n);
                 let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
-                for r in ch * down_rows..((ch + 1) * down_rows).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
+                let r_start = ch * down_rows;
+                let r_end = ((ch + 1) * down_rows).min(ne);
+                #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+                if down.ty == GgmlType::Q4K {
+                    let mut r = r_start;
+                    while r + 2 <= r_end {
+                        let off0 = r * rbd;
+                        let off1 = off0 + rbd;
+                        let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x);
+                        unsafe {
+                            *op.0.add(j * ne + r) = v0 * de.scale;
+                            *op.0.add(j * ne + r + 1) = v1 * de.scale;
+                        }
+                        r += 2;
+                    }
+                    if r < r_end {
+                        unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; }
+                    }
+                } else {
+                    for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
+                }
+                #[cfg(not(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")))))]
+                for r in r_start..r_end { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
             }
         });
         if !m.loras.is_empty() {
@@ -3802,14 +3929,24 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let toks: Vec<Vec<usize>> = groups.iter().map(|g| g.iter().map(|&p| pairs[p].0).collect()).collect();
     let starts: Vec<usize> = groups.iter().scan(0, |a, g| { let s = *a; *a += g.len(); Some(s) }).collect();
     let ng = groups.len();
-    let xq: Vec<Vec<Q8K>> = hs.par_iter().map(|x| quantize_q8k(x)).collect();
+    let xq: Vec<Vec<Q8K>> = if hs.len() <= 4 {
+        hs.iter().map(|x| quantize_q8k(x)).collect()
+    } else {
+        hs.par_iter().map(|x| quantize_q8k(x)).collect()
+    };
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+    let xq_iq4xs: Option<Vec<Vec<avx2::Iq4XsQ8>>> = (gate.ty == GgmlType::IQ4XS).then(|| xq.iter().map(|x| avx2::pack_iq4xs_q8k(x)).collect());
     let (dg, dg4, dg8) = (int_dot(gate.ty).unwrap(), int_dot4(gate.ty), int_dot8(gate.ty));
     // Eight tokens at a time read the activations with 128 added (`int_dot8_off`), where the type has that kernel.
     let dgo = int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty));
-    let xqf: Vec<Vec<Q8K>> = if dgo.is_some() { xq.par_iter().map(|x| x.iter().map(flip).collect()).collect() } else { Vec::new() };
+    let xqf: Vec<Vec<Q8K>> = if dgo.is_some() {
+        if xq.len() <= 4 { xq.iter().map(|x| x.iter().map(flip).collect()).collect() }
+        else { xq.par_iter().map(|x| x.iter().map(flip).collect()).collect() }
+    } else { Vec::new() };
     let (dd, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
-    const CH: usize = 32;
-    let (ga, da) = ((2 * ff).div_ceil(CH), ne.div_ceil(CH));
+    let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
+    let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
+    let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
     // tmp: per group, gate rows then up rows, each the group's tokens (as group_rows lays them out).
     let mut tmp = vec![0f32; 2 * k * ff];
     let mut dtmp = vec![0f32; k * ne];
@@ -3827,7 +3964,82 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let (gi, ch) = (i / ga, i % ga);
             let (e, gl, at) = (pairs[groups[gi][0]].1, groups[gi].len(), starts[gi]);
             let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-            for r in ch * CH..((ch + 1) * CH).min(2 * ff) {
+            let r_start = ch * ch_gu;
+            let r_end = ((ch + 1) * ch_gu).min(2 * ff);
+            #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+            if let Some(xqp) = xq_iq4xs.as_deref() {
+                let gtoks = &toks[gi];
+                if gl == 1 {
+                    let x0 = &xqp[gtoks[0]];
+                    let mut r = r_start;
+                    while r < r_end {
+                        let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                        let mut k2 = 0;
+                        while k2 + 2 <= lim {
+                            let off0 = (rr + k2) * rbg;
+                            let off1 = off0 + rbg;
+                            let [v0, v1] = avx2::dot2_iq4xs_packed(&t.data[off0..off0 + rbg], &t.data[off1..off1 + rbg], x0);
+                            unsafe {
+                                *tp.0.add(2 * ff * at + r + k2) = v0 * t.scale;
+                                *tp.0.add(2 * ff * at + r + k2 + 1) = v1 * t.scale;
+                            }
+                            k2 += 2;
+                        }
+                        if k2 < lim {
+                            let off = (rr + k2) * rbg;
+                            unsafe { *tp.0.add(2 * ff * at + r + k2) = avx2::dot_iq4xs_packed(&t.data[off..off + rbg], x0) * t.scale; }
+                        }
+                        r += lim;
+                    }
+                } else if gl == 2 {
+                    let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..]];
+                    for r in r_start..r_end {
+                        let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                        let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                        unsafe {
+                            let o = tp.0.add(2 * ff * at + r * 2);
+                            *o = v[0] * t.scale;
+                            *o.add(1) = v[1] * t.scale;
+                        }
+                    }
+                } else if gl == 3 {
+                    let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..], &xqp[gtoks[2]][..]];
+                    for r in r_start..r_end {
+                        let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                        let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                        unsafe {
+                            let o = tp.0.add(2 * ff * at + r * 3);
+                            *o = v[0] * t.scale;
+                            *o.add(1) = v[1] * t.scale;
+                            *o.add(2) = v[2] * t.scale;
+                        }
+                    }
+                } else if gl == 4 {
+                    let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..], &xqp[gtoks[2]][..], &xqp[gtoks[3]][..]];
+                    for r in r_start..r_end {
+                        let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                        let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                        unsafe {
+                            let o = tp.0.add(2 * ff * at + r * 4);
+                            for j in 0..4 { *o.add(j) = v[j] * t.scale; }
+                        }
+                    }
+                } else {
+                    for r in r_start..r_end {
+                        let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                        let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                        row_group(&t.data[rr * rbg..(rr + 1) * rbg], gtoks, &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
+                    }
+                }
+            } else {
+                for r in r_start..r_end {
+                    let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                    let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                    row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
+                }
+            }
+            #[cfg(not(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")))))]
+            for r in r_start..r_end {
                 let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
                 let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
                 row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
@@ -3844,10 +4056,62 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let (e, gl, at) = (pairs[groups[gi][0]].1, groups[gi].len(), starts[gi]);
             let de = down.expert(e, n);
             let xs = aq[gi].get().unwrap();
-            let idx: Vec<usize> = (0..gl).collect();
-            for r in ch * CH..((ch + 1) * CH).min(ne) {
-                let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
-                row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+            let r_start = ch * ch_dn;
+            let r_end = ((ch + 1) * ch_dn).min(ne);
+            #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+            if down.ty == GgmlType::Q4K && gl <= 3 {
+                if gl == 1 {
+                    let x0 = &xs[0];
+                    let mut r = r_start;
+                    while r + 2 <= r_end {
+                        let off0 = r * rbd;
+                        let off1 = off0 + rbd;
+                        let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x0);
+                        unsafe {
+                            *dp.0.add(ne * at + r) = v0 * de.scale;
+                            *dp.0.add(ne * at + r + 1) = v1 * de.scale;
+                        }
+                        r += 2;
+                    }
+                    if r < r_end {
+                        unsafe { *dp.0.add(ne * at + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x0) * de.scale; }
+                    }
+                } else if gl == 2 {
+                    let x2 = [&xs[0][..], &xs[1][..]];
+                    for r in r_start..r_end {
+                        let v = avx2::dot2_q4k(&de.data[r * rbd..(r + 1) * rbd], x2);
+                        unsafe {
+                            let o = dp.0.add(ne * at + r * 2);
+                            *o = v[0] * de.scale;
+                            *o.add(1) = v[1] * de.scale;
+                        }
+                    }
+                } else {
+                    let x3 = [&xs[0][..], &xs[1][..], &xs[2][..]];
+                    for r in r_start..r_end {
+                        let v = avx2::dot3_q4k(&de.data[r * rbd..(r + 1) * rbd], x3);
+                        unsafe {
+                            let o = dp.0.add(ne * at + r * 3);
+                            *o = v[0] * de.scale;
+                            *o.add(1) = v[1] * de.scale;
+                            *o.add(2) = v[2] * de.scale;
+                        }
+                    }
+                }
+            } else {
+                let idx: Vec<usize> = (0..gl).collect();
+                for r in r_start..r_end {
+                    let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                    row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+                }
+            }
+            #[cfg(not(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")))))]
+            {
+                let idx: Vec<usize> = (0..gl).collect();
+                for r in r_start..r_end {
+                    let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                    row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+                }
             }
         }
     });
@@ -3855,7 +4119,13 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let mut o = vec![0f32; k * ne];
     let mut loc = vec![(0, 0, 0); k];
     for (gi, g) in groups.iter().enumerate() { for (j, &p) in g.iter().enumerate() { loc[p] = (starts[gi], g.len(), j); } }
-    o.par_chunks_mut(ne).zip(&loc).for_each(|(o, &(at, gl, j))| { for (r, v) in o.iter_mut().enumerate() { *v = dtmp[ne * at + r * gl + j]; } });
+    if k <= 32 {
+        for (o, &(at, gl, j)) in o.chunks_exact_mut(ne).zip(&loc) {
+            for (r, v) in o.iter_mut().enumerate() { *v = dtmp[ne * at + r * gl + j]; }
+        }
+    } else {
+        o.par_chunks_mut(ne).zip(&loc).for_each(|(o, &(at, gl, j))| { for (r, v) in o.iter_mut().enumerate() { *v = dtmp[ne * at + r * gl + j]; } });
+    }
     if !m.loras.is_empty() {
         let name = format!("blk.{il}.ffn_down_exps.weight");
         for (oj, (&(at, gl, j), &(_, e, _))) in o.chunks_exact_mut(ne).zip(loc.iter().zip(pairs)) {
@@ -3864,6 +4134,342 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
         }
     }
     Some(o)
+}
+
+/// Reusable scratch buffers for multi-token verify (`nt > 1`) CPU expert execution in `CpuWorker`.
+/// Eliminates per-layer heap allocations, `OnceLock` overhead, and intermediate output copies while
+/// preserving bit-exact results with `experts_multi`.
+pub struct MultiExpertScratch {
+    pairs: Vec<(usize, usize, f32)>,
+    order: Vec<usize>,
+    g_exp: Vec<usize>,
+    g_start: Vec<usize>,
+    g_len: Vec<usize>,
+    toks_flat: Vec<usize>,
+    loc: Vec<(usize, usize, usize)>,
+    gate_up: Vec<f32>,
+    down_out: Vec<f32>,
+    ys: Vec<f32>,
+    xq: Vec<Vec<Q8K>>,
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+    xq_iq4xs: Vec<Vec<avx2::Iq4XsQ8>>,
+    activation: Vec<Q8K>,
+    left: Vec<std::sync::atomic::AtomicUsize>,
+    down_chunks: Vec<std::sync::atomic::AtomicUsize>,
+}
+
+impl MultiExpertScratch {
+    pub fn new() -> Self {
+        Self {
+            pairs: Vec::new(), order: Vec::new(), g_exp: Vec::new(), g_start: Vec::new(), g_len: Vec::new(),
+            toks_flat: Vec::new(), loc: Vec::new(), gate_up: Vec::new(), down_out: Vec::new(), ys: Vec::new(),
+            xq: Vec::new(),
+            #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+            xq_iq4xs: Vec::new(),
+            activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+        }
+    }
+
+    /// Run fused multi-token verify for layer `il`, returning flat `[hs.len() * n_embd]` weighted sums.
+    /// Returns `None` when the fused path does not apply (caller falls back to `experts_multi`).
+    pub fn run(&mut self, m: &Model, il: usize, hs: &[Vec<f32>], sels: &[Vec<(usize, f32)>]) -> Option<&[f32]> {
+        use std::sync::atomic::{AtomicUsize, Ordering::{Relaxed, Release, AcqRel}};
+        let c = &m.cfg;
+        if hs.is_empty() || !fused_experts_supported(m, il) || !m.loras.is_empty()
+            || std::env::var_os("STRATA_PAIR_ROWS").is_some() || m.w.g.moe.no_fused {
+            return None;
+        }
+        let (n, ff, ne) = (c.n_expert, c.n_ff_exp, c.n_embd);
+        self.ys.resize(hs.len() * ne, 0.0);
+        self.ys.fill(0.0);
+        self.pairs.clear();
+        for (t, s) in sels.iter().enumerate() {
+            for &(e, w) in s { self.pairs.push((t, e, w)); }
+        }
+        let k = self.pairs.len();
+        if k == 0 { return Some(&self.ys[..hs.len() * ne]); }
+
+        let t = |s: &str| m.w.layer(il, s).unwrap_or_else(|e| panic!("{e:#}"));
+        let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
+        let dgo = int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty));
+        if dgo.is_some() && hs.len() > 4 { return None; }
+
+        self.order.clear();
+        self.order.extend(0..k);
+        self.order.sort_unstable_by_key(|&p| self.pairs[p].1);
+
+        self.g_exp.clear();
+        self.g_start.clear();
+        self.g_len.clear();
+        self.toks_flat.clear();
+        self.loc.resize(k, (0, 0, 0));
+        let mut idx = 0;
+        let mut at = 0;
+        while idx < k {
+            let exp = self.pairs[self.order[idx]].1;
+            let mut end = idx + 1;
+            while end < k && self.pairs[self.order[end]].1 == exp { end += 1; }
+            let gl = end - idx;
+            self.g_exp.push(exp);
+            self.g_start.push(at);
+            self.g_len.push(gl);
+            for j in 0..gl {
+                let p = self.order[idx + j];
+                self.toks_flat.push(self.pairs[p].0);
+                self.loc[p] = (at, gl, j);
+            }
+            at += gl;
+            idx = end;
+        }
+        let ng = self.g_exp.len();
+
+        let in_blocks = ne.div_ceil(256);
+        if self.xq.len() < hs.len() { self.xq.resize_with(hs.len(), Vec::new); }
+        for (dst, h) in self.xq.iter_mut().zip(hs.iter()) {
+            dst.clear();
+            dst.extend(h.chunks(256).map(quantize_q8k_block));
+        }
+        let _ = in_blocks;
+
+        #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+        let use_iq4xs = gate.ty == GgmlType::IQ4XS;
+        #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+        if use_iq4xs {
+            if self.xq_iq4xs.len() < hs.len() { self.xq_iq4xs.resize_with(hs.len(), Vec::new); }
+            for (dst, x) in self.xq_iq4xs.iter_mut().zip(self.xq.iter().take(hs.len())) {
+                *dst = avx2::pack_iq4xs_q8k(x);
+            }
+        }
+
+        let (dg, dg4, dg8) = (int_dot(gate.ty).unwrap(), int_dot4(gate.ty), int_dot8(gate.ty));
+        let (dd, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
+        let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
+        let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
+        let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
+        let act_blocks = ff.div_ceil(256);
+
+        self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
+        self.down_out.resize(self.down_out.len().max(k * ne), 0.0);
+        self.activation.resize_with(self.activation.len().max(k * act_blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+        self.left.resize_with(self.left.len().max(ng), || AtomicUsize::new(0));
+        self.down_chunks.resize_with(self.down_chunks.len().max(ng), || AtomicUsize::new(0));
+        let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
+        for c_l in left { c_l.store(ga, Relaxed); }
+        for c_d in down_chunks { c_d.store(usize::MAX, Relaxed); }
+
+        let (tp, dp, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.down_out.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
+        let next_a = AtomicUsize::new(0);
+        let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
+        let (g_exp, g_start, g_len, toks_flat, xq) = (&self.g_exp, &self.g_start, &self.g_len, &self.toks_flat, &self.xq[..hs.len()]);
+        #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+        let xq_iq4xs = if use_iq4xs { Some(&self.xq_iq4xs[..hs.len()]) } else { None };
+
+        on_pool(|| {
+            let (tp, dp, aq) = (tp, dp, aq);
+            loop {
+                let i = next_a.fetch_add(1, Relaxed);
+                if i >= ng * ga { break; }
+                let (gi, ch) = (i / ga, i % ga);
+                let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                let gtoks = &toks_flat[at..at + gl];
+                let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
+                let r_start = ch * ch_gu;
+                let r_end = ((ch + 1) * ch_gu).min(2 * ff);
+
+                #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+                if let Some(xqp) = xq_iq4xs {
+                    if gl == 1 {
+                        let x0 = &xqp[gtoks[0]];
+                        let mut r = r_start;
+                        while r < r_end {
+                            let (t, rr, lim) = if r < ff { (&ge, r, r_end.min(ff) - r) } else { (&ue, r - ff, r_end - r) };
+                            let mut k2 = 0;
+                            while k2 + 2 <= lim {
+                                let off0 = (rr + k2) * rbg;
+                                let off1 = off0 + rbg;
+                                let [v0, v1] = avx2::dot2_iq4xs_packed(&t.data[off0..off0 + rbg], &t.data[off1..off1 + rbg], x0);
+                                unsafe {
+                                    *tp.0.add(2 * ff * at + r + k2) = v0 * t.scale;
+                                    *tp.0.add(2 * ff * at + r + k2 + 1) = v1 * t.scale;
+                                }
+                                k2 += 2;
+                            }
+                            if k2 < lim {
+                                let off = (rr + k2) * rbg;
+                                unsafe { *tp.0.add(2 * ff * at + r + k2) = avx2::dot_iq4xs_packed(&t.data[off..off + rbg], x0) * t.scale; }
+                            }
+                            r += lim;
+                        }
+                    } else if gl == 2 {
+                        let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..]];
+                        for r in r_start..r_end {
+                            let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                            let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                            unsafe {
+                                let o = tp.0.add(2 * ff * at + r * 2);
+                                *o = v[0] * t.scale;
+                                *o.add(1) = v[1] * t.scale;
+                            }
+                        }
+                    } else if gl == 3 {
+                        let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..], &xqp[gtoks[2]][..]];
+                        for r in r_start..r_end {
+                            let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                            let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                            unsafe {
+                                let o = tp.0.add(2 * ff * at + r * 3);
+                                *o = v[0] * t.scale;
+                                *o.add(1) = v[1] * t.scale;
+                                *o.add(2) = v[2] * t.scale;
+                            }
+                        }
+                    } else if gl == 4 {
+                        let xs = [&xqp[gtoks[0]][..], &xqp[gtoks[1]][..], &xqp[gtoks[2]][..], &xqp[gtoks[3]][..]];
+                        for r in r_start..r_end {
+                            let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                            let v = avx2::dot_iq4xs_packed_n(&t.data[rr * rbg..(rr + 1) * rbg], xs);
+                            unsafe {
+                                let o = tp.0.add(2 * ff * at + r * 4);
+                                for j in 0..4 { *o.add(j) = v[j] * t.scale; }
+                            }
+                        }
+                    } else {
+                        for r in r_start..r_end {
+                            let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                            let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                            row_group(&t.data[rr * rbg..(rr + 1) * rbg], gtoks, xq, o, t.scale, dg, dg4, dg8, None, None);
+                        }
+                    }
+                } else {
+                    for r in r_start..r_end {
+                        let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                        let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                        row_group(&t.data[rr * rbg..(rr + 1) * rbg], gtoks, xq, o, t.scale, dg, dg4, dg8, None, None);
+                    }
+                }
+                #[cfg(not(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")))))]
+                for r in r_start..r_end {
+                    let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                    let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                    row_group(&t.data[rr * rbg..(rr + 1) * rbg], gtoks, xq, o, t.scale, dg, dg4, dg8, None, None);
+                }
+
+                if left[gi].fetch_sub(1, AcqRel) == 1 {
+                    let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
+                    for j in 0..gl {
+                        let dst_act = unsafe { std::slice::from_raw_parts_mut(aq.0.add((at + j) * act_blocks), act_blocks) };
+                        for (bi, dst) in dst_act.iter_mut().enumerate() {
+                            let i0 = bi * 256;
+                            let len = (ff - i0).min(256);
+                            let mut values = [0.0f32; 256];
+                            for ii in 0..len {
+                                let row_i = i0 + ii;
+                                values[ii] = ops::silu(b[row_i * gl + j]) * b[(ff + row_i) * gl + j];
+                            }
+                            *dst = quantize_q8k_block(&values[..len]);
+                        }
+                    }
+                    down_chunks[gi].store(da, Release);
+                }
+            }
+            let mut cursor = 0;
+            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+                let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
+                let de = down.expert(e, n);
+                let r_start = ch * ch_dn;
+                let r_end = ((ch + 1) * ch_dn).min(ne);
+
+                #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))))]
+                if down.ty == GgmlType::Q4K && gl <= 4 {
+                    if gl == 1 {
+                        let x0 = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), act_blocks) };
+                        let mut r = r_start;
+                        while r + 2 <= r_end {
+                            let off0 = r * rbd;
+                            let off1 = off0 + rbd;
+                            let [v0, v1] = avx2::dot2_rows_q4k(&de.data[off0..off0 + rbd], &de.data[off1..off1 + rbd], x0);
+                            unsafe {
+                                *dp.0.add(ne * at + r) = v0 * de.scale;
+                                *dp.0.add(ne * at + r + 1) = v1 * de.scale;
+                            }
+                            r += 2;
+                        }
+                        if r < r_end {
+                            unsafe { *dp.0.add(ne * at + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x0) * de.scale; }
+                        }
+                    } else if gl == 2 {
+                        let x0 = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), act_blocks) };
+                        let x1 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 1) * act_blocks), act_blocks) };
+                        for r in r_start..r_end {
+                            let v = avx2::dot2_q4k(&de.data[r * rbd..(r + 1) * rbd], [x0, x1]);
+                            unsafe {
+                                let o = dp.0.add(ne * at + r * 2);
+                                *o = v[0] * de.scale;
+                                *o.add(1) = v[1] * de.scale;
+                            }
+                        }
+                    } else if gl == 3 {
+                        let x0 = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), act_blocks) };
+                        let x1 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 1) * act_blocks), act_blocks) };
+                        let x2 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 2) * act_blocks), act_blocks) };
+                        for r in r_start..r_end {
+                            let v = avx2::dot3_q4k(&de.data[r * rbd..(r + 1) * rbd], [x0, x1, x2]);
+                            unsafe {
+                                let o = dp.0.add(ne * at + r * 3);
+                                *o = v[0] * de.scale;
+                                *o.add(1) = v[1] * de.scale;
+                                *o.add(2) = v[2] * de.scale;
+                            }
+                        }
+                    } else {
+                        let x0 = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), act_blocks) };
+                        let x1 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 1) * act_blocks), act_blocks) };
+                        let x2 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 2) * act_blocks), act_blocks) };
+                        let x3 = unsafe { std::slice::from_raw_parts(aq.0.add((at + 3) * act_blocks), act_blocks) };
+                        for r in r_start..r_end {
+                            let v = avx2::dot4_q4k(&de.data[r * rbd..(r + 1) * rbd], [x0, x1, x2, x3]);
+                            unsafe {
+                                let o = dp.0.add(ne * at + r * 4);
+                                for j in 0..4 { *o.add(j) = v[j] * de.scale; }
+                            }
+                        }
+                    }
+                } else {
+                    let xs_vecs: Vec<Vec<Q8K>> = (0..gl).map(|j| unsafe {
+                        std::slice::from_raw_parts(aq.0.add((at + j) * act_blocks), act_blocks).to_vec()
+                    }).collect();
+                    let idx_v: Vec<usize> = (0..gl).collect();
+                    for r in r_start..r_end {
+                        let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                        row_group(&de.data[r * rbd..(r + 1) * rbd], &idx_v, &xs_vecs, o, de.scale, dd, dd4, dd8, None, dd16);
+                    }
+                }
+                #[cfg(not(all(target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")))))]
+                {
+                    let xs_vecs: Vec<Vec<Q8K>> = (0..gl).map(|j| unsafe {
+                        std::slice::from_raw_parts(aq.0.add((at + j) * act_blocks), act_blocks).to_vec()
+                    }).collect();
+                    let idx_v: Vec<usize> = (0..gl).collect();
+                    for r in r_start..r_end {
+                        let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                        row_group(&de.data[r * rbd..(r + 1) * rbd], &idx_v, &xs_vecs, o, de.scale, dd, dd4, dd8, None, dd16);
+                    }
+                }
+            }
+        });
+
+        // Fused scatter + weighted accumulation directly into `self.ys` in exact `pairs` order (bit-exact with `experts_multi`)
+        for (&(t_idx, _, w), &(at, gl, j)) in self.pairs.iter().zip(self.loc.iter()) {
+            let dst = &mut self.ys[t_idx * ne..(t_idx + 1) * ne];
+            let src = &self.down_out[ne * at..ne * (at + gl)];
+            if gl == 1 {
+                for (yy, &oo) in dst.iter_mut().zip(src.iter()) { *yy += w * oo; }
+            } else {
+                for (r, yy) in dst.iter_mut().enumerate() { *yy += w * src[r * gl + j]; }
+            }
+        }
+        Some(&self.ys[..hs.len() * ne])
+    }
 }
 
 /// `experts` for several tokens of one layer (a verify batch): ys[t] = `experts(m, il, &hs[t], &sels[t])`, bit for bit.
@@ -4563,6 +5169,52 @@ mod tests {
             for got in [got512, got256] {
                 assert!(((got as f64 - want) / want.abs().max(0.05)).abs() < 1e-5, "{} n={n}: {got} vs {want} (avx512={got512}, avx2={got256})", ty.name());
             }
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn avx2_multi_token_and_pair_row_bit_exact() {
+        for cols in [512usize, 2048usize] {
+            let xqs: Vec<Vec<Q8K>> = (0..4).map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 17 + t * 31) % 97) as f32 * 0.29 - 14.0).collect::<Vec<_>>())).collect();
+            let xqps: Vec<Vec<avx2::Iq4XsQ8>> = xqs.iter().map(|x| avx2::pack_iq4xs_q8k(x)).collect();
+
+            // IQ4_XS multi-token packed (T=2,3,4) and 2-row pair-packed
+            let rb_iq = GgmlType::IQ4XS.row_bytes(cols as u64);
+            let mut r0: Vec<u8> = (0..rb_iq).map(|i| ((i * 41 + 7) % 251) as u8).collect();
+            let mut r1: Vec<u8> = (0..rb_iq).map(|i| ((i * 53 + 19) % 251) as u8).collect();
+            for row in [&mut r0, &mut r1] {
+                for (bi, b) in row.chunks_exact_mut(136).enumerate() {
+                    b[0..2].copy_from_slice(&[0, 0x3C + (bi % 4) as u8]);
+                }
+            }
+            let p2 = avx2::dot2_iq4xs_packed(&r0, &r1, &xqps[0]);
+            assert_eq!(p2[0].to_bits(), avx2::dot_iq4xs(&r0, &xqs[0]).to_bits());
+            assert_eq!(p2[1].to_bits(), avx2::dot_iq4xs(&r1, &xqs[0]).to_bits());
+            let t2 = avx2::dot_iq4xs_packed_n(&r0, [&xqps[0], &xqps[1]]);
+            let t3 = avx2::dot_iq4xs_packed_n(&r0, [&xqps[0], &xqps[1], &xqps[2]]);
+            let t4 = avx2::dot_iq4xs_packed_n(&r0, [&xqps[0], &xqps[1], &xqps[2], &xqps[3]]);
+            for k in 0..2 { assert_eq!(t2[k].to_bits(), avx2::dot_iq4xs(&r0, &xqs[k]).to_bits()); }
+            for k in 0..3 { assert_eq!(t3[k].to_bits(), avx2::dot_iq4xs(&r0, &xqs[k]).to_bits()); }
+            for k in 0..4 { assert_eq!(t4[k].to_bits(), avx2::dot_iq4xs(&r0, &xqs[k]).to_bits()); }
+
+            // Q4_K 2-row and 2/3-token
+            let rb_q4 = GgmlType::Q4K.row_bytes(cols as u64);
+            let mut q0: Vec<u8> = (0..rb_q4).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+            let mut q1: Vec<u8> = (0..rb_q4).map(|i| ((i * 61 + 23) % 251) as u8).collect();
+            for row in [&mut q0, &mut q1] {
+                for (bi, b) in row.chunks_exact_mut(144).enumerate() {
+                    b[0..2].copy_from_slice(&[0, 0x3C + (bi % 4) as u8]);
+                    b[2..4].copy_from_slice(&[0, 0x38 + (bi % 4) as u8]);
+                }
+            }
+            let qp2 = avx2::dot2_rows_q4k(&q0, &q1, &xqs[0]);
+            assert_eq!(qp2[0].to_bits(), avx2::dot_q4k(&q0, &xqs[0]).to_bits());
+            assert_eq!(qp2[1].to_bits(), avx2::dot_q4k(&q1, &xqs[0]).to_bits());
+            let qt2 = avx2::dot2_q4k(&q0, [&xqs[0], &xqs[1]]);
+            let qt3 = avx2::dot3_q4k(&q0, [&xqs[0], &xqs[1], &xqs[2]]);
+            for k in 0..2 { assert_eq!(qt2[k].to_bits(), avx2::dot_q4k(&q0, &xqs[k]).to_bits()); }
+            for k in 0..3 { assert_eq!(qt3[k].to_bits(), avx2::dot_q4k(&q0, &xqs[k]).to_bits()); }
         }
     }
 }

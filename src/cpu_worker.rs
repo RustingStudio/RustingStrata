@@ -146,10 +146,14 @@ impl CpuWorker {
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
+            let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
+            let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
+            let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
+            let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
@@ -194,20 +198,29 @@ impl CpuWorker {
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
                         // A verify batch: one pass over each missed expert's weights for all of its tokens.
-                        let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+                        multi_sels.clear();
+                        multi_rows.clear();
+                        let mut active = 0usize;
                         for t in 0..nt {
                             let (sel, any) = cpu_picks(v, kt, k, t, &keep);
                             if sel.is_empty() { if any { zero(t) } continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
-                            sels.push(sel);
-                            rows.push(t);
+                            if multi_hs.len() <= active { multi_hs.push(vec![0.0; n]); }
+                            unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
+                            for (dst, &word) in multi_hs[active].iter_mut().zip(&hidden_words) { *dst = f32::from_bits(word); }
+                            multi_sels.push(sel);
+                            multi_rows.push(t);
+                            active += 1;
                         }
-                        if !hs.is_empty() {
-                            let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
-                            for (y, &t) in ys.iter().zip(&rows) {
-                                unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                        if active > 0 {
+                            if fused[il] && let Some(ys_flat) = multi_scratch.run(m, il, &multi_hs[..active], &multi_sels) {
+                                for (i, &t) in multi_rows.iter().enumerate() {
+                                    unsafe { std::ptr::copy_nonoverlapping(ys_flat.as_ptr().add(i * n), at(lay.y + t * n) as *mut f32, n) };
+                                }
+                            } else {
+                                let ys = crate::cpu_moe::experts_multi(m, il, &multi_hs[..active], &multi_sels);
+                                for (y, &t) in ys.iter().zip(&multi_rows) {
+                                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                                }
                             }
                         }
                     } else {
