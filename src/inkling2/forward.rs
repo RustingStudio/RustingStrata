@@ -127,22 +127,23 @@ pub struct Inkling2Model<'a> {
 
 /// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
 /// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
+/// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
 /// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DraftGate { len: usize, pause: usize }
+pub(crate) struct DraftGate { len: usize, pause: usize }
 
 impl DraftGate {
-    const PAUSE: usize = 16;
+    pub(crate) const PAUSE: usize = 16;
 
     /// Tokens to draft this step, at most `max` (0: step without a draft).
-    fn take(&mut self, max: usize) -> usize {
+    pub(crate) fn take(&mut self, max: usize) -> usize {
         if self.pause > 0 { self.pause -= 1; return 0; }
         if self.len == 0 { self.len = max; }
         self.len.min(max)
     }
 
     /// `accepted` of `drafted` draft tokens were taken.
-    fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
+    pub(crate) fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
         if drafted == 0 { return; }
         if accepted == drafted { self.len = (drafted + 1).min(max); }
         else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }

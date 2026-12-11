@@ -37,6 +37,7 @@ const KV_LADDER: usize = 4;
 const KV_DROP_STEP: usize = 128;
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
+use crate::inkling2::forward::DraftGate;
 use crate::model::Model;
 use crate::ops::Sampler;
 use crate::quant::GgmlType;
@@ -509,6 +510,8 @@ struct DFlashGpu {
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
+    /// Draft length that follows acceptance under `STRATA_DFLASH_GATE` (the #154 controller); unused otherwise.
+    gate: std::cell::Cell<DraftGate>,
 }
 
 struct Shortlist {
@@ -639,6 +642,12 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
         hits12 <= 2 && hits6 == 0
     };
     if low { 1 } else { k }
+}
+
+/// The acceptance gate's ceiling (`STRATA_DFLASH_GATE`): `--mtp` drafts, never more than the block can carry
+/// (`block_size - 1`).
+fn dflash_gate_max(k: usize, block_size: usize) -> usize {
+    k.min(block_size.saturating_sub(1))
 }
 
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
@@ -1338,6 +1347,7 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(has_short),
                     cur_block: std::cell::Cell::new(dc.block_size),
                     low_streak: std::cell::Cell::new(0),
+                    gate: std::cell::Cell::new(DraftGate::default()),
                     cfg: dc,
                 })
             } else { None }
@@ -1811,6 +1821,7 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
+            df.gate.set(DraftGate::default());
             for dl in &df.layers {
                 self.gpu.memset(&dl.kc[self.cur])?;
                 self.gpu.memset(&dl.vc[self.cur])?;
@@ -1878,6 +1889,7 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
+            df.gate.set(DraftGate::default());
         }
     }
 
@@ -3895,12 +3907,24 @@ impl<'a> GpuModel<'a> {
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
+        // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
+        // `--mtp` depth (and the block ladder) with a length that ramps on acceptance within the
+        // `--mtp` / block-size cap, and pauses drafting after a wholly rejected draft.
+        let gate_on = ov.is_none()
+            && std::env::var_os("STRATA_DFLASH_GATE").is_some_and(|v| v != "0");
         let max_k = self.tail().dflash.as_ref().map_or(0, |df| {
-            let blk = match ov {
-                Some(v) => v,
-                None => df.cur_block.get().min(self.k + 1),
-            };
-            blk.clamp(2, df.cfg.block_size) - 1
+            if gate_on {
+                let mut g = df.gate.get();
+                let d = g.take(dflash_gate_max(self.k, df.cfg.block_size));
+                df.gate.set(g);
+                d
+            } else {
+                let blk = match ov {
+                    Some(v) => v,
+                    None => df.cur_block.get().min(self.k + 1),
+                };
+                blk.clamp(2, df.cfg.block_size) - 1
+            }
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
@@ -4109,7 +4133,15 @@ impl<'a> GpuModel<'a> {
         self.drafts.0 += k_prop;
         self.drafts.1 += n;
         if n < k_prop { self.rollback(start, n + 1)?; }
-        if ov.is_none()
+        if gate_on
+            && let Some(df) = &self.tail().dflash
+        {
+            let cap = dflash_gate_max(self.k, df.cfg.block_size);
+            let mut g = df.gate.get();
+            g.feedback(k_prop, n, cap);
+            df.gate.set(g);
+        }
+        if !gate_on && ov.is_none()
             && let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
@@ -5411,8 +5443,8 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, GpuModel, split_ends, split_shares, tally,
-        KV_START,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, DraftGate, GpuModel,
+        split_ends, split_shares, tally, KV_START,
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -5634,6 +5666,37 @@ mod tests {
         // Partial MoE, EAGLE3 keeps its own threshold.
         assert!(adaptive_pause_after_miss(3, 1, true, true));
         assert!(!adaptive_pause_after_miss(4, 1, true, true));
+    }
+
+    #[test]
+    fn dflash_gate_ramps_down_to_a_pause_and_back() {
+        // The cap: --mtp drafts, never more than the 7-token DSpark block can carry (block_size - 1).
+        assert_eq!(dflash_gate_max(6, 7), 6);
+        assert_eq!(dflash_gate_max(4, 7), 4);
+        assert_eq!(dflash_gate_max(15, 7), 6);
+        let mut g = DraftGate::default();
+        assert_eq!(g.take(dflash_gate_max(6, 7)), 6); // cold start drafts the full cap
+        g.feedback(6, 6, 6); // taken whole: holds the cap
+        assert_eq!(g.take(6), 6);
+        g.feedback(6, 0, 6); // nothing taken: one shorter
+        assert_eq!(g.take(6), 5);
+        g.feedback(5, 3, 6); // partial accept: unchanged
+        assert_eq!(g.take(6), 5);
+        g.feedback(5, 0, 6);
+        assert_eq!(g.take(6), 4);
+        g.feedback(4, 0, 6);
+        assert_eq!(g.take(6), 3);
+        g.feedback(3, 0, 6);
+        assert_eq!(g.take(6), 2);
+        g.feedback(2, 0, 6);
+        assert_eq!(g.take(6), 1);
+        g.feedback(1, 0, 6); // a single rejected draft pauses drafting
+        for _ in 0..DraftGate::PAUSE {
+            assert_eq!(g.take(6), 0);
+        }
+        assert_eq!(g.take(6), 1); // then it tries one again
+        g.feedback(1, 1, 6); // accepted: ramps back
+        assert_eq!(g.take(6), 2);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
