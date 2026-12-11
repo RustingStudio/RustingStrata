@@ -28,7 +28,7 @@ void main() {
     bool mbx = uint64_t(p.mb) != 0;
     if (gl_LocalInvocationID.x == 0) miss = false;
     barrier();
-    if (!W64 && p.T == 1 && p.n <= 256 && p.sigmoid == 0) {
+    if (FAST_SUM && !W64 && p.T == 1 && p.n <= 256 && p.sigmoid == 0) {
         // One token, softmax: subgroup 0 alone, each lane holding its R values (lane + 32 r) in registers, so the softmax and
         // the pick need no workgroup barrier. The sum runs r = 0 .. R - 1 per lane, then warp_sum, as before; max is exact.
         if (WARP == 0) {
