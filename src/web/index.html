@@ -2597,9 +2597,11 @@ async function models() {
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     const asleep = m.unloaded === true;
-    const b = el('button', m.loaded && !asleep ? '' : 'primary', asleep ? 'unloaded · reload' : m.loaded ? ic('check') + 'loaded' : 'load');
-    b.type = 'button'; b.disabled = m.loaded && !asleep;
-    b.onclick = () => { $('dlg').close(); load(m.id); };
+    // A loaded model's button frees it again: POST /api/unload, and the next message loads it back.
+    const b = el('button', m.loaded && !asleep ? '' : 'primary', m.loaded && !asleep ? 'unload' : 'load');
+    b.type = 'button';
+    if (m.loaded && !asleep) { b.title = 'Frees the model from memory once replies in progress finish; the next message loads it again'; b.onclick = () => unload(m.id); }
+    else { if (asleep) b.title = 'Freed from memory: the next message loads it again'; b.onclick = () => { $('dlg').close(); load(m.id); }; }
     d.append(b);
     return d;
   }));
@@ -2628,6 +2630,16 @@ async function load(id, calibrate, path) {
   $('model').disabled = $('send').disabled = false; $('model').sync();
   await models(); stats();   // waited for: a reply right after a load records the picker's model and think level
   return ok;
+}
+// Frees the loaded model via POST /api/unload: the reply comes once it is freed, running generations
+// finish first, and the next message loads the model again. The server needs its admin key for this route.
+async function unload(id) {
+  const label = modelLabel(id, known.map(x => x.id));
+  status('Unloading ' + label + '… replies in progress finish first');
+  stats();
+  try { await api('/api/unload', {}); status(''); }
+  catch (e) { status(e.name === 'AbortError' ? 'Stopped waiting; the server still unloads ' + label + '.' : e.message, true); }
+  await models(); stats();
 }
 $('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.
