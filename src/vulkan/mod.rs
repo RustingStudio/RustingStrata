@@ -209,8 +209,6 @@ struct Inner {
     margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
-    /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
-    gfx11: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
@@ -634,7 +632,7 @@ impl Vk {
         let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
