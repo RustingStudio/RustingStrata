@@ -2597,7 +2597,6 @@ async function models() {
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     const asleep = m.unloaded === true;
-    // The loaded row's button frees the model; the next message loads it again.
     const b = el('button', m.loaded && !asleep ? '' : 'primary', m.loaded && !asleep ? 'unload' : 'load');
     b.type = 'button';
     if (m.loaded && !asleep) { b.title = 'Frees the model from memory once replies in progress finish; the next message loads it again'; b.onclick = () => { $('dlg').close(); unload(m.id); }; }
@@ -2631,24 +2630,22 @@ async function load(id, calibrate, path) {
   await models(); stats();   // waited for: a reply right after a load records the picker's model and think level
   return ok;
 }
-// POST /api/unload frees the model and answers after the replies in flight end. It needs the admin key.
-let unloading = false;   // one unload at a time
+// POST /api/unload frees the model after the replies in flight end. It needs the admin key.
+let unloading = false;
 async function unload(id) {
-  if (unloading) return;   // a second click sends nothing
+  if (unloading) return;
   unloading = true;
   const label = modelLabel(id, known.map(x => x.id));
   status('Unloading ' + label + '… replies in progress finish first');
-  // The picker and send wait: a message or a model switch would start a load and get the 409. Send stays the stop
-  // button while a reply runs.
+  // A message or a model switch now would start a load and get the 409.
   $('model').disabled = true; $('send').disabled = !busy; $('model').sync();
   for (const b of $('local').querySelectorAll('button')) b.disabled = true;
   stats();
   try {
     try { await api('/api/unload', {}); status(''); }
     catch (e) { status(e.name === 'AbortError' ? 'Stopped waiting; the server still unloads ' + label + '.' : e.message, true); }
-    await models(); stats();   // the rows rebuild from the server's state before the lock lifts
+    await models(); stats();
   } finally {
-    // models() leaves the rows disabled when the server is gone, so free them here too.
     unloading = false;
     $('model').disabled = $('send').disabled = false; $('model').sync();
     for (const b of $('local').querySelectorAll('button')) b.disabled = false;
