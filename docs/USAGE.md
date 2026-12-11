@@ -353,6 +353,8 @@ template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 | Flag | Default | What it does |
 |---|---|---|
 | `--model PATH` | none | The model to load. Without it the client or the chat page picks one. |
+| `--router FILE` | none | Serves the models of FILE, one loaded at a time. See [Router file](#router-file). |
+| `--default-model NAME` | none | With `--router`: the section loaded at startup. |
 | `--addr ADDR` | `127.0.0.1:8080` | Address to listen on. |
 | `--models-dir DIR` | the models folder | Folder of `.gguf` models the chat page offers. |
 | `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
@@ -395,6 +397,39 @@ rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
 - A key that is no flag at all is an error. A flag can be set to `true` but not turned off from the file.
 - `calibrate --preset` replaces the lines the file had and keeps the comments.
+
+### Router file
+
+`serve --router FILE` serves several models from one file, one loaded at a time. The file uses the preset syntax: the
+`name = value` lines above the first section are flags for the server and every model, and each `[name]` section is one
+model, named by its section header.
+
+```toml
+# router.toml
+addr = "0.0.0.0:8080"
+kv = "q8"
+
+[small]
+model = "Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"   # a path, relative to the router file's folder
+ctx = 32768
+
+[big]
+model = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K"   # a Hugging Face model
+ctx = 262144
+temp = 0.85
+```
+
+- A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
+  router's models come first in `/v1/models`, under their aliases.
+- `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
+  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
+  cannot load the same file.
+- A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
+  (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
+  the file's models.
+- `--default-model NAME` loads a section at startup instead of loading none until a request names one; above the first
+  section it is `default-model = NAME`. It also takes a model file, as `model` in a section.
+- `--router` conflicts with `--model` and `--alias`, and goes without `--preset`: the file holds the flags itself.
 
 ### Calibration
 
