@@ -6,7 +6,7 @@ IQ3_XXS experts, Q4_K / Q6_K / Q8_0 dense, every expert in VRAM), `--backend vul
 | | Before the Arc port | Now |
 |---|---|---|
 | Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
-| Decode | 9 tok/s | ~39 tok/s |
+| Decode | 9 tok/s | ~31 tok/s |
 
 llama.cpp (Vulkan, same GPU and model): decode 30-34 tok/s. KL divergence of this engine against llama.cpp on 3 x 512
 tokens: 0.024-0.030 (repeated runs 0.0244, 0.0265, 0.0297, each +- 0.002; `FAST_SUM` on or off gives the same within
