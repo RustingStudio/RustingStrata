@@ -277,8 +277,14 @@ fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt:
 /// 0 = a quarter of the free VRAM) + one ring slot of `n_ring` pages per layer the attended non-resident pages stream through.
 /// `k_row`/`v_row` are the bytes one cell's K (or V) row takes in the active KV format, so the pool is laid out like
 /// `DSlot` (value offset `(pos * nkv + kh) * hd + col`). Step B drives it per layer.
+fn kv_stream_enabled() -> bool {
+    std::env::var("STRATA_KV_STREAM")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
 fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<crate::kv_runtime::KvRuntime> {
-    if std::env::var_os("STRATA_KV_STREAM").is_none() { return None; }
+    if !kv_stream_enabled() { return None; }
     let kw = c.n_head_kv * c.head_dim;
     let (k_row, v_row) = (be.kv_words(kw, c.head_dim) * 2, be.kv_words_v(kw, c.head_dim) * 2);
     let n_layers = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
@@ -289,9 +295,9 @@ fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<cr
     let resident = if mib > 0 { mib * (1 << 20) } else { be.mem_info().map_or(0, |m| m.0) / 4 };
     let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row));
     if n_slots == 0 { return None; }
-    // The ring slots hold the attended non-resident pages a ubatch streams. 256 pages is room for a decode ubatch's (a
-    // page or two) + a prefill chunk's; the lifecycle refines it against the decode/prefill budgets.
-    let n_ring = 256usize;
+    // The ring slots hold the attended non-resident pages a ubatch streams; sizing to the non-resident page span
+    // avoids ring overflow on dense contexts > 64K while keeping VRAM tiny for short contexts.
+    let n_ring = n_pages.saturating_sub(n_slots).max(1);
     // Two ping-pong ring banks: each layer streams its attended non-resident pages just before its own attention
     // (`layer_table`), so a bank's next writer is two layers back and its stream-in is queued after this layer's
     // attention is submitted ‒ the ordering `gpu_model`'s paged path relies on. One bank per layer would cost
