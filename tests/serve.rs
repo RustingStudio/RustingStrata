@@ -964,6 +964,8 @@ fn serve_models_list_modalities() {
     }
     write(&dir.join("plain.gguf"), &[("general.architecture", KV::Str("qwen3"))]);
     write(&dir.join("tower.gguf"), &[("general.architecture", KV::Str("qwen3")), ("clip.vision.embedding_length", KV::U32(1152))]);
+    // A header that does not read stays listed (loading it says why) but gives text alone.
+    std::fs::write(dir.join("broken.gguf"), b"this is not a GGUF file").unwrap();
     write(&dir.join("sub/qtext.gguf"), &[("general.architecture", KV::Str("qwen3"))]);
     write(&dir.join("sub/mmproj-qtext.gguf"), &[
         ("general.architecture", KV::Str("clip")), ("general.type", KV::Str("mmproj")), ("clip.projector_type", KV::Str("qwen3vl_merger")),
@@ -993,6 +995,9 @@ fn serve_models_list_modalities() {
     assert_eq!(mods("plain"), (serde_json::json!(["text"]), serde_json::json!(["text"])));
     assert_eq!(mods("tower"), (serde_json::json!(["text", "image"]), serde_json::json!(["text"])), "an embedded tower gives image");
     assert_eq!(mods("qtext"), (serde_json::json!(["text", "image"]), serde_json::json!(["text"])), "an mmproj beside the file gives image");
+    assert_eq!(mods("broken"), (serde_json::json!(["text"]), serde_json::json!(["text"])), "a header that does not read gives text alone");
+    let v = list("root-0123456789abcdef");
+    assert!(v["data"].as_array().unwrap().iter().all(|e| !e["id"].as_str().unwrap().contains("mmproj")), "a projector file is not a model of its own");
     assert_eq!(list("acme-0123456789abcdef")["data"].as_array().unwrap().len(), 0, "a customer key sees only loaded models");
     let _ = p.kill();
     let _ = std::fs::remove_dir_all(&dir);

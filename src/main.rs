@@ -676,7 +676,7 @@ impl Engine {
         match self.aux.get(model).and_then(|a| a.0.as_ref()).or(self.mmproj.as_ref()) {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
-            None => vision::find_sibling(model).or_else(|| vision::embedded(model)),
+            None => vision::default_projector(model),
         }
     }
 
@@ -3431,11 +3431,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // loads it again.
                     Ok(Next::Idle) => {
                         say!("unloaded {} after {} s without a chat request", p.display(), s.idle.lock().unwrap().map_or(0, |d| d.as_secs()));
-                        s.sleep(p, engine.ctx);
+                        let image = engine.mmproj_for(&p).is_some();
+                        s.sleep(p, engine.ctx, image);
                     }
                     Ok(Next::Unload(w)) => {
                         let name = s.name(&p);
-                        s.sleep(p, engine.ctx);
+                        let image = engine.mmproj_for(&p).is_some();
+                        s.sleep(p, engine.ctx, image);
                         say!("unloaded {name} on request");
                         send_unload_reply(w, Some(&name));
                     }
@@ -3450,7 +3452,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
-                        match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
+                        match back {
+                            Some(a) => { let image = engine.mmproj_for(&a).is_some(); s.sleep(a, engine.ctx, image); }
+                            None => s.stats.lock().unwrap().unload(None),
+                        }
                     }
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
@@ -5071,11 +5076,11 @@ impl Serving {
         }
     }
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
-    /// as a chat request loads it again.
-    fn sleep(&self, model: PathBuf, ctx: usize) {
+    /// as a chat request loads it again. `image` is `model`'s projector resolution, resolved by the caller (which
+    /// holds the engine): stats cannot know it once the model is gone, and the list must not drop it to text-only.
+    fn sleep(&self, model: PathBuf, ctx: usize, image: bool) {
         let mut st = self.stats.lock().unwrap();
-        st.unload(None);
-        (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model), true, ctx);
+        st.asleep(self.name(&model), stem(&model), ctx, image);
         *self.asleep.lock().unwrap() = Some(model);
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
@@ -5546,10 +5551,10 @@ fn model_name(file: &str) -> String {
     serve::shard(file).map_or(file.strip_suffix(".gguf").unwrap_or(file), |(stem, _)| stem).to_string()
 }
 
-/// Whether a GGUF takes image input by itself: an `mmproj*.gguf` beside it or a vision tower inside it, the two
-/// `Engine::mmproj_for` falls back to when neither `--mmproj` nor the page names one. A header that does not read
-/// gives text alone.
-fn takes_images(p: &Path) -> bool { vision::find_sibling(p).is_some() || vision::embedded(p).is_some() }
+/// Whether a GGUF takes image input by itself: the `vision::default_projector` chain (an `mmproj*.gguf` beside it,
+/// a vision tower inside it) that `Engine::mmproj_for` falls back to when neither `--mmproj` nor the page names one.
+/// A header that does not read gives text alone.
+fn takes_images(p: &Path) -> bool { vision::default_projector(p).is_some() }
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere.
@@ -5571,6 +5576,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.file = stem(model);
         st.ctx = engine.ctx;
         st.ram_cap = engine.ram_cap();
+        // Resolved now, not only at the end: a model still loading is listed, and its entry must not claim text
+        // alone while a projector serves it. The clone's `aux`/`--mmproj` cannot change mid-load, so this stays
+        // the answer `mmproj_for` gives the runners below.
+        st.image = engine.mmproj_for(model).is_some();
     }
     engine.own_calib(model);
     let g = engine.open_model(model)?;
@@ -5633,7 +5642,6 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     {
         let mut st = s.stats.lock().unwrap();
         st.efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
-        st.image = engine.mmproj_for(&l.path).is_some();
     }
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {

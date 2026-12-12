@@ -885,8 +885,9 @@ pub struct Stats {
     /// empty while a model loads or none is loaded.
     #[serde(skip)]
     pub efforts: Vec<String>,
-    /// The loaded model takes image input through its vision projector, for `/v1/models`' `input_modalities`;
-    /// false while a model loads or none is loaded.
+    /// The listed model takes image input through its vision projector, for `/v1/models`' `input_modalities`.
+    /// Resolved when its load starts and carried across an `--auto-unload` sleep, so the flag never drops to
+    /// false while a projector serves the model; false when nothing is loaded or none resolves one.
     #[serde(skip)]
     pub image: bool,
     /// Device memory in use and in total, measured after the load and after each request.
@@ -1203,6 +1204,14 @@ impl Stats {
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
             completion_tokens: self.completion_tokens, recent, ..Default::default() };
+    }
+
+    /// Free a model but keep it listed as asleep (its name, file and context stay, so a chat loads it again),
+    /// carrying its `image` flag: an asleep vision model must not list itself as text-only until it wakes.
+    pub fn asleep(&mut self, model: String, file: String, ctx: usize, image: bool) {
+        self.unload(None);
+        (self.model, self.file, self.unloaded, self.ctx) = (Some(model), file, true, ctx);
+        self.image = image;
     }
 }
 
@@ -1714,6 +1723,23 @@ mod stats_tests {
         s.unload(None);
         assert!(s.efforts.is_empty());
         assert!(!s.image);
+    }
+
+    /// `asleep` keeps a freed model listed with its image flag and context, and drops what only a loaded model
+    /// has: an asleep vision model must not list itself as text-only in `/v1/models`.
+    #[test]
+    fn asleep_keeps_image_flag() {
+        let mut s = Stats::default();
+        s.efforts = vec!["none".into()];
+        s.image = true;
+        s.asleep("vision".into(), "vision".into(), 4096, true);
+        assert_eq!(s.model.as_deref(), Some("vision"));
+        assert_eq!((s.file.as_str(), s.ctx, s.unloaded, s.image), ("vision", 4096, true, true));
+        assert!(!s.loading && s.efforts.is_empty());
+        // The flag is the caller's resolution, not what the stats happened to hold: a text model waking over a
+        // vision one replaces it.
+        s.asleep("plain".into(), "plain".into(), 4096, false);
+        assert_eq!((s.model.as_deref(), s.image), (Some("plain"), false));
     }
 }
 

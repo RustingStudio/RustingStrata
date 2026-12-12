@@ -424,7 +424,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | Route | What it does |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
-| `GET /v1/models` | The loaded model first, then every other model the chat page offers. Each entry lists its `input_modalities` (`text`, plus `image` when a vision projector serves it) and `output_modalities` (`text`). |
+| `GET /v1/models` | The loaded model first, then every other model the chat page offers. Each entry lists its `input_modalities` (`text`, plus `image` when a vision projector serves it — video frames ride that projector, so no separate modality) and `output_modalities` (`text`). |
 | `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
