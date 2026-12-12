@@ -27,6 +27,24 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 });
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
+/// `STRATA_KPROF`: wall time of every kernel launch (the stream is drained before and after it), summed by kernel
+/// name and launch shape and printed when the `Gpu` drops. Debugging only: no graphs, and every launch waits.
+static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
+static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn kprof_dump() {
+    let t = KPROF_T.lock().unwrap();
+    let mut v: Vec<_> = t.iter().collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let tot: f64 = v.iter().map(|e| e.1.0).sum();
+    eprintln!("kprof: {:<44} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
+    // Every row, not the top 30 as on CUDA: after a long prefill the decode kernels would all fall below the cut.
+    for (n, (ms, c)) in v.iter() {
+        eprintln!("kprof: {:<44} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
+    }
+    eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
+}
+
 /// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
 static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 // The device the calling thread has selected: `hipSetDevice` is per-thread, so a worker thread that never selected
@@ -581,11 +599,20 @@ impl Gpu {
         let f = *self.fns.get(name).ok_or_else(|| anyhow::anyhow!("HIP kernel {name} is not loaded"))?;
         if *TRACE { eprintln!("hip launch {name} grid {:?} block {:?} smem {}", c.grid_dim, c.block_dim, c.shared_mem_bytes); }
         let mut params: Vec<*mut c_void> = args.iter_mut().map(|a| (*a as *mut dyn Any).cast::<c_void>()).collect();
+        let kt = if *KPROF { self.wait()?; Some(std::time::Instant::now()) } else { None };
         let r = unsafe {
             (self.hip.launch)(f, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0, c.block_dim.1, c.block_dim.2,
                               c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
         };
         if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if let Some(t) = kt {
+            self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, &format!("kernel {name} failed"))?;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let mut m = KPROF_T.lock().unwrap();
+            let e = m.entry(format!("{} g{}x{}z{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0)).or_insert((0.0, 0));
+            e.0 += ms;
+            e.1 += 1;
+        }
         // `STRATA_HIP_SYNC`: wait after every launch, so a hardware exception or bad argument names the kernel that
         // raised it instead of the sync at the end of the pass. Debugging only: no overlap and no graphs.
         if *SYNC_EACH {
@@ -959,6 +986,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
+        if *KPROF { kprof_dump(); }
         for &(s, _, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
         // The runtime outlives this device (`ffi::HIP`), so what the device loaded goes here: 39 MB of host memory an
         // open, 22 MB of it the module. The graphs first, their nodes are this module's kernels.
@@ -1356,7 +1384,7 @@ impl Backend for Gpu {
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
         self.use_dev();
-        if *NO_GRAPH || self.graph_failed.load(Ordering::Relaxed) { return f() }
+        if *NO_GRAPH || *KPROF || *SYNC_EACH || self.graph_failed.load(Ordering::Relaxed) { return f() }
         if let Some(g) = self.graphs.lock().unwrap().get(&key) {
             let r = unsafe { (self.hip.graph_launch)(g.exec, self.stream) };
             return self.hip.check(r, "hipGraphLaunch");
