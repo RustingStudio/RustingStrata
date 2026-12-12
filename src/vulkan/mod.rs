@@ -315,6 +315,8 @@ impl Drop for Mem {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
+        // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
+        if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
         self.vk.freed.note(self.device_bytes);
     }
@@ -656,7 +658,8 @@ impl Inner {
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
-        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
+        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
+            && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
         let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
@@ -1173,6 +1176,13 @@ impl Backend for Vk {
     }
 
     fn set_vram_margin(&self, bytes: usize) { self.0.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
+
+    /// `STRATA_KV_HOST` on Vulkan: the K/V cache in host-visible memory (GTT on a discrete AMD card), which the
+    /// GPU kernels read over PCIe, so the VRAM it would take is free for experts. There is no CPU decode attention
+    /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
+    /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
+    /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());

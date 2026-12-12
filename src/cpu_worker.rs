@@ -151,14 +151,20 @@ impl CpuWorker {
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
+            let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
-                    // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
-                    // next token, so it did not wait for this one). Waiting for the old seq would hang.
+                    // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
+                    // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
+                    // would hang: a forward that failed after `begin` raised none of its layers.
                     let req = || unsafe { at(REQ).read_volatile() };
-                    let skip = || unsafe { at(SKIP).read_volatile() };
+                    let skip = || unsafe {
+                        let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
+                        skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
+                    };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
@@ -323,6 +329,13 @@ fn pin_host() {
     if !cpus.is_empty() { set_affinity(&cpus); }
 }
 
+/// The skip word a layer's wait reads for `seq`: a newer seq the GPU raised on the first MoE layer (`first_req`,
+/// `first_skip`), else the layer's own (`own`).
+fn skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
+    let newer = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) > 0;
+    if newer(first_req) { first_req } else if newer(first_skip) { first_skip } else { own }
+}
+
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
@@ -425,6 +438,19 @@ mod tests {
             s.spawn(|| { std::thread::sleep(Duration::from_millis(10)); req.store(5, Ordering::Relaxed); });
             assert_eq!(wait_req(5, || req.load(Ordering::Relaxed), || 0, &stop), Some(5), "a request after the spin is still seen");
         });
+    }
+
+    /// A forward that failed after `begin` raised none of its layers: the next token's seq on the first MoE layer
+    /// ends the wait for the old one, so the worker gets to the layer the GPU waits on.
+    #[test]
+    fn a_newer_seq_on_the_first_layer_ends_the_old_token() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(skip_word(7, 3, 8, 0), 8);
+        assert_eq!(skip_word(7, 3, 0, 8), 8);
+        assert_eq!(skip_word(7, 3, 7, 0), 3, "seq 7 on the first layer is this token's own");
+        assert_eq!(skip_word(7, 3, 0, 7), 3);
+        assert_eq!(skip_word(u32::MAX, 0, 1, 0), 1, "seq 1 follows u32::MAX");
+        assert_eq!(wait_req(7, || 6, || skip_word(7, 0, 8, 0), &stop), Some(6), "the layer is left");
     }
 
     /// Mailbox words for a request's (expert, weight, slot) picks.

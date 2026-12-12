@@ -2206,6 +2206,8 @@ $('cmpon').onchange = () => { cmpA = $('model').value; cmpShow(); };
 $('form').onsubmit = e => {
   e.preventDefault();
   if (busy) { halt(); return; }
+  // Enter ignores a disabled submit button.
+  if (unloading) { status('Unloading: wait for it to finish before sending.'); return; }
   const t = $('input').value.trim();
   if (!t && !pendingImages.length) return;
   const c = parse(t);
@@ -2597,9 +2599,10 @@ async function models() {
   $('local').replaceChildren(...j.models.map(m => {
     const d = el('div', '', modelRow(m, m === top, modelLabel(m.id, ids)));
     const asleep = m.unloaded === true;
-    const b = el('button', m.loaded && !asleep ? '' : 'primary', asleep ? 'unloaded · reload' : m.loaded ? ic('check') + 'loaded' : 'load');
-    b.type = 'button'; b.disabled = m.loaded && !asleep;
-    b.onclick = () => { $('dlg').close(); load(m.id); };
+    const b = el('button', m.loaded && !asleep ? '' : 'primary', m.loaded && !asleep ? 'unload' : 'load');
+    b.type = 'button';
+    if (m.loaded && !asleep) { b.title = 'Frees the model from memory once replies in progress finish; the next message loads it again'; b.onclick = () => { $('dlg').close(); unload(m.id); }; }
+    else { if (asleep) b.title = 'Freed from memory: the next message loads it again'; b.onclick = () => { $('dlg').close(); load(m.id); }; }
     d.append(b);
     return d;
   }));
@@ -2628,6 +2631,27 @@ async function load(id, calibrate, path) {
   $('model').disabled = $('send').disabled = false; $('model').sync();
   await models(); stats();   // waited for: a reply right after a load records the picker's model and think level
   return ok;
+}
+// POST /api/unload frees the model after the replies in flight end. It needs the admin key.
+let unloading = false;
+async function unload(id) {
+  if (unloading) return;
+  unloading = true;
+  const label = modelLabel(id, known.map(x => x.id));
+  status('Unloading ' + label + '… replies in progress finish first');
+  // A message or a model switch now would start a load and get the 409.
+  $('model').disabled = true; $('send').disabled = !busy; $('model').sync();
+  for (const b of $('local').querySelectorAll('button')) b.disabled = true;
+  stats();
+  try {
+    try { await api('/api/unload', {}); status(''); }
+    catch (e) { status(e.name === 'AbortError' ? 'Stopped waiting; the server still unloads ' + label + '.' : e.message, true); }
+    await models(); stats();
+  } finally {
+    unloading = false;
+    $('model').disabled = $('send').disabled = false; $('model').sync();
+    for (const b of $('local').querySelectorAll('button')) b.disabled = false;
+  }
 }
 $('model').onchange = () => { cmpA = $('model').value; if ($('cmpon').checked) cmpShow(); $('model').value && load($('model').value); };
 // Files loaded by path: the server lists them only until it stops, so this browser keeps the last few to offer again.

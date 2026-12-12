@@ -5,7 +5,7 @@ use anyhow::{Context, bail};
 use libloading::Library;
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub type Stream = *mut c_void;
 pub type Module = *mut c_void;
@@ -42,6 +42,14 @@ pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
 /// bytes; the size is not exported and changes between versions, so the buffer leaves ample room for a larger one.
 /// The architecture name is found by shape (`find_gfx`), and `STRATA_HIP_ARCH` overrides it.
 const PROP_BUF: usize = 16 << 10;
+
+/// The hiprtc options that shape the generated code; `cache_key` hashes them, so a change compiles again.
+/// `-ffp-contract=on`: clang's default for HIP fuses a multiply with an add from another statement, and which ones
+/// it fuses depends on the code around them. A kernel for one token and its multi-token twin then rounded the same
+/// sums differently (1 ULP after the first layer, a different argmax 40 layers later), so a verify forward did not
+/// reproduce the steps and a drafted decode left the greedy text. `on` fuses within an expression only, the same
+/// way wherever the expression is compiled. Decode speed does not change (gfx1100); `off` is slower.
+pub const CODEGEN_OPTS: [&str; 3] = ["-O3", "--std=c++17", "-ffp-contract=on"];
 
 /// The first `gfxNNNN`-looking string at a 4-byte offset in `bytes` (at least 6 characters, at most 16), read only
 /// within `bytes`.
@@ -234,6 +242,7 @@ pub struct Hip {
     pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub memcpy_async: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, Stream) -> c_int,
     pub stream_create: unsafe extern "C" fn(*mut Stream, u32) -> c_int,
+    pub stream_destroy: unsafe extern "C" fn(Stream) -> c_int,
     pub stream_sync: unsafe extern "C" fn(Stream) -> c_int,
     pub stream_begin_capture: unsafe extern "C" fn(Stream, c_int) -> c_int,
     pub stream_end_capture: unsafe extern "C" fn(Stream, *mut Graph) -> c_int,
@@ -253,6 +262,7 @@ pub struct Hip {
     pub host_register: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int,
     pub host_unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub module_load: unsafe extern "C" fn(*mut Module, *const c_void) -> c_int,
+    pub module_unload: unsafe extern "C" fn(Module) -> c_int,
     pub function: unsafe extern "C" fn(*mut Func, Module, *const c_char) -> c_int,
     pub launch: unsafe extern "C" fn(Func, u32, u32, u32, u32, u32, u32, u32, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int,
     pub func_set_attribute: unsafe extern "C" fn(*const c_void, c_int, c_int) -> c_int,
@@ -260,14 +270,20 @@ pub struct Hip {
     _lib: Library,
 }
 
+/// The runtime, once it has loaded. Kept for the process: after the library has been unloaded, `hipInit` in a fresh
+/// copy finds no device. Dropping the last handle left the library mapped, and the next `dlclose` of any other
+/// library took it out, such as a Vulkan device closing.
+static HIP: OnceLock<Arc<Hip>> = OnceLock::new();
+
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
-    pub fn open() -> anyhow::Result<Hip> {
+    pub fn open() -> anyhow::Result<Arc<Hip>> {
+        if let Some(h) = HIP.get() { return Ok(h.clone()) }
         let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { load(path) } {
-                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(h); }
+                if let Some(h) = unsafe { Self::bind(lib) } { return Ok(HIP.get_or_init(|| Arc::new(h)).clone()); }
                 tried.push(format!("{}: missing symbols", path.display()));
             } else {
                 tried.push(format!("{}: not loadable", path.display()));
@@ -297,6 +313,7 @@ impl Hip {
             memcpy: g!("hipMemcpy"),
             memcpy_async: g!("hipMemcpyAsync"),
             stream_create: g!("hipStreamCreateWithFlags"),
+            stream_destroy: g!("hipStreamDestroy"),
             stream_sync: g!("hipStreamSynchronize"),
             stream_begin_capture: g!("hipStreamBeginCapture"),
             stream_end_capture: g!("hipStreamEndCapture"),
@@ -316,6 +333,7 @@ impl Hip {
             host_register: g!("hipHostRegister"),
             host_unregister: g!("hipHostUnregister"),
             module_load: g!("hipModuleLoadData"),
+            module_unload: g!("hipModuleUnload"),
             function: g!("hipModuleGetFunction"),
             launch: g!("hipModuleLaunchKernel"),
             func_set_attribute: g!("hipFuncSetAttribute"),
@@ -469,9 +487,8 @@ impl Rtc {
         let guard = ProgGuard { prog, destroy: self.destroy };
         let mut opts: Vec<std::ffi::CString> = vec![
             std::ffi::CString::new(format!("--offload-arch={arch}"))?,
-            std::ffi::CString::new("-O3")?,
-            std::ffi::CString::new("--std=c++17")?,
         ];
+        for o in CODEGEN_OPTS { opts.push(std::ffi::CString::new(o)?); }
         if arch.starts_with("gfx10") {
             opts.push(std::ffi::CString::new("-mno-wavefrontsize64")?);
         }
