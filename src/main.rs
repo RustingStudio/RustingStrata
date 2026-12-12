@@ -7901,3 +7901,229 @@ mod prompt_cache_path_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod dockerignore_tests {
+    use std::path::{Component, Path, PathBuf};
+
+    struct IgnoreRule {
+        negated: bool,
+        pattern: String,
+    }
+
+    fn parse_dockerignore(text: &str) -> Vec<IgnoreRule> {
+        let mut rules = Vec::new();
+        for raw in text.lines() {
+            if raw.starts_with('#') {
+                continue;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, trimmed),
+            };
+            let normalized = rest
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_string();
+            if !normalized.is_empty() {
+                rules.push(IgnoreRule { negated, pattern: normalized });
+            }
+        }
+        rules
+    }
+
+    fn glob_match_segment(pat: &[char], text: &[char]) -> bool {
+        match (pat.first(), text.first()) {
+            (None, None) => true,
+            (Some('*'), _) => {
+                glob_match_segment(&pat[1..], text)
+                    || (!text.is_empty() && glob_match_segment(pat, &text[1..]))
+            }
+            (Some('?'), Some(_)) => glob_match_segment(&pat[1..], &text[1..]),
+            (Some(p), Some(t)) if p == t => glob_match_segment(&pat[1..], &text[1..]),
+            _ => false,
+        }
+    }
+
+    fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+        match (pat.first(), path.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => {
+                glob_match_segments(&pat[1..], path)
+                    || (!path.is_empty() && glob_match_segments(pat, &path[1..]))
+            }
+            (Some(&p), Some(&s)) => {
+                let pc: Vec<char> = p.chars().collect();
+                let sc: Vec<char> = s.chars().collect();
+                glob_match_segment(&pc, &sc) && glob_match_segments(&pat[1..], &path[1..])
+            }
+            _ => false,
+        }
+    }
+
+    fn rule_matches(pattern: &str, rel_path: &str) -> bool {
+        let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        glob_match_segments(&pat_segs, &path_segs)
+    }
+
+    /// Docker/Podman (`moby/patternmatcher`) rule evaluation: top-to-bottom, last matching rule wins,
+    /// matching either the path itself or an ancestor directory prefix.
+    fn is_dockerignored(rules: &[IgnoreRule], rel_path: &str) -> bool {
+        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut ignored = false;
+        for rule in rules {
+            let mut matched = false;
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if rule_matches(&rule.pattern, &prefix) {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+
+    fn normalize_components(path: &Path) -> Option<Vec<String>> {
+        let mut stack: Vec<String> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    stack.pop()?;
+                }
+                Component::Normal(s) => stack.push(s.to_str()?.to_string()),
+                Component::RootDir | Component::Prefix(_) => {
+                    stack.clear();
+                }
+            }
+        }
+        Some(stack)
+    }
+
+    fn normalize_rel(root: &Path, path: &Path) -> Option<String> {
+        let root_segs = normalize_components(root)?;
+        let stack = normalize_components(path)?;
+        if stack.len() <= root_segs.len() || stack[..root_segs.len()] != root_segs[..] {
+            return None;
+        }
+        Some(stack[root_segs.len()..].join("/"))
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn extract_embedded_files(root: &Path) -> Vec<String> {
+        const MACROS: [&str; 2] = ["include_str!", "include_bytes!"];
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join("src"), &mut rs_files);
+        let mut found = Vec::new();
+        for file in rs_files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let dir = file.parent().unwrap();
+            for line in text.lines() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for mac in MACROS {
+                    let mut rest = line;
+                    while let Some(idx) = rest.find(mac) {
+                        rest = &rest[idx + mac.len()..];
+                        let after_ws = rest.trim_start();
+                        let Some(after_lparen) = after_ws.strip_prefix('(') else { continue };
+                        let Some(after_quote) = after_lparen.trim_start().strip_prefix('"') else {
+                            continue;
+                        };
+                        let Some(end_quote) = after_quote.find('"') else { continue };
+                        let rel = &after_quote[..end_quote];
+                        if let Some(norm) = normalize_rel(root, &dir.join(rel)) {
+                            found.push(norm);
+                        }
+                        rest = &after_quote[end_quote + 1..];
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn dockerignore_matcher_respects_order_and_parent_directory_pruning() {
+        let bare_dir = parse_dockerignore("docs\n!docs/USAGE.md\n");
+        assert!(is_dockerignored(&bare_dir, "docs"), "bare 'docs' excludes the parent directory itself");
+
+        let wrong_order = parse_dockerignore("!docs/USAGE.md\ndocs/*\n");
+        assert!(is_dockerignored(&wrong_order, "docs/USAGE.md"), "later rule must win");
+
+        let scoped = parse_dockerignore("# comment\n.git\ndocs/*\n!docs/USAGE.md\n");
+        assert!(!is_dockerignored(&scoped, "docs"));
+        assert!(!is_dockerignored(&scoped, "docs/USAGE.md"));
+        assert!(is_dockerignored(&scoped, "docs/HOSTING.md"));
+        assert!(is_dockerignored(&scoped, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&scoped, ".git/HEAD"));
+    }
+
+    #[test]
+    fn dockerignore_keeps_all_embedded_build_files_and_excludes_other_docs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ignore_path = root.join(".dockerignore");
+        // Cargo.toml excludes .dockerignore from packaged crates, so skip only when absent.
+        let Ok(ignore_text) = std::fs::read_to_string(&ignore_path) else {
+            return;
+        };
+        let rules = parse_dockerignore(&ignore_text);
+        let embedded = extract_embedded_files(root);
+        assert!(embedded.iter().any(|p| p == "docs/USAGE.md"), "expected docs/USAGE.md in embedded files");
+        assert!(embedded.iter().any(|p| p == "src/calibrate.rs"), "expected src/calibrate.rs in embedded files");
+        assert!(embedded.iter().any(|p| p == "src/web/index.html"), "expected src/web/index.html in embedded files");
+
+        for rel in &embedded {
+            assert!(root.join(rel).is_file(), "embedded file {rel} missing on disk");
+            // Ensure neither the file nor any ancestor directory is excluded (guards directory pruning too).
+            let mut ancestor = String::new();
+            for seg in rel.split('/') {
+                if !ancestor.is_empty() {
+                    ancestor.push('/');
+                }
+                ancestor.push_str(seg);
+                assert!(
+                    !is_dockerignored(&rules, &ancestor),
+                    "embedded build input {rel:?} is excluded by .dockerignore at {ancestor:?}"
+                );
+            }
+        }
+
+        // Unrelated docs and build/VCS directories remain excluded from the Docker build context.
+        assert!(is_dockerignored(&rules, "docs/HOSTING.md"));
+        assert!(is_dockerignored(&rules, "docs/BENCHMARKS.md"));
+        assert!(is_dockerignored(&rules, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&rules, "target/release/rustingstrata"));
+        assert!(is_dockerignored(&rules, ".git/HEAD"));
+        assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
+        assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
+    }
+}
