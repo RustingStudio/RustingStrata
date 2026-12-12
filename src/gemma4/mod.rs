@@ -138,6 +138,15 @@ pub fn generate_image(
     decode(&tok, &mut m, logits, n)
 }
 
+/// What one `<image>` mark of a prompt stands for: an image, or a video as llama.cpp lays out one for Gemma 4, the
+/// text `lead` and then each frame as an image with `marks[i]` after frame `i`.
+pub struct Attachment { pub lead: String, pub marks: Vec<String> }
+
+impl Attachment {
+    fn image() -> Attachment { Attachment { lead: String::new(), marks: vec![String::new()] } }
+    pub fn video(marks: Vec<String>) -> Attachment { Attachment { lead: "Video:".into(), marks } }
+}
+
 /// Build the BOS + prompt token sequence, expanding each `<image>` into BOI + one soft token per projector
 /// row + EOI. When the prompt has no marker, all images are placed first.
 fn prompt_seq<'a>(
@@ -145,23 +154,44 @@ fn prompt_seq<'a>(
     prompt: &str,
     images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
 ) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
+    let atts: Vec<Attachment> = (0..images.map_or(0, |i| i.0.len())).map(|_| Attachment::image()).collect();
+    prompt_seq_with(tok, prompt, &atts, images)
+}
+
+/// `prompt_seq` for `atts`, one per mark; `images` holds the grids and embeddings of all their frames in order.
+pub fn prompt_seq_with<'a>(
+    tok: &crate::tokenizer::Tokenizer,
+    prompt: &str,
+    atts: &[Attachment],
+    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
+) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
     let (grids, embeddings) = images.unwrap_or((&[], &[]));
     anyhow::ensure!(embeddings.len() == grids.len(), "image count mismatch");
+    anyhow::ensure!(atts.iter().map(|a| a.marks.len()).sum::<usize>() == grids.len(), "attachments and images do not match");
     let begin = tok.token_id("<|image>").context("tokenizer has no <|image>")?;
     let soft = tok.token_id("<|image|>").context("tokenizer has no <|image|>")?;
     let end = tok.token_id("<image|>").context("tokenizer has no <image|>")?;
+    // The text around each attachment is tokenized apart from it, as mtmd does with its chunks.
+    let put = |ids: &mut Vec<u32>, a: &Attachment| -> anyhow::Result<()> {
+        if !a.lead.is_empty() { ids.extend(tok.encode(&a.lead)?); }
+        for m in &a.marks {
+            ids.extend([begin, soft, end]);
+            if !m.is_empty() { ids.extend(tok.encode(m)?); }
+        }
+        Ok(())
+    };
 
     let parts: Vec<&str> = prompt.split(crate::chat::image_mark(prompt)).collect();
-    let n_mark = if grids.is_empty() { 0 } else { parts.len() - 1 };
-    anyhow::ensure!(n_mark == 0 || n_mark == grids.len(),
-        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", grids.len());
+    let n_mark = if atts.is_empty() { 0 } else { parts.len() - 1 };
+    anyhow::ensure!(n_mark == 0 || n_mark == atts.len(),
+        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", atts.len());
     let mut ids = vec![2u32];
     if n_mark == 0 {
-        for _ in grids { ids.extend([begin, soft, end]); }
+        for a in atts { put(&mut ids, a)?; }
         ids.extend(tok.encode(prompt)?);
     } else {
         for (i, part) in parts.iter().enumerate() {
-            if i > 0 { ids.extend([begin, soft, end]); }
+            if i > 0 { put(&mut ids, &atts[i - 1])?; }
             ids.extend(tok.encode(part)?);
         }
     }
@@ -268,24 +298,39 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
+    // A video is every frame at `STRATA_VIDEO_FPS` (llama.cpp's `--video-fps`, 4 by default), at most
+    // `STRATA_VIDEO_MAX_TOKENS` of the context (half of it by default): a longer video gets a lower rate.
+    let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
+    let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
         anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
         let mut grids = vec![];
         let mut embs = vec![];
+        let mut atts = vec![];
         for msg in &q.messages {
             for src in &msg.images {
                 let p = projector.as_ref().context("this server has no --mmproj")?;
+                if let Some(url) = crate::chat::video_source(src) {
+                    let bytes = crate::vision::load_remote_bytes(url, crate::vision::video::max_video_bytes()).context("video")?;
+                    let t = std::time::Instant::now();
+                    let set = crate::vision::video::encode_frames(p, &crate::vision::VideoSource::Bytes(bytes.into()), video_fps, video_tokens)?;
+                    crate::say!("video: {} frames at {:.2} fps encoded in {:.1} s", set.frames.len(), set.fps, t.elapsed().as_secs_f64());
+                    atts.push(Attachment::video(set.marks));
+                    for (grid, feats) in set.frames { grids.push(grid); embs.push(feats); }
+                    continue;
+                }
                 let img = crate::vision::load_image(src)?;
                 let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
                 grids.push((nx, ny));
                 embs.push(feats);
+                atts.push(Attachment::image());
             }
         }
         let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), images)?;
+        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();

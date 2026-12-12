@@ -75,7 +75,7 @@ With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CU
 
 `generate` and `chat` take one video per run with `--video FILE` (a local file, not together with `--image`). The
 video goes where the prompt has `<video>`, else before it; `chat` attaches it to the first turn. Only
-`qwen3vl_merger` projectors are supported, and `serve` does not take video.
+`qwen3vl_merger` projectors are supported. `serve` takes video in requests, see below.
 
 - `ffmpeg` and `ffprobe` must be on `PATH`. The file is read through the `file`/`pipe` protocols only.
 - Frames are sampled at 2 fps, clamped to 4..768 frames, and resized with the Qwen3-VL video rule (keep the aspect
@@ -85,6 +85,37 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 - Each group is preceded by its timestamp, `<%.1f seconds>`, the midpoint of its two source-frame times; the text
   around the video is tokenized separately.
 - Token cost follows 2 fps and the resize: 10 s of 720p is about 8800 tokens.
+
+### Video in `serve`
+
+`serve` reads the content parts llama.cpp's server does, on `/v1/chat/completions`:
+
+```json
+{"type": "video_url",   "video_url":   {"url": "data:video/mp4;base64,..."}}
+{"type": "input_video", "input_video": {"url": "https://example.com/clip.mp4"}}
+{"type": "input_video", "input_video": {"data": "<raw base64>"}}
+```
+
+- A source is a `data:` URL, an `http(s)` URL or, in `input_video.data`, raw base64. A file path or `file://` is
+  refused with a `400`. llama.cpp's `--media-path` is not implemented.
+- An `http(s)` video is fetched only from a public address (the image rule), at most 128 MiB;
+  `STRATA_VIDEO_MAX_BYTES` changes the cap. A download that takes over 30 s is cut off.
+- A `data:` video travels in the request body, which `--max-body` limits (8 MiB by default, so about 6 MB of video):
+  raise it, or send a URL. Decoding has no time limit of its own; it holds the request's slot until it is done.
+- The prompt layout, sampling (2 fps, 4..768 frames) and frame sizing are llama.cpp's for Qwen3-VL, so the token
+  count matches. A video and images may share a request. The Anthropic `/v1/messages` route has no video block.
+- Each group of the video is cached under its own key, so a repeated video is not decoded or encoded again and
+  the KV prefix cache covers it like an image. The size and stamps of a video are probed once and kept for 32 videos.
+- `POST /v1/messages/count_tokens` probes the video with ffprobe but does not decode its frames.
+- Gemma 4 takes the same request parts, with llama.cpp's generic layout for a projector that has no video template:
+  ffmpeg resamples to `STRATA_VIDEO_FPS` (4 by default) at the video's own size, `Video:` comes first, each frame is
+  its own image, and a `[XmY.YYs]` mark follows the first frame at or past each 5 s. The frames of one video may
+  take at most `STRATA_VIDEO_MAX_TOKENS` (half the context by default): a longer video gets a lower rate, and a
+  frame that alone is over the limit gets a `400`. The limit depends only on the server, so a video in the history
+  gives the same tokens every turn. Frames are encoded on every request; Gemma 4's `serve` has no image cache.
+- Not done: video in `generate` and `chat` for Gemma 4, `--video-fps` as a flag (an environment variable for now),
+  the `video` entry in the models' input modalities, and a video button on the chat page. Qwen3-VL stays at 2 fps,
+  as in llama.cpp, whatever `--video-fps` says.
 
 ## Limits and errors
 
@@ -108,3 +139,6 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 |---|---|
 | `STRATA_VISION_CPU=1` | Keep the whole image encoder on the CPU. |
 | `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` | Turn the address check off, for a trusted local setup. |
+| `STRATA_VIDEO_MAX_BYTES` | Largest video a `serve` request may carry, in bytes. Default 134217728. |
+| `STRATA_VIDEO_FPS` | Gemma 4 `serve`: frames a second taken from a video. Default 4. |
+| `STRATA_VIDEO_MAX_TOKENS` | Gemma 4 `serve`: most tokens one video may take. Default half the context. |
