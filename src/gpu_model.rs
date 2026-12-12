@@ -279,6 +279,20 @@ struct DFlash2Selector {
     top_k: usize,
 }
 
+struct DSparkMarkov {
+    w1_ty: GgmlType,
+    w1_raw: Vec<u8>,
+    w2: GpuTensor,
+    rank: usize,
+    w1buf: Buf,
+    bias: Buf,
+    amax: Buf,
+    /// Dequantized DSpark confidence head: `conf_proj.weight` as `[n_embd + rank]` f32 + its bias.
+    /// `None` when the draft ships no confidence head. Feature per position:
+    /// `[normalized draft hidden(i); markov_w1[prev(i)]]`, conf = sigmoid(w · feat + b).
+    conf: Option<(Vec<f32>, f32)>,
+}
+
 impl DFlash2Selector {
     fn dequant_codebook_row(raw: &[u8], ty: GgmlType, tok: u32, rank: usize, dst: &mut [f32]) {
         let rb = ty.row_bytes(rank as u64);
@@ -485,6 +499,7 @@ struct DFlashGpu {
     step_swa: Buf,
     step_full: Buf,
     selector: Option<DFlash2Selector>,
+    markov: Option<DSparkMarkov>,
     /// Number of verified target tokens already committed into `layers[*].kc/vc`.
     pos: usize,
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
@@ -494,6 +509,8 @@ struct DFlashGpu {
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
+    /// Draft length that follows acceptance under `STRATA_DFLASH_GATE` (the #154 controller); unused otherwise.
+    gate: std::cell::Cell<DraftGate>,
 }
 
 struct Shortlist {
@@ -624,6 +641,38 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
         hits12 <= 2 && hits6 == 0
     };
     if low { 1 } else { k }
+}
+
+/// The acceptance gate's ceiling (`STRATA_DFLASH_GATE`): `--mtp` drafts, never more than the block can carry
+/// (`block_size - 1`).
+fn dflash_gate_max(k: usize, block_size: usize) -> usize {
+    k.min(block_size.saturating_sub(1))
+}
+
+/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
+/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
+/// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
+/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DraftGate { len: usize, pause: usize }
+
+impl DraftGate {
+    pub(crate) const PAUSE: usize = 16;
+
+    /// Tokens to draft this step, at most `max` (0: step without a draft).
+    pub(crate) fn take(&mut self, max: usize) -> usize {
+        if self.pause > 0 { self.pause -= 1; return 0; }
+        if self.len == 0 { self.len = max; }
+        self.len.min(max)
+    }
+
+    /// `accepted` of `drafted` draft tokens were taken.
+    pub(crate) fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
+        if drafted == 0 { return; }
+        if accepted == drafted { self.len = (drafted + 1).min(max); }
+        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
+        else if accepted == 0 { self.len = drafted - 1; }
+    }
 }
 
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
@@ -996,7 +1045,7 @@ impl<'a> GpuModel<'a> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
-            ensure!(k == 0, "MiniCPM5 currently requires --mtp 0");
+            ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
@@ -1219,7 +1268,46 @@ impl<'a> GpuModel<'a> {
                     });
                 }
                 let swa_cnt = dl_layers.iter().filter(|l| l.is_swa).count();
-                let short = build_shortlist(m, &*gpu, output.as_ref())?;
+                let markov = if dc.sample_from_anchor && m.w.get("dflash.markov_w1.weight").is_ok() && m.w.get("dflash.markov_w2.weight").is_ok() {
+                    let w1t = m.w.get("dflash.markov_w1.weight")?;
+                    let w2t = m.w.get("dflash.markov_w2.weight")?;
+                    anyhow::ensure!(w1t.ty == w2t.ty && w1t.cols == w2t.cols && w1t.rows == w2t.rows && w2t.rows == c.n_vocab,
+                        "DSpark markov weights: w1 {}x{} {}, w2 {}x{} {}, target vocab {}", w1t.cols, w1t.rows, w1t.ty.name(), w2t.cols, w2t.rows, w2t.ty.name(), c.n_vocab);
+                    let rank = w1t.cols;
+                    let conf = match m.w.get("dflash.conf_proj.weight") {
+                        Ok(ct) => {
+                            let mut cw = vec![0f32; ct.cols];
+                            let rb = ct.row_bytes();
+                            anyhow::ensure!(ct.rows == 1 && rb <= ct.data.len() && cw.len() == dc.n_embd + rank,
+                                "DSpark conf_proj.weight: {}x{} {}, expected {} features (n_embd {} + rank {})",
+                                ct.cols, ct.rows, ct.ty.name(), dc.n_embd + rank, dc.n_embd, rank);
+                            crate::quant::dequant_row(ct.ty, &ct.data[..rb], &mut cw);
+                            let cb = match m.w.get("dflash.conf_proj.bias") {
+                                Ok(bt) => {
+                                    anyhow::ensure!(bt.ty == GgmlType::F32 && bt.data.len() >= 4,
+                                        "DSpark conf_proj.bias: {} {} bytes", bt.ty.name(), bt.data.len());
+                                    f32::from_le_bytes(bt.data[..4].try_into().unwrap())
+                                }
+                                Err(_) => 0.0,
+                            };
+                            Some((cw, cb))
+                        }
+                        Err(_) => None,
+                    };
+                    Some(DSparkMarkov {
+                        w1_ty: w1t.ty,
+                        w1_raw: w1t.data.to_vec(),
+                        w2: up("dflash.markov_w2.weight")?,
+                        rank,
+                        w1buf: gpu.zeros::<f32>(rank)?,
+                        bias: gpu.zeros::<f32>(c.n_vocab)?,
+                        amax: gpu.zeros::<i32>(1)?,
+                        conf,
+                    })
+                } else { None };
+                // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
+                // logits: with a markov head the shortlist stays off.
+                let short = if markov.is_some() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 let selector = if dc.selector_rank > 0 {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
@@ -1239,13 +1327,15 @@ impl<'a> GpuModel<'a> {
                     TMAX * 2 * dc.conv_kernel_size * (dc.n_embd / dc.conv_group_size)
                 } else { 1 };
                 crate::detail!(
-                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}",
+                    "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}, markov_rank={}, conf_head={}",
                     if selector.is_some() { "2" } else { "" },
                     dc.n_layer,
                     dc.n_layer - swa_cnt,
                     dc.block_size,
                     dl_layers.first().map_or("?", |l| l.q.ty.name()),
                     dc.target_layer_ids,
+                    markov.as_ref().map_or(0, |mk| mk.rank),
+                    markov.as_ref().is_some_and(|mk| mk.conf.is_some()),
                 );
                 Some(DFlashGpu {
                     fc: up("dflash.fc.weight")?,
@@ -1274,6 +1364,7 @@ impl<'a> GpuModel<'a> {
                     step_swa: gpu.zeros::<i32>(2 * TMAX)?,
                     step_full: gpu.zeros::<i32>(2 * TMAX)?,
                     selector,
+                    markov,
                     pos: 0,
                     pend_ctx: 0,
                     short,
@@ -1281,6 +1372,7 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(has_short),
                     cur_block: std::cell::Cell::new(dc.block_size),
                     low_streak: std::cell::Cell::new(0),
+                    gate: std::cell::Cell::new(DraftGate::default()),
                     cfg: dc,
                 })
             } else { None }
@@ -1754,6 +1846,7 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
+            df.gate.set(DraftGate::default());
             for dl in &df.layers {
                 self.gpu.memset(&dl.kc[self.cur])?;
                 self.gpu.memset(&dl.vc[self.cur])?;
@@ -1821,6 +1914,7 @@ impl<'a> GpuModel<'a> {
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
+            df.gate.set(DraftGate::default());
         }
     }
 
@@ -3792,8 +3886,13 @@ impl<'a> GpuModel<'a> {
         }
 
         let n_draft = b_len - 1;
-        let x_draft = df.x.addr() + 4 * ne as u64;
-        let res_draft = if res != 0 { res + 4 * ne as u64 } else { 0 };
+        // A DSpark draft (markov head present => sample_from_anchor training) puts the first draft token at slot 0
+        // (the anchor position) and draft i+1 at mask slot i, so its logits start at row 0; classic DFlash skips the
+        // anchor slot and reads the mask slots from row 1. Gate on the markov head, not the raw metadata flag: the
+        // flag defaults to true when absent, which classic DFlash files also lack.
+        let row_off = if df.markov.is_some() { 0 } else { 4 * ne as u64 };
+        let x_draft = df.x.addr() + row_off;
+        let res_draft = if res != 0 { res + row_off } else { 0 };
         let out_w = self.output.as_ref().unwrap();
         let use_short = greedy && df.use_short.get() && df.short.is_some();
         let out_gemm = !use_short
@@ -3810,17 +3909,17 @@ impl<'a> GpuModel<'a> {
         if use_short {
             let sl = df.short.as_ref().unwrap();
             g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), n_draft)?;
-            if df.selector.is_none() {
+            if df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), n_draft, self.amax.addr())?;
             }
         } else if out_gemm {
             g.gemm_dense(out_w, n_draft, df.h.addr(), ne, self.logits.addr(), c.n_vocab, 0)?;
-            if greedy && df.selector.is_none() {
+            if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         } else {
             g.gemvq(out_w, df.h.addr(), ne, hq, self.logits.addr(), c.n_vocab, n_draft)?;
-            if greedy && df.selector.is_none() {
+            if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         }
@@ -3833,12 +3932,31 @@ impl<'a> GpuModel<'a> {
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
+        // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
+        // `--mtp` depth (and the block ladder) with a length that ramps on acceptance within the
+        // `--mtp` / block-size cap, and pauses drafting after a wholly rejected draft.
+        let gate_on = ov.is_none()
+            && std::env::var_os("STRATA_DFLASH_GATE").is_some_and(|v| v != "0");
+        // Warn once if gate is enabled but --mtp is 0 (gate would never draft)
+        if gate_on && self.k == 0 {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("warning: STRATA_DFLASH_GATE=1 requires --mtp > 0; gate will not draft without it");
+            }
+        }
         let max_k = self.tail().dflash.as_ref().map_or(0, |df| {
-            let blk = match ov {
-                Some(v) => v,
-                None => df.cur_block.get().min(self.k + 1),
-            };
-            blk.clamp(2, df.cfg.block_size) - 1
+            if gate_on {
+                let mut g = df.gate.get();
+                let d = g.take(dflash_gate_max(self.k, df.cfg.block_size));
+                df.gate.set(g);
+                d
+            } else {
+                let blk = match ov {
+                    Some(v) => v,
+                    None => df.cur_block.get().min(self.k + 1),
+                };
+                blk.clamp(2, df.cfg.block_size) - 1
+            }
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
@@ -3894,12 +4012,13 @@ impl<'a> GpuModel<'a> {
             }
             // Optional looped multi-step DFlash refinement (`STRATA_DFLASH_STEPS=2..4`): re-anchors the prefix of
             // the diffusion block with Pass-1 predicted embeddings and re-runs the shared 6-layer block drafter.
+            // Skipped for DSpark (markov head present) due to different row layout.
             let refine_steps = std::env::var("STRATA_DFLASH_STEPS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 4);
-            if greedy && refine_steps > 1 && k_eff >= 4 {
+            if greedy && refine_steps > 1 && k_eff >= 4 && df.markov.is_none() {
                 let ne_df = t_emb.len();
                 let short_ids = if use_short { df.short.as_ref().map(|s| s.ids.as_slice()) } else { None };
                 for pass in 1..refine_steps {
@@ -3970,32 +4089,76 @@ impl<'a> GpuModel<'a> {
             q_dists = sel_qdists;
         } else if greedy {
             let tail = self.tail();
-            let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
+            let mk = tail.dflash.as_ref().and_then(|d| d.markov.as_ref());
             let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
-            for x in am {
-                toks.push(short_ids.map_or(x as u32, |ids| ids[x as usize]));
+            if let Some(mk) = mk {
+                // Confidence-head gating (llama.cpp's --spec-draft-p-min, greedy only): gate each proposed
+                // position on sigmoid(conf_proj·[h(i); markov_w1[prev(i)]] + b) and truncate the block below
+                // the threshold. h = the draft's normalized hidden rows the logits came from (read back once
+                // per step); STRATA_DFLASH_PMIN=0 (default) keeps the gate off.
+                let p_min = std::env::var("STRATA_DFLASH_PMIN").ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let conf_h = if p_min > 0.0 && mk.conf.is_some() {
+                    let df = tail.dflash.as_ref().unwrap();
+                    Some(tail.gpu.get::<f32>(&df.h, 0, k_eff * t_emb.len())?)
+                } else {
+                    None
+                };
+                let mut prev = t;
+                let mut row = vec![0f32; mk.rank];
+                for i in 0..k_eff {
+                    let rb = mk.w1_ty.row_bytes(mk.rank as u64);
+                    let off = prev as usize * rb;
+                    crate::quant::dequant_row(mk.w1_ty, &mk.w1_raw[off..off + rb], &mut row);
+                    if let (Some(h), Some((cw, cb))) = (conf_h.as_ref(), mk.conf.as_ref()) {
+                        let ne_df = t_emb.len();
+                        let dot = cw.iter()
+                            .zip(h[i * ne_df..(i + 1) * ne_df].iter().chain(row.iter()))
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>();
+                        if 1.0 / (1.0 + (-(dot + cb)).exp()) < p_min {
+                            break;
+                        }
+                    }
+                    tail.gpu.put(&row, &mk.w1buf, 0)?;
+                    tail.gpu.gemvq(&mk.w2, mk.w1buf.addr(), mk.rank, 0, mk.bias.addr(), n_voc, 1)?;
+                    let row_ptr = tail.logits.addr() + (i * n_voc * 4) as u64;
+                    tail.gpu.add(row_ptr, mk.bias.addr(), n_voc)?;
+                    tail.gpu.argmax_rows(row_ptr, n_voc, 1, mk.amax.addr())?;
+                    let idx = tail.gpu.get::<i32>(&mk.amax, 0, 1)?[0] as u32;
+                    toks.push(idx);
+                    prev = idx;
+                }
+            } else {
+                let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
+                for x in am {
+                    toks.push(short_ids.map_or(x as u32, |ids| ids[x as usize]));
+                }
             }
         } else {
-            let tail = self.tail();
-            let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
-            if (out_mult - 1.0).abs() > 1e-6 {
-                for v in &mut raw { *v *= out_mult; }
-            }
-            q_dists.reserve(k_eff);
-            for row in raw.chunks_exact(n_voc) {
-                let (d_i, q_i) = smp.draft_dist(row)?;
-                toks.push(d_i);
-                q_dists.push(q_i);
-            }
+                // Sampling path: markov correction is not applied (greedy-only limitation).
+                // Rejection sampling still preserves losslessness, but acceptance will be below
+                // the author's greedy measurements when --temp > 0 on a DSpark file.
+                let tail = self.tail();
+                let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
+                if (out_mult - 1.0).abs() > 1e-6 {
+                    for v in &mut raw { *v *= out_mult; }
+                }
+                q_dists.reserve(k_eff);
+                for row in raw.chunks_exact(n_voc) {
+                    let (d_i, q_i) = smp.draft_dist(row)?;
+                    toks.push(d_i);
+                    q_dists.push(q_i);
+                }
         }
 
+        let k_prop = toks.len() - 1;
         let (n, next) = if greedy {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy(&toks, |am| (0..k_prop).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
             loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
+                if n == k_prop { break (n, smp.pick(&l[n])? as u32); }
                 match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
                     None => n += 1,
                     Some(x) => break (n, x as u32),
@@ -4003,20 +4166,28 @@ impl<'a> GpuModel<'a> {
             }
         };
 
-        self.drafts.0 += k_eff;
+        self.drafts.0 += k_prop;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
-        if ov.is_none()
+        if n < k_prop { self.rollback(start, n + 1)?; }
+        if gate_on
+            && let Some(df) = &self.tail().dflash
+        {
+            let cap = dflash_gate_max(self.k, df.cfg.block_size);
+            let mut g = df.gate.get();
+            g.feedback(k_prop, n, cap);
+            df.gate.set(g);
+        }
+        if !gate_on && ov.is_none()
             && let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
             if cur <= 8 {
-                if n >= 6 || n == k_eff {
+                if n >= 6 || n == k_prop {
                     df.cur_block.set(12.min(df.cfg.block_size));
                 }
                 df.low_streak.set(0);
             } else if cur <= 12 {
-                if n >= 9 || n == k_eff {
+                if n >= 9 || n == k_prop {
                     df.cur_block.set(16.min(df.cfg.block_size));
                     df.low_streak.set(0);
                 } else if n <= 4 {
@@ -4803,21 +4974,21 @@ impl<'a> GpuModel<'a> {
                     }
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
-                    ensure!(self.rows.is_empty() && nt == 1 && self.rope_offset == 0 && !self.mrope && kw == 0,
-                        "MiniCPM5 currently supports single-slot, non-speculative decode only");
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
                     g.batch(&mut || {
                         mv2(q, k, "qg", "kraw")?;
                         mv(v, "h", ne, "v", kv)?;
                         mv(gate, "h", ne, "q", nh * hd)
                     })?;
                     if use_rope {
-                        g.rope_neox(p("qg"), hd, nh, nh, c.n_rot, rope, c.rope_base)?;
-                        g.rope_neox(p("kraw"), hd, nkv, nkv, c.n_rot, rope, c.rope_base)?;
+                        g.rope_neox(p("qg"), hd, nt * nh, nh, c.n_rot, rope, c.rope_base)?;
+                        g.rope_neox(p("kraw"), hd, nt * nkv, nkv, c.n_rot, rope, c.rope_base)?;
                     }
-                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, 1, step, hd)?;
+                    g.kv_store(p("kraw"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     g.attn_decode_q(p("qg"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step,
-                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, 1, 0, 0, 0, 0, 0)?;
-                    g.sigmoid_mul(p("att"), p("q"), nh * hd)?;
+                        nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
+                    g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
@@ -5308,8 +5479,8 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, GpuModel, split_ends, split_shares, tally,
-        KV_START,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, DraftGate, GpuModel,
+        split_ends, split_shares, tally, KV_START,
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -5531,6 +5702,37 @@ mod tests {
         // Partial MoE, EAGLE3 keeps its own threshold.
         assert!(adaptive_pause_after_miss(3, 1, true, true));
         assert!(!adaptive_pause_after_miss(4, 1, true, true));
+    }
+
+    #[test]
+    fn dflash_gate_ramps_down_to_a_pause_and_back() {
+        // The cap: --mtp drafts, never more than the 7-token DSpark block can carry (block_size - 1).
+        assert_eq!(dflash_gate_max(6, 7), 6);
+        assert_eq!(dflash_gate_max(4, 7), 4);
+        assert_eq!(dflash_gate_max(15, 7), 6);
+        let mut g = DraftGate::default();
+        assert_eq!(g.take(dflash_gate_max(6, 7)), 6); // cold start drafts the full cap
+        g.feedback(6, 6, 6); // taken whole: holds the cap
+        assert_eq!(g.take(6), 6);
+        g.feedback(6, 0, 6); // nothing taken: one shorter
+        assert_eq!(g.take(6), 5);
+        g.feedback(5, 3, 6); // partial accept: unchanged
+        assert_eq!(g.take(6), 5);
+        g.feedback(5, 0, 6);
+        assert_eq!(g.take(6), 4);
+        g.feedback(4, 0, 6);
+        assert_eq!(g.take(6), 3);
+        g.feedback(3, 0, 6);
+        assert_eq!(g.take(6), 2);
+        g.feedback(2, 0, 6);
+        assert_eq!(g.take(6), 1);
+        g.feedback(1, 0, 6); // a single rejected draft pauses drafting
+        for _ in 0..DraftGate::PAUSE {
+            assert_eq!(g.take(6), 0);
+        }
+        assert_eq!(g.take(6), 1); // then it tries one again
+        g.feedback(1, 1, 6); // accepted: ramps back
+        assert_eq!(g.take(6), 2);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the

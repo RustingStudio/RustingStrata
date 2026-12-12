@@ -475,6 +475,7 @@ impl<'a> Model<'a> {
                 let conv_group_size = u("dflash.conv_group_size").unwrap_or(0);
                 let selector_rank = u("dflash.selector_rank").unwrap_or(0);
                 let selector_top_k = u("dflash.selector_top_k").unwrap_or(0);
+                let sample_from_anchor = !matches!(ag.meta.get("dflash.sample_from_anchor"), Some(crate::gguf::Value::Bool(false)));
                 let target_layer_ids = ag.meta.get("dflash.target_layers").and_then(|v| v.as_arr())
                     .context("dflash.target_layers")?
                     .iter().map(|v| {
@@ -507,6 +508,7 @@ impl<'a> Model<'a> {
                     conv_group_size,
                     selector_rank,
                     selector_top_k,
+                    sample_from_anchor,
                 });
                 crate::say!(
                     "note: loaded standalone DFlash{} draft model (layers={n_layer}, block={block_size}, mask={mask_token_id}, target_layers={target_layer_ids:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff})",
