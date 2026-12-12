@@ -82,6 +82,10 @@ pub struct Gpu {
     idx_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
+    /// Scratch of the multi-block QSA selection (`qsa_sel_*` in kernels.cu): `QSEL_ROW` ints for each of `QSEL_ROWS`
+    /// rows. Made zeroed with the backend, because a step cannot allocate while its graph records, and the kernels
+    /// rely on the histograms in it being zero between calls (`qsa_sel_write` clears them again).
+    qsel: Buf,
     /// Recorded graphs by `Backend::graph` key.
     graphs: Mutex<HashMap<u64, Graph>>,
     /// Set when a capture or instantiate on this device failed for want of memory: captures are then skipped here and
@@ -542,6 +546,8 @@ impl Gpu {
         }
         // argmax_part writes an int2 (8 bytes) per partial: AMAX_PARTS per row, up to 64 rows.
         let am_buf = alloc_raw(&hip, None, 64 * AMAX_PARTS * 8)?;
+        let qsel = alloc_raw(&hip, None, QSEL_ROWS * QSEL_ROW * 4)?;
+        hip.check(unsafe { (hip.memset_async)(qsel.addr() as *mut c_void, 0, qsel.len(), stream) }, "hipMemsetAsync(qsel)")?;
         // Pinned ring for large host-to-device copies.
         let mut host: *mut c_void = std::ptr::null_mut();
         hip.check(unsafe { (hip.host_malloc)(&mut host, RING, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) }, "hipHostMalloc(ring)")?;
@@ -558,7 +564,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
@@ -863,6 +869,11 @@ impl Gpu {
         let group = nh / nkv;
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
+        // Fewer blocks than CUs: half the heads a block, once. The kernel is bound by a CU's ALUs, not by the reads
+        // (two blocks then read each K/V row), and each head's sums do not depend on its block, so the output keeps
+        // its bits. gfx1100 (96 CUs), 16 heads on 2 KV heads of 256, one token, 8 against 4 heads a block: 58 and
+        // 58 us at 4K positions, 177 and 144 at 32K, 1048 and 861 at 229K. Halving again loses (1500 us at 229K).
+        let g = if g >= 2 && nh / g * nt * ns < self.n_cu() { g / 2 } else { g };
         let pz = (nh * ns * (hd + 2)) as i32;
         if gq_min != 0 {
             launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32),
@@ -988,6 +999,20 @@ impl Event {
 impl Drop for Event {
     fn drop(&mut self) { unsafe { (self.hip.event_destroy)(self.ev) }; }
 }
+
+/// `Backend::qsa_par_min`. The default is every step whose rows select at all: gfx1100, score and select in a graph
+/// replay, 1 row, `qsa_select` against the chain: 24.0 and 22.2 us at 640 pooled keys, 24.8 and 22.9 at 2K, 81.9 and
+/// 41.3 at 32K, 119.0 and 53.2 at 57K (3 rows: 169.6 and 99.7). The chain's own time is flat, 5 launches and about
+/// 6 us of work. `STRATA_QSA_PAR=N` asks for the chain from N positions on, `STRATA_QSA_PAR=0` never.
+static QSA_PAR: LazyLock<usize> = LazyLock::new(|| match std::env::var("STRATA_QSA_PAR").ok().and_then(|v| v.trim().parse().ok()) {
+    Some(0) => usize::MAX,
+    Some(n) => n,
+    None => 1,
+});
+/// kernels.cu's `QSEL_G` and `QSEL_ROW`, and the rows a call of the chain may have.
+const QSEL_G: usize = 256;
+const QSEL_ROW: usize = 3 * 2048 + 8 + 2 * QSEL_G;
+const QSEL_ROWS: usize = 8;
 
 /// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
 const GRAPHS_MAX: usize = 32;
@@ -1128,7 +1153,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write"].map(String::from));
     v
 }
 
@@ -1876,8 +1901,37 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+    fn qsa_par_min(&self) -> usize { *QSA_PAR }
+
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, par: bool) -> anyhow::Result<()> {
+        // A decode or verify step (one CTA row): about 2 blocks per CU, as `rpw_dense` sizes a GEMV. The kernel's warps
+        // stride by the grid width, so the scores are the same; 64 blocks leave a third of a 96-CU card idle
+        // (gfx1100, 57K pooled keys: 90 us at 64 blocks, 51 at 192). More rows keep 64.
+        let gx = if rows <= 8 { 2 * self.n_cu() as u32 } else { 64 };
+        // A prefill chunk scores with `qsa_score_s`, as on CUDA: one scatter sum for 8 rows' heads instead of a warp sum
+        // each. The scores are `qsa_score`'s to the bit (both call `qsa_dot4`, and `-ffp-contract=on` compiles it the
+        // same way in both). 8 rows a block, where CUDA takes 16: gfx1100, prefill at 229K positions, 2032 tok/s with
+        // `qsa_score`, 2410 at 8 rows, 2349 at 16, 2328 at 24, 2236 at 32. At 32K 2955, 3036 at 8 and 3025 at 16.
+        const R: usize = 8;
+        if rows >= 16 {
+            launch!(self, "qsa_score_s", cfg((64, rows.div_ceil(R) as u32), 256, (R * 4 * 128 * 4) as u32), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32, R as i32);
+        } else {
+            launch!(self, "qsa_score", cfg((gx, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        if par && mw == 0 && rows <= QSEL_ROWS {
+            // One 1024-thread block fills a workgroup processor (2 CUs), and a launch with more blocks than the card
+            // has of those gets much slower: gfx1100 (48), 57K pooled keys, score and select in a graph replay, 1 row
+            // 50 us at 48 slices and 93 at 96, 3 rows 99 us at 16 slices and 145 at 32. Fewer slices cost little
+            // (1 row at 8: 53 us), because the chain is 5 launches of 2.7 us before any work.
+            let gx = (self.n_cu() / 2 / rows).clamp(1, QSEL_G);
+            let (c, scr) = (cfg((gx as u32, rows as u32), 1024, 0), self.qsel.addr());
+            for d in 0..3 {
+                launch!(self, "qsa_sel_hist", c, score, scr, step, r0 as i32, nbs as i32, top as i32, win as i32, d as i32);
+            }
+            launch!(self, "qsa_sel_count", c, score, scr, step, r0 as i32, nbs as i32, top as i32, win as i32);
+            launch!(self, "qsa_sel_write", c, score, sel, scr, step, r0 as i32, nbs as i32, top as i32, sst as i32, win as i32);
+            return Ok(());
+        }
         launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
     }

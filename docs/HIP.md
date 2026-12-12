@@ -360,6 +360,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
+| `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
