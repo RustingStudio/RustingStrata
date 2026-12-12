@@ -22,6 +22,7 @@ const SUBMIT_BYTES: usize = 4 << 20;
 const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
+    ("topk_rows", include_bytes!("spv/topk_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
     ("attn_merge", include_bytes!("spv/attn_merge.spv")),
@@ -1539,6 +1540,38 @@ impl Backend for Vk {
         self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
         self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
     }
+    fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        const PARTS: usize = 32;
+        const MAX_K: usize = 32;
+        const MAX_ROWS: usize = 32;
+        const PART_OFF: usize = 65536;
+        if k == 0 || k > n || k > MAX_K || rows == 0 || rows > MAX_ROWS || n == 0 || n > i32::MAX as usize {
+            return Ok(None);
+        }
+        let n_out = rows * k;
+        if n_out * 8 > PART_OFF || PART_OFF + rows * PARTS * k * 8 > XQ {
+            return Ok(None);
+        }
+        let out = self.1.addr();
+        let part = out + PART_OFF as u64;
+        self.run("topk_rows", &[0, 0], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
+        self.run("topk_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
+        let mut raw = [[0i32; 2]; MAX_ROWS * MAX_K];
+        let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
+        self.dtoh(&self.1, 0, dst)?;
+        let mut res = Vec::with_capacity(n_out);
+        for &[vb, idx] in &raw[..n_out] {
+            if idx < 0 || (idx as usize) >= n {
+                return Ok(None);
+            }
+            let v = f32::from_bits(vb as u32);
+            if !v.is_finite() {
+                return Ok(None);
+            }
+            res.push((idx as u32, v));
+        }
+        Ok(Some(res))
+    }
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
     }
@@ -1962,6 +1995,45 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn topk_rows_shared_memory_fits_16kb() {
+        for final_pass in [0u32, 1] {
+            let smem = spv_smem::shared_bytes("topk_rows", &[0, final_pass], 0).unwrap();
+            assert!(smem <= 16384, "topk_rows pass {final_pass} needs {smem} bytes of shared memory");
+        }
+    }
+
+    #[test]
+    fn vulkan_topk_rows_matches_cpu() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let n = 248_320usize;
+        let rows = 4usize;
+        let k = 32usize;
+        let mut data = vec![0f32; rows * n];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for v in &mut data {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 20.0 - 10.0;
+        }
+        // Row 1: deliberate ties
+        data[n + 500] = 15.0; data[n + 100] = 15.0; data[n + 90000] = 15.0;
+        // Row 2: adversarial — 14 top entries all mapped to thread 0 in workgroup 0 (i = 256 * 32 * m)
+        for m in 0..14 { data[2 * n + m * 256 * 32] = 50.0 - m as f32 * 0.25; }
+        let buf = vk.alloc(rows * n * 4).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        vk.htod(bytes, &buf, 0).unwrap();
+        let got = vk.topk_rows(buf.addr(), n, rows, k).unwrap().expect("Some topk");
+        assert_eq!(got.len(), rows * k);
+        for r in 0..rows {
+            let row = &data[r * n..(r + 1) * n];
+            let mut idx: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let expect = &idx[..k];
+            let actual = &got[r * k..(r + 1) * k];
+            assert_eq!(actual, expect, "row {r} mismatch");
+        }
     }
 }
 
