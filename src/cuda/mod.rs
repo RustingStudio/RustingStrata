@@ -18,12 +18,12 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 98] = [
+pub(crate) const KERNELS: [&str; 99] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
-    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_merge", "ink_attn_merge_ws",
+    "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
 
@@ -250,7 +250,7 @@ pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_s
 /// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`. The K and V halves may differ.
 fn parse_kv_mode(s: &str) -> u32 {
     match s {
-        "q2" => 3, "q4" => 2, "q8" => 1,
+        "q2" => 3, "q4" => 2, "q5" => 7, "q8" => 1,
         "turbo4" | "turboquant" | "4" => 4,
         "turbo3" | "3" => 5,
         "turbo2" | "2" => 6,
@@ -297,6 +297,8 @@ pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
     match m {
         1 => n * 17 / 32,
         2 | 4 | 6 => n * 9 / 32,
+        7 => n * 11 / 32,
+        8 => n * 3 / 8,
         5 => {
             let hd = hd.max(1);
             3 * n / 16 + (n / hd) * hd.div_ceil(128)
@@ -308,6 +310,8 @@ pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
 
 /// `--kv q8`: KV cache rows in ggml q8_0 form (`kv_mode() == 1`).
 pub fn kv_q8() -> bool { kv_mode() == 1 }
+
+pub fn kv_turbo(mode: u32) -> bool { mode >= 4 && mode < 7 }
 
 /// Backends without per-side K/V formats only handle a symmetric legacy layout. `kv_mode()` reports 10 for a
 /// mixed layout, which would otherwise pass a `<= 3` guard and reach an `unreachable!` in the size helpers.
@@ -445,7 +449,7 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 
 /// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4 and q2 (0 to 3) as stored. The turbo
 /// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
-pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
+pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { (k_mode < 4 || k_mode == 7) && (v_mode < 4 || v_mode == 7) }
 
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
 /// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
@@ -1282,14 +1286,15 @@ impl Gpu {
 }
 
 /// The decode attention entry point and its key positions per block, for the cache mode `kv_mode` (0 = f16, 2 = q4,
-/// 10 = K and V in different formats): at head_dim 128 an f16 and a q4 cache each have a kernel that scores a 128-key
-/// tile a block (`tile`: the fast kernels are on and `STRATA_DS_ATTN_OLD` is not set), the scalar one takes 64 keys
-/// and every format. A 128-key kernel keeps the relative-bias row in 32 shared floats, so a wider `nr` uses the
-/// scalar kernel. Pure so a CPU test can pin the choice.
+/// 7 = q5, 10 = K and V in different formats): at head_dim 128 an f16, a q4 and a q5 cache each have a kernel that
+/// scores a 128-key tile a block (`tile`: the fast kernels are on and `STRATA_DS_ATTN_OLD` is not set), the scalar one
+/// takes 64 keys and every format. A 128-key kernel keeps the relative-bias row in 32 shared floats, so a wider `nr`
+/// uses the scalar kernel. Pure so a CPU test can pin the choice.
 pub(crate) fn ink_attn_pick(kv_mode: u32, tile: bool, hd: usize, nr: usize) -> (&'static str, usize) {
     match kv_mode {
         0 if tile && hd == 128 && nr <= 32 => ("ink_attn_128", 128),
         2 if tile && hd == 128 && nr <= 32 => ("ink_attn_128_q4", 128),
+        7 if tile && hd == 128 && nr <= 32 => ("ink_attn_128_q5", 128),
         _ => ("ink_attn", 64),
     }
 }
@@ -2539,7 +2544,7 @@ impl Backend for Gpu {
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each warp quantizes one 32-value block of one row.
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+        if kv_turbo(self.kv_k_mode) || kv_turbo(self.kv_v_mode) {
             anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
             launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0),
                 k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
@@ -2758,6 +2763,7 @@ mod tests {
         super::nvrtc::cubin(&super::source(1, 1, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(2, 2, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
+        super::nvrtc::cubin(&super::source(7, 7, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q5 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
         let fma = super::device_source(0, 0, false, true);
@@ -2905,8 +2911,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 596);
-        assert_eq!(sm70.len(), 524);
+        assert_eq!(sm80.len(), 597);
+        assert_eq!(sm70.len(), 525);
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
             sm70.iter().filter(|n| n.starts_with("gemmi")).collect::<Vec<_>>());
@@ -2919,7 +2925,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 572);
+        assert_eq!(tu11x.len(), 573);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -3167,6 +3173,7 @@ mod tests {
         assert_eq!(flags.prefill_kernel(0, 64, 4, 1, 0), P::Shared);
         flags.fast = true;
         assert_eq!(flags.decode_kernel(2, 128, 32), ("ink_attn_128_q4", 128));
+        assert_eq!(flags.decode_kernel(7, 128, 32), ("ink_attn_128_q5", 128));
         assert_eq!(flags.decode_kernel(0, 128, 32), ("ink_attn_128", 128));
         assert_eq!(flags.decode_kernel(0, 128, 40), ("ink_attn", 64));
         assert_eq!(flags.prefill_kernel(0, 128, 4, 1, 0), P::KeyParallel16);
@@ -3180,16 +3187,19 @@ mod tests {
     }
 
 
-    /// The 128-key decode attention is for head_dim 128, a relative-bias row of at most 32 and an f16 or a q4 cache
-    /// (K and V both); every other cache format, a mixed one included, and the old-kernel settings keep `ink_attn`.
+    /// The 128-key decode attention is for head_dim 128, a relative-bias row of at most 32 and an f16, a q4 or a q5
+    /// cache (K and V both); every other cache format, a mixed one included, and the old-kernel settings keep
+    /// `ink_attn`.
     #[test]
     fn ink_attn_pick_by_cache_format() {
         let scalar = ("ink_attn", 64);
         assert_eq!(super::ink_attn_pick(0, true, 128, 16), ("ink_attn_128", 128));
         assert_eq!(super::ink_attn_pick(2, true, 128, 16), ("ink_attn_128_q4", 128));
         assert_eq!(super::ink_attn_pick(2, true, 128, 32), ("ink_attn_128_q4", 128));
+        assert_eq!(super::ink_attn_pick(7, true, 128, 16), ("ink_attn_128_q5", 128));
+        assert_eq!(super::ink_attn_pick(7, true, 128, 32), ("ink_attn_128_q5", 128));
         for kv in [1, 3, 4, 5, 6, 10] { assert_eq!(super::ink_attn_pick(kv, true, 128, 16), scalar, "kv mode {kv}"); }
-        for kv in [0, 2] {
+        for kv in [0, 2, 7] {
             assert_eq!(super::ink_attn_pick(kv, false, 128, 16), scalar, "kv mode {kv}: one card, or STRATA_DS_ATTN_OLD");
             assert_eq!(super::ink_attn_pick(kv, true, 64, 16), scalar, "kv mode {kv}: head_dim 64");
             assert_eq!(super::ink_attn_pick(kv, true, 128, 40), scalar, "kv mode {kv}: nr 40");

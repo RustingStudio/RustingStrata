@@ -200,6 +200,10 @@ fn cache_key(src: &str, arch: &str, rtc: &str) -> u64 {
     h.finish()
 }
 
+fn turbo(mode: u32) -> bool {
+    mode >= 4 && mode < 7
+}
+
 impl Gpu {
     /// Refuses, past the `--vram-margin` floor, before `hipMalloc` would take the VRAM the desktop needs: the driver
     /// hands out the last megabytes, and the compositor then fails to pin its framebuffer. `mem_info` counts what
@@ -1814,7 +1818,7 @@ impl Backend for Gpu {
         // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
         // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
         // dispatch as HSA_STATUS_ERROR_INVALID_ALLOCATION).
-        let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
+        let stat = if turbo(self.kv_v_mode) { 2 * 4 * 128 * 4 } else { 0 };
         anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, 0i32);  // no tile skip on HIP
@@ -1826,7 +1830,7 @@ impl Backend for Gpu {
     fn attn_prefill_m_at(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize,
                          scale: f32, qm: u64, mw: usize, sink: u64, win: usize, pos: usize) -> anyhow::Result<()> {
         if self.blas.is_some() && !ATT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
-            && self.kv_k_mode < 4 && self.kv_v_mode < 4
+            && !turbo(self.kv_k_mode) && !turbo(self.kv_v_mode)
             && sink == 0 && win == 0 && hd % 8 == 0 && nh % nkv == 0 && t >= 8 && pos + t <= ATT_DENSE_MAX {
             match self.attn_prefill_blas(q, kc, vc, qg, out, t, pos, nh, nkv, hd, scale, qm, mw) {
                 Ok(()) => return Ok(()),
@@ -2001,7 +2005,7 @@ impl Backend for Gpu {
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+        if turbo(self.kv_k_mode) || turbo(self.kv_v_mode) {
             anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
             launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
         } else {

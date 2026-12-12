@@ -968,7 +968,7 @@ impl Vk {
     /// rms_norm with rope and (kc, or kvt with v) the K/V store; see rms_norm.comp.
     fn rope_rows(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64, kvt: u64) -> anyhow::Result<()> {
         if kc != 0 || (kvt != 0 && v != 0) {
-            let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+            let turbo = crate::cuda::kv_turbo(self.0.kv_k_mode) || crate::cuda::kv_turbo(self.0.kv_v_mode);
             ensure!(!turbo || n % 128 == 0, "turbo KV cache: head_dim {n} is not a multiple of 128");
         }
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
@@ -1816,7 +1816,7 @@ impl Backend for Vk {
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each subgroup quantizes one 32-value block of one row.
         ensure!((self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+        let turbo = crate::cuda::kv_turbo(self.0.kv_k_mode) || crate::cuda::kv_turbo(self.0.kv_v_mode);
         ensure!(!turbo || hd % 128 == 0, "turbo KV cache: head_dim {hd} is not a multiple of 128");
         self.run("kv_store", &[], [(n * t).div_ceil(256), 1, 1], &[&k, &v, &kc, &vc, &step, &(n as u32), &((n * t) as u32), &(hd as u32)])
     }
@@ -1954,4 +1954,3 @@ mod tests {
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
     }
 }
-

@@ -13,6 +13,7 @@ layout(constant_id = 13) const bool RCP_D = false;
 #define LANE (W64 ? (gl_SubgroupInvocationID & 31u) : gl_SubgroupInvocationID)
 #define WARP (W64 ? (gl_SubgroupID * (gl_SubgroupSize / 32u) + gl_SubgroupInvocationID / 32u) : gl_SubgroupID)
 #define NWARPS ((gl_WorkGroupSize.x + 31u) / 32u)
+#define TURBO(N) (N >= 4u && N < 7u)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
@@ -283,7 +284,7 @@ void quant_x(F32 x, uint xo, uint n, F32 w, float sc, F32 u, U32 q, uint qo, F32
 
 // Mode-dispatched entry points. The *_k / *_v wrappers keep the non-turbo half bit-identical in mixed layouts.
 void kv_put_ex(U16 c, uint e, uint hd, float x, float norm, bool valid, uint mode, uint bits) {
-    if (mode >= 4u) { tq_put(c, e, hd, x, norm, valid, bits, ((e / hd) & 7u) * 8u + ((e % hd) >> 7u)); return; }
+    if (mode >= 4u && mode < 7u) { tq_put(c, e, hd, x, norm, valid, bits, ((e / hd) & 7u) * 8u + ((e % hd) >> 7u)); return; }
     if (!valid) return;
     kv_put(c, e, hd, x, mode);
 }
@@ -293,9 +294,9 @@ void kv_put_tq_which(U16 c, uint e, uint hd, float x, float norm, bool valid, ui
     uint m = which == 0u ? KV_MODE : VKV_MODE, b = which == 0u ? TQ_KBITS : TQ_VBITS;
     kv_put_ex(c, e, hd, x, norm, valid, m, b);
 }
-float ldkv_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
-float ldkv_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
-uint ldkv2_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
-uint ldkv2_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
-uvec2 ldkv4_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
-uvec2 ldkv4_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }
+float ldkv_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
+float ldkv_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
+uint ldkv2_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
+uint ldkv2_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
+uvec2 ldkv4_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
+uvec2 ldkv4_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }
