@@ -174,6 +174,175 @@ impl Sampler {
         if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
     }
 
+    /// Applies repeat, presence, frequency, DRY, and `limit` penalties in place (zero logit-vector clone).
+    pub fn apply_penalties_mut(&self, logits: &mut [f32]) {
+        if !self.in_tool {
+            let dry = self.dry_penalties();
+            let n = usize::try_from(self.last_n).unwrap_or(usize::MAX);
+            let rep = self.repeat != 1.0;
+            let pf = self.presence != 0.0 || self.frequency != 0.0;
+            if rep || pf {
+                let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
+                last.sort_unstable();
+                for c in last.chunk_by(|a, b| a == b) {
+                    let Some(x) = logits.get_mut(c[0]) else { continue };
+                    if rep { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
+                    if pf { *x -= self.presence + self.frequency * c.len() as f32; }
+                }
+            }
+            for (t, p) in dry {
+                if let Some(x) = logits.get_mut(t) { *x -= p; }
+            }
+        }
+        if let Some(c) = &self.limit { c.apply(logits, self.temp <= 0.0); }
+    }
+
+    /// Breaker-ignoring cycle detector for greedy anti-loop guard: returns every token that followed
+    /// an earlier occurrence of the last `CYCLE_LEN` (8) tokens inside the recent history window.
+    pub fn repeat_cycle_tokens(&self) -> Vec<usize> {
+        const CYCLE_LEN: usize = 8;
+        const CYCLE_WIN: usize = 2048;
+        if self.in_tool || self.dry_mult <= 0.0 { return vec![]; }
+        let h = &self.hist[self.hist.len().saturating_sub(CYCLE_WIN)..];
+        let n = h.len();
+        if n < CYCLE_LEN * 2 { return vec![]; }
+        let pat = &h[n - CYCLE_LEN..];
+        let last = pat[CYCLE_LEN - 1];
+        let mut out = Vec::new();
+        for i in (CYCLE_LEN - 1)..(n - CYCLE_LEN) {
+            if h[i] == last && &h[i + 1 - CYCLE_LEN..=i] == pat {
+                let nxt = h[i + 1];
+                if !out.contains(&nxt) { out.push(nxt); }
+            }
+        }
+        out
+    }
+
+    /// True when a greedy step (`temp <= 0`) has active DRY or cycle-repeat hits and must verify with penalties.
+    pub fn greedy_guard_active(&self) -> bool {
+        if self.in_tool || self.dry_mult <= 0.0 { return false; }
+        !self.dry_penalties().is_empty() || !self.repeat_cycle_tokens().is_empty()
+    }
+
+    /// In-place `pick` (zero logit-vector clone). When `temp <= 0` and a repeat cycle is active,
+    /// strongly penalizes the repeating continuation tokens and breaks the cycle cleanly.
+    pub fn pick_mut(&mut self, logits: &mut [f32]) -> anyhow::Result<usize> {
+        let i = if self.temp <= 0.0 {
+            let cyc = self.repeat_cycle_tokens();
+            self.apply_penalties_mut(logits);
+            for &t in &cyc {
+                if let Some(x) = logits.get_mut(t) { *x -= 12.0; }
+            }
+            if !cyc.is_empty() {
+                // Break multi-line/exact greedy cycles cleanly using mild temperature sampling on this token only.
+                let old_t = self.temp;
+                self.temp = 0.6;
+                let c = self.cands(logits);
+                let picked = self.draw(&c);
+                self.temp = old_t;
+                picked?
+            } else {
+                let i = argmax(logits);
+                anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
+                i
+            }
+        } else if let Some(c) = self.limit.take() {
+            self.apply_penalties_mut(logits);
+            c.add_bias(logits);
+            let mut i = self.draw(&self.cands(logits));
+            if !matches!(i, Ok(t) if c.allows(t as u32)) {
+                c.mask(logits);
+                i = self.draw(&self.cands(logits));
+            }
+            self.limit = Some(c);
+            i?
+        } else {
+            self.apply_penalties_mut(logits);
+            let c = self.cands(logits);
+            self.draw(&c)?
+        };
+        self.note(i);
+        Ok(i)
+    }
+
+    /// True when GPU top-`k_gpu` logits are mathematically guaranteed to be bit-exact (modulo dynamic DRY count check).
+    pub fn can_use_topk(&self, k_gpu: usize) -> bool {
+        self.temp > 0.0
+            && self.limit.is_none()
+            && self.top_k > 0
+            && self.top_k <= k_gpu
+            && self.repeat == 1.0
+            && self.presence == 0.0
+            && self.frequency == 0.0
+    }
+
+    /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
+    /// Returns `None` if DRY penalized more tokens than the `k_gpu - top_k` headroom or a logit is non-finite
+    /// (caller falls back to full logits).
+    fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
+        if !self.can_use_topk(topk.len()) { return None; }
+        if !topk.iter().all(|&(_, l)| l.is_finite()) { return None; }
+        let dry = if self.in_tool { Vec::new() } else { self.dry_penalties() };
+        if self.top_k + dry.len() > topk.len() || dry.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) { return None; }
+        let mut adj: Vec<(usize, f32)> = topk.iter().map(|&(id, mut l)| {
+            let iu = id as usize;
+            for &(dt, dp) in &dry {
+                if dt == iu { l -= dp; break; }
+            }
+            (iu, l)
+        }).collect();
+        let m = adj.iter().fold(f32::NEG_INFINITY, |a, &(_, x)| a.max(x));
+        let lo = m - 21.0 * self.temp;
+        let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
+            .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if self.top_k > 0 { c.truncate(self.top_k); }
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut n) = (0.0, c.len());
+        for (j, x) in c.iter().enumerate() {
+            acc += x.1;
+            if acc >= self.top_p * total { n = j + 1; break; }
+        }
+        c.truncate(n);
+        if self.min_p > 0.0 {
+            let w = self.min_p.powf(1.0 / self.temp);
+            c.retain(|x| x.1 >= w);
+        }
+        Some(c)
+    }
+
+    /// Exact `pick` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits).
+    pub fn pick_topk(&mut self, topk: &[(u32, f32)]) -> anyhow::Result<Option<usize>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        let i = self.draw(&c)?;
+        self.note(i);
+        Ok(Some(i))
+    }
+
+    /// Exact speculative `accept` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits;
+    /// `Ok(Some(None))` = draft accepted; `Ok(Some(Some(x)))` = rejected, draw `x`).
+    pub fn accept_topk(&mut self, topk: &[(u32, f32)], d: usize) -> anyhow::Result<Option<Option<usize>>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(Some(None)); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(Some(x)))
+    }
+
+    /// In-place speculative sampling `accept` (zero logit-vector clone).
+    pub fn accept_mut(&mut self, logits: &mut [f32], d: usize) -> anyhow::Result<Option<usize>> {
+        self.apply_penalties_mut(logits);
+        let c = self.cands(logits);
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(x))
+    }
+
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
     /// Without them a quantized model that samples greedily (or nearly) falls into loops it never leaves.
     fn penalized(&self, logits: &[f32]) -> Option<Vec<f32>> {
@@ -213,16 +382,19 @@ impl Sampler {
         let brk = |t: usize| self.dry_breakers.get(t).copied().unwrap_or(false);
         let last = h[n - 1];
         if brk(last) { return vec![]; }
+        let min_len = self.dry_allowed.max(1);
         let mut best: std::collections::HashMap<usize, usize> = Default::default();
         for i in 0..n - 1 {
             if h[i] != last { continue; }
             let mut len = 1;
             while len < DRY_MAX_MATCH && len <= i && !brk(h[i - len]) && h[i - len] == h[n - 1 - len] { len += 1; }
-            let e = best.entry(h[i + 1]).or_insert(0);
-            *e = (*e).max(len);
+            if len >= min_len {
+                let e = best.entry(h[i + 1]).or_insert(0);
+                *e = (*e).max(len);
+            }
         }
-        best.into_iter().filter(|&(_, len)| len >= self.dry_allowed.max(1))
-            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - self.dry_allowed.max(1)) as i32))).collect()
+        best.into_iter()
+            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - min_len) as i32))).collect()
     }
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
@@ -407,5 +579,70 @@ mod tests {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
         }
+    }
+
+    #[test]
+    fn topk_sampling_matches_full_vocab() {
+        let n = 4096usize;
+        let k_gpu = 32usize;
+        let mut logits = vec![0f32; n];
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for v in &mut logits {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 16.0 - 8.0;
+        }
+        // Inject deliberate ties near the top.
+        logits[50] = 11.5; logits[12] = 11.5; logits[900] = 11.5;
+        let mut ranked: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let topk = &ranked[..k_gpu];
+
+        // History with 3 DRY hits on top tokens (20 + 3 <= 32, well inside headroom).
+        let hist = vec![100, 101, 102, 50, 200, 100, 101, 102, 12, 201, 100, 101, 102, 900, 202, 100, 101, 102];
+        for (temp, top_k, top_p, min_p) in [(0.6, 20, 0.95, 0.0), (0.8, 20, 0.9, 0.05), (1.0, 28, 1.0, 0.01)] {
+            let make = || Sampler {
+                temp, top_k, top_p, min_p, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+                hist: hist.clone(), ..Sampler::greedy()
+            };
+            let mut s_full = make();
+            let mut s_mut = make();
+            let mut s_topk = make();
+            let mut l_mut = logits.clone();
+            assert_eq!(s_topk.pick_topk(topk).unwrap(), Some(s_full.pick(&logits).unwrap()));
+            assert_eq!(s_mut.pick_mut(&mut l_mut).unwrap(), s_topk.hist.last().copied().unwrap());
+
+            // Also verify speculative `accept_topk` == `accept` == `accept_mut` on both hit and miss drafts.
+            for draft in [12usize, 50, 999] {
+                let mut a_full = make();
+                let mut a_mut = make();
+                let mut a_topk = make();
+                let mut lm = logits.clone();
+                let want = a_full.accept(&logits, draft).unwrap();
+                assert_eq!(a_topk.accept_topk(topk, draft).unwrap(), Some(want));
+                assert_eq!(a_mut.accept_mut(&mut lm, draft).unwrap(), want);
+            }
+        }
+
+        // Exceeding headroom (`top_k + dry.len() > k_gpu`) must return `Ok(None)` for clean CPU fallback.
+        let mut s_tight = Sampler {
+            temp: 0.6, top_k: 31, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist, ..Sampler::greedy()
+        };
+        assert_eq!(s_tight.pick_topk(topk).unwrap(), None);
+
+        // Non-finite entry must also fall back to full logits (`Ok(None)`).
+        let mut bad_topk = topk.to_vec();
+        bad_topk[0].1 = f32::NAN;
+        let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
+        assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
+
+        // Cycle detector spots an 8-token repeating cycle and triggers `greedy_guard_active`.
+        let mut s_cyc = Sampler { dry_mult: 0.8, dry_allowed: 3, ..Sampler::greedy() };
+        let cyc: Vec<usize> = (10..18).collect();
+        s_cyc.hist.extend_from_slice(&cyc);
+        s_cyc.hist.push(99);
+        s_cyc.hist.extend_from_slice(&cyc);
+        assert_eq!(s_cyc.repeat_cycle_tokens(), vec![99]);
+        assert!(s_cyc.greedy_guard_active());
     }
 }

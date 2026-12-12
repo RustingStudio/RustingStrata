@@ -1,0 +1,154 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Two-pass exact GPU top-k (k <= 32) over `rows` rows of length `n` (e.g. 248,320 vocab logits).
+// FINAL = false: grid = (PARTS=32, rows, 1). Each workgroup reduces its strided slice to `k` descending (bits, idx) pairs.
+// FINAL = true:  grid = (rows, 1, 1). Reduces PARTS * k (<= 1024) candidates in shared memory to global top-k in `o`.
+// Ties break by smaller index (matching ops::argmax / ops::cands). Non-finite/NaN values are skipped (idx = n).
+layout(constant_id = 1) const bool FINAL = false;
+const uint PARTS = 32;
+const uint LMAX = 8;
+
+layout(push_constant) uniform P { F32 x; I32 part; I32 o; uint n; uint k; } p;
+
+shared float sv[8];
+shared int si[8];
+shared int s_win;
+shared float cv[1024];
+shared int ci[1024];
+
+bool is_better(float a, int ia, float b, int ib, int n) {
+    if (ia >= n || isnan(a)) return false;
+    if (ib >= n || isnan(b)) return true;
+    return (a > b) || (a == b && ia < ib);
+}
+
+void take(inout float b, inout int bi, float v, int vi, int n) {
+    if (is_better(v, vi, b, bi, n)) { b = v; bi = vi; }
+}
+
+void reduce_wg(inout float b, inout int bi, int n) {
+    uint lane = LANE, w = WARP;
+    for (uint o = 16; o > 0; o >>= 1) {
+        take(b, bi, subgroupShuffleXor(b, o), subgroupShuffleXor(bi, o), n);
+    }
+    if (lane == 0) { sv[w] = b; si[w] = bi; }
+    barrier();
+    if (w == 0) {
+        b = lane < 8 ? sv[lane] : uintBitsToFloat(0xff800000u);
+        bi = lane < 8 ? si[lane] : n;
+        for (uint o = 16; o > 0; o >>= 1) {
+            take(b, bi, subgroupShuffleXor(b, o), subgroupShuffleXor(bi, o), n);
+        }
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x, lane = LANE, w = WARP;
+    int n = int(p.n);
+    uint k = p.k;
+    if (FINAL) {
+        uint r = gl_WorkGroupID.x;
+        uint m_tot = PARTS * k;
+        uint base = r * m_tot;
+        for (uint q = t; q < m_tot; q += 256) {
+            cv[q] = intBitsToFloat(p.part.v[2 * (base + q)]);
+            ci[q] = p.part.v[2 * (base + q) + 1];
+        }
+        barrier();
+        for (uint j = 0; j < k; ++j) {
+            float b = uintBitsToFloat(0xff800000u);
+            int bi = n;
+            for (uint q = t; q < m_tot; q += 256) {
+                take(b, bi, cv[q], ci[q], n);
+            }
+            reduce_wg(b, bi, n);
+            if (w == 0 && lane == 0) {
+                uint idx = r * k + j;
+                p.o.v[2 * idx] = bi < n ? floatBitsToInt(b) : int(0xff800000u);
+                p.o.v[2 * idx + 1] = bi;
+                s_win = bi;
+            }
+            barrier();
+            int win = s_win;
+            if (win < n) {
+                for (uint q = t; q < m_tot; q += 256) {
+                    if (ci[q] == win) { cv[q] = uintBitsToFloat(0xff800000u); ci[q] = n; }
+                }
+            }
+            barrier();
+        }
+    } else {
+        uint r = gl_WorkGroupID.y;
+        uint g = gl_WorkGroupID.x;
+        uint xo = r * p.n;
+        float lv[LMAX];
+        int li[LMAX];
+        [[unroll]] for (uint m = 0; m < LMAX; ++m) { lv[m] = uintBitsToFloat(0xff800000u); li[m] = n; }
+        bool has_more = false;
+        for (uint i = g * 256 + t; i < p.n; i += 256 * PARTS) {
+            float v = p.x.v[xo + i];
+            int vi = int(i);
+            if (is_better(v, vi, lv[LMAX - 1], li[LMAX - 1], n)) {
+                if (li[LMAX - 1] < n) has_more = true;
+                lv[LMAX - 1] = v;
+                li[LMAX - 1] = vi;
+                [[unroll]] for (uint m = LMAX - 1; m > 0; --m) {
+                    if (is_better(lv[m], li[m], lv[m - 1], li[m - 1], n)) {
+                        float tv = lv[m - 1]; lv[m - 1] = lv[m]; lv[m] = tv;
+                        int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                    }
+                }
+            } else if (!isnan(v)) {
+                has_more = true;
+            }
+        }
+        float cap_v = uintBitsToFloat(0x7f800000u);
+        int cap_i = -1;
+        for (uint j = 0; j < k; ++j) {
+            float b = lv[0];
+            int bi = li[0];
+            reduce_wg(b, bi, n);
+            if (w == 0 && lane == 0) {
+                uint dst = (r * PARTS + g) * k + j;
+                p.part.v[2 * dst] = bi < n ? floatBitsToInt(b) : int(0xff800000u);
+                p.part.v[2 * dst + 1] = bi;
+                s_win = bi;
+            }
+            barrier();
+            int win = s_win;
+            if (win < n && li[0] == win) {
+                cap_v = lv[0];
+                cap_i = li[0];
+                [[unroll]] for (uint m = 0; m < LMAX - 1; ++m) { lv[m] = lv[m + 1]; li[m] = li[m + 1]; }
+                lv[LMAX - 1] = uintBitsToFloat(0xff800000u);
+                li[LMAX - 1] = n;
+                // Ultra-rare exact refill if one thread owns >8 of the top-k elements.
+                if (li[0] >= n && has_more) {
+                    has_more = false;
+                    for (uint i = g * 256 + t; i < p.n; i += 256 * PARTS) {
+                        float v = p.x.v[xo + i];
+                        int vi = int(i);
+                        if (isnan(v)) continue;
+                        // Strictly worse than last popped (cap_v, cap_i)
+                        if (v > cap_v || (v == cap_v && vi <= cap_i)) continue;
+                        if (is_better(v, vi, lv[LMAX - 1], li[LMAX - 1], n)) {
+                            if (li[LMAX - 1] < n) has_more = true;
+                            lv[LMAX - 1] = v;
+                            li[LMAX - 1] = vi;
+                            [[unroll]] for (uint m = LMAX - 1; m > 0; --m) {
+                                if (is_better(lv[m], li[m], lv[m - 1], li[m - 1], n)) {
+                                    float tv = lv[m - 1]; lv[m - 1] = lv[m]; lv[m] = tv;
+                                    int ti = li[m - 1]; li[m - 1] = li[m]; li[m] = ti;
+                                }
+                            }
+                        } else {
+                            has_more = true;
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
