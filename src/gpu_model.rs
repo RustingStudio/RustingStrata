@@ -37,7 +37,6 @@ const KV_LADDER: usize = 4;
 const KV_DROP_STEP: usize = 128;
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
-use crate::inkling2::forward::DraftGate;
 use crate::model::Model;
 use crate::ops::Sampler;
 use crate::quant::GgmlType;
@@ -648,6 +647,32 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
 /// (`block_size - 1`).
 fn dflash_gate_max(k: usize, block_size: usize) -> usize {
     k.min(block_size.saturating_sub(1))
+}
+
+/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
+/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
+/// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
+/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DraftGate { len: usize, pause: usize }
+
+impl DraftGate {
+    pub(crate) const PAUSE: usize = 16;
+
+    /// Tokens to draft this step, at most `max` (0: step without a draft).
+    pub(crate) fn take(&mut self, max: usize) -> usize {
+        if self.pause > 0 { self.pause -= 1; return 0; }
+        if self.len == 0 { self.len = max; }
+        self.len.min(max)
+    }
+
+    /// `accepted` of `drafted` draft tokens were taken.
+    pub(crate) fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
+        if drafted == 0 { return; }
+        if accepted == drafted { self.len = (drafted + 1).min(max); }
+        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
+        else if accepted == 0 { self.len = drafted - 1; }
+    }
 }
 
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once

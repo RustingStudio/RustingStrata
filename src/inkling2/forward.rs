@@ -8,6 +8,7 @@ use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
+use crate::gpu_model::DraftGate;
 use crate::quant::GgmlType;
 use crate::weights::dot;
 use anyhow::{Context, Result, ensure};
@@ -123,32 +124,6 @@ pub struct Inkling2Model<'a> {
     pub drafts: (usize, usize),
     /// DSpark's draft length, following its acceptance.
     ds_gate: DraftGate,
-}
-
-/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
-/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
-/// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
-/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct DraftGate { len: usize, pause: usize }
-
-impl DraftGate {
-    pub(crate) const PAUSE: usize = 16;
-
-    /// Tokens to draft this step, at most `max` (0: step without a draft).
-    pub(crate) fn take(&mut self, max: usize) -> usize {
-        if self.pause > 0 { self.pause -= 1; return 0; }
-        if self.len == 0 { self.len = max; }
-        self.len.min(max)
-    }
-
-    /// `accepted` of `drafted` draft tokens were taken.
-    pub(crate) fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
-        if drafted == 0 { return; }
-        if accepted == drafted { self.len = (drafted + 1).min(max); }
-        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
-        else if accepted == 0 { self.len = drafted - 1; }
-    }
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
@@ -1574,8 +1549,6 @@ impl<'a> Inkling2Model<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::DraftGate;
-
     /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
     #[test]
     fn draft_gate_follows_acceptance() {
