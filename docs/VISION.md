@@ -100,6 +100,8 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
   refused with a `400`. llama.cpp's `--media-path` is not implemented.
 - An `http(s)` video is fetched only from a public address (the image rule), at most 128 MiB;
   `STRATA_VIDEO_MAX_BYTES` changes the cap. A download that takes over 30 s is cut off.
+- A `data:` video travels in the request body, which `--max-body` limits (8 MiB by default, so about 6 MB of video):
+  raise it, or send a URL. Decoding has no time limit of its own; it holds the request's slot until it is done.
 - The prompt layout, sampling (2 fps, 4..768 frames) and frame sizing are llama.cpp's for Qwen3-VL, so the token
   count matches. A video and images may share a request. The Anthropic `/v1/messages` route has no video block.
 - Each group of the video is cached under its own key, so a repeated video is not decoded or encoded again and
