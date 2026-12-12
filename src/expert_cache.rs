@@ -616,6 +616,8 @@ impl ExpertCache {
         if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.owner.len()).sum() }
     }
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
+    /// Smallest non-empty expert pools `resize` can retain (one slot per pool).
+    pub fn minimum_slot_bytes(&self) -> usize { self.specs.iter().map(|(bytes, _)| bytes).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and

@@ -69,6 +69,35 @@ impl std::fmt::Display for KvNoRoom {
 }
 impl std::error::Error for KvNoRoom {}
 
+/// Expert-cache budget while `kv_resize` allocates a complete replacement and still holds the old KV buffers.
+/// The temporary peak is the full new KV allocation, not just `new - old`.
+fn kv_growth_expert_budget(experts: usize, free: usize, replacement_kv: usize, reserve: usize) -> usize {
+    experts.min(experts.saturating_add(free).saturating_sub(replacement_kv.saturating_add(reserve)))
+}
+
+#[cfg(test)]
+mod kv_growth_budget_tests {
+    use super::kv_growth_expert_budget;
+
+    #[test]
+    fn reserves_the_full_replacement_while_old_kv_is_live() {
+        // A 64K -> 128K growth has 680 MiB of new KV over the old cache,
+        // but the allocator needs the full 1,360 MiB replacement alongside it.
+        let mib = 1 << 20;
+        assert_eq!(kv_growth_expert_budget(7_000 * mib, 600 * mib, 1_360 * mib, 768 * mib), 5_472 * mib);
+    }
+
+    #[test]
+    fn never_underflows_when_kv_and_reserve_exceed_all_reclaimable_vram() {
+        assert_eq!(kv_growth_expert_budget(512, 64, 4096, 1024), 0);
+    }
+
+    #[test]
+    fn does_not_request_expert_eviction_when_free_vram_covers_peak_and_reserve() {
+        assert_eq!(kv_growth_expert_budget(4096, 8192, 2048, 1024), 4096);
+    }
+}
+
 /// Tests: a growth of a slot's K/V past this many positions finds no VRAM (`GpuModel::kv_resize`).
 #[cfg(test)]
 static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
@@ -1737,6 +1766,19 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        let shrunk = self.reset_parts()?;
+        let can_restore = shrunk && self.parts().any(|p| {
+            p.cache.as_ref().is_some_and(|c| !c.mapped() && c.slot_bytes_total() < c.full().0)
+        });
+        if can_restore {
+            // `vram_reserve` synchronizes released KV buffers, honors the configured margin, and refills the hottest
+            // experts using the same placement path as POST /v1/vram. Do this once after every pipeline part reset.
+            let _ = self.vram_reserve(None)?;
+        }
+        Ok(())
+    }
+
+    fn reset_parts(&mut self) -> anyhow::Result<bool> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.reply_base.clear();
@@ -1782,8 +1824,9 @@ impl<'a> GpuModel<'a> {
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
-        if let Some(n) = self.next.as_mut() { n.reset()?; }
-        Ok(())
+        let mut shrunk = shrink;
+        if let Some(n) = self.next.as_mut() { shrunk |= n.reset_parts()?; }
+        Ok(shrunk)
     }
 
     pub fn has_dflash(&self) -> bool { self.tail().dflash.is_some() }
@@ -2188,37 +2231,87 @@ impl<'a> GpuModel<'a> {
             }
             Ok(fresh)
         };
-        // Bytes the new caches of every layer need over the old ones.
-        let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
+        // `grow` allocates complete replacement buffers while the old KV is still live so its contents can be copied.
+        // Reserve that full transient peak before allocating; budgeting only `new - cap` underestimates it by the
+        // entire old cache and can leave the retry hundreds of MiB short on long-context growth.
+        let replacement_kv: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| b.len() / cap * new).sum::<usize>()),
             _ => None,
         }).sum();
-        let mut fresh = match grow(self) {
+        if let Some(cache) = self.cache.as_mut().filter(|cache| !cache.mapped()) {
+            let before = cache.slot_bytes_total();
+            if new != cap {
+                let free = g.mem_info()?.0;
+                let budget = kv_growth_expert_budget(before, free, replacement_kv, self.vram_margin);
+                if budget < before {
+                    crate::say!("KV resize: reserving {} MB for replacement buffers plus {} MB margin; expert cache {} -> at most {} MB",
+                        replacement_kv >> 20, self.vram_margin >> 20, before >> 20, budget >> 20);
+                    if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
+                    // Dropped expert pools and captured graphs must be returned to CUDA's stream-ordered allocator
+                    // before the replacement KV allocations start.
+                    g.sync_freed()?;
+                    crate::say!("KV resize: expert cache is {} MB ({} experts), {} MB VRAM available for KV",
+                        cache.slot_bytes_total() >> 20, cache.resident_count(), g.mem_info()?.0 >> 20);
+                }
+            }
+        }
+
+        let fresh = match grow(self) {
             Ok(f) => f,
-            Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
-                // The expert slots take the VRAM the growth needs: give the cache up to this free size (main's own
-                // `ExpertCache::resize`, which refills by the routing counts) and try once more.
-                let short = g.mem_info().map_or(need, |(free, _)| need.saturating_sub(free) + (64 << 20));
+            Err(first) if self.cache.is_some() && new != cap => {
+                // A failed partial allocation is dropped by `grow`; synchronize it, then use the smallest supported
+                // expert pools for one bounded retry. The old KV buffers and cap remain untouched until all copies
+                // into the replacement have completed.
+                g.sync_freed()?;
                 let cache = self.cache.as_mut().unwrap();
-                let budget = cache.slot_bytes_total().saturating_sub(short);
-                if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
-                grow(self)?
+                if cache.slot_bytes_total() <= cache.minimum_slot_bytes() {
+                    return Err(first);
+                }
+                crate::say!("KV resize: allocation still short after preflight; retrying with minimum expert residency");
+                cache.resize(self.m, g, 0)?;
+                g.graph_clear()?;
+                g.sync_freed()?;
+                match grow(self) {
+                    Ok(f) => f,
+                    Err(retry) => {
+                        g.sync_freed()?;
+                        crate::say!("KV resize: bounded retry failed; retaining old KV capacity and the reduced expert cache ({retry:#})");
+                        return Err(retry.context(format!("replacement KV allocation failed after pre-evicting experts; initial error: {first:#}")));
+                    }
+                }
             }
             Err(e) => return Err(e),
         };
+
+        // Copy into uncommitted buffers first. A failed transfer cannot leave a mixture of old and new layer caches.
+        let mut i = 0;
+        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
+            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
+                for b in [&kc[s], &vc[s]] {
+                    if keep { g.dtod(b, 0, &fresh[i], 0, b.len().min(fresh[i].len()))?; }
+                    else { g.memset(&fresh[i])?; }
+                    i += 1;
+                }
+            }
+        }
         g.sync()?;
-        let mut fresh = fresh.drain(..);
+        // Graphs contain the previous buffer addresses. Clear before the no-fail pointer swap, while all old KV is
+        // still intact, then commit every layer and the capacity together.
+        g.graph_clear()?;
+        let mut old = Vec::with_capacity(fresh.len());
+        let mut fresh = fresh.into_iter();
         for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
                     let nb = fresh.next().unwrap();
-                    if keep { g.dtod(b, 0, &nb, 0, b.len().min(nb.len()))?; }
-                    *b = nb;
+                    old.push(std::mem::replace(b, nb));
                 }
             }
         }
         self.kv_cap[s] = new;
         g.sync()?;
+        drop(old);
+        g.sync_freed()?;
         g.graph_clear()
     }
 
@@ -5639,12 +5732,15 @@ mod tests {
     fn reset_shrinks_a_grown_slot() {
         with_growing_slot("reset_shrinks_a_grown_slot", |gm| {
             let (p, kv0) = (prompt(700, 0), gm.kv0);
+            let resident = gm.cache.as_ref().map(|c| c.resident_count());
             let first = gm.prefill(&p).unwrap();
             let grown = gm.kv_cap[0];
             assert!(grown > kv0 && grown >= p.len(), "cap {grown} after {} tokens", p.len());
             let lens: Vec<usize> = attn_kv(gm).iter().map(Vec::len).collect();
             gm.reset().unwrap();
             assert_eq!(gm.kv_cap[0], kv0);
+            assert_eq!(gm.cache.as_ref().map(|c| c.resident_count()), resident,
+                "reset did not return freed KV capacity to the expert cache");
             assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.sys.is_none());
             for (i, (b, n)) in attn_kv(gm).iter().zip(&lens).enumerate() {
                 assert_eq!(b.len(), n / grown * kv0, "buffer {i}");
