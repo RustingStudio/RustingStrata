@@ -366,9 +366,10 @@ pub trait Backend: Send {
     /// `gemvn` that reads x pre-quantized by `quant_xq` at `xq` (0 = quantize x itself; float weights read x).
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
     /// `gemvq` of `a` into `ya` and of `b` into `yb` on the same x (columns alike; output rows `a.rows` / `b.rows` apart).
-    /// `gemvq2` of one token and then `hc_silu(ya, sc, a.rows)`, in one launch where the backend can (false: nothing
-    /// was run, the caller runs the two).
-    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _ya: u64, _yb: u64, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `gemvq2` of `nt` tokens (x rows `a.cols` apart, pre-quantized at `xq` when not 0) and then
+    /// `hc_silu(ya, sc, nt * a.rows)`, in one launch where the backend can (false: nothing was run, the caller runs
+    /// the two).
+    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _xq: u64, _ya: u64, _yb: u64, _sc: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)
@@ -406,12 +407,14 @@ pub trait Backend: Send {
     /// `rms_norm` that also writes its output quantized as `quant_xq` does to `xq` (when not 0), and first adds `res`
     /// (rows `x_stride` apart, when not 0) into x in place.
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()>;
-    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`.
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`. `xq` not 0: the output
+    /// also goes there as `quant_xq` writes nt rows of hc * n.
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
         for s in 0..hc {
             let o = 4 * (s * n) as u64;
             self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
         }
+        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
@@ -725,11 +728,18 @@ pub trait Backend: Send {
     fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// `hc_write` and then `rms_norm_streams` of the streams it wrote (into `xn`), in one launch where the backend can.
     /// `cnt`: `nt` zeroed u32 the fused kernel uses (and leaves zero) to clear `out` after every stream read it.
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    /// `xq`: as in `rms_norm_streams`.
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         let _ = cnt;
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
-        self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
+        self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
+    /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
+    /// the hyper-connection read then asks the norm for it.
+    fn hc_norm_xq(&self) -> bool { false }
+    /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
+    /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
+    fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;

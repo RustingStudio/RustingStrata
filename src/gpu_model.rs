@@ -128,7 +128,7 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
+struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
 
 enum Mixer {
     Delta {
@@ -1397,7 +1397,7 @@ impl<'a> GpuModel<'a> {
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
-            sizes.extend([("xn", d), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
+            sizes.extend([("xn", d), ("xnq", d * 9 / 32), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
                           ("pk", d), ("pq", d), ("pg", d), ("pn", d), ("pv", c.n_embd), ("emb", c.n_embd)]);
         } else if c.mhc_streams > 0 {
             let d = c.mhc_streams * c.n_embd;
@@ -3533,12 +3533,12 @@ impl<'a> GpuModel<'a> {
     /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
     fn gnorm(&self, x: u64, w: u64, out: u64, nt: usize) -> anyhow::Result<()> {
         let c = &self.m.cfg;
-        self.gpu.rms_norm_streams(x, w, out, c.n_embd, c.hc_n, nt, c.eps)
+        self.gpu.rms_norm_streams(x, w, out, c.n_embd, c.hc_n, nt, c.eps, 0)
     }
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -3552,9 +3552,11 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+        // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
+        let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq() { a.xnq } else { 0 };
         match pre {
-            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
-            None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
+            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()), xq)?,
+            None => g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?,
         }
         let mut silu_done = false;
         match &hr.inject {
@@ -3562,13 +3564,15 @@ impl<'a> GpuModel<'a> {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, 0)?;
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
-            Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
-            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
+            Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
+            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, xq, a.lo, a.inj, nt)?,
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
-        self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
-        g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+        if a.gemm || !g.hc_up_mix_q(&hr.up, a.lo, a.xn, a.h, ne, hc, nt, a.hq)? {
+            self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
+            g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+        }
         Ok(())
     }
 

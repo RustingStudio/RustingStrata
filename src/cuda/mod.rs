@@ -1948,9 +1948,9 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
-        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
-        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
+        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2041,8 +2041,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, 0u64, hc as i32);
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
         Ok(())
     }
 
@@ -2503,12 +2503,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         if cnt == 0 {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
-            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps);
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt);
+                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
         Ok(())
     }
 

@@ -1772,6 +1772,46 @@ fn gemv_partial_superblocks_and_q2_0() {
     }
 }
 
+/// Q6_K rows of an odd number of super-blocks (768 columns: 630 bytes a row): every other row starts 2 bytes off a
+/// word, where the kernels shift the quants out of three aligned words. The model tensors of the other tests are all
+/// word-aligned. 6146 rows: enough for a dense launch to read several rows a warp, with a partial last block.
+#[test]
+fn q6_k_rows_off_a_word_match_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (ty, rows, cols, nt) = (GgmlType::Q6K, 6146, 768, 3);
+        let data = random_tensor(ty, rows, cols, 7);
+        let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+        let dt = gpu.upload(&t).unwrap();
+        let x = xs(nt * cols + 5)[5..].to_vec();
+        let dx = up(gpu, &x);
+        let want: Vec<f32> = x.chunks(cols).flat_map(|xt| { let mut y = vec![0f32; rows]; t.matvec(&as_seen(ty, xt), &mut y); y }).collect();
+        let dy = gpu.zeros::<f32>(rows).unwrap();
+        gpu.gemv(&dt, dx.addr(), dy.addr()).unwrap();
+        let one = down::<f32>(gpu, &dy);
+        let e = rel_l2(&one, &want[..rows]);
+        assert!(e <= 1e-4, "{bk}: gemv rel err {e}");
+        let dn = gpu.zeros::<f32>(nt * rows).unwrap();
+        gpu.gemvn(&dt, dx.addr(), cols, dn.addr(), rows, nt).unwrap();
+        let got = down::<f32>(gpu, &dn);
+        let e = rel_l2(&got, &want);
+        assert!(e <= 1e-4, "{bk}: gemvn rel err {e}");
+        assert_eq!(got[..rows], one, "{bk}: gemvn input 0 vs gemv");
+        let xq = gpu.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+        gpu.quant_xq(dx.addr(), cols, cols, nt, xq.addr()).unwrap();
+        let dq = gpu.zeros::<f32>(nt * rows).unwrap();
+        gpu.gemvq(&dt, dx.addr(), cols, xq.addr(), dq.addr(), rows, nt).unwrap();
+        assert_eq!(down::<f32>(gpu, &dq), got, "{bk}: gemvq on quant_xq vs gemvn");
+        if gpu.supports_gemv_rows() {
+            let odd: Vec<i32> = (1..rows as i32).step_by(2).collect();
+            let (di, dr) = (up(gpu, &odd), gpu.zeros::<f32>(odd.len()).unwrap());
+            gpu.gemv_rows(&dt, dx.addr(), di.addr(), odd.len(), dr.addr()).unwrap();
+            let sub: Vec<f32> = odd.iter().map(|&r| one[r as usize]).collect();
+            assert_eq!(down::<f32>(gpu, &dr), sub, "{bk}: gemv_rows of the odd rows vs gemv");
+        }
+    }
+}
+
 /// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
 /// per-row dot products of `as_seen` x and the dequantized weights. CUDA sums on the int8 tensor-core mma and RDNA
 /// on the 8-bit WMMA; both scale the same per-16 sums and a scale32 type chains its two 16-column steps exactly, so
@@ -2055,7 +2095,8 @@ fn hc_and_ple_kernels_match_reference() {
     }
 }
 
-/// The fused hyper-connection launches (`hc_write_norm`, `hc_mix_q`) give the bits of the unfused pairs they replace.
+/// The fused hyper-connection launches (`hc_write_norm`, `hc_mix_q`) give the bits of the unfused pairs they replace,
+/// and the norms' quantized output those of `quant_xq` on the norm.
 #[test]
 fn hc_fused_kernels_match_unfused_bits() {
     let (n, hc, nt) = (2048, 4, 3);
@@ -2068,9 +2109,14 @@ fn hc_fused_kernels_match_unfused_bits() {
         for clear in [false, true] {
             let (ra, oa, xa) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap());
             gpu.hc_write(ra.addr(), oa.addr(), injb.addr(), n, hc, nt, clear).unwrap();
-            gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, 1e-6).unwrap();
+            let nq = nt * hc * (n + n / 8);
+            let (q0, qa, qb) = (gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap());
+            gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, 1e-6, qa.addr()).unwrap();
+            gpu.quant_xq(xa.addr(), hc * n, hc * n, nt, q0.addr()).unwrap();
             let (rb, ob, xb, cnt) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<u32>(nt).unwrap());
-            gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt.addr()).unwrap();
+            gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt.addr(), qb.addr()).unwrap();
+            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qa), "{bk} rms_norm_streams xq (clear {clear})");
+            assert_eq!(down::<u8>(gpu, &q0), down::<u8>(gpu, &qb), "{bk} hc_write_norm xq (clear {clear})");
             assert_eq!(bits(down(gpu, &ra)), bits(down(gpu, &rb)), "{bk} hc_write_norm streams (clear {clear})");
             assert_eq!(bits(down(gpu, &xa)), bits(down(gpu, &xb)), "{bk} hc_write_norm norm (clear {clear})");
             assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_write_norm out (clear {clear})");
@@ -2086,6 +2132,32 @@ fn hc_fused_kernels_match_unfused_bits() {
         gpu.hc_mix_q(xnb.addr(), gb.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap();
         assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_mix_q out");
         assert_eq!(down::<u8>(gpu, &qa), down::<u8>(gpu, &qb), "{bk} hc_mix_q xq");
+    }
+}
+
+/// `hc_up_mix_q` (the `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch) gives the bits of the GEMV
+/// then `hc_mix_q`, the mixed rows and their quantized copy, for 1 and 3 tokens and a tensor scale other than 1.
+#[test]
+fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
+    let (n, hc, rank, q) = (2048, 4, 256, 2048 + 2048 / 8);
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let data = random_tensor(GgmlType::Q8_0, hc * n, rank, 31);
+        let w = gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows: hc * n, cols: rank, data: &data, scale: 0.375 }).unwrap();
+        for nt in [1, 3] {
+            let lo = up(gpu, &xs(nt * rank + 3)[3..]);
+            let xn = up(gpu, &xs(nt * hc * n + 7)[7..]);
+            let (ob, qb) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q"); break; }
+            let (g, oa, qa) = (gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
+            if nt == 1 { gpu.gemv(&w, lo.addr(), g.addr()).unwrap(); } else { gpu.gemvn(&w, lo.addr(), rank, g.addr(), hc * n, nt).unwrap(); }
+            gpu.hc_mix_q(xn.addr(), g.addr(), oa.addr(), n, hc, nt, qa.addr()).unwrap();
+            let gv = down::<f32>(gpu, &g);
+            eprintln!("{bk} {nt} tokens: g in [{:.2}, {:.2}]", gv.iter().cloned().fold(f32::MAX, f32::min), gv.iter().cloned().fold(f32::MIN, f32::max));
+            assert_eq!(bits(down(gpu, &oa)), bits(down(gpu, &ob)), "{bk} hc_up_mix_q out ({nt} tokens)");
+            assert_eq!(down::<u8>(gpu, &qa), down::<u8>(gpu, &qb), "{bk} hc_up_mix_q xq ({nt} tokens)");
+        }
     }
 }
 
@@ -3070,9 +3142,11 @@ fn lora_rows_matches_host() {
     }
 }
 
-/// `gemvq2_silu` (the single-token pair GEMV with hc_silu fused into the first matrix's store) gives the bits of
-/// `gemvq2` then `hc_silu`, for every quantized type of the test model. Row counts leave the multi-row paths a
-/// remainder; the second matrix is a smaller slice of the same tensor.
+/// `gemvq2_silu` (the pair GEMV with hc_silu fused into the first matrix's store) gives the bits of `gemvq2` then
+/// `hc_silu`, for every quantized type of the test model and 1 to 6 tokens (more than 4 split in fours), with x as
+/// floats and pre-quantized. Row counts leave the multi-row paths a remainder; the second matrix is a smaller slice
+/// of the same tensor. A matrix of 4096 columns or more runs for each type too (the hyper-connection down matrix,
+/// which HIP launches with a row a warp on a quantized x).
 #[test]
 fn gemvq2_silu_matches_gemvq2_then_hc_silu() {
     let Some(p) = common::model_path() else { return };
@@ -3083,21 +3157,28 @@ fn gemvq2_silu_matches_gemvq2_then_hc_silu() {
         let mut seen = std::collections::BTreeSet::new();
         for (name, info) in &g.tensors {
             let Ok(ty) = GgmlType::from_u32(info.ty) else { continue };
-            if info.dims.len() < 2 || info.dims[0] % 256 != 0 || !seen.insert(ty.name()) { continue; }
+            if info.dims.len() < 2 || info.dims[0] % 256 != 0 || !seen.insert((ty.name(), info.dims[0] >= 4096)) { continue; }
             let mut da = gpu.upload(&w.get(name).unwrap()).unwrap();
             da.rows = da.rows.min(261);
             let mut db = da.clone();
             db.rows = 7.min(da.rows);
             db.ptr += (db.bytes() / db.rows.max(1) * (da.rows - db.rows)) as u64;
-            let dx = up(gpu, &xs(da.cols).iter().map(|v| 8.0 * v).collect::<Vec<f32>>());
-            let (ya, yb, za, zb) = (gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap(), gpu.zeros::<f32>(da.rows).unwrap(), gpu.zeros::<f32>(db.rows).unwrap());
-            if !gpu.gemvq2_silu(&da, &db, dx.addr(), za.addr(), zb.addr(), 0.25).unwrap() { continue; }
-            gpu.gemvq2(&da, &db, dx.addr(), da.cols, 0, ya.addr(), yb.addr(), 1).unwrap();
-            gpu.hc_silu(ya.addr(), 0.25, da.rows).unwrap();
-            let bits = |b: &rusting_strata::backend::Buf| down::<f32>(gpu, b).into_iter().map(f32::to_bits).collect::<Vec<_>>();
-            assert_eq!(bits(&ya), bits(&za), "{bk} {} gemvq2_silu first matrix ({name})", ty.name());
-            assert_eq!(bits(&yb), bits(&zb), "{bk} {} gemvq2_silu second matrix ({name})", ty.name());
-            eprintln!("{bk} {:8} {name}: gemvq2_silu bit-identical over {} + {} rows", ty.name(), da.rows, db.rows);
+            let mut fused = 0;
+            for (nt, quant) in (1..=6).flat_map(|nt| [(nt, false), (nt, true)]) {
+                let dx = up(gpu, &xs(nt * da.cols).iter().map(|v| 8.0 * v).collect::<Vec<f32>>());
+                let dq = gpu.zeros::<u8>(nt * (da.cols + da.cols / 8)).unwrap();
+                if quant { gpu.quant_xq(dx.addr(), da.cols, da.cols, nt, dq.addr()).unwrap(); }
+                let xq = if quant { dq.addr() } else { 0 };
+                let (ya, yb, za, zb) = (gpu.zeros::<f32>(nt * da.rows).unwrap(), gpu.zeros::<f32>(nt * db.rows).unwrap(), gpu.zeros::<f32>(nt * da.rows).unwrap(), gpu.zeros::<f32>(nt * db.rows).unwrap());
+                if !gpu.gemvq2_silu(&da, &db, dx.addr(), xq, za.addr(), zb.addr(), 0.25, nt).unwrap() { continue; }
+                gpu.gemvq2(&da, &db, dx.addr(), da.cols, 0, ya.addr(), yb.addr(), nt).unwrap();
+                gpu.hc_silu(ya.addr(), 0.25, nt * da.rows).unwrap();
+                let bits = |b: &rusting_strata::backend::Buf| down::<f32>(gpu, b).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                fused += 1;
+                assert_eq!(bits(&ya), bits(&za), "{bk} {} gemvq2_silu first matrix ({name}, {nt} tokens, quantized x {quant})", ty.name());
+                assert_eq!(bits(&yb), bits(&zb), "{bk} {} gemvq2_silu second matrix ({name}, {nt} tokens, quantized x {quant})", ty.name());
+            }
+            if fused > 0 { eprintln!("{bk} {:8} {name}: gemvq2_silu bit-identical over {} + {} rows of {} columns, {fused} of 12 cases", ty.name(), da.rows, db.rows, da.cols); }
         }
     }
 }
