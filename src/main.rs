@@ -3288,12 +3288,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, file, n_ctx, n_ctx_train, efforts) = {
+                            let (m, file, n_ctx, n_ctx_train, efforts, image) = {
                                 let state = st.lock().unwrap();
-                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone())
+                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone(), state.image)
                             };
+                            // What an entry takes in and gives back, as the model gateways list it: text in, text out;
+                            // image joins the inputs when a vision projector serves the model.
+                            let inputs = |img: bool| if img { json!(["text", "image"]) } else { json!(["text"]) };
                             let mut data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "strata",
+                                "input_modalities": inputs(image), "output_modalities": ["text"],
                                 "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                             })).collect();
                             // An admin key also sees the other models the server offers, by file name: a chat request
@@ -3303,7 +3307,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
                                 for (_, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap()) {
                                     let id = stem(&p);
-                                    if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
+                                    // No engine here to ask for the page's or `--mmproj`'s choice: what sits beside
+                                    // the file or inside it decides (`takes_images`).
+                                    if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata", "input_modalities": inputs(takes_images(&p)), "output_modalities": ["text"]})); seen.push(id); }
                                 }
                             }
                             return reply(json!({"object": "list", "data": data}), "200 OK");
@@ -5540,6 +5546,11 @@ fn model_name(file: &str) -> String {
     serve::shard(file).map_or(file.strip_suffix(".gguf").unwrap_or(file), |(stem, _)| stem).to_string()
 }
 
+/// Whether a GGUF takes image input by itself: an `mmproj*.gguf` beside it or a vision tower inside it, the two
+/// `Engine::mmproj_for` falls back to when neither `--mmproj` nor the page names one. A header that does not read
+/// gives text alone.
+fn takes_images(p: &Path) -> bool { vision::find_sibling(p).is_some() || vision::embedded(p).is_some() }
+
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere.
 fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
@@ -5619,7 +5630,11 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
     });
-    s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+    {
+        let mut st = s.stats.lock().unwrap();
+        st.efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+        st.image = engine.mmproj_for(&l.path).is_some();
+    }
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();

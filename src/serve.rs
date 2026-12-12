@@ -885,6 +885,10 @@ pub struct Stats {
     /// empty while a model loads or none is loaded.
     #[serde(skip)]
     pub efforts: Vec<String>,
+    /// The loaded model takes image input through its vision projector, for `/v1/models`' `input_modalities`;
+    /// false while a model loads or none is loaded.
+    #[serde(skip)]
+    pub image: bool,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
@@ -1092,7 +1096,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(), image: false,
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
@@ -1700,13 +1704,16 @@ mod stats_tests {
         assert_eq!((s.state, s.loading), ("idle", false));
     }
 
-    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
+    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels and its image
+    /// flag with it.
     #[test]
     fn unload_clears_efforts() {
         let mut s = Stats::default();
         s.efforts = vec!["none".into(), "low".into()];
+        s.image = true;
         s.unload(None);
         assert!(s.efforts.is_empty());
+        assert!(!s.image);
     }
 }
 
