@@ -277,20 +277,24 @@ impl Sampler {
     }
 
     /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
-    /// Returns `None` if DRY penalized more tokens than the `k_gpu - top_k` headroom or a logit is non-finite
-    /// (caller falls back to full logits).
+    /// Returns `None` if DRY penalized more tokens *inside* `topk` than the `k_gpu - top_k` headroom or a logit is
+    /// non-finite (caller falls back to full logits).
     fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
         if !self.can_use_topk(topk.len()) { return None; }
         if !topk.iter().all(|&(_, l)| l.is_finite()) { return None; }
         let dry = if self.in_tool { Vec::new() } else { self.dry_penalties() };
-        if self.top_k + dry.len() > topk.len() || dry.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) { return None; }
+        if dry.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) { return None; }
+        let mut hits = 0usize;
         let mut adj: Vec<(usize, f32)> = topk.iter().map(|&(id, mut l)| {
             let iu = id as usize;
             for &(dt, dp) in &dry {
-                if dt == iu { l -= dp; break; }
+                if dt == iu { l -= dp; hits += 1; break; }
             }
             (iu, l)
         }).collect();
+        // DRY penalties on tokens outside `topk` only lower logits already below `topk.last()`; only `hits` tokens
+        // inside `topk` are lowered, leaving `topk.len() - hits` unlowered tokens that strictly beat every outside token.
+        if self.top_k + hits > topk.len() { return None; }
         let m = adj.iter().fold(f32::NEG_INFINITY, |a, &(_, x)| a.max(x));
         let lo = m - 21.0 * self.temp;
         let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
@@ -623,7 +627,26 @@ mod tests {
             }
         }
 
-        // Exceeding headroom (`top_k + dry.len() > k_gpu`) must return `Ok(None)` for clean CPU fallback.
+        // DRY penalties on tokens outside `topk` must NOT trigger fallback even when total `dry.len() > k_gpu - top_k`.
+        let topk_ids: std::collections::HashSet<usize> = topk.iter().map(|&(id, _)| id as usize).collect();
+        let outside: Vec<usize> = (0..n).filter(|id| !topk_ids.contains(id)).take(18).collect();
+        let mut hist_many = Vec::new();
+        for &tok in &outside {
+            hist_many.extend_from_slice(&[3000, 3001, 3002, tok, 3009]);
+        }
+        hist_many.extend_from_slice(&[3000, 3001, 3002, 50, 3009, 3000, 3001, 3002, 12, 3009, 3000, 3001, 3002]);
+        let mut s_many_full = Sampler {
+            temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist: hist_many.clone(), ..Sampler::greedy()
+        };
+        let mut s_many_topk = Sampler {
+            temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist: hist_many, ..Sampler::greedy()
+        };
+        assert_eq!(s_many_topk.dry_penalties().len(), 20); // > 12 total, but only 2 inside top-32!
+        assert_eq!(s_many_topk.pick_topk(topk).unwrap(), Some(s_many_full.pick(&logits).unwrap()));
+
+        // Exceeding headroom (`top_k + hits_in_topk > k_gpu`) must return `Ok(None)` for clean CPU fallback.
         let mut s_tight = Sampler {
             temp: 0.6, top_k: 31, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
             hist, ..Sampler::greedy()
