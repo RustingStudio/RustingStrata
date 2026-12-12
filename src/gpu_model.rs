@@ -3909,17 +3909,17 @@ impl<'a> GpuModel<'a> {
         if use_short {
             let sl = df.short.as_ref().unwrap();
             g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), n_draft)?;
-            if df.selector.is_none() {
+            if df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), n_draft, self.amax.addr())?;
             }
         } else if out_gemm {
             g.gemm_dense(out_w, n_draft, df.h.addr(), ne, self.logits.addr(), c.n_vocab, 0)?;
-            if greedy && df.selector.is_none() {
+            if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         } else {
             g.gemvq(out_w, df.h.addr(), ne, hq, self.logits.addr(), c.n_vocab, n_draft)?;
-            if greedy && df.selector.is_none() {
+            if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         }
@@ -3937,6 +3937,13 @@ impl<'a> GpuModel<'a> {
         // `--mtp` / block-size cap, and pauses drafting after a wholly rejected draft.
         let gate_on = ov.is_none()
             && std::env::var_os("STRATA_DFLASH_GATE").is_some_and(|v| v != "0");
+        // Warn once if gate is enabled but --mtp is 0 (gate would never draft)
+        if gate_on && self.k == 0 {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::say!("warning: STRATA_DFLASH_GATE=1 requires --mtp > 0; gate will not draft without it");
+            }
+        }
         let max_k = self.tail().dflash.as_ref().map_or(0, |df| {
             if gate_on {
                 let mut g = df.gate.get();
@@ -4005,12 +4012,13 @@ impl<'a> GpuModel<'a> {
             }
             // Optional looped multi-step DFlash refinement (`STRATA_DFLASH_STEPS=2..4`): re-anchors the prefix of
             // the diffusion block with Pass-1 predicted embeddings and re-runs the shared 6-layer block drafter.
+            // Skipped for DSpark (markov head present) due to different row layout.
             let refine_steps = std::env::var("STRATA_DFLASH_STEPS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 4);
-            if greedy && refine_steps > 1 && k_eff >= 4 {
+            if greedy && refine_steps > 1 && k_eff >= 4 && df.markov.is_none() {
                 let ne_df = t_emb.len();
                 let short_ids = if use_short { df.short.as_ref().map(|s| s.ids.as_slice()) } else { None };
                 for pass in 1..refine_steps {
@@ -4127,17 +4135,20 @@ impl<'a> GpuModel<'a> {
                 }
             }
         } else {
-            let tail = self.tail();
-            let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
-            if (out_mult - 1.0).abs() > 1e-6 {
-                for v in &mut raw { *v *= out_mult; }
-            }
-            q_dists.reserve(k_eff);
-            for row in raw.chunks_exact(n_voc) {
-                let (d_i, q_i) = smp.draft_dist(row)?;
-                toks.push(d_i);
-                q_dists.push(q_i);
-            }
+                // Sampling path: markov correction is not applied (greedy-only limitation).
+                // Rejection sampling still preserves losslessness, but acceptance will be below
+                // the author's greedy measurements when --temp > 0 on a DSpark file.
+                let tail = self.tail();
+                let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
+                if (out_mult - 1.0).abs() > 1e-6 {
+                    for v in &mut raw { *v *= out_mult; }
+                }
+                q_dists.reserve(k_eff);
+                for row in raw.chunks_exact(n_voc) {
+                    let (d_i, q_i) = smp.draft_dist(row)?;
+                    toks.push(d_i);
+                    q_dists.push(q_i);
+                }
         }
 
         let k_prop = toks.len() - 1;
