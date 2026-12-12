@@ -280,6 +280,16 @@ pub fn ffmpeg_args(src: &VideoSource, enc: (u32, u32), out: (u32, u32)) -> Vec<S
     a
 }
 
+/// Like `ffmpeg_args`, for ffmpeg to resample the stream to `fps` itself (its `fps` filter), as llama.cpp does for a
+/// projector with no video template of its own.
+pub fn ffmpeg_fps_args(src: &VideoSource, enc: (u32, u32), out: (u32, u32), fps: f32) -> Vec<String> {
+    let mut a = ffmpeg_args(src, enc, enc);
+    let end = a.len() - 5;
+    let vf = if out != enc { format!("fps={fps:.6},scale={}:{}", out.0, out.1) } else { format!("fps={fps:.6}") };
+    a.splice(end..end, ["-vf".to_string(), vf]);
+    a
+}
+
 fn input_arg(src: &VideoSource) -> String {
     match src {
         VideoSource::Path(p) => {
@@ -365,8 +375,17 @@ pub struct FrameReader {
 impl FrameReader {
     /// Start ffmpeg for `src`, resizing from the encoded size `enc` to `size`.
     pub fn start(src: &VideoSource, enc: (u32, u32), size: (u32, u32)) -> anyhow::Result<FrameReader> {
+        Self::spawn_with(src, ffmpeg_args(src, enc, size), size)
+    }
+
+    /// Start ffmpeg resampling to `fps`, the frames at `size`; read them in order until `frame` gives `None`.
+    pub fn start_fps(src: &VideoSource, enc: (u32, u32), size: (u32, u32), fps: f32) -> anyhow::Result<FrameReader> {
+        Self::spawn_with(src, ffmpeg_fps_args(src, enc, size, fps), size)
+    }
+
+    fn spawn_with(src: &VideoSource, args: Vec<String>, size: (u32, u32)) -> anyhow::Result<FrameReader> {
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(ffmpeg_args(src, enc, size));
+        cmd.args(args);
         cmd.stderr(Stdio::inherit());
         let (mut child, feeder) = spawn(&mut cmd, src)?;
         let out = child.stdout.take();
@@ -459,6 +478,60 @@ pub fn encode_video(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<Vi
         groups.push(VideoGroup { stamp, nx, ny, embeddings });
     }
     Ok(VideoInput { groups })
+}
+
+/// llama.cpp's sampling rate for a projector with no video template: `--video-fps`.
+pub const DEFAULT_FPS: f32 = 4.0;
+
+/// The frames of a video laid out as llama.cpp does for a projector with no video template (Gemma 4): ffmpeg's `fps`
+/// filter at the video's own size, every frame its own image, and after the frame that crosses each 5 s a `[XmY.YYs]` mark.
+pub struct FrameSet {
+    /// The rate the frames were taken at: `DEFAULT_FPS`-like, lowered when the video would not fit the token budget.
+    pub fps: f32,
+    /// Token grid and embeddings of every frame.
+    pub frames: Vec<((usize, usize), Vec<Vec<f32>>)>,
+    /// The text that follows frame `i`, mostly empty.
+    pub marks: Vec<String>,
+}
+
+/// `fps`, or the rate at which a video of `duration` seconds takes `budget` tokens at `per_frame` each (5% under,
+/// for the frame count ffmpeg's rounding adds), when it would take more.
+pub fn budget_fps(duration: f64, fps: f32, per_frame: usize, budget: usize) -> f32 {
+    let cost = (duration * fps as f64 + 0.5).max(1.0) * per_frame as f64;
+    if cost <= budget as f64 { fps } else { (fps as f64 * budget as f64 / cost * 0.95) as f32 }
+}
+
+/// The `[XmY.YYs]` mark after frame `i` of a video sampled at `fps`, if one is due: `next_ms` is the time of the next.
+pub fn frame_mark(i: usize, fps: f32, next_ms: &mut f32, interval_ms: f32) -> String {
+    let elapsed_ms = i as f32 / fps * 1000.0;
+    if elapsed_ms < *next_ms { return String::new(); }
+    *next_ms += interval_ms;
+    let s = elapsed_ms / 1000.0;
+    let m = (s / 60.0) as i32;
+    format!("[{m}m{:.2}s]", s - m as f32 * 60.0)
+}
+
+/// Decode `src` at `fps` (lowered to fit `budget` tokens) and encode every frame as an image.
+pub fn encode_frames(p: &VisionProjector, src: &VideoSource, fps: f32, budget: usize) -> anyhow::Result<FrameSet> {
+    anyhow::ensure!(fps.is_finite() && fps > 0.0, "video: invalid frame rate {fps}");
+    let info = probe(src)?;
+    anyhow::ensure!(info.width > 0 && info.height > 0, "video: invalid frame size {}x{}", info.width, info.height);
+    let (nx, ny) = p.count_tokens(info.width as usize, info.height as usize)?;
+    anyhow::ensure!(nx * ny <= budget, "video: one frame takes {} tokens, over the video's {budget}", nx * ny);
+    let duration = info.duration.or_else(|| info.n_frames.map(|n| n as f64 / info.fps as f64));
+    let fps = duration.map_or(fps, |d| budget_fps(d, fps, nx * ny, budget));
+    let mut reader = FrameReader::start_fps(src, (info.enc_width, info.enc_height), (info.width, info.height), fps)?;
+    let (mut frames, mut marks, mut next_ms, mut tokens) = (Vec::new(), Vec::new(), 0.0f32, 0usize);
+    while let Some(rgb) = reader.frame(frames.len() as i32)? {
+        let img = crate::vision::Rgb::from_raw(info.width, info.height, rgb.to_vec()).context("video: frame size")?;
+        let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+        tokens += nx * ny;
+        anyhow::ensure!(tokens <= budget, "video: more than {budget} tokens at {fps:.2} fps; use a shorter video");
+        marks.push(frame_mark(frames.len(), fps, &mut next_ms, 5000.0));
+        frames.push(((nx, ny), feats));
+    }
+    anyhow::ensure!(!frames.is_empty(), "video: no frames decoded from the stream");
+    Ok(FrameSet { fps, frames, marks })
 }
 
 #[cfg(test)]
@@ -644,5 +717,36 @@ mod tests {
         assert_eq!(p.positions[17], [11, 11, 11, 11]);
         assert_eq!(p.positions[18], [12, 12, 12, 12]);
         assert_eq!(p.next_position, 13);
+    }
+
+    #[test]
+    fn fps_filter_goes_before_the_output_options() {
+        let src = VideoSource::Bytes(Arc::from(vec![0u8].into_boxed_slice()));
+        let a = ffmpeg_fps_args(&src, (64, 48), (64, 48), 4.0);
+        let vf = a.iter().position(|x| x == "-vf").unwrap();
+        assert_eq!(a[vf + 1], "fps=4.000000");
+        assert_eq!(&a[vf + 2..], ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+        assert_eq!(a[a.iter().position(|x| x == "-i").unwrap() + 1], "cache:pipe:0");
+        let b = ffmpeg_fps_args(&src, (64, 48), (80, 48), 2.5);
+        assert_eq!(b[b.iter().position(|x| x == "-vf").unwrap() + 1], "fps=2.500000,scale=80:48");
+    }
+
+    #[test]
+    fn marks_follow_llama_cpp() {
+        // 4 fps: a mark after frame 0, then after the first frame at or past each further 5 s.
+        let (mut next, mut got) = (0.0f32, vec![]);
+        for i in 0..45 { let m = frame_mark(i, 4.0, &mut next, 5000.0); if !m.is_empty() { got.push((i, m)); } }
+        assert_eq!(got, [(0, "[0m0.00s]".to_string()), (20, "[0m5.00s]".into()), (40, "[0m10.00s]".into())]);
+        let (mut next, mut m) = (0.0f32, String::new());
+        for i in 0..=250 { let x = frame_mark(i, 4.0, &mut next, 5000.0); if !x.is_empty() { m = x; } }
+        assert_eq!(m, "[1m0.00s]");
+    }
+
+    #[test]
+    fn budget_lowers_the_rate_only_when_needed() {
+        assert_eq!(budget_fps(10.0, 4.0, 100, 10_000), 4.0);
+        let f = budget_fps(100.0, 4.0, 100, 10_000);
+        assert!(f < 1.0 && f > 0.5, "{f}");
+        assert!((100.0 * f as f64 + 0.5) * 100.0 <= 10_000.0);
     }
 }
