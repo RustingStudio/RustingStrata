@@ -23,6 +23,30 @@ pub enum VideoSource {
     Bytes(Arc<[u8]>),
 }
 
+/// The largest video a request may carry, in bytes. `STRATA_VIDEO_MAX_BYTES` changes it.
+pub fn max_video_bytes() -> u64 {
+    std::env::var("STRATA_VIDEO_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(128 << 20)
+}
+
+/// What a video costs in the prompt, known from its probe alone: each group's stamp and token grid.
+#[derive(Clone, Debug)]
+pub struct VideoLayout {
+    pub stamps: Vec<String>,
+    pub grid: (usize, usize),
+}
+
+/// The stamps and token grid `encode_video` will produce for `src`, from the probe, without decoding a frame.
+pub fn layout(p: &VisionProjector, src: &VideoSource) -> anyhow::Result<VideoLayout> {
+    let c = p.cfg();
+    anyhow::ensure!(c.kind == ProjectorKind::Qwen3Vl, "video input needs a qwen3vl_merger projector");
+    let info = probe(src)?;
+    let p_plan = plan(&info, c.merge_align() as u32)?;
+    let align = c.merge_align().max(1);
+    let grid = (p_plan.width as usize / align, p_plan.height as usize / align);
+    anyhow::ensure!(grid.0 > 0 && grid.1 > 0, "video: {}x{} is too small for a {align}-pixel token", p_plan.width, p_plan.height);
+    Ok(VideoLayout { stamps: group_stamps(&p_plan.indices, p_plan.src_fps), grid })
+}
+
 /// The first video stream of a file, as ffprobe reports it.
 #[derive(Clone, Debug)]
 pub struct StreamInfo {

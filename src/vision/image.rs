@@ -66,6 +66,20 @@ pub fn load_bytes(src: &str) -> anyhow::Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("read image {}", path.display()))
 }
 
+/// The bytes of a `data:` or `http(s)` source, at most `max` of them. Never a file path: the source comes from a
+/// request. An `http(s)` source goes through the same public-address check as an image.
+pub fn load_remote_bytes(src: &str, max: u64) -> anyhow::Result<Vec<u8>> {
+    let bytes = if let Some(rest) = src.strip_prefix("data:") {
+        decode_data_url(rest)?
+    } else if src.starts_with("http://") || src.starts_with("https://") {
+        fetch_body(src)?.with_config().limit(max).read_to_vec().with_context(|| format!("read {src} (limit {max} bytes)"))?
+    } else {
+        anyhow::bail!("source is not a data: or http(s) URL");
+    };
+    anyhow::ensure!(bytes.len() as u64 <= max, "{} bytes exceed the limit of {max}", bytes.len());
+    Ok(bytes)
+}
+
 /// Read an image's `(width, height)` from encoded bytes without decoding its pixels.
 pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))

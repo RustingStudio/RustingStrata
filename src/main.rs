@@ -1366,17 +1366,75 @@ fn cache_grid(key: u64, grid: (usize, usize)) {
     while g.len() > GRID_CACHE_MAX { g.pop_back(); }
 }
 
-/// Compute the merged token grid `(nx, ny)` and cache hash for every image without running the vision encoder.
+/// The attachments of a request as the prompt sees them: one entry per image token span (an image is one span, a video
+/// one per pair of frames), plus per source the stamps a video puts before its spans.
+struct Media {
+    grids: Vec<(usize, usize)>,
+    hashes: Vec<u64>,
+    /// The source (index into the request's images and videos) of each span, and the span's place within it.
+    owner: Vec<usize>,
+    group: Vec<usize>,
+    /// Per source: a video's `<t seconds>` stamps, one per span; empty for an image.
+    stamps: Vec<Vec<String>>,
+    /// Per source: the bytes read while measuring it, so encoding decodes the same payload.
+    raw: Vec<Option<Vec<u8>>>,
+}
+
+impl Media {
+    /// The spans of the first `n` sources: grids and stamps for the prompt of a history.
+    fn prefix(&self, n: usize) -> (ImageInput, &[Vec<String>]) {
+        let spans = self.owner.iter().filter(|&&o| o < n).count();
+        (ImageInput { grids: self.grids[..spans].to_vec(), embeddings: vec![], hashes: vec![] }, &self.stamps[..n])
+    }
+}
+
+const VIDEO_LAYOUT_CACHE_MAX: usize = 32;
+static VIDEO_LAYOUT_CACHE: std::sync::Mutex<std::collections::VecDeque<(u64, vision::video::VideoLayout)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The cache key of group `g` of the video keyed `key`: hashing the source once, not once a group.
+fn video_group_key(key: u64, g: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (key, "video-group", g).hash(&mut h);
+    h.finish()
+}
+
+/// Compute the merged token grid `(nx, ny)` and cache hash of every span of `images` without running the vision
+/// encoder. An entry of `images` is an image, or a video (`chat::VIDEO_TAG`) that is probed, not decoded.
 /// When `keep_raw` is true, each cold miss reads the source once and returns its raw bytes so encoding decodes
 /// the exact same payload without re-fetching URLs or re-reading files.
-fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<u64>, Vec<Option<Vec<u8>>>)> {
+fn media_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<Media> {
     let mut projector = None;
-    let mut grids = Vec::with_capacity(images.len());
-    let mut hashes = Vec::with_capacity(images.len());
-    let mut raw = Vec::with_capacity(images.len());
-    for src in images {
+    let mut m = Media { grids: vec![], hashes: vec![], owner: vec![], group: vec![], stamps: vec![], raw: vec![] };
+    for (si, src) in images.iter().enumerate() {
         let key = image_key(mmproj, src);
-        hashes.push(key);
+        if let Some(url) = rusting_strata::chat::video_source(src) {
+            let cached = {
+                let mut c = VIDEO_LAYOUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                c.iter().position(|e| e.0 == key).map(|i| { let e = c.remove(i).unwrap(); c.push_front(e.clone()); e.1 })
+            };
+            let (layout, bytes) = match cached {
+                Some(l) => (l, None),
+                None => {
+                    let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+                    let bytes = vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?;
+                    let layout = vision::video::layout(projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes.as_slice())))?;
+                    let mut c = VIDEO_LAYOUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    c.push_front((key, layout.clone()));
+                    c.truncate(VIDEO_LAYOUT_CACHE_MAX);
+                    (layout, keep_raw.then_some(bytes))
+                }
+            };
+            for g in 0..layout.stamps.len() {
+                m.grids.push(layout.grid);
+                m.hashes.push(video_group_key(key, g));
+                m.owner.push(si);
+                m.group.push(g);
+            }
+            m.stamps.push(layout.stamps);
+            m.raw.push(bytes);
+            continue;
+        }
         let hit = {
             let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = g.iter().position(|e| e.0 == key) {
@@ -1387,43 +1445,48 @@ fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Resu
                 None
             }
         };
-        if let Some(grid) = hit {
-            grids.push(grid);
-            raw.push(None);
-            continue;
-        }
-        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
-        let (w, h, bytes) = if keep_raw {
-            let bytes = vision::load_bytes(src)?;
-            let (w, h) = vision::dimensions_from_bytes(&bytes)?;
-            (w, h, Some(bytes))
-        } else {
-            let (w, h) = vision::image_dimensions(src)?;
-            (w, h, None)
+        let (grid, bytes) = match hit {
+            Some(grid) => (grid, None),
+            None => {
+                let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+                let (w, h, bytes) = if keep_raw {
+                    let bytes = vision::load_bytes(src)?;
+                    let (w, h) = vision::dimensions_from_bytes(&bytes)?;
+                    (w, h, Some(bytes))
+                } else {
+                    let (w, h) = vision::image_dimensions(src)?;
+                    (w, h, None)
+                };
+                let grid = projector.count_tokens(w, h)?;
+                cache_grid(key, grid);
+                (grid, bytes)
+            }
         };
-        let grid = projector.count_tokens(w, h)?;
-        cache_grid(key, grid);
-        grids.push(grid);
-        raw.push(bytes);
+        m.grids.push(grid);
+        m.hashes.push(key);
+        m.owner.push(si);
+        m.group.push(0);
+        m.stamps.push(vec![]);
+        m.raw.push(bytes);
     }
-    Ok((grids, hashes, raw))
+    Ok(m)
 }
 
-/// Encode only the images marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
+/// Encode only the spans marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
 /// the peak VRAM required (when GPU vision is enabled) so `--vram-margin 0` can still run on the GPU.
+/// A video is decoded and encoded whole, once, and every one of its groups is cached.
 fn encode_images_for<F>(
     mmproj: &Path,
     images: &[String],
-    grids: &[(usize, usize)],
-    hashes: &[u64],
-    raw: &[Option<Vec<u8>>],
+    media: &Media,
     needed: &[bool],
     reserve_vram: F,
 ) -> anyhow::Result<Vec<Vec<Vec<f32>>>>
 where
     F: FnOnce(usize, &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
 {
-    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); images.len()];
+    let (grids, hashes) = (&media.grids, &media.hashes);
+    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); grids.len()];
     let mut missing: Vec<usize> = Vec::new();
     {
         let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1452,10 +1515,31 @@ where
     };
     let mut encoded: Vec<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> = Vec::with_capacity(unique.len());
     reserve_vram(vram_need, &mut || {
+        let mut videos_done: Vec<usize> = Vec::new();
         for &i in &unique {
-            let img = match raw.get(i).and_then(|b| b.as_deref()) {
+            let si = media.owner[i];
+            if let Some(url) = rusting_strata::chat::video_source(&images[si]) {
+                if videos_done.contains(&si) { continue; }
+                videos_done.push(si);
+                let bytes = match media.raw.get(si).and_then(|b| b.as_deref()) {
+                    Some(b) => b.to_vec(),
+                    None => vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?,
+                };
+                let t0 = Instant::now();
+                let video = vision::encode_video(&projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes)))?;
+                // The spans of one source are consecutive: this video's first, then one for each group.
+                let first = i - media.group[i];
+                anyhow::ensure!(video.groups.len() == media.stamps[si].len() && video.groups.iter().all(|g| (g.nx, g.ny) == grids[first]),
+                    "video changed between size check and encode ({} groups vs {})", video.groups.len(), media.stamps[si].len());
+                say!("video: {} groups of {}x{} tokens encoded in {:.1} s", video.groups.len(), grids[first].0, grids[first].1, t0.elapsed().as_secs_f64());
+                for (g, grp) in video.groups.into_iter().enumerate() {
+                    encoded.push((hashes[first + g], grids[first + g], std::sync::Arc::new(grp.embeddings)));
+                }
+                continue;
+            }
+            let img = match media.raw.get(si).and_then(|b| b.as_deref()) {
                 Some(bytes) => vision::decode_bytes(bytes)?,
-                None => vision::load_image(&images[i])?,
+                None => vision::load_image(&images[si])?,
             };
             let t0 = Instant::now();
             let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
@@ -1484,10 +1568,10 @@ where
 
 /// Decode and encode every `--image` with the projector at `mmproj`. Encodings are kept in a bounded LRU cache.
 fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    let (grids, hashes, raw) = image_grids(mmproj, images, true)?;
-    let needed = vec![true; images.len()];
-    let embeddings = encode_images_for(mmproj, images, &grids, &hashes, &raw, &needed, |_, f| f())?;
-    Ok(ImageInput { grids, embeddings, hashes })
+    let media = media_grids(mmproj, images, true)?;
+    let needed = vec![true; media.grids.len()];
+    let embeddings = encode_images_for(mmproj, images, &media, &needed, |_, f| f())?;
+    Ok(ImageInput { grids: media.grids, embeddings, hashes: media.hashes })
 }
 
 /// Decode and encode one `--video` with the projector at `mmproj`. Each group's embeddings become one image span
@@ -1518,21 +1602,34 @@ fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], pr
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
 fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    build_media_prompt(tok, input, &vec![Vec::new(); images.len()], prompt)
+}
+
+/// Like `build_image_prompt` for sources that may be videos: `stamps` has one entry per source, and a video's entry
+/// puts each group's `<t seconds>` line before its vision tokens, as llama.cpp's mtmd lays out a Qwen3-VL video.
+fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], prompt: &str) -> anyhow::Result<vision::Prompt> {
     let (start, end, pad) = (
         tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
         tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
         tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
     );
     let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
+    let unit = |s: &Vec<String>| if s.is_empty() { tokens.to_string() } else { s.iter().map(|t| format!("{t}{tokens}")).collect() };
     let mark = rusting_strata::chat::image_mark(prompt);
-    let n_mark = if images.is_empty() { 0 } else { prompt.matches(mark).count() };
-    let text = if n_mark == 0 {
-        format!("{}{}", tokens.repeat(images.len()), prompt)
+    let n_mark = if stamps.is_empty() { 0 } else { prompt.matches(mark).count() };
+    // The text around each attachment is tokenized apart from it, as mtmd does with its chunks: a space before a
+    // stamp must not merge with the stamp's `<`.
+    let mut ids = Vec::new();
+    if n_mark == 0 {
+        for s in stamps { ids.extend(tok.encode(&unit(s))?); }
+        ids.extend(tok.encode(prompt)?);
     } else {
-        anyhow::ensure!(n_mark == images.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", images.len());
-        prompt.replace(mark, tokens)
-    };
-    let ids = tok.encode(&text)?;
+        anyhow::ensure!(n_mark == stamps.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", stamps.len());
+        for (i, part) in prompt.split(mark).enumerate() {
+            if i > 0 { ids.extend(tok.encode(&unit(&stamps[i - 1]))?); }
+            ids.extend(tok.encode(part)?);
+        }
+    }
     vision::expand_images(&ids, start, end, pad, &input.grids)
 }
 
@@ -6029,9 +6126,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
-                    let input = ImageInput { grids, embeddings: vec![], hashes };
-                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                    let media = media_grids(mmproj, &images, false)?;
+                    let input = ImageInput { grids: media.grids, embeddings: vec![], hashes: media.hashes };
+                    build_media_prompt(l.tok, &input, &media.stamps, &prompt)?.ids.len()
                 })
             });
             match n {
@@ -6128,21 +6225,21 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
-                let grid_only = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
-                let p = build_image_prompt(tok, &grid_only, &images, &prompt)?;
+                let media = media_grids(mmproj, &images, true)?;
+                let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
+                let p = build_media_prompt(tok, &grid_only, &media.stamps, &prompt)?;
                 // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
                 let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
                 let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
-                let first = ImageInput { grids: grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
-                let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                let (first, first_stamps) = media.prefix(n_img);
+                let keep = build_media_prompt(tok, &first, first_stamps, &history).ok()
                     .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
                 // Skip encoding images whose token spans are already in the KV prefix cache.
-                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&hashes), keep);
+                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&media.hashes), keep);
                 let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
-                let embeddings = encode_images_for(mmproj, &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
+                let embeddings = encode_images_for(mmproj, &images, &media, &needed, |need, f| r.with_vram_room(need, f))?;
                 let ids = p.ids.clone();
-                Ok((Some(ImageInput { grids, embeddings, hashes }), Some((p, keep)), ids))
+                Ok((Some(ImageInput { grids: media.grids, embeddings, hashes: media.hashes }), Some((p, keep)), ids))
             })() {
                 Ok(x) => x,
                 Err(err) => {
@@ -7760,6 +7857,28 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, Some(names(&["low", "medium", "high"]))), ["none", "low", "medium", "high"]);
         assert_eq!(e("raon1", Template::Xml, Some(names(&["none", "brief", "none"]))), ["none", "brief"]);
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
+    }
+
+    /// A video among the request's sources gets the ids `video_prompt` gives it, which follow mtmd: the text around the
+    /// stamps is tokenized apart from them. Needs a tokenizer (`STRATA_QWEN4`).
+    #[test]
+    fn media_prompt_lays_a_video_out_like_video_prompt() {
+        let Ok(path) = std::env::var("STRATA_QWEN4") else { eprintln!("skip: STRATA_QWEN4 unset"); return; };
+        let g = rusting_strata::gguf::Gguf::open(Path::new(&path)).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let stamps: Vec<String> = ["<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"].map(String::from).into();
+        let mark = rusting_strata::chat::IMAGE_MARK;
+        for (before, after) in [("<|im_start|>user\n", "\nWhat happens?<|im_end|>\n<|im_start|>assistant\n"), ("Describe it. ", " Thanks."), ("", "")] {
+            let want = vision::video::video_prompt(&tok, before, &stamps, after, &[(10, 8); 3]).unwrap();
+            let input = ImageInput { grids: vec![(10, 8); 3], embeddings: vec![], hashes: vec![] };
+            let got = build_media_prompt(&tok, &input, &[stamps.clone()], &format!("{before}{mark}{after}")).unwrap();
+            assert_eq!(got.ids, want.ids, "{before:?} {after:?}");
+        }
+        // An image beside it keeps its single span, and the order of the marks is the order of the sources.
+        let input = ImageInput { grids: vec![(4, 4), (10, 8), (10, 8), (10, 8)], embeddings: vec![], hashes: vec![] };
+        let p = build_media_prompt(&tok, &input, &[vec![], stamps.clone()], &format!("a{mark}b{mark}c")).unwrap();
+        assert_eq!(p.images.len(), 4);
+        assert_eq!(p.images.iter().map(|s| s.n_tokens()).collect::<Vec<_>>(), [16, 80, 80, 80]);
     }
 
     #[test]
