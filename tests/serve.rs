@@ -930,6 +930,79 @@ fn serve_without_a_model() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `/v1/models` lists each entry's modalities as the model gateways do: `input_modalities` (`text`, plus `image`
+/// when the file has an mmproj beside it or a vision tower inside) and `output_modalities` (`text`). Metadata-only
+/// GGUFs are enough for the detection, and no model is loaded.
+#[test]
+fn serve_models_list_modalities() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-modality-test-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    // A GGUF v3 holding metadata only, no tensors: what `Gguf::head` reads to tell a text model from one whose
+    // file carries a vision tower, and what `ClipConfig::from_gguf` asks a projector to say it is one.
+    #[derive(Clone, Copy)]
+    enum KV { Str(&'static str), U32(u32), F32(f32), Arr3([f32; 3]) }
+    fn write(path: &std::path::Path, kvs: &[(&str, KV)]) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            b.extend((k.len() as u64).to_le_bytes());
+            b.extend(k.as_bytes());
+            match *v {
+                KV::Str(s) => { b.extend(8u32.to_le_bytes()); b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+                KV::U32(n) => { b.extend(4u32.to_le_bytes()); b.extend(n.to_le_bytes()); }
+                KV::F32(x) => { b.extend(6u32.to_le_bytes()); b.extend(x.to_bits().to_le_bytes()); }
+                KV::Arr3(a) => { b.extend(9u32.to_le_bytes()); b.extend(6u32.to_le_bytes()); b.extend(3u64.to_le_bytes()); for x in a { b.extend(x.to_bits().to_le_bytes()); } }
+            }
+        }
+        b.resize(b.len().next_multiple_of(32), 0);
+        std::fs::write(path, &b).unwrap();
+    }
+    write(&dir.join("plain.gguf"), &[("general.architecture", KV::Str("qwen3"))]);
+    write(&dir.join("tower.gguf"), &[("general.architecture", KV::Str("qwen3")), ("clip.vision.embedding_length", KV::U32(1152))]);
+    // A header that does not read stays listed (loading it says why) but gives text alone.
+    std::fs::write(dir.join("broken.gguf"), b"this is not a GGUF file").unwrap();
+    write(&dir.join("sub/qtext.gguf"), &[("general.architecture", KV::Str("qwen3"))]);
+    write(&dir.join("sub/mmproj-qtext.gguf"), &[
+        ("general.architecture", KV::Str("clip")), ("general.type", KV::Str("mmproj")), ("clip.projector_type", KV::Str("qwen3vl_merger")),
+        ("clip.vision.embedding_length", KV::U32(1152)), ("clip.vision.attention.head_count", KV::U32(16)), ("clip.vision.block_count", KV::U32(2)),
+        ("clip.vision.feed_forward_length", KV::U32(4304)), ("clip.vision.image_size", KV::U32(448)), ("clip.vision.patch_size", KV::U32(14)),
+        ("clip.vision.projection_dim", KV::U32(1152)), ("clip.vision.attention.layer_norm_epsilon", KV::F32(1e-6)),
+        ("clip.vision.image_mean", KV::Arr3([0.5, 0.5, 0.5])), ("clip.vision.image_std", KV::Arr3([0.5, 0.5, 0.5])),
+    ]);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
+        .arg("--models-dir").arg(&dir).current_dir(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let get = |raw: &str| -> String {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        s.split_once("\r\n\r\n").unwrap().1.to_string()
+    };
+    let list = |key: &str| -> serde_json::Value { serde_json::from_str(&get(&format!("GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))).unwrap() };
+    let mods = |id: &str| -> (serde_json::Value, serde_json::Value) {
+        let v = list("root-0123456789abcdef");
+        let e = v["data"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap_or_else(|| panic!("no {id} in {v}"));
+        (e["input_modalities"].clone(), e["output_modalities"].clone())
+    };
+    assert_eq!(mods("plain"), (serde_json::json!(["text"]), serde_json::json!(["text"])));
+    assert_eq!(mods("tower"), (serde_json::json!(["text", "image"]), serde_json::json!(["text"])), "an embedded tower gives image");
+    assert_eq!(mods("qtext"), (serde_json::json!(["text", "image"]), serde_json::json!(["text"])), "an mmproj beside the file gives image");
+    assert_eq!(mods("broken"), (serde_json::json!(["text"]), serde_json::json!(["text"])), "a header that does not read gives text alone");
+    let v = list("root-0123456789abcdef");
+    assert!(v["data"].as_array().unwrap().iter().all(|e| !e["id"].as_str().unwrap().contains("mmproj")), "a projector file is not a model of its own");
+    assert_eq!(list("acme-0123456789abcdef")["data"].as_array().unwrap().len(), 0, "a customer key sees only loaded models");
+    let _ = p.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--parallel` outside 1..=255 is an invalid request: the server exits non-zero before it loads a model, naming the
 /// flag and the allowed range. No GPU, no model needed.
 #[test]

@@ -527,3 +527,55 @@ fn embedded_vision_tower() {
     assert_eq!(a, Some(with));
     assert_eq!(b, None);
 }
+
+/// `default_projector` is the one chain `Engine::mmproj_for` falls back to and `/v1/models` asks for models no
+/// engine resolved: a validating `mmproj*.gguf` beside the model wins, else the model itself when it embeds a
+/// tower, else none. A header that does not read gives none.
+#[test]
+fn default_projector_chain() {
+    #[derive(Clone, Copy)]
+    enum KV { Str(&'static str), U32(u32), F32(f32), Arr3([f32; 3]) }
+    fn write(path: &Path, kvs: &[(&str, KV)]) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            b.extend((k.len() as u64).to_le_bytes());
+            b.extend(k.as_bytes());
+            match *v {
+                KV::Str(s) => { b.extend(8u32.to_le_bytes()); b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+                KV::U32(n) => { b.extend(4u32.to_le_bytes()); b.extend(n.to_le_bytes()); }
+                KV::F32(x) => { b.extend(6u32.to_le_bytes()); b.extend(x.to_bits().to_le_bytes()); }
+                KV::Arr3(a) => { b.extend(9u32.to_le_bytes()); b.extend(6u32.to_le_bytes()); b.extend(3u64.to_le_bytes()); for x in a { b.extend(x.to_bits().to_le_bytes()); } }
+            }
+        }
+        std::fs::write(path, &b).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!("strata-default-proj-{}", std::process::id()));
+    // A sibling projector wins even when the model also embeds a tower of its own.
+    std::fs::create_dir_all(dir.join("sib")).unwrap();
+    let model = dir.join("sib/model.gguf");
+    write(&model, &[("general.architecture", KV::Str("qwen3")), ("clip.vision.embedding_length", KV::U32(1152))]);
+    let mmproj = dir.join("sib/mmproj-A.gguf");
+    write(&mmproj, &[
+        ("general.architecture", KV::Str("clip")), ("general.type", KV::Str("mmproj")), ("clip.projector_type", KV::Str("qwen3vl_merger")),
+        ("clip.vision.embedding_length", KV::U32(1152)), ("clip.vision.attention.head_count", KV::U32(16)), ("clip.vision.block_count", KV::U32(2)),
+        ("clip.vision.feed_forward_length", KV::U32(4304)), ("clip.vision.image_size", KV::U32(448)), ("clip.vision.patch_size", KV::U32(14)),
+        ("clip.vision.projection_dim", KV::U32(1152)), ("clip.vision.attention.layer_norm_epsilon", KV::F32(1e-6)),
+        ("clip.vision.image_mean", KV::Arr3([0.5, 0.5, 0.5])), ("clip.vision.image_std", KV::Arr3([0.5, 0.5, 0.5])),
+    ]);
+    assert_eq!(rusting_strata::vision::default_projector(&model), Some(mmproj));
+    // With no sibling, the model itself when it embeds a tower.
+    std::fs::create_dir_all(dir.join("emb")).unwrap();
+    let vl = dir.join("emb/vl.gguf");
+    write(&vl, &[("general.architecture", KV::Str("qwen3")), ("clip.vision.embedding_length", KV::U32(1152))]);
+    assert_eq!(rusting_strata::vision::default_projector(&vl), Some(vl));
+    // A header that does not read gives none, not a panic and not a guess.
+    std::fs::create_dir_all(dir.join("junk")).unwrap();
+    let junk = dir.join("junk/junk.gguf");
+    std::fs::write(&junk, b"this is not a GGUF file").unwrap();
+    assert_eq!(rusting_strata::vision::default_projector(&junk), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

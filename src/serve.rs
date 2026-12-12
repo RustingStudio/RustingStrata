@@ -885,6 +885,11 @@ pub struct Stats {
     /// empty while a model loads or none is loaded.
     #[serde(skip)]
     pub efforts: Vec<String>,
+    /// The listed model takes image input through its vision projector, for `/v1/models`' `input_modalities`.
+    /// Resolved when its load starts and carried across an `--auto-unload` sleep, so the flag never drops to
+    /// false while a projector serves the model; false when nothing is loaded or none resolves one.
+    #[serde(skip)]
+    pub image: bool,
     /// Device memory in use and in total, measured after the load and after each request.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
@@ -1092,7 +1097,7 @@ impl Default for Stats {
     fn default() -> Self {
         Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
-            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(), image: false,
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
@@ -1199,6 +1204,14 @@ impl Stats {
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
             completion_tokens: self.completion_tokens, recent, ..Default::default() };
+    }
+
+    /// Free a model but keep it listed as asleep (its name, file and context stay, so a chat loads it again),
+    /// carrying its `image` flag: an asleep vision model must not list itself as text-only until it wakes.
+    pub fn asleep(&mut self, model: String, file: String, ctx: usize, image: bool) {
+        self.unload(None);
+        (self.model, self.file, self.unloaded, self.ctx) = (Some(model), file, true, ctx);
+        self.image = image;
     }
 }
 
@@ -1700,13 +1713,33 @@ mod stats_tests {
         assert_eq!((s.state, s.loading), ("idle", false));
     }
 
-    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
+    /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels and its image
+    /// flag with it.
     #[test]
     fn unload_clears_efforts() {
         let mut s = Stats::default();
         s.efforts = vec!["none".into(), "low".into()];
+        s.image = true;
         s.unload(None);
         assert!(s.efforts.is_empty());
+        assert!(!s.image);
+    }
+
+    /// `asleep` keeps a freed model listed with its image flag and context, and drops what only a loaded model
+    /// has: an asleep vision model must not list itself as text-only in `/v1/models`.
+    #[test]
+    fn asleep_keeps_image_flag() {
+        let mut s = Stats::default();
+        s.efforts = vec!["none".into()];
+        s.image = true;
+        s.asleep("vision".into(), "vision".into(), 4096, true);
+        assert_eq!(s.model.as_deref(), Some("vision"));
+        assert_eq!((s.file.as_str(), s.ctx, s.unloaded, s.image), ("vision", 4096, true, true));
+        assert!(!s.loading && s.efforts.is_empty());
+        // The flag is the caller's resolution, not what the stats happened to hold: a text model waking over a
+        // vision one replaces it.
+        s.asleep("plain".into(), "plain".into(), 4096, false);
+        assert_eq!((s.model.as_deref(), s.image), (Some("plain"), false));
     }
 }
 

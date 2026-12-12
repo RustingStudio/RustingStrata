@@ -259,6 +259,14 @@ pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
     has_embedded_vision(&g).then(|| model.to_path_buf())
 }
 
+/// The projector `model` gets when nothing names one: an `mmproj*.gguf` beside it, else the model itself when it
+/// embeds the vision tower. The one resolution chain, so every caller agrees: `Engine::mmproj_for` ends its
+/// `--mmproj`/page choices here, and `/v1/models` asks this for models no engine resolved. A header that does not
+/// read gives none.
+pub fn default_projector(model: &Path) -> Option<std::path::PathBuf> {
+    find_sibling(model).or_else(|| embedded(model))
+}
+
 /// Validate that the projector's output width matches the text model's embedding width.
 pub fn validate_projection(cfg: &ClipConfig, text_n_embd: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
