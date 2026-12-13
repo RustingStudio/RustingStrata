@@ -17,7 +17,9 @@ the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata
 RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
 On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
-`PATH`, then in `%HIP_PATH%\bin`. Windows is untested.
+`PATH`, then in the `bin` and `lib` folders of `%ROCM_PATH%`, `%HIP_PATH%`, `%ROCM_HOME%` and `%HIP_ROOT%`. A
+versioned library the fixed list does not know, such as the TheRock tree's `hiprtc0717.dll`, is found by scanning
+those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Windows 11 with an RX 7900 XTX.
 
 | Variable | What it does |
 |---|---|
@@ -162,7 +164,9 @@ Four changes carry the difference:
 - The expert pools leave 16 MiB above `--vram-margin` for what is allocated after them (the cache's tables, the
   worker's mailbox, HIP's 2 MiB rounding of each buffer). Without it the after-load check failed by a few MB.
 - `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
-  VRAM for experts.
+  VRAM for experts. The cache is `hipHostMalloc` memory: a sparse layer only the GPU reads gets the non-coherent
+  allocation (the GPU caches the pages; scattered reads cost 433-461 us a decode launch against 151-194), and a
+  dense layer the CPU decodes stays coherent.
 
 The warp reductions (`warp_sum`, `warp_max`, `warp_min` and the unsigned forms, `warp_sum_scatter`) are written out
 with the xor offset as a template argument (`xor_lanes<M>` in `compat.h`): offsets 1 to 8 become a DPP `row_xmask`

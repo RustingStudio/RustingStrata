@@ -11,7 +11,8 @@ pub struct Gemma4Config {
     pub n_embd: usize,
     pub n_head: usize,
     pub n_vocab: usize,
-    pub n_ff: usize,
+    /// per layer (the E models double it in their later layers)
+    pub n_ff: Vec<usize>,
     pub n_expert: usize,
     pub n_used: usize,
     pub n_ff_exp: usize,
@@ -26,6 +27,10 @@ pub struct Gemma4Config {
     pub hd_full: usize,
     pub base_swa: f32,
     pub base_full: f32,
+    /// layers from this one on reuse the K/V of an earlier layer (`kv_src`); `n_layer` when none do
+    pub kv_from: usize,
+    /// width of each layer's slice of the per-layer embeddings (E2B/E4B), 0 when the model has none
+    pub n_embd_pl: usize,
 }
 
 impl Gemma4Config {
@@ -35,22 +40,30 @@ impl Gemma4Config {
         let k = |s: &str| format!("gemma4.{s}");
         let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
-        let arr = |s: &str| -> anyhow::Result<Vec<usize>> {
-            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s))).collect()
-        };
         let n_layer = u("block_count")?;
+        // a per-layer array, or one value for every layer (the E models store head_count_kv and the 26B
+        // feed_forward_length that way)
+        let arr = |s: &str| -> anyhow::Result<Vec<usize>> {
+            let v = g.get(&k(s))?;
+            match v.as_arr() {
+                Some(a) => a.iter().map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s))).collect(),
+                None => Ok(vec![v.as_u64().with_context(|| k(s))? as usize; n_layer]),
+            }
+        };
         let swa: Vec<bool> = arr("attention.sliding_window_pattern")?.into_iter().map(|b| b != 0).collect();
         let n_kv = arr("attention.head_count_kv")?;
-        ensure!(swa.len() == n_layer && n_kv.len() == n_layer, "per-layer arrays do not match block_count");
-        ensure!(u("attention.shared_kv_layers").unwrap_or(0) == 0, "shared-KV layers (E2B/E4B) are not supported");
-        ensure!(u("embedding_length_per_layer_input").unwrap_or(0) == 0, "per-layer embeddings (E2B/E4B) are not supported");
+        let n_ff = arr("feed_forward_length")?;
+        ensure!(swa.len() == n_layer && n_kv.len() == n_layer && n_ff.len() == n_layer, "per-layer arrays do not match block_count");
+        let shared = u("attention.shared_kv_layers").unwrap_or(0);
+        ensure!(shared == 0 || shared + 2 <= n_layer, "{shared} shared-KV layers of {n_layer}");
+        let kv_from = n_layer - shared;
         let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
         Ok(Gemma4Config {
             n_layer,
             n_embd: u("embedding_length")?,
             n_head: u("attention.head_count")?,
             n_vocab: emb.dims[1] as usize,
-            n_ff: u("feed_forward_length")?,
+            n_ff,
             n_expert: u("expert_count").unwrap_or(0),
             n_used: u("expert_used_count").unwrap_or(0),
             n_ff_exp: u("expert_feed_forward_length").unwrap_or(0),
@@ -64,9 +77,16 @@ impl Gemma4Config {
             hd_full: u("attention.key_length")?,
             base_swa: f("rope.freq_base_swa")?,
             base_full: f("rope.freq_base")?,
+            kv_from,
+            n_embd_pl: u("embedding_length_per_layer_input").unwrap_or(0),
         })
     }
     pub fn hd(&self, il: usize) -> usize { if self.swa[il] { self.hd_swa } else { self.hd_full } }
+    /// The layer whose K/V cache layer `il` attends to: its own, or for a shared-KV layer the last layer of the
+    /// same kind (sliding or full) before them, as llama.cpp maps them.
+    pub fn kv_src(&self, il: usize) -> usize {
+        if il < self.kv_from { il } else { self.kv_from - if self.swa[il] { 2 } else { 1 } }
+    }
 }
 
 /// Gemma 4 chat template for plain text messages: `<bos>` is added by the caller. Roles: system, user,

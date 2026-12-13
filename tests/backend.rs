@@ -26,6 +26,21 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
+/// round-trips through `htod`/`dtoh`.
+#[test]
+fn host_cache_gpu_reads_round_trip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20;
+        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        g.htod(&src, &b, 0).unwrap();
+        let mut dst = vec![0u8; len];
+        g.dtoh(&b, 0, &mut dst).unwrap();
+        assert_eq!(dst, src, "{bk}");
+    }
+}
+
 /// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]

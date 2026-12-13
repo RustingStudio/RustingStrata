@@ -100,6 +100,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
+    ("topk_rows", include_bytes!("spv/topk_rows.spv")),
 ];
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
@@ -338,7 +339,7 @@ struct State {
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
-    prof: Option<(vk::QueryPool, Vec<&'static str>, HashMap<&'static str, (u64, usize)>)>,
+    prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -365,7 +366,7 @@ impl Drop for Inner {
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| **k != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
             eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
             for (n, (ticks, c)) in v {
                 let ns = *ticks as f64 * scale;
@@ -867,7 +868,7 @@ impl Inner {
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
                     if i > 0 && t[2 * i] >= t[2 * i - 1] {
-                        let g = tot.entry("_barrier_gap").or_default();
+                        let g = tot.entry("_barrier_gap".to_string()).or_default();
                         g.0 += t[2 * i] - t[2 * i - 1];
                         g.1 += 1;
                     }
@@ -1077,16 +1078,16 @@ impl Vk {
             };
             // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.
             let rd = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
-            let label: &'static str = match name {
+            let label: String = match name {
                 "gemv_q" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemv_q{ty} {}x{}", rd(52), rd(60)).into_boxed_str())
+                    format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
-                "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
-                _ => label,
+                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                _ => label.to_string(),
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
-            let label: &'static str = Box::leak(format!("{label} g{}", groups[0] * groups[1] * groups[2]).into_boxed_str());
+            let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
@@ -1405,9 +1406,7 @@ impl Backend for Vk {
         let heaps = if self.0.igpu {
             igpu_heaps(m)
         } else {
-            let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .context("no device-local heap")?;
-            vec![h]
+            device_local_heaps(m)
         };
         anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
         let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
@@ -1649,6 +1648,38 @@ impl Backend for Vk {
         self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
         self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
     }
+    fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        const PARTS: usize = 32;
+        const MAX_K: usize = 32;
+        const MAX_ROWS: usize = 32;
+        const PART_OFF: usize = 65536;
+        if k == 0 || k > n || k > MAX_K || rows == 0 || rows > MAX_ROWS || n == 0 || n > i32::MAX as usize {
+            return Ok(None);
+        }
+        let n_out = rows * k;
+        if n_out * 8 > PART_OFF || PART_OFF + rows * PARTS * k * 8 > XQ {
+            return Ok(None);
+        }
+        let out = self.1.addr();
+        let part = out + PART_OFF as u64;
+        self.run("topk_rows", &[0, 0], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
+        self.run("topk_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
+        let mut raw = [[0i32; 2]; MAX_ROWS * MAX_K];
+        let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
+        self.dtoh(&self.1, 0, dst)?;
+        let mut res = Vec::with_capacity(n_out);
+        for &[vb, idx] in &raw[..n_out] {
+            if idx < 0 || (idx as usize) >= n {
+                return Ok(None);
+            }
+            let v = f32::from_bits(vb as u32);
+            if !v.is_finite() {
+                return Ok(None);
+            }
+            res.push((idx as u32, v));
+        }
+        Ok(Some(res))
+    }
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         self.run("l2_norm", &[], [rows, 1, 1], &[&x, &(n as u32), &(per as u32), &(stride as u32), &eps])
     }
@@ -1869,6 +1900,8 @@ impl Backend for Vk {
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
         let sliced = per_slice < t;
+        let coop_fits = self.0.coop
+            && spv_smem::shared_bytes_split(name, &[], self.0.kv_k_mode, self.0.kv_v_mode)? <= self.0.smem_limit;
         let run = |q_off: usize, n: usize| -> anyhow::Result<()> {
             let q = q + (4 * nh * hd) as u64 * q_off as u64;
             let out = out + (4 * nh * hd) as u64 * q_off as u64;
@@ -1876,7 +1909,7 @@ impl Backend for Vk {
             if self.0.llama != 0 {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
-            if !self.0.coop {
+            if !coop_fits {
                 if self.0.dp_tile {
                     // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
                     // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
@@ -2035,6 +2068,19 @@ fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     heaps
 }
 
+/// The device-local heaps of a discrete GPU. RADV splits VRAM around a resizable BAR smaller than the card (an MI50
+/// with an 8 GiB BAR: 24 + 8 GiB), so every heap counts. The first always does; a later one only above 256 MiB: that
+/// is the legacy BAR window, which NVIDIA reports beside a first heap already holding all of VRAM (where a split
+/// driver has it, leaving it out undercounts by at most 256 MiB).
+fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let mut v: Vec<usize> = Vec::new();
+    for h in 0..m.memory_heap_count as usize {
+        let mh = m.memory_heaps[h];
+        if mh.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && (v.is_empty() || mh.size > 256 << 20) { v.push(h); }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2070,5 +2116,78 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn device_local_heaps_sums_all_heaps_when_vram_is_split_around_the_bar_aperture() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        // Heap 0: main device-local VRAM
+        m.memory_heaps[0] = vk::MemoryHeap { size: 24 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        // Heap 1: host/GTT heap
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4 << 30, flags: vk::MemoryHeapFlags::empty() };
+        // Heap 2: second device-local heap — the BAR-visible window
+        // (resizable BAR smaller than total VRAM splits VRAM around the aperture)
+        m.memory_heaps[2] = vk::MemoryHeap { size: 8 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        assert_eq!(device_local_heaps(&m), vec![0, 2]);
+    }
+
+    #[test]
+    fn device_local_heaps_single_heap_card_unchanged() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 2;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 24 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4 << 30, flags: vk::MemoryHeapFlags::empty() };
+        assert_eq!(device_local_heaps(&m), vec![0]);
+    }
+
+    #[test]
+    fn device_local_heaps_skips_the_small_bar_window() {
+        // NVIDIA without resizable BAR: all of VRAM in heap 0, and a 246 MiB DEVICE_LOCAL window into it in heap 2.
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 12 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        assert_eq!(device_local_heaps(&m), vec![0]);
+    }
+
+    #[test]
+    fn topk_rows_shared_memory_fits_16kb() {
+        for final_pass in [0u32, 1] {
+            let smem = spv_smem::shared_bytes("topk_rows", &[0, final_pass], 0).unwrap();
+            assert!(smem <= 16384, "topk_rows pass {final_pass} needs {smem} bytes of shared memory");
+        }
+    }
+
+    #[test]
+    fn vulkan_topk_rows_matches_cpu() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let n = 248_320usize;
+        let rows = 4usize;
+        let k = 32usize;
+        let mut data = vec![0f32; rows * n];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for v in &mut data {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 20.0 - 10.0;
+        }
+        // Row 1: deliberate ties
+        data[n + 500] = 15.0; data[n + 100] = 15.0; data[n + 90000] = 15.0;
+        // Row 2: adversarial — 14 top entries all mapped to thread 0 in workgroup 0 (i = 256 * 32 * m)
+        for m in 0..14 { data[2 * n + m * 256 * 32] = 50.0 - m as f32 * 0.25; }
+        let buf = vk.alloc(rows * n * 4).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        vk.htod(bytes, &buf, 0).unwrap();
+        let got = vk.topk_rows(buf.addr(), n, rows, k).unwrap().expect("Some topk");
+        assert_eq!(got.len(), rows * k);
+        for r in 0..rows {
+            let row = &data[r * n..(r + 1) * n];
+            let mut idx: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let expect = &idx[..k];
+            let actual = &got[r * k..(r + 1) * k];
+            assert_eq!(actual, expect, "row {r} mismatch");
+        }
     }
 }

@@ -209,12 +209,12 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
-- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size (72 B per 128 values). `turbo3` packs in 3 bits,
+- `turbo4` (TurboQuant) takes about 28% of the f16 size (72 B per 128 values). `turbo3` packs in 3 bits,
   50 B per 128 values; the other turbo types are narrower. A composite name (`turbo4-3`, `turbo3-2`) pairs a K and a V
   half, and a `turbo3` half is 3-bit like `turbo3`, not 4-bit.
 - Every type but `f16` rounds keys and values, so the output can differ.
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
-- Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
+- Vulkan takes `f16`, `q8`, `q4`, `q2` and `turbo*` (including split `--k` / `--v`).
 - Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
 - A model with experts keeps `--ctx` of K/V for its one slot: the expert slots take the VRAM a cache that started
   small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
@@ -240,9 +240,13 @@ the whole cache each token.
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
-- On CUDA and HIP it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention
-  about 30% in TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` (CUDA) or `hipHostRegister`
-  (HIP) error. On Vulkan the allocation is a host-visible buffer; a device with no such memory type fails the load.
+- On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
+  30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or
+  window) is allocated coherent, while a layer only the GPU reads (sparse) is allocated non-coherent — the GPU may
+  cache those pages, which makes its scattered reads ~2.5-3x cheaper, and the allocation no longer requires the
+  device address to equal the host address. If the allocation fails, the load stops with the `cuMemHostRegister`
+  (CUDA) or `hipHostMalloc` (HIP) error. On Vulkan the allocation is a host-visible buffer; a device with no such
+  memory type fails the load.
 - On CUDA and HIP a dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the
   count), and reads its whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8`
   or `q4`; with `q2`, a turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead. On
@@ -250,6 +254,9 @@ the whole cache each token.
 - A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
   to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
   whole cache over PCIe.
+- The MTP head's layer (`n_layer`) keeps its K/V in VRAM whatever `N` is, and its draft and verify rows decode on the
+  GPU: a host-backed head would read its whole cache on the CPU every draft step, which at a long context costs more
+  than the VRAM it frees.
 - Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
   it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
 
@@ -271,19 +278,26 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 
 ### Sampling
 
-Decoding is greedy unless `--temp` is above 0. The penalties and DRY also need a temperature above 0. They count only
-the tokens of the reply, and not inside a tool call.
+The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
+`penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
+overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
+`STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
+1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
+step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 uses them. The
+penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
+call.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--temp T` | 0 | Sampling temperature. |
-| `--top-k K` | 0 (all) | Samples only from the K most likely tokens. |
-| `--top-p P` | 1 | Top-p. |
-| `--min-p P` | 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
+| `--temp T` | the GGUF's, else 0 | Sampling temperature; 0 is greedy. |
+| `--top-k K` | the GGUF's, else 0 (all) | Samples only from the K most likely tokens. |
+| `--top-p P` | the GGUF's, else 1 | Top-p. |
+| `--min-p P` | the GGUF's, else 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
 | `--seed N` | from the clock | Random seed. |
 | `--presence-penalty X`, `--frequency-penalty X` | 0 | As in the OpenAI API, -2 to 2. |
-| `--repeat-penalty X` | 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
-| `--penalty-last-n N` | 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
+| `--repeat-penalty X` | the GGUF's, else 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
+| `--penalty-last-n N` | the GGUF's, else 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
 | `--dry-multiplier X` | 0 (off) | The DRY sampler, against repetition loops. |
 | `--dry-base X`, `--dry-allowed-length N` | 1.75, 2 | DRY base, and the repeat length that stays free. |
 | `--force-sampling` | off | `serve`: ignores the sampling fields of requests. |
@@ -460,6 +474,14 @@ The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata
 `%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
 otherwise discards the file on exit.
 
+CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the cubins, when
+several runs or a service need to share a writable cubin directory. It is not an alias for `XDG_CACHE_HOME`:
+routing profiles, calibration results and the HIP paths stay where `XDG_CACHE_HOME` (or `%LOCALAPPDATA%`, or
+`~/.cache`) puts them. An empty value is treated as unset. The cache key is unchanged: it hashes the generated
+source, the target architecture and the NVRTC tag (toolkit version plus `STRATA_NVRTC_OPTS`); a cubin is reused
+only for the same triple, and the NVRTC version/architecture guards still apply. Writes are published by
+rename, so parallel processes cannot read a partial cubin.
+
 ## Server API
 
 ```bash
@@ -496,7 +518,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | Field | What it does |
 |---|---|
 | `model` | A name from `/v1/models`: the file name without `.gguf`. Another name than the loaded one switches the model. |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. Greedy when left out. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling; overrides the flags and the GGUF's `general.sampling.*`. Left out, the flag's value applies, else the GGUF's. |
 | `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | As the flags in [Sampling](#sampling). |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length` | The DRY sampler. |
 | `max_tokens`, `max_completion_tokens` | Reply limit. Without it and `--max-tokens`, a reply runs until the model stops or the context is full. |
@@ -695,6 +717,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
 | `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
+| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |

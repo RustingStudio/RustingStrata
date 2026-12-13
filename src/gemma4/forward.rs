@@ -1,4 +1,5 @@
-//! Single-token CPU reference forward for Gemma 4 26B-A4B (mirrors llama.cpp gemma4.cpp). Matvecs use the GPU when enabled.
+//! Single-token CPU reference forward for Gemma 4 (26B-A4B, dense, and the E models with per-layer embeddings and
+//! shared-KV layers; mirrors llama.cpp gemma4.cpp). Matvecs use the GPU when enabled.
 use super::Gemma4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
@@ -9,12 +10,15 @@ use rayon::prelude::*;
 struct Layer<'a> {
     attn_norm: Vec<f32>,
     wq: Mat<'a>,
-    wk: Mat<'a>,
+    /// none on a shared-KV layer
+    wk: Option<Mat<'a>>,
     /// full-attention layers have no V projection: V = K before its norm
     wv: Option<Mat<'a>>,
     wo: Mat<'a>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
+    /// per-layer embedding block (E models): input gate, projection, post norm
+    ple: Option<(Mat<'a>, Mat<'a>, Vec<f32>)>,
     post_attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     gate: Mat<'a>,
@@ -32,6 +36,13 @@ struct Layer<'a> {
     out_scale: f32,
 }
 
+/// The per-layer embeddings of the E models: a token table with a slice a layer, and a projection of the input row.
+struct Ple<'a> {
+    embd: Mat<'a>,
+    proj: Mat<'a>,
+    norm: Vec<f32>,
+}
+
 #[derive(Default)]
 struct Cache {
     k: Vec<f32>,
@@ -44,6 +55,7 @@ pub struct Gemma4Model<'a> {
     out_norm: Vec<f32>,
     /// proportional-rope frequency factors of the full-attention layers
     rope_freqs: Vec<f32>,
+    ple: Option<Ple<'a>>,
     layers: Vec<Layer<'a>>,
     cache: Vec<Cache>,
     pub toks: Vec<u32>,
@@ -62,6 +74,14 @@ fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> V
         if let Some(f) = factors { theta /= f[i]; }
         theta.sin_cos()
     }).collect()
+}
+
+/// `m` times each of the `nt` rows of `x`: decode's matvec for one row.
+fn mv(m: &Mat, x: &[f32], nt: usize) -> Vec<f32> {
+    if nt > 1 { return matvec_rows(m, &x.chunks_exact(m.cols).collect::<Vec<_>>()); }
+    let mut y = vec![0f32; m.rows];
+    m.matvec(x, &mut y);
+    y
 }
 
 fn rope_by(x: &mut [f32], table: &[(f32, f32)]) {
@@ -85,14 +105,16 @@ impl<'a> Gemma4Model<'a> {
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             let om = |n: &str| -> Result<Option<Mat<'a>>> { Ok(if g.tensors.contains_key(&format!("blk.{il}.{n}")) { Some(m(n)?) } else { None }) };
             let ov = |n: &str| -> Result<Option<Vec<f32>>> { Ok(if g.tensors.contains_key(&format!("blk.{il}.{n}")) { Some(v(n)?) } else { None }) };
+            anyhow::ensure!(il >= cfg.kv_from || g.tensors.contains_key(&format!("blk.{il}.attn_k.weight")), "layer {il} has no attn_k");
             layers.push(Layer {
                 attn_norm: v("attn_norm.weight")?,
                 wq: m("attn_q.weight")?,
-                wk: m("attn_k.weight")?,
+                wk: om("attn_k.weight")?,
                 wv: if g.tensors.contains_key(&format!("blk.{il}.attn_v.weight")) { Some(m("attn_v.weight")?) } else { None },
                 wo: m("attn_output.weight")?,
                 q_norm: v("attn_q_norm.weight")?,
-                k_norm: v("attn_k_norm.weight")?,
+                k_norm: if il < cfg.kv_from { v("attn_k_norm.weight")? } else { vec![] },
+                ple: if cfg.n_embd_pl > 0 { Some((m("inp_gate.weight")?, m("proj.weight")?, v("post_norm.weight")?)) } else { None },
                 post_attn_norm: v("post_attention_norm.weight")?,
                 ffn_norm: v("ffn_norm.weight")?,
                 gate: m("ffn_gate.weight")?,
@@ -115,6 +137,12 @@ impl<'a> Gemma4Model<'a> {
             tok_embd: Mat::load(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             rope_freqs: vec_f32(g, "rope_freqs.weight")?,
+            // the token table is only read a row at a time: it stays in the mmap
+            ple: if cfg.n_embd_pl > 0 { Some(Ple {
+                embd: Mat::load_host(g, "per_layer_token_embd.weight")?,
+                proj: Mat::load(g, "per_layer_model_proj.weight")?,
+                norm: vec_f32(g, "per_layer_proj_norm.weight")?,
+            }) } else { None },
             layers,
             cache: (0..n).map(|_| Cache::default()).collect(),
             toks: vec![],
@@ -151,14 +179,16 @@ impl<'a> Gemma4Model<'a> {
         let swa = cfg.swa[il];
         let l = &self.layers[il];
         let (base, factors) = if swa { (cfg.base_swa, None) } else { (cfg.base_full, Some(&self.rope_freqs[..])) };
-        let ms: Vec<_> = [Some(l.wq), Some(l.wk), l.wv].into_iter().flatten().collect();
+        let src = cfg.kv_src(il);
+        let own = src == il;
+        let ms: Vec<_> = if own { [Some(l.wq), l.wk, l.wv].into_iter().flatten().collect() } else { vec![l.wq] };
         let mut tp = std::time::Instant::now();
         let qkv = if nt == 1 { matvec_many(&ms, h, 0) } else { matvec_rows_sets(&ms.iter().map(|&m| (m, 0)).collect::<Vec<_>>(), h, nt) };
         lap(6, &mut tp);
         let (qw, kw) = (nh * hd, nkv * hd);
         let mut q = qkv[..nt * qw].to_vec();
-        let mut kraw = qkv[nt * qw..nt * (qw + kw)].to_vec();
-        let mut vraw = if l.wv.is_some() { qkv[nt * (qw + kw)..].to_vec() } else { kraw.clone() };
+        let mut kraw = if own { qkv[nt * qw..nt * (qw + kw)].to_vec() } else { vec![] };
+        let mut vraw = if l.wv.is_some() && own { qkv[nt * (qw + kw)..].to_vec() } else { kraw.clone() };
         // per head: RMS norm (weighted for Q and K), then rope at the token's position for Q and K
         let heads = |x: &mut [f32], per: usize, w: Option<&[f32]>, rot: bool| {
             x.par_chunks_mut(per).enumerate().for_each(|(t, xt)| {
@@ -175,9 +205,12 @@ impl<'a> Gemma4Model<'a> {
         heads(&mut kraw, kw, Some(&l.k_norm), true);
         heads(&mut vraw, kw, None, false);
         lap(11, &mut tp);
-        let c = &mut self.cache[il];
-        c.k.extend_from_slice(&kraw);
-        c.v.extend_from_slice(&vraw);
+        if own {
+            let c = &mut self.cache[il];
+            c.k.extend_from_slice(&kraw);
+            c.v.extend_from_slice(&vraw);
+        }
+        let c = &self.cache[src];
         let rep = nh / nkv;
         let (ck, cv, window) = (&c.k, &c.v, cfg.window);
         let mut o = vec![0f32; nt * qw];
@@ -217,10 +250,47 @@ impl<'a> Gemma4Model<'a> {
         matvec_rows(&self.layers[il].wo, &o.chunks_exact(qw).collect::<Vec<_>>())
     }
 
+    /// The per-layer inputs of the E models for `nt` tokens (`x`: their input rows; `ids`: the table row of each,
+    /// 0 for a projector embedding as llama.cpp does): `n_layer` slices of `n_embd_pl` a token. Empty without them.
+    fn ple_inputs(&self, ids: &[u32], x: &[f32]) -> Vec<f32> {
+        let Some(p) = &self.ple else { return vec![] };
+        let (n, npl, nl, eps) = (self.cfg.n_embd, self.cfg.n_embd_pl, self.cfg.n_layer, self.cfg.eps);
+        let proj = mv(&p.proj, x, ids.len());
+        let (ps, es) = (1.0 / (n as f32).sqrt(), (npl as f32).sqrt());
+        let mut out = vec![0f32; ids.len() * nl * npl];
+        out.par_chunks_mut(nl * npl).zip(proj.par_chunks(nl * npl)).zip(ids).for_each(|((o, pr), &id)| {
+            let mut e = vec![0f32; nl * npl];
+            p.embd.row_into(id as usize, &mut e);
+            let (mut sc, mut nr) = (vec![0f32; npl], vec![0f32; npl]);
+            for ((o, pr), e) in o.chunks_exact_mut(npl).zip(pr.chunks_exact(npl)).zip(e.chunks_exact(npl)) {
+                sc.iter_mut().zip(pr).for_each(|(s, p)| *s = p * ps);
+                rms_norm_w(&sc, &p.norm, eps, &mut nr);
+                for j in 0..npl { o[j] = (nr[j] + e[j] * es) * std::f32::consts::FRAC_1_SQRT_2; }
+            }
+        });
+        out
+    }
+
+    /// Layer `il`'s per-layer embedding block on the `nt` rows `x`, in place (`inp`: their `ple_inputs`).
+    fn ple_layer(&self, il: usize, x: &mut [f32], inp: &[f32], nt: usize) {
+        let Some((gate, proj, norm)) = &self.layers[il].ple else { return };
+        let (n, npl, nl, eps) = (self.cfg.n_embd, self.cfg.n_embd_pl, self.cfg.n_layer, self.cfg.eps);
+        let mut g = mv(gate, x, nt);
+        g.par_chunks_mut(npl).enumerate().for_each(|(t, g)| {
+            g.iter_mut().zip(&inp[(t * nl + il) * npl..]).for_each(|(g, i)| *g = gelu(*g) * i);
+        });
+        let p = mv(proj, &g, nt);
+        x.par_chunks_mut(n).zip(p.par_chunks(n)).for_each(|(x, p)| {
+            let mut t = vec![0f32; n];
+            rms_norm_w(p, norm, eps, &mut t);
+            x.iter_mut().zip(&t).for_each(|(x, t)| *x += t);
+        });
+    }
+
     /// Dense FFN + routed experts for one token (`x` = attention output with residual).
     fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
         let cfg = &self.cfg;
-        let (n, eps, nff, nf) = (cfg.n_embd, cfg.eps, cfg.n_ff, cfg.n_ff_exp);
+        let (n, eps, nff, nf) = (cfg.n_embd, cfg.eps, cfg.n_ff[il], cfg.n_ff_exp);
         let l = &self.layers[il];
         let mut nrm = vec![0f32; n];
         rms_norm_w(x, &l.ffn_norm, eps, &mut nrm);
@@ -336,7 +406,7 @@ impl<'a> Gemma4Model<'a> {
     /// each routed expert once on the rows of the tokens that picked it.
     fn ffn_chunk(&self, il: usize, x: &[f32], nt: usize) -> Vec<f32> {
         let cfg = &self.cfg;
-        let (n, eps, nff) = (cfg.n_embd, cfg.eps, cfg.n_ff);
+        let (n, eps, nff) = (cfg.n_embd, cfg.eps, cfg.n_ff[il]);
         let l = &self.layers[il];
         // `f(row, out)` on every row
         let rows = |x: &[f32], f: &(dyn Fn(&[f32], &mut [f32]) + Sync)| {
@@ -403,9 +473,11 @@ impl<'a> Gemma4Model<'a> {
     }
 
     /// Layer-major pass over a chunk of prompt tokens (no logits). `x`: the input row of each token.
-    fn prefill_chunk(&mut self, toks: &[u32], mut x: Vec<f32>) {
+    /// `ple_ids`: the per-layer table row of each token (`ple_inputs`).
+    fn prefill_chunk(&mut self, toks: &[u32], mut x: Vec<f32>, ple_ids: &[u32]) {
         let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.toks.len(), self.cfg.eps);
         self.toks.extend_from_slice(toks);
+        let pl = self.ple_inputs(ple_ids, &x);
         for il in 0..self.cfg.n_layer {
             let mut nrm = vec![0f32; nt * n];
             nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.layers[il].attn_norm, eps, o));
@@ -421,7 +493,9 @@ impl<'a> Gemma4Model<'a> {
             let f = self.ffn_chunk(il, &an, nt);
             lap(1, &mut t0);
             let os = self.layers[il].out_scale;
-            x = an.iter().zip(&f).map(|(a, f)| (a + f) * os).collect();
+            x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
+            self.ple_layer(il, &mut x, &pl, nt);
+            x.iter_mut().for_each(|v| *v *= os);
         }
     }
 
@@ -438,7 +512,8 @@ impl<'a> Gemma4Model<'a> {
                 continue;
             }
             let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
-            self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x);
+            let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
+            self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
             crate::term::prefilled(c.len());
         }
         match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) }
@@ -459,7 +534,7 @@ impl<'a> Gemma4Model<'a> {
     /// `step_embed` without the output head unless `want` is set (prompt ingestion).
     pub fn step_embed_opt(&mut self, tok: u32, emb: &[f32], want: bool) -> Vec<f32> {
         assert_eq!(emb.len(), self.cfg.n_embd, "step_embed: embedding width");
-        self.forward(tok, emb.to_vec(), want)
+        self.forward(tok, emb.to_vec(), want, 0)
     }
 
     /// `step` without the output head unless `want` is set (prompt ingestion).
@@ -477,19 +552,21 @@ impl<'a> Gemma4Model<'a> {
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
         let x = self.embed(tok);
-        self.forward(tok, x, want)
+        self.forward(tok, x, want, tok)
     }
 
     /// One token, on a thread of the pool, where the fork in `ffn` costs no hand-over of the card's half.
-    fn forward(&mut self, tok: u32, x: Vec<f32>, want: bool) -> Vec<f32> {
-        rayon::scope(|_| self.forward_in(tok, x, want))
+    /// `ple_id`: the per-layer table row (`ple_inputs`).
+    fn forward(&mut self, tok: u32, x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
+        rayon::scope(|_| self.forward_in(tok, x, want, ple_id))
     }
 
-    fn forward_in(&mut self, tok: u32, mut x: Vec<f32>, want: bool) -> Vec<f32> {
+    fn forward_in(&mut self, tok: u32, mut x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
         let n = self.cfg.n_embd;
         let pos = self.toks.len();
         self.toks.push(tok);
         self.tr("inp_scaled", -1, &x);
+        let pl = self.ple_inputs(&[ple_id], &x);
         let mut nrm = vec![0f32; n];
         for il in 0..self.cfg.n_layer {
             rms_norm_w(&x, &self.layers[il].attn_norm, self.cfg.eps, &mut nrm);
@@ -503,7 +580,9 @@ impl<'a> Gemma4Model<'a> {
             let f = self.ffn(il, &an);
             lap(1, &mut t0);
             let os = self.layers[il].out_scale;
-            x = an.iter().zip(&f).map(|(a, f)| (a + f) * os).collect();
+            x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
+            self.ple_layer(il, &mut x, &pl, 1);
+            x.iter_mut().for_each(|v| *v *= os);
             self.tr("l_out", il as i32, &x);
         }
         if !want { return vec![]; }
@@ -546,13 +625,14 @@ mod tests {
     /// 26B with experts; a model that is not on this machine is skipped).
     #[test]
     fn chunked_prefill_matches_token_by_token() {
-        for path in ["/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf", "/home/vasylt/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"] {
+        for path in ["/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf", "/home/vasylt/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+            "/home/vasylt/models/gemma4-e2b/gemma-4-E2B-it-Q4_0.gguf"] {
             let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
             let toks: Vec<u32> = (0..12).map(|i| 2 + i * 977).collect();
             let (mut a, mut b) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());
             for &t in &toks[..11] { a.step_opt(t, false); }
             let x = toks[..11].iter().flat_map(|&t| b.embed(t)).collect();
-            b.prefill_chunk(&toks[..11], x);
+            b.prefill_chunk(&toks[..11], x, &toks[..11]);
             assert_eq!(a.step(toks[11]), b.step(toks[11]), "{path}");
         }
     }

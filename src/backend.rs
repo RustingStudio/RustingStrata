@@ -210,6 +210,10 @@ pub trait Backend: Send {
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
+    /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
+    /// to read from the GPU; the default is `alloc_host`.
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -748,8 +752,8 @@ pub trait Backend: Send {
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
     /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
-    /// the hyper-connection read then asks the norm for it.
-    fn hc_norm_xq(&self) -> bool { false }
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
     /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
     /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
     fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
