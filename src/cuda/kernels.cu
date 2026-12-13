@@ -1114,7 +1114,7 @@ __device__ __forceinline__ void gemv_rows_q(const u8* __restrict__ w, size_t row
 // gemv_row_q for nt <= 4 inputs: x t is qs + t * cols with scales xd + t * cols / 32; y t is y + t * ys.
 template <int T, int SBB, bool P, int NT>
 __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int ys,
-                                            int row, int cols, float sc = 1.0f) {
+                                            int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc[NT] = {};
     auto sb = [&](int s) {
@@ -1134,7 +1134,7 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
 #pragma unroll
     for (int t = 0; t < NT; t++) {
         float a = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t)t * ys + row] = a * sc;
+        if (lane == 0) { float v = a * sc; y[(size_t)t * ys + row] = hsc != 0.0f ? silu(v * hsc) : v; }  // hsc: as gemv_row_q
     }
 }
 
@@ -1145,7 +1145,7 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
 // and GEMVN_ROWS are preprocessed out of the CUDA build, whose source is unchanged by them.
 template <int T, int SBB, bool P, int NR, int NT>
 __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
-                                             float* y, int ys, int row, int cols, float sc = 1.0f) {
+                                             float* y, int ys, int row, int cols, float sc = 1.0f, float hsc = 0.0f) {
     int lane = threadIdx.x & 31;
     float acc[NR][NT] = {};
     auto sb = [&](int s) {
@@ -1178,15 +1178,15 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #pragma unroll
         for (int t = 0; t < NT; t++) {
             float a = warp_sum(acc[r][t]);
-            if (lane == 0) y[(size_t)t * ys + row + r * nw] = a * sc;
+            if (lane == 0) { float v = a * sc; y[(size_t)t * ys + row + r * nw] = hsc != 0.0f ? silu(v * hsc) : v; }
         }
 }
 // In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
 // after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
 // and so does an nt outside 2 to 4, which that loop runs as one input.
 #define GEMVN_ROWS_(T, SBB, P, NT) {                                                                            \
-            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
-            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
+            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc, GEMV_ACT); \
         }
 #define GEMVN_ROWS(T, SBB, P)                                                                                   \
         if constexpr (QR<T>::SPLIT) {                                                                           \
@@ -1215,7 +1215,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
     }
 QTYPES(DEF_DEQUANT)
 
-// HIP's single-token gemv_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
+// HIP's gemv_* and gemvn_* take a trailing hsc: hc_silu fused into the store of the first matrix (gemv_row_q). CUDA
 // keeps its signatures; its float GEMV fuses the silu through `act` instead.
 #if STRATA_HIP
 #define GEMV_ACT_PARAM , float hsc
@@ -1282,7 +1282,7 @@ QTYPES(DEF_DEQUANT)
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
-                                            float sc1, float sc2, long long) {                                  \
+                                            float sc1, float sc2, long long GEMV_ACT_PARAM) {                   \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1374,7 +1374,7 @@ ITYPES(DEF_IGEMV)
 #define DEF_IGEMVN_(T, NAME, SBB, P)                                                                                  \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs_, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
-                                            int rows2, float sc1, float sc2, long long xdo) {                   \
+                                            int rows2, float sc1, float sc2, long long xdo GEMV_ACT_PARAM) {    \
         extern __shared__ __align__(16) signed char sx[];                                                       \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
@@ -1386,10 +1386,10 @@ ITYPES(DEF_IGEMV)
             GEMVN_ROWS(T, SBB, P)                                                                               \
             for (int row = r0; row < r1; row += nw) {                                                           \
                 const u8* wr = w + row * ROWB(cols, SBB);                                                       \
-                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                       \
-                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc);                  \
-                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc);                  \
-                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc);                               \
+                if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);             \
+                else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);                     \
             }                                                                                                   \
         };                                                                                                      \
         if (xq) run(xq, (const float*)(xq + xdo)); else run(sx, (const float*)(sx + (long long)nt * cols));     \
@@ -4624,8 +4624,9 @@ extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, i
 // grid = (hc, tokens), block 512, block (c, t) on stream c of token t. It adds `out` to its stream, then runs
 // rms_norm's code on it. `out` is cleared (clear) by the last block of the token to finish (ticket counter `cnt`,
 // which that block puts back to 0), so no block clears it while another still reads it.
+// xq not null: the norm also goes there as quant_xq writes tokens of hc * n, with rms_norm's code for it.
 extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj, const float* w, float* xn, int n, int hc,
-                                         int clear, float eps, unsigned int* cnt) {
+                                         int clear, float eps, unsigned int* cnt, signed char* xq) {
     int c = blockIdx.x, t = blockIdx.y;
     float* xr = r + ((size_t)t * hc + c) * n;
     float* ot = out + (size_t)t * n;
@@ -4644,12 +4645,29 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
         for (; i < n; i += 256) s += xr[i] * xr[i];
     }
     float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
-    int i = threadIdx.x, bd = blockDim.x;
-    for (; i + 3 * bd < n; i += 4 * bd) {
-        float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
-        o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+    if (xq) {
+        int row = t * hc + c;
+        signed char* q = xq + (size_t)row * n;
+        float* qd = (float*)(xq + (size_t)gridDim.y * hc * n) + row * (n / 32);
+        for (int i0 = 0; i0 < n; i0 += blockDim.x * 8) {
+            int i = i0 + threadIdx.x * 8;
+            unsigned m = __ballot_sync(0xffffffff, i < n);
+            if (i >= n) continue;
+            float4 a = *(const float4*)(xr + i), b = *(const float4*)(xr + i + 4);
+            float4 wa = *(const float4*)(w + i), wb = *(const float4*)(w + i + 4);
+            a = make_float4(a.x * sc * wa.x, a.y * sc * wa.y, a.z * sc * wa.z, a.w * sc * wa.w);
+            b = make_float4(b.x * sc * wb.x, b.y * sc * wb.y, b.z * sc * wb.z, b.w * sc * wb.w);
+            *(float4*)(o + i) = a; *(float4*)(o + i + 4) = b;
+            quant8(a, b, i, q, qd, m);
+        }
+    } else {
+        int i = threadIdx.x, bd = blockDim.x;
+        for (; i + 3 * bd < n; i += 4 * bd) {
+            float a = xr[i] * sc * w[i], b = xr[i + bd] * sc * w[i + bd], cc = xr[i + 2 * bd] * sc * w[i + 2 * bd], d = xr[i + 3 * bd] * sc * w[i + 3 * bd];
+            o[i] = a; o[i + bd] = b; o[i + 2 * bd] = cc; o[i + 3 * bd] = d;
+        }
+        for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
     }
-    for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
     if (!clear) return;
     __shared__ unsigned int ticket;
     __threadfence();
@@ -4661,6 +4679,17 @@ extern "C" __global__ void hc_write_norm(float* r, float* out, const float* inj,
     if (threadIdx.x == 0) cnt[t] = 0;
 }
 
+// One stream's term of hc_mix for 8 values: a, c += x * sigmoid(g) / hc. hc_mix_q and hc_up_mix_q8_0 both mix through
+// it, so the two round alike.
+__device__ __forceinline__ void hc_mix8(float4& a, float4& c, const float* x, const float* g, int hc) {
+    float4 xa = *(const float4*)x, xc = *(const float4*)(x + 4);
+    float4 ga = *(const float4*)g, gc = *(const float4*)(g + 4);
+    a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
+    a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
+    c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
+    c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
+}
+
 // hc_mix (plain streams) and then quant_xq of its output in one launch, with the bits of the two: each thread mixes 8
 // values and quantizes them as quant_x maps them (4 threads a 32-value scale). grid = (n / 256 rounded up, tokens),
 // one warp a block; the int8 rows of the nt tokens then their scales at xq, as quant_xq writes them.
@@ -4670,18 +4699,46 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
     if (i >= n) return;
     size_t b = (size_t)t * hc * n + i;
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
-    for (int k = 0; k < hc; k++) {
-        float4 xa = *(const float4*)(xn + b + (size_t)k * n), xc = *(const float4*)(xn + b + (size_t)k * n + 4);
-        float4 ga = *(const float4*)(g + b + (size_t)k * n), gc = *(const float4*)(g + b + (size_t)k * n + 4);
-        a.x += xa.x * sigmoid(ga.x) / (float)hc; a.y += xa.y * sigmoid(ga.y) / (float)hc;
-        a.z += xa.z * sigmoid(ga.z) / (float)hc; a.w += xa.w * sigmoid(ga.w) / (float)hc;
-        c.x += xc.x * sigmoid(gc.x) / (float)hc; c.y += xc.y * sigmoid(gc.y) / (float)hc;
-        c.z += xc.z * sigmoid(gc.z) / (float)hc; c.w += xc.w * sigmoid(gc.w) / (float)hc;
-    }
+    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, g + b + (size_t)k * n, hc);
     float* o = out + (size_t)t * n + i;
     *(float4*)o = a; *(float4*)(o + 4) = c;
     quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), m);
 }
+
+#if STRATA_HIP
+// The Q8_0 `up` GEMV of a hyper-connection read (g = W lo) and then hc_mix_q in one launch, with the bits of the two
+// (HIP: one launch fewer a read). grid = (n / 32, tokens): a block owns 32 mixed values of one token. It quantizes the
+// token's lo as gemv_q8_0 does, computes rows c * n + i0 .. + 32 of each stream c with gemv_q8_0's row helpers into
+// shared memory, where hc_mix_q reads g, then 4 lanes mix 8 values each and quantize the 32 as hc_mix_q does.
+// Shared memory: cols + cols / 8 bytes (x and its scales), then hc * 32 floats. cols % 256 == 0, n % 32 == 0.
+extern "C" __global__ void hc_up_mix_q8_0(const u8* w, const float* lo, int cols, float sc, const float* xn, float* out,
+                                          int n, int hc, signed char* xq, int nt) {
+    extern __shared__ __align__(16) signed char sx[];
+    const float* xd = (const float*)(sx + cols);
+    float* sg = (float*)(sx + cols + cols / 8);
+    int t = blockIdx.y, i0 = blockIdx.x * 32;
+    quant_x<false>(lo + (size_t)t * cols, cols, sx, (float*)(sx + cols));
+    int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;
+    size_t rb = ROWB(cols, 272);
+    for (int k = 0; k < hc; k++) {
+        const u8* wk = w + ((size_t)k * n + i0) * rb;
+        float* yk = sg + k * 32;
+        int row = warp;
+        for (; row + 3 * nw < 32; row += 4 * nw) gemv_rows_q<8, 272, false, QS<8>, 4>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+        for (; row + nw < 32; row += 2 * nw) gemv_rows_q<8, 272, false, QS<8>, 2>(wk + row * rb, rb, nw, sx, xd, yk, row, cols, sc);
+        for (; row < 32; row += nw) gemv_row_q<8, 272, false, QS<8>>(wk + row * rb, sx, xd, yk, row, cols, sc);
+    }
+    __syncthreads();
+    if (threadIdx.x >= 4) return;
+    int i = i0 + threadIdx.x * 8;
+    size_t b = (size_t)t * hc * n + i;
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c = a;
+    for (int k = 0; k < hc; k++) hc_mix8(a, c, xn + b + (size_t)k * n, sg + k * 32 + threadIdx.x * 8, hc);
+    float* o = out + (size_t)t * n + i;
+    *(float4*)o = a; *(float4*)(o + 4) = c;
+    quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), 0xFu);
+}
+#endif
 
 // grid.y = tokens: stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc); clear: out[t] = 0 afterwards (or mHC enter/merge/leave when hc & 0x100).
 extern "C" __global__ void hc_write(float* r, float* out, const float* inj, int n, int hc, int clear) {
