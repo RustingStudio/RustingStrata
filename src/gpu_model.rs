@@ -2870,12 +2870,77 @@ impl<'a> GpuModel<'a> {
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         let nvoc = self.m.cfg.n_vocab;
+        let logits = self.verify_flat(tokens)?;
+        Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
+    }
+
+    /// Flat version of `verify`: single contiguous `tokens.len() * n_vocab` buffer with zero per-row copy.
+    fn verify_flat(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let nvoc = self.m.cfg.n_vocab;
         self.verify_run(tokens)?;
         let t = self.tail();
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?;
         if t.finish(tokens.len(), gq_min(self.pos, tokens.len()), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?; }
         self.after_forward(tokens.len())?;
-        Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
+        Ok(logits)
+    }
+
+    /// Verify sampled (`smp.temp > 0`) speculative `toks = [t, d_1..d_m]` using:
+    /// 1) GPU `topk_rows` (1 KB D2H instead of 4-6 MB D2H) when `smp.can_use_topk(32)`;
+    /// 2) Zero-clone `verify_flat` + in-place `pick_mut`/`accept_mut` fallback otherwise.
+    fn verify_spec_sampled(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        let (m, nvoc) = (toks.len() - 1, self.m.cfg.n_vocab);
+        const K_GPU: usize = 32;
+        if smp.can_use_topk(K_GPU) && std::env::var_os("STRATA_NO_GPU_TOPK").is_none() {
+            self.verify_run(toks)?;
+            let t = self.tail();
+            let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            if t.finish(toks.len(), gq_min(self.pos, toks.len()), None)? {
+                tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            }
+            self.after_forward(toks.len())?;
+            if let Some(tk) = tk {
+                let mut n = 0;
+                loop {
+                    let row_tk = &tk[n * K_GPU..(n + 1) * K_GPU];
+                    if n == m {
+                        if let Some(x) = smp.pick_topk(row_tk)? { return Ok((n, x as u32)); }
+                        let mut row = self.tail().gpu.get::<f32>(&self.tail().logits, n * nvoc, nvoc)?;
+                        return Ok((n, smp.pick_mut(&mut row)? as u32));
+                    }
+                    match smp.accept_topk(row_tk, toks[n + 1] as usize)? {
+                        Some(None) => n += 1,
+                        Some(Some(x)) => return Ok((n, x as u32)),
+                        None => {
+                            let mut row = self.tail().gpu.get::<f32>(&self.tail().logits, n * nvoc, nvoc)?;
+                            match smp.accept_mut(&mut row, toks[n + 1] as usize)? {
+                                None => n += 1,
+                                Some(x) => return Ok((n, x as u32)),
+                            }
+                        }
+                    }
+                }
+            }
+            let mut l = self.tail().gpu.get::<f32>(&self.tail().logits, 0, toks.len() * nvoc)?;
+            let mut n = 0;
+            loop {
+                let row = &mut l[n * nvoc..(n + 1) * nvoc];
+                if n == m { return Ok((n, smp.pick_mut(row)? as u32)); }
+                match smp.accept_mut(row, toks[n + 1] as usize)? { None => n += 1, Some(x) => return Ok((n, x as u32)) }
+            }
+        }
+        let mut l = self.verify_flat(toks)?;
+        let mut n = 0;
+        loop {
+            let row = &mut l[n * nvoc..(n + 1) * nvoc];
+            if n == m { return Ok((n, smp.pick_mut(row)? as u32)); }
+            match smp.accept_mut(row, toks[n + 1] as usize)? { None => n += 1, Some(x) => return Ok((n, x as u32)) }
+        }
+    }
+
+    /// Single-token sampled step (`smp.temp > 0`) using GPU `topk_rows` when eligible.
+    fn step_sampled(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
+        Ok(self.verify_spec_sampled(&[t], smp)?.1)
     }
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
@@ -4526,7 +4591,7 @@ impl<'a> GpuModel<'a> {
         let k = self.k;
         // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
         if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
             return Ok((vec![t], next, 0));
         }
         let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
@@ -4548,7 +4613,7 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
-                smp.pick(&self.step(t)?)? as u32
+                self.step_sampled(t, smp)?
             };
             return Ok((vec![t], next, 0));
         }
@@ -4569,12 +4634,7 @@ impl<'a> GpuModel<'a> {
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
+            self.verify_spec_sampled(&toks, smp)?
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
@@ -4620,12 +4680,7 @@ impl<'a> GpuModel<'a> {
                 let (n, next) = if smp.temp <= 0.0 {
                     self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
                 } else {
-                    let l = self.verify(&toks)?;
-                    let mut n = 0;
-                    loop {
-                        if n == m { break (n, smp.pick(&l[n])? as u32); }
-                        match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-                    }
+                    self.verify_spec_sampled(&toks, smp)?
                 };
                 self.drafts.0 += m;
                 self.drafts.1 += n;
@@ -4656,12 +4711,7 @@ impl<'a> GpuModel<'a> {
             let (n, next) = if smp.temp <= 0.0 {
                 self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
             } else {
-                let l = self.verify(&toks)?;
-                let mut n = 0;
-                loop {
-                    if n == m { break (n, smp.pick(&l[n])? as u32); }
-                    match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-                }
+                self.verify_spec_sampled(&toks, smp)?
             };
             self.drafts.0 += m;
             self.drafts.1 += n;
@@ -4690,12 +4740,7 @@ impl<'a> GpuModel<'a> {
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == m { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
+            self.verify_spec_sampled(&toks, smp)?
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
@@ -4732,7 +4777,7 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
-                smp.pick(&self.step(t)?)? as u32
+                self.step_sampled(t, smp)?
             };
             return Ok((vec![t], next));
         }
@@ -4744,12 +4789,7 @@ impl<'a> GpuModel<'a> {
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == m { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
+            self.verify_spec_sampled(&toks, smp)?
         };
         self.drafts.0 += m;
         self.drafts.1 += n;
