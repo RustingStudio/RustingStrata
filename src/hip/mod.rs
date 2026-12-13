@@ -1237,6 +1237,35 @@ impl Gpu {
     }
 }
 
+/// `hipHostMalloc` host memory the GPU maps, zeroed. `cpu_reads`: the CPU attention reads and writes it, so it must
+/// stay coherent; otherwise the GPU is the only reader and the non-coherent allocation is used (with the portable,
+/// mapped one as the fallback for runtimes that reject the flag).
+fn alloc_host_buf(hip: &Arc<ffi::Hip>, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    let flags = if cpu_reads { ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED } else { ffi::HOST_MALLOC_NONCOHERENT };
+    match host_malloc_buf(hip, bytes, flags) {
+        Ok(b) => Ok(b),
+        Err(e) if !cpu_reads => {
+            crate::say!("hipHostMalloc(non-coherent) failed ({e}); using portable|mapped host memory");
+            host_malloc_buf(hip, bytes, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn host_malloc_buf(hip: &Arc<ffi::Hip>, bytes: usize, flags: u32) -> anyhow::Result<Buf> {
+    let n = bytes.max(1);
+    let mut host: *mut c_void = std::ptr::null_mut();
+    hip.check(unsafe { (hip.host_malloc)(&mut host, n, flags) }, "hipHostMalloc")?;
+    // The device address is what the kernels use; it is not required to equal the host address.
+    let mut dev: *mut c_void = std::ptr::null_mut();
+    if let Err(e) = hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer") {
+        unsafe { (hip.host_free)(host) };
+        return Err(e);
+    }
+    unsafe { std::ptr::write_bytes(host as *mut u8, 0, n) };
+    Ok(Buf::new(dev as u64, n, PinnedHost { hip: hip.clone(), p: host }))
+}
+
 impl Backend for Gpu {
     fn gemm_grouped(&self, ty: GgmlType, rows: usize, cols: usize, tiles_dev: u64, tiles_host: &[u64],
                     x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -1277,35 +1306,14 @@ impl Backend for Gpu {
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
-    /// `STRATA_KV_HOST` on HIP: the K/V cache in anonymous host memory, pinned and mapped into the device address
-    /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
-    /// `alloc_host`; the mapping outlives every use as the `Buf` owner, which unregisters it before it is unmapped.
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
-        // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
-        // TLB misses), then pinned and mapped into the device with hipHostRegister.
-        struct Reg { #[allow(dead_code)] m: memmap2::MmapMut, h: usize, hip: Arc<ffi::Hip> }
-        unsafe impl Send for Reg {}
-        unsafe impl Sync for Reg {}
-        impl Drop for Reg {
-            fn drop(&mut self) { unsafe { let _ = (self.hip.host_unregister)(self.h as *mut c_void); } }
-        }
-        const HP: usize = 2 << 20;
-        let len = bytes.max(1).next_multiple_of(HP);
-        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
-        #[cfg(target_os = "linux")]
-        let _ = m.advise(memmap2::Advice::HugePage);
-        let base = m.as_mut_ptr() as usize;
-        let h = base.next_multiple_of(HP);
-        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
-        let r = unsafe { (self.hip.host_register)(h as *mut c_void, len, ffi::HOST_REGISTER_MAPPED | ffi::HOST_REGISTER_PORTABLE) };
-        self.hip.check(r, "hipHostRegister")?;
-        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = Reg { m, h, hip: self.hip.clone() };
-        let mut dev: *mut c_void = std::ptr::null_mut();
-        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
-        anyhow::ensure!(dev as usize == h, "mapped host memory has a device address other than its host one");
-        Ok(Buf::new(dev as u64, bytes, reg))
-    }
+    /// `STRATA_KV_HOST` on HIP: the K/V cache in pinned host memory mapped into the device address space, so the
+    /// GPU kernels read it over PCIe and the VRAM it would take is free for experts. The CPU attention reads and
+    /// writes this cache when the layer decodes on the CPU, so the pages stay CPU-coherent.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, true) }
+
+    /// A host cache only the GPU reads (a sparse layer's K/V): allocated non-coherent, which lets the GPU cache the
+    /// pages and makes the scattered per-cell reads noticeably cheaper (gfx11: 433-461 -> 151-194 us a launch).
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { alloc_host_buf(&self.hip, bytes, false) }
 
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
