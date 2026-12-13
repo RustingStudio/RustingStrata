@@ -64,7 +64,6 @@ fn find_gfx(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// Library names to try, in order. `STRATA_HIP` (a path or a name) replaces the whole list.
 /// Library paths to try, in order. `STRATA_HIP`, `STRATA_HIPRTC` and `STRATA_HIPBLAS_LIB` (a path or a name) replace
 /// the search. `scan`: the file-name prefix of a versioned library the fixed list cannot know (`hiprtc0717.dll` in a
 /// TheRock tree, say); matching files in the searched folders follow the fixed names.
