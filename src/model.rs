@@ -5,6 +5,9 @@ use crate::config::{DFlashConfig, Eagle3Config, LayerKind, ModelConfig};
 use crate::gguf::Gguf;
 use crate::ops;
 use crate::cpu_moe::{self, Q8K};
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod delta_avx2;
 use std::cell::OnceCell;
 use rayon::prelude::*;
 use crate::weights::{Tensor, Weights};
@@ -220,7 +223,7 @@ impl<'a> Model<'a> {
                 let z = self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr);
                 let beta = self.mm(&self.t(il, "ssm_beta.weight"), hs, &qh);
                 let alpha = self.mm(&self.t(il, "ssm_alpha.weight"), hs, &qh);
-                let out: Vec<_> = (0..hs.len()).map(|t| self.deltanet_mix(il, &qkv[t], &z[t], &beta[t], &alpha[t], conv, s)).collect();
+                let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
             }
             LayerState::Attn { k, v, ik } => {
@@ -827,30 +830,65 @@ impl<'a> Model<'a> {
     /// xn = per-stream RMSNorm(r), lo = silu(down·xn / hc), mixed = mean over streams of xn ⊙ sigmoid(up·lo),
     /// inject = inject·xn (empty when there is no inject tensor, as in the head).
     fn hc_read(&self, r: &[f32], p: &str) -> (Vec<f32>, Vec<f32>) {
-        let (n, hc) = (self.cfg.n_embd, self.cfg.hc_n as f32);
+        let (n, hc_n) = (self.cfg.n_embd, self.cfg.hc_n);
+        let hc = hc_n as f32;
         let t = |s: &str| self.w.get(&format!("{p}{s}.weight"));
         let mut xn = vec![0f32; r.len()];
         self.gnorm(r, &t("norm").unwrap().to_f32(), &mut xn);
-        let lo: Vec<f32> = self.mv(&t("down").unwrap(), &xn).into_iter().map(|v| ops::silu(v / hc)).collect();
+        let q = OnceCell::new();
+        let lo: Vec<f32> = self.mv_cached(&t("down").unwrap(), &xn, &q).into_iter().map(|v| ops::silu(v / hc)).collect();
+        let up = self.mv(&t("up").unwrap(), &lo);
         let mut mixed = vec![0f32; n];
-        for (i, g) in self.mv(&t("up").unwrap(), &lo).into_iter().enumerate() { mixed[i % n] += xn[i] * ops::sigmoid(g) / hc; }
-        (mixed, t("inject").map(|w| self.mv(&w, &xn)).unwrap_or_default())
+        // Each output lane j sums over streams 0..hc_n in the same order as the flat loop.
+        mixed.par_chunks_mut(256).enumerate().for_each(|(c, dst)| {
+            let (base, len) = (c * 256, dst.len());
+            for s in 0..hc_n {
+                let off = s * n + base;
+                for (o, (&x, &g)) in dst.iter_mut().zip(xn[off..off + len].iter().zip(&up[off..off + len])) {
+                    *o += x * ops::sigmoid(g) / hc;
+                }
+            }
+        });
+        (mixed, t("inject").map(|w| self.mv_cached(&w, &xn, &q)).unwrap_or_default())
     }
 
     /// `hc_read` of each stack of `rs`, every matrix read once for all of them.
     fn hc_read_batch(&self, rs: &[Vec<f32>], p: &str) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let (n, hc) = (self.cfg.n_embd, self.cfg.hc_n as f32);
+        let (n, hc_n) = (self.cfg.n_embd, self.cfg.hc_n);
+        let hc = hc_n as f32;
         let t = |s: &str| self.w.get(&format!("{p}{s}.weight"));
         let norm = t("norm").unwrap().to_f32();
-        let xns: Vec<Vec<f32>> = rs.iter().map(|r| { let mut xn = vec![0f32; r.len()]; self.gnorm(r, &norm, &mut xn); xn }).collect();
+        let xns: Vec<Vec<f32>> = rs.par_iter().map(|r| { let mut xn = vec![0f32; r.len()]; self.gnorm(r, &norm, &mut xn); xn }).collect();
         let q = OnceCell::new();
         let lo: Vec<Vec<f32>> = self.mm(&t("down").unwrap(), &xns, &q).into_iter()
             .map(|l| l.into_iter().map(|v| ops::silu(v / hc)).collect()).collect();
-        let mixed = self.mm(&t("up").unwrap(), &lo, &OnceCell::new()).into_iter().zip(&xns).map(|(g, xn)| {
-            let mut mixed = vec![0f32; n];
-            for (i, g) in g.into_iter().enumerate() { mixed[i % n] += xn[i] * ops::sigmoid(g) / hc; }
-            mixed
-        }).collect();
+        let ups = self.mm(&t("up").unwrap(), &lo, &OnceCell::new());
+        let mixed: Vec<Vec<f32>> = if rs.len() >= 4 {
+            ups.into_par_iter().zip(&xns).map(|(up, xn)| {
+                let mut mixed = vec![0f32; n];
+                for s in 0..hc_n {
+                    let off = s * n;
+                    for (o, (&x, &g)) in mixed.iter_mut().zip(xn[off..off + n].iter().zip(&up[off..off + n])) {
+                        *o += x * ops::sigmoid(g) / hc;
+                    }
+                }
+                mixed
+            }).collect()
+        } else {
+            ups.into_iter().zip(&xns).map(|(up, xn)| {
+                let mut mixed = vec![0f32; n];
+                mixed.par_chunks_mut(256).enumerate().for_each(|(c, dst)| {
+                    let (base, len) = (c * 256, dst.len());
+                    for s in 0..hc_n {
+                        let off = s * n + base;
+                        for (o, (&x, &g)) in dst.iter_mut().zip(xn[off..off + len].iter().zip(&up[off..off + len])) {
+                            *o += x * ops::sigmoid(g) / hc;
+                        }
+                    }
+                });
+                mixed
+            }).collect()
+        };
         let inj = match t("inject") { Ok(w) => self.mm(&w, &xns, &q), Err(_) => vec![Vec::new(); rs.len()] };
         (mixed, inj)
     }
@@ -922,7 +960,9 @@ impl<'a> Model<'a> {
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the
     /// normalized gated rows feed a causal conv dilated by the n-gram size. r += gated + silu(conv).
     fn ple(&self, il: usize, r: &mut [f32], emb: &[f32], hist: &mut [f32]) {
-        let (key, value) = (self.mv(&self.t(il, "ple_key.weight"), emb), self.mv(&self.t(il, "ple_value.weight"), emb));
+        let q = OnceCell::new();
+        let key = self.mv_cached(&self.t(il, "ple_key.weight"), emb, &q);
+        let value = self.mv_cached(&self.t(il, "ple_value.weight"), emb, &q);
         self.ple_mix(il, r, &key, &value, hist);
     }
 
@@ -943,11 +983,16 @@ impl<'a> Model<'a> {
         let mut norm = vec![0f32; d];
         self.gnorm(&gated, &self.f(il, "ple_norm_conv.weight"), &mut norm);
         let kw = self.f(il, "ple_conv1d.weight"); // [channel][tap]
-        for i in 0..d {
-            let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
-            for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist[k * PLE_NGRAM * d + i]; }
-            r[i] += gated[i] + ops::silu(acc);
-        }
+        let hist_ref: &[f32] = &*hist;
+        r.par_chunks_mut(1024).enumerate().for_each(|(c, dst)| {
+            let base = c * 1024;
+            for (off, ro) in dst.iter_mut().enumerate() {
+                let i = base + off;
+                let mut acc = kw[i * PLE_KERNEL + PLE_KERNEL - 1] * norm[i];
+                for k in 0..PLE_KERNEL - 1 { acc += kw[i * PLE_KERNEL + k] * hist_ref[k * PLE_NGRAM * d + i]; }
+                *ro += gated[i] + ops::silu(acc);
+            }
+        });
         hist.copy_within(d.., 0);
         hist[(PLE_HIST - 1) * d..].copy_from_slice(&norm);
     }
@@ -1053,10 +1098,11 @@ impl<'a> Model<'a> {
 
     fn deltanet(&self, il: usize, h: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         let hr = self.dense_rot(il, h);
-        let qkv = self.mv(&self.t(il, "attn_qkv.weight"), &hr);
-        let z = self.mv(&self.t(il, "attn_gate.weight"), &hr);
-        let beta = self.mv(&self.t(il, "ssm_beta.weight"), h);
-        let alpha = self.mv(&self.t(il, "ssm_alpha.weight"), h);
+        let (qr, qh) = (OnceCell::new(), OnceCell::new());
+        let qkv = self.mv_cached(&self.t(il, "attn_qkv.weight"), &hr, &qr);
+        let z = self.mv_cached(&self.t(il, "attn_gate.weight"), &hr, &qr);
+        let beta = self.mv_cached(&self.t(il, "ssm_beta.weight"), h, &qh);
+        let alpha = self.mv_cached(&self.t(il, "ssm_alpha.weight"), h, &qh);
         let out = self.deltanet_mix(il, &qkv, &z, &beta, &alpha, conv, s);
         self.mv(&self.t(il, "ssm_out.weight"), &out)
     }
@@ -1075,15 +1121,20 @@ impl<'a> Model<'a> {
         let g: Vec<f32> = alpha.iter().enumerate()
             .map(|(i, &al)| ops::softplus(al + dt_bias[i]) * a[i]).collect();
 
-        // Causal depthwise conv over [state..., current], then SiLU.
+        // Causal depthwise conv over [state..., current], then SiLU (independent per channel).
         let w = self.f(il, "ssm_conv1d.weight");
+        let conv_ref: &[f32] = &*conv;
         let mut y = vec![0f32; channels];
-        for ch in 0..channels {
-            let mut acc = 0.0;
-            for k in 0..kw - 1 { acc += conv[k * channels + ch] * w[ch * kw + k]; }
-            acc += qkv[ch] * w[ch * kw + kw - 1];
-            y[ch] = ops::silu(acc);
-        }
+        y.par_chunks_mut(1024).enumerate().for_each(|(c, dst)| {
+            let base = c * 1024;
+            for (off, yo) in dst.iter_mut().enumerate() {
+                let ch = base + off;
+                let mut acc = 0.0;
+                for k in 0..kw - 1 { acc += conv_ref[k * channels + ch] * w[ch * kw + k]; }
+                acc += qkv[ch] * w[ch * kw + kw - 1];
+                *yo = ops::silu(acc);
+            }
+        });
         conv.copy_within(channels.., 0);
         conv[(kw - 2) * channels..].copy_from_slice(qkv);
 
@@ -1097,12 +1148,22 @@ impl<'a> Model<'a> {
         // qwen4exp gates with sigmoid(z), the others with silu(z)
         let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
         let (q, k, v) = (&*q, &*k, &*v);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let tiled = self.fast_matvec && dk == 128 && dv == 128 && std::env::var_os("STRATA_SCALAR").is_none();
         // The heads are independent (each its own state rows and output), so they run in parallel with the same bits.
         out.par_chunks_mut(dv).zip(s.par_chunks_mut(dv * dk)).enumerate().for_each(|(vh, (oh, sm))| {
             let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
             let (qh, khv, vv) = (&q[kh * dk..(kh + 1) * dk], &k[kh * dk..(kh + 1) * dk], &v[vh * dv..(vh + 1) * dv]);
             // sm: row j (value dim) x col i (key dim)
             let decay = g[vh].exp();
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if tiled {
+                let mut o = [0f32; 128];
+                delta_avx2::update(sm, vv, khv, qh, decay, beta[vh], scale, &mut o);
+                ops::rms_norm(&o, &norm_w, c.eps, oh);
+                for (x, zz) in oh.iter_mut().zip(&z[vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
+                return;
+            }
             for x in sm.iter_mut() { *x *= decay; }
             let mut o = vec![0f32; dv];
             for j in 0..dv {
@@ -1117,6 +1178,121 @@ impl<'a> Model<'a> {
         });
         if let Some(r) = self.rot(il).filter(|r| r.dense) { r.rotate_ssm_out(&mut out, nk, nv); }
         out
+    }
+
+    /// Batched `deltanet_mix` over a chunk of tokens with bit-identical state and outputs.
+    /// Runs conv+SiLU across independent heads in parallel (updating `conv` once at the end),
+    /// then advances each value head across all tokens in the chunk so its state stays hot in L2.
+    fn deltanet_mix_batch(
+        &self, il: usize, qkv: &[Vec<f32>], z: &[Vec<f32>], beta: &[Vec<f32>], alpha: &[Vec<f32>],
+        conv: &mut [f32], s: &mut [f32],
+    ) -> Vec<Vec<f32>> {
+        let nt = qkv.len();
+        let c = &self.cfg;
+        let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
+        let dv = c.ssm_dv();
+        let channels = c.ssm_d_inner + 2 * nk * dk;
+        let kw = c.ssm_conv;
+        let v_base = 2 * nk * dk;
+        if nt <= 1 || kw < 2 || v_base + nv * dv != channels {
+            return (0..nt).map(|t| self.deltanet_mix(il, &qkv[t], &z[t], &beta[t], &alpha[t], conv, s)).collect();
+        }
+        let hist = kw - 1;
+        let (dt_bias, a) = (self.f(il, "ssm_dt.bias"), self.f(il, "ssm_a"));
+        let betas: Vec<Vec<f32>> = beta.iter().map(|bt| bt.iter().map(|&b| ops::sigmoid(b)).collect()).collect();
+        let decays: Vec<Vec<f32>> = alpha.iter().map(|at| {
+            at.iter().enumerate().map(|(i, &al)| (ops::softplus(al + dt_bias[i]) * a[i]).exp()).collect()
+        }).collect();
+
+        let w = self.f(il, "ssm_conv1d.weight");
+        let conv_ref: &[f32] = &*conv;
+        let conv_head = |ch0: usize, dim: usize, l2: bool| -> Vec<f32> {
+            let mut buf = vec![0f32; nt * dim];
+            for t in 0..nt {
+                let dst = &mut buf[t * dim..(t + 1) * dim];
+                for d in 0..dim {
+                    let ch = ch0 + d;
+                    let wc = &w[ch * kw..(ch + 1) * kw];
+                    let mut acc = 0.0f32;
+                    for k in 0..hist {
+                        let prev = if t + k < hist { conv_ref[(t + k) * channels + ch] } else { qkv[t + k - hist][ch] };
+                        acc += prev * wc[k];
+                    }
+                    acc += qkv[t][ch] * wc[hist];
+                    dst[d] = ops::silu(acc);
+                }
+                if l2 { ops::l2_norm(dst, c.eps); }
+            }
+            buf
+        };
+
+        let qk_heads: Vec<Vec<f32>> = (0..2 * nk).into_par_iter().map(|idx| conv_head(idx * dk, dk, true)).collect();
+        let (q_heads, k_heads) = qk_heads.split_at(nk);
+
+        let norm_w = self.f(il, "ssm_norm.weight");
+        let scale = 1.0 / (dk as f32).sqrt();
+        let gate = if c.arch == "qwen4exp" { ops::sigmoid } else { ops::silu };
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let tiled = self.fast_matvec && dk == 128 && dv == 128 && std::env::var_os("STRATA_SCALAR").is_none();
+
+        let head_outs: Vec<Vec<f32>> = s.par_chunks_mut(dv * dk).enumerate().map(|(vh, sm)| {
+            let v_buf = conv_head(v_base + vh * dv, dv, false);
+            let kh = if c.k_interleave { vh / (nv / nk) } else { vh % nk };
+            let (qh_all, kh_all) = (&q_heads[kh], &k_heads[kh]);
+            let mut hout = vec![0f32; nt * dv];
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            let mut o_vec = if tiled { Vec::new() } else { vec![0f32; dv] };
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            let mut o_vec = vec![0f32; dv];
+            for t in 0..nt {
+                let qh = &qh_all[t * dk..(t + 1) * dk];
+                let khv = &kh_all[t * dk..(t + 1) * dk];
+                let vv = &v_buf[t * dv..(t + 1) * dv];
+                let oh = &mut hout[t * dv..(t + 1) * dv];
+                let decay = decays[t][vh];
+                let bt = betas[t][vh];
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                if tiled {
+                    let mut o = [0f32; 128];
+                    delta_avx2::update(sm, vv, khv, qh, decay, bt, scale, &mut o);
+                    ops::rms_norm(&o, &norm_w, c.eps, oh);
+                    for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
+                    continue;
+                }
+                for x in sm.iter_mut() { *x *= decay; }
+                for j in 0..dv {
+                    let row = &mut sm[j * dk..(j + 1) * dk];
+                    let sk: f32 = row.iter().zip(khv).map(|(a, b)| a * b).sum();
+                    let d = bt * (vv[j] - sk);
+                    for (r, kk) in row.iter_mut().zip(khv) { *r += d * kk; }
+                    o_vec[j] = row.iter().zip(qh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+                ops::rms_norm(&o_vec, &norm_w, c.eps, oh);
+                for (x, zz) in oh.iter_mut().zip(&z[t][vh * dv..(vh + 1) * dv]) { *x *= gate(*zz); }
+            }
+            hout
+        }).collect();
+
+        if nt >= hist {
+            for k in 0..hist {
+                conv[k * channels..(k + 1) * channels].copy_from_slice(&qkv[nt - hist + k]);
+            }
+        } else {
+            conv.copy_within(nt * channels.., 0);
+            for t in 0..nt {
+                conv[(hist - nt + t) * channels..(hist - nt + t + 1) * channels].copy_from_slice(&qkv[t]);
+            }
+        }
+
+        let rot = self.rot(il).filter(|r| r.dense);
+        (0..nt).map(|t| {
+            let mut out = vec![0f32; nv * dv];
+            for vh in 0..nv {
+                out[vh * dv..(vh + 1) * dv].copy_from_slice(&head_outs[vh][t * dv..(t + 1) * dv]);
+            }
+            if let Some(r) = rot { r.rotate_ssm_out(&mut out, nk, nv); }
+            out
+        }).collect()
     }
 
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
@@ -1186,12 +1362,13 @@ impl<'a> Model<'a> {
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
-        let qg = self.mv(&self.t(il, "attn_q.weight"), h);
-        let kraw = self.mv(&self.t(il, "attn_k.weight"), h);
-        let v = self.mv(&self.t(il, "attn_v.weight"), h);
+        let q = OnceCell::new();
+        let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
+        let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
+        let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
         let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
         if self.cfg.arch == "minicpm5_moe" {
-            for (v, g) in out.iter_mut().zip(self.mv(&self.t(il, "attn_gate.weight"), h)) { *v *= ops::sigmoid(g); }
+            for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(il, &out))
     }
