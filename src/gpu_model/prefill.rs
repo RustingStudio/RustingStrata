@@ -777,15 +777,10 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
-        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
-        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
-        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
-        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(0) => false,
-            Some(n) => self.pos + t >= n,
-            None => self.pos + t >= super::QSA_GATHER_MIN,
-        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
+        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+            && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
