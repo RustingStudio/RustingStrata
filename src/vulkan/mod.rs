@@ -2032,13 +2032,17 @@ fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     heaps
 }
 
-/// Discrete GPUs can split device-local VRAM around the BAR aperture into several
-/// heaps (resizable BAR smaller than total VRAM); the budget must cover all of
-/// them, not just the first.
+/// The device-local heaps of a discrete GPU. RADV splits VRAM around a resizable BAR smaller than the card (an MI50
+/// with an 8 GiB BAR: 24 + 8 GiB), so every heap counts. The first always does; a later one only above 256 MiB: that
+/// is the legacy BAR window, which NVIDIA reports beside a first heap already holding all of VRAM (where a split
+/// driver has it, leaving it out undercounts by at most 256 MiB).
 fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
-    (0..m.memory_heap_count as usize)
-        .filter(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .collect()
+    let mut v: Vec<usize> = Vec::new();
+    for h in 0..m.memory_heap_count as usize {
+        let mh = m.memory_heaps[h];
+        if mh.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && (v.is_empty() || mh.size > 256 << 20) { v.push(h); }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -2098,6 +2102,17 @@ mod tests {
         m.memory_heap_count = 2;
         m.memory_heaps[0] = vk::MemoryHeap { size: 24 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
         m.memory_heaps[1] = vk::MemoryHeap { size: 4 << 30, flags: vk::MemoryHeapFlags::empty() };
+        assert_eq!(device_local_heaps(&m), vec![0]);
+    }
+
+    #[test]
+    fn device_local_heaps_skips_the_small_bar_window() {
+        // NVIDIA without resizable BAR: all of VRAM in heap 0, and a 246 MiB DEVICE_LOCAL window into it in heap 2.
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 12 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
         assert_eq!(device_local_heaps(&m), vec![0]);
     }
 }
