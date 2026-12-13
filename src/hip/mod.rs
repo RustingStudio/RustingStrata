@@ -98,7 +98,7 @@ pub struct Gpu {
     /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
     mla_wmma: bool,
     idx_wmma: bool,
-    /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, unless `STRATA_QSA_GATHER_WMMA=0`): the QSA gather on the matrix cores
+    /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
     /// for f16 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
     /// `argmax_rows` partials.
@@ -585,7 +585,7 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
-        let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").map_or(true, |v| v != "0");
+        let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
         let q8 = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
         let rdna2 = arch.starts_with("gfx103");

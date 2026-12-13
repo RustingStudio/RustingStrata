@@ -8625,7 +8625,7 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
 }
 
 #if STRATA_HIP
-// `attn_prefill_gather` on the WMMA matrix cores (HIP gfx12, STRATA_QSA_GATHER_WMMA=0 off; the design of hipfire's
+// `attn_prefill_gather` on the WMMA matrix cores (HIP gfx12, opt-in with STRATA_QSA_GATHER_WMMA=1; the design of hipfire's
 // indexed_attention_gathered_wmma_f16_gfx1201, Apache-2.0). f16 K and V caches, hd 256, G = nh / nkv <= 16 only; the
 // launcher keeps everything else on the scalar kernel. Same grid (T, nkv), block 128 (4 waves). The G query heads are
 // the 16 rows of the WMMA M side (zero rows past G). Per tile of TK = 64 selected cells:
