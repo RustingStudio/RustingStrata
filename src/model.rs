@@ -543,7 +543,14 @@ impl<'a> Model<'a> {
             anyhow::ensure!(int("ngram_size")? == PLE_NGRAM as u64 && heads_per_ngram > 0
                 && int("conv_kernel")? == PLE_KERNEL as u64, "unsupported PLE geometry");
             let t = w.get("per_layer_token_embd.weight")?;
-            crate::weights::random_access(t.data);
+            // The table is left out of `fits_ram` and is not preloaded, so it is read row by row from the drive even
+            // when the rest fits: without MADV_RANDOM each 4 KB row fault read a read-ahead window around it.
+            // STRATA_PLE_RANDOM=0 keeps the old rule (only when the model does not fit).
+            if std::env::var("STRATA_PLE_RANDOM").map_or(true, |v| v != "0") && std::env::var_os("STRATA_PRELOAD_PLE").is_none() {
+                crate::weights::random_access_always(t.data);
+            } else {
+                crate::weights::random_access(t.data);
+            }
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
@@ -940,6 +947,20 @@ impl<'a> Model<'a> {
         let mut emb = vec![0f32; self.cfg.n_embd];
         self.ple_read(&rows, &mut emb);
         emb
+    }
+
+    /// The mapped pages (address, 4096) of the PLE rows `tokens` read after `prev` (`ple_rows`; `prev` is a copy,
+    /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
+    /// past the page cache.
+    pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
+        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
+        let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
+        let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
+        let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
+            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages.into_iter().map(|a| (a, 4096)).collect()
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
