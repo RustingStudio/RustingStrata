@@ -527,6 +527,8 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 /// `usize::MAX` for `gemvn_*` whose request depends on the tensor shape (`xq_smem * nt`, `gemv_cfg`), and `None`
 /// for every kernel that never asks for more than the 48 KiB default (`attn_decode_*`, `attn_merge`, the rest).
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
+    // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
+    if name == "attn_prefill_gather_wmma" { return None }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }

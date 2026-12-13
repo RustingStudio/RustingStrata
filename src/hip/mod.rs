@@ -80,6 +80,9 @@ pub struct Gpu {
     /// `mla_attn_wmma` (WMMA compiled in, `STRATA_MLA_SIMT` unset) and `idx_score_wmma` (also `STRATA_IDX_WMMA=1`).
     mla_wmma: bool,
     idx_wmma: bool,
+    /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, unless `STRATA_QSA_GATHER_WMMA=0`): the QSA gather on the matrix cores
+    /// for f16 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
+    gather_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
     /// Recorded graphs by `Backend::graph` key.
@@ -552,13 +555,14 @@ impl Gpu {
         let sms = hip.attribute(ffi::ATTR_MULTIPROCESSOR_COUNT, device as i32).unwrap_or(16).max(1) as usize;
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
+        let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").map_or(true, |v| v != "0");
         let q8 = alloc_raw(&hip, None, 1)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)) })
     }
@@ -1128,7 +1132,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2"].map(String::from));
     v
 }
 
@@ -1140,6 +1144,26 @@ fn wmma_arch(arch: &str) -> bool {
 }
 
 impl Gpu {
+    /// `attn_prefill_gather`, on the matrix cores when `wmma` and the shape is in `attn_prefill_gather_wmma`'s scope
+    /// (f16 K and V cache, hd 256, group of at most 16), else the scalar kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_gather_with(&self, wmma: bool, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                                hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        if wmma && self.kv_k_mode == 0 && self.kv_v_mode == 0 {
+            launch!(self, "attn_prefill_gather_wmma", cfg((t as u32, nkv as u32), 128, 0),
+                    q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+            return Ok(());
+        }
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+
     fn pin_range(&self, data: &[u8], read_only: bool) -> anyhow::Result<bool> {
         self.use_dev();
         const PAGE: usize = 4096;
@@ -1859,14 +1883,7 @@ impl Backend for Gpu {
     }
     fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode), "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
-        anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
-                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
-        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
-        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
-        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
-                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
-        Ok(())
+        self.attn_prefill_gather_with(self.gather_wmma, q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, sel, sst)
     }
     /// Not on a turbo K/V cache: the gather does not rotate Q (`attn_prefill_gather_reads_kv`).
     fn has_qsa_gather(&self) -> bool { crate::cuda::attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode) }
@@ -2704,11 +2721,37 @@ mod tests {
         // (heads, KV heads, positions before the chunk, output gate): the first chunk at G 12, the kernel's smallest
         // and largest query groups, and a later chunk (step 40, so dense rows count step + qi + 1) with the q gate.
         for (nh, nkv, step0, gated) in [(24, 2, 0, false), (16, 16, 0, false), (8, 4, 40, true), (32, 2, 40, true)] {
-            gather_case(&gpu, nh, nkv, step0, gated);
+            gather_case(&gpu, nh, nkv, step0, gated, false, 1.0, &[]);
         }
     }
 
-    fn gather_case(gpu: &Gpu, nh: usize, nkv: usize, step0: usize, gated: bool) {
+    /// `attn_prefill_gather_wmma` (f16 K, V and Q operands, f32 accumulation) against the same fp32 reference, every
+    /// group the gather takes (1, 2, 4, 8, 12, 16; under 16 the WMMA tile has padding rows), with and without the gate,
+    /// a first chunk and later ones (lists of 1 to 2052 cells, most no multiple of its 64-cell tile, and rows cut to 1,
+    /// 63, 64, 65 and 2048 cells), and a q scaled by 40 so the softmax is peaked and not near uniform. The f16 rounding
+    /// of q (2^-11 relative) and of the softmax weights (same) bounds the error: outputs are weighted means of
+    /// |v| <= 0.05, and 6e-6 is the largest error seen (7e-6 for the tile path, which rounds the same way). The gate of
+    /// 5e-5 is 8 times that and still far below what a wrong index or a missed tail cell gives (1e-3 and up).
+    /// On a quantized cache (`STRATA_KV_Q8=1`) the same calls must take the scalar kernel: the WMMA one reads f16 rows.
+    #[test]
+    fn attn_prefill_gather_wmma_matches() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        if !gpu.arch.starts_with("gfx12") { eprintln!("skipping: needs gfx12"); return }
+        if gpu.kv_k_mode != 0 && !crate::cuda::kv_q8() { eprintln!("skipping: the test lays out f16 and q8 caches only"); return }
+        const CUT: &[usize] = &[1, 63, 64, 65, 2048];
+        for (nh, nkv, step0, gated, qs, lens) in [(4, 4, 0, false, 1.0, &[][..]), (8, 4, 40, true, 1.0, &[]), (16, 4, 40, false, 1.0, &[]),
+                                                  (32, 4, 0, true, 1.0, &[]), (24, 2, 0, false, 40.0, &[]), (48, 4, 40, true, 1.0, &[]),
+                                                  (64, 4, 40, false, 1.0, &[]), (32, 4, 40, false, 40.0, &[]), (8, 4, 0, true, 40.0, &[]),
+                                                  (16, 16, 2000, false, 40.0, &[]), (16, 4, 2600, true, 40.0, CUT), (48, 4, 2600, false, 1.0, CUT)] {
+            gather_case(&gpu, nh, nkv, step0, gated, true, qs, lens);
+        }
+    }
+
+    /// `lens`: when not empty, row r's cell list is cut to `lens[r % lens.len()]` cells (rows too short keep theirs). A
+    /// cut can end inside a 4-cell block, which the tile path's mask cannot express, so its printed difference is large
+    /// there; the assertion is against the fp32 reference on the same cells.
+    #[allow(clippy::too_many_arguments)]
+    fn gather_case(gpu: &Gpu, nh: usize, nkv: usize, step0: usize, gated: bool, wmma: bool, qscale: f32, lens: &[usize]) {
         let g: &dyn Backend = gpu;
         // The cache layout is the build's (f16 unless STRATA_KV_Q8 is set): the gather and the reference both read
         // it back through ldkv's matching branch.
@@ -2717,7 +2760,7 @@ mod tests {
         let scale = 1.0 / (hd as f32).sqrt();
         let mut st = 7u32 + (nh * 131 + step0) as u32;
         let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
-        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| qscale * rnd()).collect();
         // The gate rows as prefill lays them out: per head hd query values, then hd gate values.
         let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
         let rows = (step0 + t) * nkv;
@@ -2758,7 +2801,7 @@ mod tests {
             let p = (step0 + r) as i32;
             if r % 16 == 15 { sel[r * sst] = -1; continue; }  // a dense row (qsa_select's count -1)
             let cells: Vec<i32> = (0..=p / 4).filter(|&b| b == 0 || b % 5 != 0)
-                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(2052).collect();
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= p).take(lens.get(r % lens.len().max(1)).copied().unwrap_or(2052)).collect();
             sel[r * sst] = cells.len() as i32;
             sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
         }
@@ -2800,9 +2843,17 @@ mod tests {
         g.put(&[step0 as i32], &gs, 0).unwrap();
         if gated { g.put(&qg, &gg, 0).unwrap(); }
         let qga = if gated { gg.addr() } else { 0 };
-        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        gpu.attn_prefill_gather_with(wmma, gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
         g.sync().unwrap();
         let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        // The same launch again must give the same bits (no race on the shared tiles).
+        for _ in 0..3 {
+            gpu.attn_prefill_gather_with(wmma, gq.addr(), gk.addr(), gv.addr(), qga, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+            g.sync().unwrap();
+            let again: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+            let diff = gather.iter().zip(&again).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(diff, 0, "wmma {wmma} G {} step {step0}: a second launch changed {diff} of {} outputs", nh / nkv, q.len());
+        }
         let rel = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         // The masked tile path on the same cells (mask bits for their 4-cell blocks), for the printed comparison.
         let mut mask = vec![0u32; t.next_multiple_of(64) * mw];
@@ -2816,9 +2867,11 @@ mod tests {
         g.sync().unwrap();
         let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
         let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
-        eprintln!("G {} step {step0} gate {gated}: gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e}",
+        // The WMMA kernel only runs on an f16 cache; elsewhere the call took the scalar kernel and its bound.
+        let took_wmma = wmma && gpu.kv_k_mode == 0 && gpu.kv_v_mode == 0;
+        eprintln!("wmma {took_wmma} qscale {qscale} lens {lens:?} G {} step {step0} gate {gated}: gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e}",
                   nh / nkv, wg, wt, rel(&gather, &tile));
-        assert!(wg < 1e-4, "G {} step {step0} gate {gated}: gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})", nh / nkv);
+        assert!(wg < if took_wmma { 5e-5 } else { 1e-4 }, "wmma {wmma} G {} step {step0} gate {gated}: gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})", nh / nkv);
     }
 
     fn half_q8(f: f32) -> u16 { half::f16::from_f32(f).to_bits() }

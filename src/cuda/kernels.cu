@@ -8306,6 +8306,115 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
     }
 }
 
+#if STRATA_HIP
+// `attn_prefill_gather` on the WMMA matrix cores (HIP gfx12, STRATA_QSA_GATHER_WMMA=0 off; the design of hipfire's
+// indexed_attention_gathered_wmma_f16_gfx1201, Apache-2.0). f16 K and V caches, hd 256, G = nh / nkv <= 16 only; the
+// launcher keeps everything else on the scalar kernel. Same grid (T, nkv), block 128 (4 waves). The G query heads are
+// the 16 rows of the WMMA M side (zero rows past G). Per tile of TK = 64 selected cells:
+//   S: wave w takes cells 16 w .. +16: S[head][cell] = Q K^T, Q as f16 fragments in registers, K rows straight from the
+//      cache (one lane a cell), 16 WMMA over hd; scaled and written to shared memory (-inf past the list's end).
+//   softmax: 8 lanes a head, fp32 online softmax (running max and sum in registers); P goes to shared memory as f16.
+//   O += P V: the tile's V rows are staged through shared memory ([cell][hd + 8]) and read as the transposed B operand;
+//      wave w owns dims 64 w .. +64 (4 accumulator tiles). Products are f16, sums f32; the sum of the weights is f32.
+extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather_wmma(const float* q, const u16* kc, const u16* vc,
+                                                                          const float* qg, float* out, const int* step, int T,
+                                                                          int nh, int nkv, float scale, const int* sel, int sst) {
+#if GEMM_WMMA && K_MODE == 0 && V_MODE == 0
+    constexpr int hd = 256, TK = 64, VS = hd + 8, PP = TK + 8, SS = TK + 1;
+    __shared__ __align__(16) u16 vs[TK * VS];   // the tile's V rows
+    __shared__ __align__(16) u16 ps[16 * PP];   // P, 16 heads x TK cells, f16
+    __shared__ float ss[16 * SS];               // scaled scores
+    __shared__ float al[16], sl[16];            // rescale of the tile, final sums
+    const float ninf = __int_as_float(0xff800000);
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    const int w0 = STRATA_WMMA_K0(lane), G = nh / nkv;
+    const int* s = sel + (size_t)qi * sst;
+    int n = s[0];
+    const bool dense = n < 0;
+    if (dense) n = step[0] + qi + 1;
+    strata_hip::strata_hk qa[16];
+    {
+        const float* qp = q + (size_t)qi * nh * hd + (size_t)(kvh * G + l16) * hd + w0;
+#pragma unroll
+        for (int k = 0; k < 16; k++)
+#pragma unroll
+            for (int e = 0; e < STRATA_WMMA_K; e++) qa[k][e] = (_Float16)(l16 < G ? qp[16 * k + e] : 0.0f);
+    }
+    strata_hip::strata_f8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) acc[j][i] = 0.0f;
+    const int h = tid >> 3, sub = tid & 7;
+    float m = ninf, l = 0.0f;
+    for (int c0 = 0; c0 < n; c0 += TK) {
+        __syncthreads();
+        for (int i = tid; i < TK * 32; i += 128) {
+            const int r = i >> 5, c = i & 31, t = c0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (t < n) v = *(const uint4*)(vc + ((size_t)(dense ? t : s[1 + t]) * nkv + kvh) * hd + 8 * c);
+            *(uint4*)(vs + r * VS + 8 * c) = v;
+        }
+        {
+            const int t = c0 + 16 * w + l16;
+            const bool ok = t < n;
+            const u16* kr = kc + ((size_t)(ok ? (dense ? t : s[1 + t]) : 0) * nkv + kvh) * hd + w0;
+            strata_hip::strata_f8 c;
+#pragma unroll
+            for (int i = 0; i < 8; i++) c[i] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 16; k++) c = strata_hip::strata_wmma(qa[k], strata_hip::strata_ld_wmma(kr + 16 * k), c);
+#pragma unroll
+            for (int i = 0; i < 8; i++) ss[STRATA_WMMA_ROW(lane, i) * SS + 16 * w + l16] = ok ? c[i] * scale : ninf;
+        }
+        __syncthreads();
+        {
+            float x[8], mx = ninf;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { x[j] = ss[h * SS + sub * 8 + j]; mx = fmaxf(mx, x[j]); }
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            const float mn = fmaxf(m, mx), a = m == ninf ? 0.0f : expf(m - mn);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) { float p = expf(x[j] - mn); sum += p; ps[h * PP + sub * 8 + j] = f2h(p); }
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+            l = l * a + sum;
+            m = mn;
+            if (sub == 0) al[h] = a;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float a = al[STRATA_WMMA_ROW(lane, i)];
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j][i] *= a;
+        }
+#pragma unroll
+        for (int k0 = 0; k0 < TK; k0 += 16) {
+            const strata_hip::strata_hk pa = strata_hip::strata_ld_wmma(ps + l16 * PP + k0 + w0);
+            const u16* vb = vs + (k0 + w0) * VS + w * 64 + l16;
+#pragma unroll
+            for (int j = 0; j < 4; j++) acc[j] = strata_hip::strata_wmma(pa, strata_hip::strata_ld_wmma_t(vb + 16 * j, VS), acc[j]);
+        }
+    }
+    if (sub == 0) sl[h] = l;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const int r = STRATA_WMMA_ROW(lane, i);
+        if (r >= G) continue;
+        const float inv = sl[r] > 0.0f ? 1.0f / sl[r] : 0.0f;
+        const size_t hh = (size_t)qi * nh + kvh * G + r;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int d = w * 64 + 16 * j + l16;
+            const float gate = qg ? sigmoid(qg[hh * 2 * hd + hd + d]) : 1.0f;
+            out[hh * hd + d] = acc[j][i] * inv * gate;
+        }
+    }
+#endif
+}
+#endif
 
 // ---- QSA sparse attention indexer (qwen4exp, see Model::qsa) ----
 // Raw indexer keys (128 dims) are pooled per block of 4 positions: mean, rms norm, NEOX rope at the block's first
