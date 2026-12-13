@@ -1789,6 +1789,33 @@ extern "C" __global__ void gemm_splitk_sum(const float* part, int ks, int nd, in
 // Same tiles, grid and block as gemm_q; K steps of 64 with X double-buffered by cp.async.
 #define Q8_ROW(cols) ((cols) + (cols) / 8 + (cols) / 4)
 
+// The q8 row `o` (Q8_ROW(cols) bytes) of the 16 values v[0..16) at columns i.. : int8, the scale of its 32 (or, under
+// LLAMA_Q8, 16) and the sum of its dequantized values. The two threads holding neighbouring 16-blocks (i / 16 even and
+// odd) both call it, in one warp. quant_q8 and the kernels that quantize what they produce share it, so the rows are the same bits.
+__device__ __forceinline__ void q8_row16(const float* v, int i, u8* o, int cols) {
+    float mx = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) mx = fmaxf(mx, fabsf(v[j]));
+#if LLAMA_Q8
+    float d, id;
+    {
+        float sv = 0.f; int si = 1 << 30;
+        for (int j = 0; j < 16; j++) if (fabsf(v[j]) == mx && si > i + j) { sv = v[j]; si = i + j; }
+        q8k_scale<16>(sv, si, d, id);
+    }
+#else
+    mx = fmaxf(mx, __shfl_xor_sync(__activemask(), mx, 1));  // lanes 2k, 2k + 1 share one 32-block
+    float d = mx / 127.0f, id = mx > 0.0f ? 127.0f / mx : 0.0f;
+#endif
+    int q[16], sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) { q[j] = __float2int_rn(v[j] * id); sum += q[j]; }
+    *(int4*)(o + i) = make_int4(pack4(q[0], q[1], q[2], q[3]), pack4(q[4], q[5], q[6], q[7]),
+                                pack4(q[8], q[9], q[10], q[11]), pack4(q[12], q[13], q[14], q[15]));
+    if (!(i & 16)) ((float*)(o + cols))[i / 32] = d;
+    ((float*)(o + cols + cols / 8))[i / 16] = d * (float)sum;
+}
+
 // grid = rows of x, block = 256: q8 row r of out = x row r.
 extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int cols) {
     const float* xr = x + (size_t)blockIdx.x * x_stride;
@@ -1797,27 +1824,7 @@ extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int c
         float v[16];
         #pragma unroll
         for (int j = 0; j < 4; j++) *(float4*)(v + 4 * j) = *(const float4*)(xr + i + 4 * j);
-        float mx = 0.f;
-        #pragma unroll
-        for (int j = 0; j < 16; j++) mx = fmaxf(mx, fabsf(v[j]));
-#if LLAMA_Q8
-        float d, id;
-        {
-            float sv = 0.f; int si = 1 << 30;
-            for (int j = 0; j < 16; j++) if (fabsf(v[j]) == mx && si > i + j) { sv = v[j]; si = i + j; }
-            q8k_scale<16>(sv, si, d, id);
-        }
-#else
-        mx = fmaxf(mx, __shfl_xor_sync(__activemask(), mx, 1));  // lanes 2k, 2k + 1 share one 32-block
-        float d = mx / 127.0f, id = mx > 0.0f ? 127.0f / mx : 0.0f;
-#endif
-        int q[16], sum = 0;
-        #pragma unroll
-        for (int j = 0; j < 16; j++) { q[j] = __float2int_rn(v[j] * id); sum += q[j]; }
-        *(int4*)(o + i) = make_int4(pack4(q[0], q[1], q[2], q[3]), pack4(q[4], q[5], q[6], q[7]),
-                                    pack4(q[8], q[9], q[10], q[11]), pack4(q[12], q[13], q[14], q[15]));
-        if (!(threadIdx.x & 1)) ((float*)(o + cols))[i / 32] = d;
-        ((float*)(o + cols + cols / 8))[i / 16] = d * (float)sum;
+        q8_row16(v, i, o, cols);
     }
 }
 
@@ -2805,6 +2812,38 @@ extern "C" __global__ void rms_norm(float* x, int x_stride, const float* w, floa
     }
     for (; i < n; i += bd) o[i] = xr[i] * sc * w[i];
 }
+
+#if STRATA_HIP
+// rms_norm over the hc streams of a token (rows of n, gamma `w` of hc x n, as rms_norm_streams launches it: grid =
+// tokens x hc, block 512, x and out rows n apart) that also writes its output as the q8 row (cols = hc * n) of the
+// token, as quant_q8 would from `out`. n must be a multiple of 512 (whole warps hold the 16-blocks). HIP only: CUDA
+// keeps the separate quant_q8.
+extern "C" __global__ void rms_norm_streams_q8(const float* x, const float* w, float* out, int n, float eps, int hc, u8* q8) {
+    w += (size_t)(blockIdx.x % hc) * n;
+    const float* xr = x + (size_t)blockIdx.x * n;
+    float* o = out + (size_t)blockIdx.x * n;
+    float s = 0.0f;
+    if (threadIdx.x < 256) {
+        int i = threadIdx.x;
+        for (; i + 768 < n; i += 1024) {
+            float a = xr[i], b = xr[i + 256], c = xr[i + 512], d = xr[i + 768];
+            s += a * a; s += b * b; s += c * c; s += d * d;
+        }
+        for (; i < n; i += 256) s += xr[i] * xr[i];
+    }
+    float sc = 1.0f / sqrtf(block_sum(s) / (float)n + eps);
+    int cols = hc * n, c0 = (blockIdx.x % hc) * n;
+    u8* qr = q8 + (size_t)(blockIdx.x / hc) * Q8_ROW(cols);
+    for (int i = threadIdx.x * 16; i < n; i += blockDim.x * 16) {
+        float v[16];
+        #pragma unroll
+        for (int j = 0; j < 16; j++) v[j] = xr[i + j] * sc * w[i + j];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) *(float4*)(o + i + 4 * j) = *(const float4*)(v + 4 * j);
+        q8_row16(v, c0 + i, qr, cols);
+    }
+}
+#endif
 
 // Block-wide (largest b, first bi on ties) of the threads' (b, bi), in thread 0; bi == n marks no value yet.
 __device__ void amax_reduce(float& b, int& bi, int n) {
