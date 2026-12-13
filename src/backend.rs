@@ -841,6 +841,18 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    /// Whether `dense_prefetch` does anything here (HIP on gfx12 only).
+    fn dense_prefetch_supported(&self) -> bool { false }
+
+    /// While the CPU worker computes this layer's missed experts, read the next layer's dense weights into L2 / the
+    /// Infinity Cache. `ranges`: `nr` pairs (address, bytes) of `u64` on the device. Returns at once when none of
+    /// the `kt` `slots` missed, and stops when the worker's done flag in `mb` shows `step[1]`. `STRATA_DENSE_PREFETCH`,
+    /// a performance knob only. A no-op where `dense_prefetch_supported` is false.
+    fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
+        let _ = (mb, slots, kt, step, ranges, nr);
+        Ok(())
+    }
+
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then
     /// `moe_combine` of ye into x.
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,

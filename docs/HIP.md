@@ -139,6 +139,22 @@ Four changes carry the difference:
 - `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
   VRAM for experts.
 
+Decode with experts on the CPU leaves the GPU waiting in `moe_combine` until the worker's result is in. On gfx12 a
+kernel launched before the combine reads the next layer's dense weights in that wait (its hyper-connection read, then
+the mixer's projections, the first 48 MiB), one dword per 128-byte line, so they are in L2 and the 64 MB Infinity
+Cache when that layer's GEMVs run. It returns at once when every expert of the token is resident and stops when the
+worker's done flag shows up, so it does not delay the combine. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 2`, 6000 MB of expert
+slots, three rounds, decode against no prefetch (noise 0.6 %; prefill unchanged):
+
+| `STRATA_DENSE_PREFETCH` | decode after pp 512 | decode after pp 4096 |
+|---|---|---|
+| 48 (default) | +1.7 % | +2.3 % |
+| 64 | +2.0 % | +2.3 % |
+| 96 | +1.9 % | +2.2 % |
+
+The expert prefetch CUDA uses (`STRATA_MOE_PREFETCH`, the next token's predicted experts) stays off on HIP: as loads
+on the same stream it decoded 4.5-5.7 % slower.
+
 ## Run GigaChat 4 on a 16 GB card
 
 ```bash
@@ -356,6 +372,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
+| `STRATA_DENSE_PREFETCH=N` | gfx12: MiB of the next layer's dense weights read while the combine waits for the CPU experts (default 48, `0` off). |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |

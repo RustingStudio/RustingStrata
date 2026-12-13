@@ -104,6 +104,10 @@ fn after_pools(gpu: &dyn Backend, m: &Model) -> usize {
         bytes += HostShare::device_bytes(m);
     }
     if c.hc_n > 0 { buffers += 1 }
+    if dense_prefetch_mib(gpu, c) > 0 {
+        buffers += 1;
+        bytes += 16 * DENSE_PF_MAX * c.n_layer;
+    }
     (buffers << 21) + bytes
 }
 
@@ -196,6 +200,39 @@ struct Batch { dense: bool, cap: usize, rows: usize, step: Buf, kvt: Buf, logits
 /// SenseNova-Loop manifold-constrained hyper-connection (mHC) router (`mhc_attn` or `mhc_ffn`).
 #[derive(Clone)]
 struct MhcRouter { weight: GpuTensor, buf: Buf, out_dim: usize }
+
+/// `Backend::dense_prefetch`'s ranges: `DENSE_PF_MAX` pairs (address, bytes) of `u64` per layer in `table`, `n` of them
+/// in use for layer `il - first`.
+struct DensePf { table: Buf, n: Vec<usize> }
+
+const DENSE_PF_MAX: usize = 8;
+
+/// `STRATA_DENSE_PREFETCH` in MiB (default 48, 0: off), where the backend has the kernel and the model has experts.
+/// Qwen4-35B-A3B on gfx1201: 48, 64 and 96 MiB all decode 2 % faster; 48 reads the least.
+const DENSE_PF_MIB: usize = 48;
+fn dense_prefetch_mib(gpu: &dyn Backend, c: &crate::config::ModelConfig) -> usize {
+    if !c.is_moe() || !gpu.dense_prefetch_supported() { return 0 }
+    std::env::var("STRATA_DENSE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(DENSE_PF_MIB)
+}
+
+/// What the layer's attention or DeltaNet reads first, in reading order: the hyper-connection read, then the mixer's
+/// projections. Each range is cut to what is left of `cap` bytes.
+fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
+    let mut ts: Vec<&GpuTensor> = Vec::new();
+    if let Some([r, _]) = &l.hc { ts.extend([&r.down, &r.up]); }
+    match &l.mixer {
+        Mixer::Delta { qkv, gate, beta, alpha, out, .. } => ts.extend([qkv, gate, beta, alpha, out]),
+        Mixer::Attn { q, k, v, gate, o, .. } => { ts.extend([q, k, v]); ts.extend(gate.as_ref()); ts.push(o); }
+    }
+    let mut v = Vec::new();
+    for t in ts.into_iter().take(DENSE_PF_MAX) {
+        let n = t.bytes().min(cap) & !127;
+        if n == 0 { continue }
+        v.push((t.ptr, n));
+        cap -= n;
+    }
+    v
+}
 
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
@@ -742,6 +779,8 @@ pub struct GpuModel<'a> {
     pub mailbox_reads: std::cell::Cell<usize>,
     /// Last token's routing ids of each layer, the next token's prefetch prediction (`STRATA_MOE_PREFETCH=1`).
     pids: Option<Buf>,
+    /// `STRATA_DENSE_PREFETCH`: the dense weights of each layer to read while the combine waits for the CPU worker.
+    dense_pf: Option<DensePf>,
     /// The GPU's share of the missed experts, read from pinned host memory (see `HostShare`).
     host_exp: Option<HostShare>,
     /// `forward` lets a layer leave its last hyper-connection stream write (of "mo") to the next layer's first
@@ -1698,6 +1737,21 @@ impl<'a> GpuModel<'a> {
         }
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
+        let dense_pf = match dense_prefetch_mib(&*gpu, c) {
+            0 => None,
+            mib => {
+                let table = gpu.zeros::<u64>(2 * DENSE_PF_MAX * layers.len().max(1))?;
+                let mut n = Vec::new();
+                for (i, l) in layers.iter().enumerate() {
+                    let r = dense_ranges(l, mib << 20);
+                    let flat: Vec<u64> = r.iter().flat_map(|&(p, b)| [p, b as u64]).collect();
+                    if !flat.is_empty() { gpu.put(&flat, &table, 2 * DENSE_PF_MAX * i)?; }
+                    n.push(r.len());
+                }
+                crate::say!("dense weights: next layer's first {mib} MiB are read while the combine waits for the CPU (STRATA_DENSE_PREFETCH)");
+                Some(DensePf { table, n })
+            }
+        };
         let mb = |b: usize| b as f64 / 1048576.0;
         if let Some((chunks, bytes)) = arena.summary() {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
@@ -1729,7 +1783,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -5117,8 +5171,16 @@ impl<'a> GpuModel<'a> {
                     if let Some((hid, _, hl)) = hs {
                         g.moe_gemv_blocks(md.ty, md.rows, md.cols, hl.down, hl.stride_d, hid, kt, p("ge"), md.cols, 1, p("ye"), None, dq, HOST_BLOCKS)?;
                     }
-                    g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
-                                        fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                    if self.dense_pf.is_some() && mb != 0 && nt <= 4 {
+                        // `moe_down_combine`'s two halves (the trait default, which HIP uses), with the prefetch between
+                        // them: the resident experts' down GEMV stays ahead of it and overlaps the CPU worker.
+                        g.moe_gemv(md.ty, md.rows, md.cols, wd, sd, slots, kt, p("ge"), md.cols, 1, p("ye"), None, dq)?;
+                        self.dense_prefetch_next(il, &**g, mb, slots, kt, step)?;
+                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, mb, w.layout.y, step, slots, md.rows, nt)?;
+                    } else {
+                        g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
+                                            fx, p("wh"), sh, sg, mb, w.layout.y, step, nt)?;
+                    }
                     // The CPU worker adds the deltas of its experts (slot -1); these are the resident ones.
                     for d in self.lora_down.get(&il).into_iter().flatten().filter(|_| !self.lora_host_deltas) {
                         let tmp = self.lora_tmp.as_ref().unwrap().addr();
@@ -5175,6 +5237,15 @@ impl<'a> GpuModel<'a> {
         let Some(nil) = (il + 1..last).find(|&j| cache.layer(j).is_some()) else { return Ok(()) };
         let Some((table, base, stride, bytes)) = cache.prefetch_geom(nil) else { return Ok(()) };
         g.moe_prefetch(pids.addr() + (4 * k * nil) as u64, k, table, base, stride, bytes)
+    }
+
+    /// Read the next layer's dense weights into cache while the combine of layer `il` may wait for the CPU worker
+    /// (`STRATA_DENSE_PREFETCH`; `dense_pf` is None otherwise). A hint with no correctness role.
+    fn dense_prefetch_next(&self, il: usize, g: &dyn Backend, mb: u64, slots: u64, kt: usize, step: u64) -> anyhow::Result<()> {
+        let Some(d) = &self.dense_pf else { return Ok(()) };
+        let nx = il + 1 - self.first;
+        let Some(&n) = d.n.get(nx).filter(|&&n| n > 0) else { return Ok(()) };
+        g.dense_prefetch(mb, slots, kt, step, d.table.addr() + (16 * DENSE_PF_MAX * nx) as u64, n)
     }
 
     /// Advance the position and update expert statistics and placement after a token.
