@@ -278,19 +278,26 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 
 ### Sampling
 
-Decoding is greedy unless `--temp` is above 0. The penalties and DRY also need a temperature above 0. They count only
-the tokens of the reply, and not inside a tool call.
+The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
+`penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
+overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
+`STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
+1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
+step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 uses them. The
+penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
+call.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--temp T` | 0 | Sampling temperature. |
-| `--top-k K` | 0 (all) | Samples only from the K most likely tokens. |
-| `--top-p P` | 1 | Top-p. |
-| `--min-p P` | 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
+| `--temp T` | the GGUF's, else 0 | Sampling temperature; 0 is greedy. |
+| `--top-k K` | the GGUF's, else 0 (all) | Samples only from the K most likely tokens. |
+| `--top-p P` | the GGUF's, else 1 | Top-p. |
+| `--min-p P` | the GGUF's, else 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
 | `--seed N` | from the clock | Random seed. |
 | `--presence-penalty X`, `--frequency-penalty X` | 0 | As in the OpenAI API, -2 to 2. |
-| `--repeat-penalty X` | 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
-| `--penalty-last-n N` | 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
+| `--repeat-penalty X` | the GGUF's, else 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
+| `--penalty-last-n N` | the GGUF's, else 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
 | `--dry-multiplier X` | 0 (off) | The DRY sampler, against repetition loops. |
 | `--dry-base X`, `--dry-allowed-length N` | 1.75, 2 | DRY base, and the repeat length that stays free. |
 | `--force-sampling` | off | `serve`: ignores the sampling fields of requests. |
@@ -467,6 +474,14 @@ The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata
 `%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
 otherwise discards the file on exit.
 
+CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the cubins, when
+several runs or a service need to share a writable cubin directory. It is not an alias for `XDG_CACHE_HOME`:
+routing profiles, calibration results and the HIP paths stay where `XDG_CACHE_HOME` (or `%LOCALAPPDATA%`, or
+`~/.cache`) puts them. An empty value is treated as unset. The cache key is unchanged: it hashes the generated
+source, the target architecture and the NVRTC tag (toolkit version plus `STRATA_NVRTC_OPTS`); a cubin is reused
+only for the same triple, and the NVRTC version/architecture guards still apply. Writes are published by
+rename, so parallel processes cannot read a partial cubin.
+
 ## Server API
 
 ```bash
@@ -503,7 +518,7 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
 | Field | What it does |
 |---|---|
 | `model` | A name from `/v1/models`: the file name without `.gguf`. Another name than the loaded one switches the model. |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. Greedy when left out. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling; overrides the flags and the GGUF's `general.sampling.*`. Left out, the flag's value applies, else the GGUF's. |
 | `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | As the flags in [Sampling](#sampling). |
 | `dry_multiplier`, `dry_base`, `dry_allowed_length` | The DRY sampler. |
 | `max_tokens`, `max_completion_tokens` | Reply limit. Without it and `--max-tokens`, a reply runs until the model stops or the context is full. |
@@ -702,6 +717,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
 | `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
+| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |

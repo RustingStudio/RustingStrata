@@ -38,6 +38,9 @@ got = subprocess.run(
         a.prompt,
         "-n",
         str(a.n),
+        # A bare generate samples with the GGUF's general.sampling defaults; this compares against llama.cpp at temp 0.
+        "--temp",
+        "0",
         *a.extra.split(),
     ],
     capture_output=True,

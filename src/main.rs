@@ -138,23 +138,25 @@ struct Engine {
     /// directory path must end with `/`.
     #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
-    /// Sampling temperature; 0 is greedy.
-    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
-    temp: f32,
+    /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    temp: Option<f32>,
     /// Sampling temperature while the model is inside `<think>` (unset: `--temp`). A request may override it.
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     think_temp: Option<f32>,
     /// Sampling temperature after `</think>` (unset: `--temp`). A request may override it.
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     answer_temp: Option<f32>,
-    /// Sample only from the K most likely tokens (0 = all).
-    #[arg(long, default_value_t = 0)]
-    top_k: usize,
-    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 1.0, true))]
-    top_p: f32,
-    /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off).
-    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 1.0, false))]
-    min_p: f32,
+    /// Sample only from the K most likely tokens (0 = all) [default: the GGUF's `general.sampling.top_k`, else 0].
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Top-p [default: the GGUF's `general.sampling.top_p`, else 1].
+    #[arg(long, value_parser = range(0.0, 1.0, true))]
+    top_p: Option<f32>,
+    /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off)
+    /// [default: the GGUF's `general.sampling.min_p`, else 0].
+    #[arg(long, value_parser = range(0.0, 1.0, false))]
+    min_p: Option<f32>,
     /// Default presence penalty (OpenAI `presence_penalty`); needs --temp > 0. Qwen recommends 1.5 against loops.
     #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     presence_penalty: f32,
@@ -162,12 +164,13 @@ struct Engine {
     #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     frequency_penalty: f32,
     /// Repeat penalty (llama.cpp `repeat_penalty`; 1 = off, 1.1 is a usual value) on the tokens among the last
-    /// --penalty-last-n of the reply. Needs --temp > 0.
-    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
-    repeat_penalty: f32,
-    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
-    #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
-    penalty_last_n: i32,
+    /// --penalty-last-n of the reply. Needs --temp > 0 [default: the GGUF's `general.sampling.penalty_repeat`, else 1].
+    #[arg(long, value_parser = range(0.0, 5.0, true))]
+    repeat_penalty: Option<f32>,
+    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply)
+    /// [default: the GGUF's `general.sampling.penalty_last_n`, else 64].
+    #[arg(long, allow_negative_numbers = true)]
+    penalty_last_n: Option<i32>,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
     /// already wrote, more the longer the repeat. Stops paragraph loops that a presence penalty does not. Needs --temp > 0.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 5.0, false))]
@@ -291,6 +294,10 @@ struct Engine {
     /// `serve`: the projector and n-gram table the page chose for a model, by model file (`Engine::set_aux`).
     #[arg(skip)]
     aux: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
+    /// The sampling values the loaded GGUF's `general.sampling.*` supplied (`Sampling`, set before its sampler is
+    /// built); empty for a model that has none or a command with no GGUF.
+    #[arg(skip)]
+    sampling: rusting_strata::sampling::Sampling,
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
@@ -1150,10 +1157,27 @@ impl Engine {
         })
     }
     fn sampler(&self) -> Sampler {
-        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
-            presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: self.repeat_penalty,
-            last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
+        let d = self.sampling_flags().resolve(&self.sampling).defaults;
+        Sampler { temp: d.temp, top_k: d.top_k, top_p: d.top_p, min_p: d.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
+            presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: d.repeat,
+            last_n: d.last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
+    }
+    /// The sampling flags that were given, for `Sampling::resolve` (the ones that were not keep `None`).
+    fn sampling_flags(&self) -> rusting_strata::sampling::Sampling {
+        rusting_strata::sampling::Sampling { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p,
+            repeat: self.repeat_penalty, last_n: self.penalty_last_n }
+    }
+    /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
+    /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2) decode greedily and
+    /// never read the sampler, so they print neither line.
+    fn take_sampling(&mut self, g: &Gguf) {
+        self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) { return; }
+        if let Some(line) = self.sampling.describe() { say!("{line}"); }
+        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
     fn chunk(&self) -> usize {
         match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }
@@ -2056,7 +2080,8 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
-    /// Interactive chat on stdin (greedy unless --temp; on the GPU each turn prefills only what follows the previous turn's messages).
+    /// Interactive chat on stdin (samples with the GGUF's general.sampling defaults, greedy if it has none or with
+    /// --temp 0; on the GPU each turn prefills only what follows the previous turn's messages).
     Chat {
         #[arg(long)]
         model: PathBuf,
@@ -2088,8 +2113,9 @@ enum Cmd {
         check: bool,
     },
     /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
-    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
-    /// greedy when left out. A request that
+    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored;
+    /// left out, the flags and then the GGUF's general.sampling defaults apply (greedy if neither sets a temperature).
+    /// A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
@@ -2284,7 +2310,7 @@ enum Cmd {
         #[arg(long)]
         models_dir: Option<PathBuf>,
     },
-    /// Text generation (greedy unless --temp).
+    /// Text generation (the GGUF's general.sampling defaults, greedy if it has none or with --temp 0).
     Generate {
         #[arg(long)]
         model: PathBuf,
@@ -2790,6 +2816,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
@@ -3220,6 +3247,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.take_sampling(&g);
             engine.own_reserve(&g);
             engine.own_warn(&g);
             let (tpl, jinja) = template(&g, &engine)?;
@@ -6099,6 +6127,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     }
     engine.own_calib(model);
     let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
+    engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
@@ -7177,7 +7206,7 @@ mod preset_tests {
         let e = &rf.entries;
         let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
         assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
-        assert_eq!((e[0].engine.temp, e[1].engine.temp), (0.3, 0.0), "a section's sampling flag reaches its model only");
+        assert_eq!((e[0].engine.temp, e[1].engine.temp), (Some(0.3), None), "a section's sampling flag reaches its model only");
         assert_eq!((e[0].engine.ple.as_deref(), e[1].engine.ple.as_deref()), (Some(std::path::Path::new("t.gguf")), None), "a section's ple reaches its model only");
         assert_eq!((e[0].engine.think_temp, e[0].engine.answer_temp, e[1].engine.think_temp), (Some(0.9), Some(0.6), None), "a section's think-temp and answer-temp reach its model only");
         assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string(), "think_temp".to_string(), "answer_temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
@@ -8357,6 +8386,23 @@ mod calibrate_cli_tests {
         let ok = |a: &str| Cli::try_parse_from(["rs", "generate", "--model", "m.gguf", "--prompt", "hi", a]).is_ok();
         assert!(ok("--repeat-penalty=1.1") && ok("--min-p=0.05") && ok("--presence-penalty=-1.5") && ok("--temp=0"));
         assert!(!ok("--repeat-penalty=0") && !ok("--min-p=5") && !ok("--top-p=0") && !ok("--temp=-1") && !ok("--temp=inf"));
+    }
+
+    /// The six sampling flags tell "not given" from a given value, so the GGUF's defaults can fill the gap; an
+    /// explicit `--temp 0` is still greedy over a GGUF that sets a temperature.
+    #[test]
+    fn sampling_flags_keep_not_given_apart_from_zero() {
+        use clap::Parser;
+        let engine = |a: &[&str]| -> super::Engine {
+            let mut args = vec!["rs", "chat", "--model", "m.gguf"];
+            args.extend_from_slice(a);
+            let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(args).unwrap().cmd else { panic!("expected chat") };
+            engine
+        };
+        let e = engine(&[]);
+        assert_eq!((e.temp, e.top_k, e.top_p, e.min_p, e.repeat_penalty, e.penalty_last_n), (None, None, None, None, None, None));
+        let e = engine(&["--temp", "0", "--top-k", "0", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1", "--penalty-last-n", "0"]);
+        assert_eq!((e.temp, e.top_k, e.top_p, e.min_p, e.repeat_penalty, e.penalty_last_n), (Some(0.0), Some(0), Some(1.0), Some(0.0), Some(1.0), Some(0)));
     }
 
     #[test]
