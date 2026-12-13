@@ -17,7 +17,9 @@ the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata
 RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
 On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
-`PATH`, then in `%HIP_PATH%\bin`. Windows is untested.
+`PATH`, then in the `bin` and `lib` folders of `%ROCM_PATH%`, `%HIP_PATH%`, `%ROCM_HOME%` and `%HIP_ROOT%`. A
+versioned library the fixed list does not know, such as the TheRock tree's `hiprtc0717.dll`, is found by scanning
+those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Windows 11 with an RX 7900 XTX.
 
 | Variable | What it does |
 |---|---|

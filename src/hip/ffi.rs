@@ -65,21 +65,37 @@ fn find_gfx(bytes: &[u8]) -> Option<String> {
 }
 
 /// Library names to try, in order. `STRATA_HIP` (a path or a name) replaces the whole list.
-fn candidates(vars: Option<PathBuf>, default_suffix: &[&str]) -> Vec<PathBuf> {
+/// Library paths to try, in order. `STRATA_HIP`, `STRATA_HIPRTC` and `STRATA_HIPBLAS_LIB` (a path or a name) replace
+/// the search. `scan`: the file-name prefix of a versioned library the fixed list cannot know (`hiprtc0717.dll` in a
+/// TheRock tree, say); matching files in the searched folders follow the fixed names.
+fn candidates(vars: Option<PathBuf>, default_suffix: &[&str], scan: &str) -> Vec<PathBuf> {
     if let Some(p) = vars { return vec![p]; }
     let mut v: Vec<PathBuf> = Vec::new();
     // Linux: the loader path first. Windows: the HIP SDK folder first, so a DLL of the same name in the current
     // folder or on PATH is not picked over it.
     if !cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
-    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain). On Windows the HIP SDK sets
-    // HIP_PATH and keeps the DLLs in its bin folder, which is usually not on PATH.
+    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain). On Windows a HIP SDK or a
+    // TheRock tree names itself through one of these variables and keeps the DLLs in `bin` (sometimes `lib`), which
+    // is usually not on PATH.
     let roots: Vec<PathBuf> = if cfg!(windows) {
-        std::env::var_os("HIP_PATH").map(|p| PathBuf::from(p).join("bin")).into_iter().collect()
+        ["ROCM_PATH", "HIP_PATH", "ROCM_HOME", "HIP_ROOT"].iter()
+            .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
+            .flat_map(|p| [p.join("bin"), p.join("lib")]).collect()
     } else {
         ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"].map(PathBuf::from).into()
     };
-    for root in roots {
+    for root in &roots {
         for s in default_suffix { v.push(root.join(s)); }
+        // The versioned name the fixed list misses. An unreadable folder leaves the list as it is.
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut found: Vec<PathBuf> = rd.flatten().filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(scan) && (name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".dylib")))
+                    .then(|| e.path())
+            }).collect();
+            found.sort();
+            v.extend(found);
+        }
     }
     if cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
     v
@@ -139,7 +155,7 @@ impl Drop for Blas {
 impl Blas {
     pub fn open() -> anyhow::Result<Blas> {
         let want = candidates(std::env::var_os("STRATA_HIPBLAS_LIB").map(Into::into),
-                              &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"]);
+                              &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"], "hipblas");
         let mut tried = Vec::new();
         for path in &want {
             let lib = match unsafe { load(path) } {
@@ -279,7 +295,7 @@ impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
     pub fn open() -> anyhow::Result<Arc<Hip>> {
         if let Some(h) = HIP.get() { return Ok(h.clone()) }
-        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
+        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES, "amdhip64");
         let mut tried = Vec::new();
         for path in &want {
             if let Ok(lib) = unsafe { load(path) } {
@@ -417,7 +433,7 @@ impl Rtc {
     pub fn get() -> Result<&'static Rtc, &'static str> { RTC.get_or_init(Self::open).as_ref().map_err(|e| e.as_str()) }
 
     fn open() -> Result<Rtc, String> {
-        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES);
+        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES, "hiprtc");
         let mut tried = Vec::new();
         for path in &want {
             let lib = match unsafe { load(path) } {
