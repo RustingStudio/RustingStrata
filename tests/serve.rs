@@ -1086,6 +1086,17 @@ fn serve_slot_save_restore() {
             let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
+            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            let list = {
+                let mut c = std::net::TcpStream::connect(&addr).unwrap();
+                write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut s = String::new();
+                c.read_to_string(&mut s).unwrap();
+                json(&s)
+            };
+            if list["n_slots"] != slots || !list["slots"].as_array().is_some_and(|a| a.iter().any(|x| x["n_cache_tokens"].as_u64() > Some(0))) {
+                return Err(format!("GET /slots after chat A: {list}"))
+            }
             let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
                 .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0)).ok_or("no slot saved A")?;
             let bad = post("/slots/0?action=restore", r#"{"filename":"../a.bin"}"#);

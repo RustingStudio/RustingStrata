@@ -3506,6 +3506,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
+                // The peer of a connection that fails before its request is read: a probe or a scanner, not the
+                // client, and `netstat -ano` maps the port to the process that opened it.
+                let peer = c.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| "?".into());
                 if stop.load(Relaxed) {
                     let b = json!({"error": {"message": "server is stopping, retry later", "type": "overloaded_error"}}).to_string();
                     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
@@ -3638,7 +3641,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let who = q.as_ref().ok().and_then(|r| k.read().unwrap().who(&r.auth));
                     match &q {
                         Err(e) => {
-                            say!("request {i}: {e:#}");
+                            say!("request {i} from {peer}: {e:#}");
                             let (status, cors, drain_cap) = match e.downcast_ref::<serve::BodyTooLarge>() {
                                 Some(big) => ("413 Content Too Large", serve::cors_lines(&big.origin, ""), big.limit.saturating_mul(2).clamp(serve::DRAIN_BYTES, 512 << 20)),
                                 None => ("400 Bad Request", String::new(), serve::DRAIN_BYTES),
@@ -3707,6 +3710,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "build_info": concat!("rustingstrata ", env!("CARGO_PKG_VERSION"))});
                             drop(state);
                             return reply(b, "200 OK");
+                        }
+                        // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it does
+                        // not wait behind a reply and the client does not time out and drop the connection. Under `--parallel`
+                        // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
+                        Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
+                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                            let st = st.lock().unwrap();
+                            if st.loading || st.slot_list.is_empty() {
+                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
+                            }
+                            let mut slots = st.slot_list.clone();
+                            // One slot at `--parallel 1`: busy while a reply runs.
+                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+                            return reply(json!({"slots": slots, "n_slots": slots.len()}), "200 OK");
                         }
                         _ => {}
                     }
@@ -5577,6 +5594,8 @@ enum Job {
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
     Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// `GET /slots`: read all slots' state (busy, ctx, cached tokens, owner). Answers on the model thread.
+    Slots { back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
 }
 
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
@@ -5693,7 +5712,7 @@ impl Sched {
             match j {
                 Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
-                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
+                j @ (Job::Slot { .. } | Job::Vram { .. } | Job::Slots { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
@@ -5801,7 +5820,19 @@ impl Serving {
                             let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
                         }
                         Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
-                        _ => unreachable!("only slot and vram jobs are queued here"),
+                        Job::Slots { back } => {
+                            let ctx = g.ctx();
+                            let slots: Vec<_> = (0..n).map(|i| {
+                                let (saved, owner) = g.slot_saved(i);
+                                json!({"id": i, "n_ctx": ctx, "is_processing": s.held[i], "n_ctx_processed": saved.len(),
+                                    "n_cache_tokens": saved.len(), "owner": owner,
+                                    "search_start": 0, "n_evaluated_tokens": 0})
+                            }).collect();
+                            // `n_slots` with the list, as the other two `/slots` replies send it (`Serving::handle`'s
+                            // GPU arm and the inline snapshot arm): a client reads the count from either.
+                            let _ = back.send(Ok(json!({"slots": slots, "n_slots": n})));
+                        }
+                        _ => unreachable!("only slot, vram and slots jobs are queued here"),
                     }
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
@@ -6148,10 +6179,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     Ok(next)
 }
 
-/// The side panel's device memory, expert cache and MTP counts.
+/// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
-        Runner::Gpu(g) => gpu_model_stats(g, s),
+        Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
@@ -6186,6 +6217,17 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+}
+
+/// Every slot's llama-server record for `GET /slots`, read on the connection thread (`slot_list`). Taken on the model
+/// thread, at load and after each request; `is_processing` is filled in when the route answers.
+fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
+    let ctx = g.ctx();
+    s.slot_list = (0..g.slots()).map(|i| {
+        let (saved, owner) = g.slot_saved(i);
+        serve::SlotSnapshot { id: i, n_ctx: ctx, is_processing: false, n_ctx_processed: saved.len(),
+            n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
+    }).collect();
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -6372,9 +6414,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
-    // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
+    // Customer keys may not load models, download files or read the server's stats. `/slots` is read-only slot
+    // state (busy, cached tokens, owner), so it is allowed here too.
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -6509,6 +6552,29 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
         }
+        // llama-server's slot list: the slot count, context and cached tokens of every slot (`GpuModel::slot_saved`);
+        // busy and owner are the model thread's view under `--parallel` (`Job::Slots`). gputaskman polls this.
+        ("GET", "/slots") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let res = match &l.r {
+                Runner::Gpu(g) => {
+                    let ctx = g.ctx();
+                    let (n, slots) = (g.slots(), (0..g.slots()).map(|i| {
+                        let (saved, owner) = g.slot_saved(i);
+                        json!({"id": i, "n_ctx": ctx, "is_processing": false, "n_ctx_processed": saved.len(),
+                            "n_cache_tokens": saved.len(), "owner": owner, "search_start": 0, "n_evaluated_tokens": 0})
+                    }).collect::<Vec<_>>());
+                    Ok(json!({"slots": slots, "n_slots": n}))
+                }
+                Runner::Slot(c) => {
+                    let (back, rx) = std::sync::mpsc::channel();
+                    c.tx.send(Job::Slots { back }).map_err(|_| anyhow::anyhow!("model gone"))
+                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
+                }
+                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}})),
+            };
+            match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
+        }
         ("GET", "/api/download") => send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())),
         ("POST", "/api/download/cancel") => { s.dl.lock().unwrap().cancel = true; send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())) }
         // Runs on its own thread so chats go on meanwhile; the page polls GET /api/download.
@@ -6600,7 +6666,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
-                say!("request: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
+                say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
                 let res = chat(&mut w, &req);
@@ -6679,8 +6745,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return sent;
                 }
             };
-            // One line per chat request, and one when it finishes (see `log` above).
-            say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
+            // One line per chat request, and one when it finishes (see `log` above). The index matches the `request {i}:`
+            // error lines, so a connection that fails can be paired with its request.
+            say!("request {i}: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
             // The request's own expert hit rate, from the cache counters before and after it.
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
