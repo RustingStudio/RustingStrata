@@ -139,6 +139,13 @@ Four changes carry the difference:
 - `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
   VRAM for experts.
 
+The warp reductions (`warp_sum`, `warp_max`, `warp_min` and the unsigned forms, `warp_sum_scatter`) are written out
+with the xor offset as a template argument (`xor_lanes<M>` in `compat.h`): offsets 1 to 8 become a DPP `row_xmask`
+move and 16 a `v_permlanex16`, where `__shfl_xor` goes through `ds_bpermute` and the LDS crossbar. Both are plain data
+moves in the same order, so the output is bit-identical (also checked on gfx1151). Qwen4-35B-A3B at `--mtp 2`, three
+rounds: decode +1.1 % after pp 512 and +2.0 % after pp 4096 (noise 0.4 %), prefill unchanged. The other
+`__shfl_xor_sync` sites (softmax, flash attention, the `quant8` groups, top-k) still use `ds_bpermute`.
+
 ## Run GigaChat 4 on a 16 GB card
 
 ```bash
@@ -356,6 +363,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
+| `STRATA_HIP_DPP=0` | The warp reductions shuffle through `ds_bpermute` again instead of DPP and `v_permlanex16`. Same output, decode 1-2 % slower. |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
