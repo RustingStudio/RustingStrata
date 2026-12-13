@@ -185,6 +185,8 @@ pub struct Gpu {
     tk_out: std::sync::OnceLock<CudaSlice<[i32; 2]>>,
     /// Recorded graphs by `Backend::graph` key.
     graphs: std::sync::Mutex<HashMap<u64, Graph>>,
+    /// A graph found no device memory: new shapes run uncaptured until a graph is dropped.
+    graphs_full: AtomicBool,
     /// Set while `graph` is recording `f` on the stream.
     capturing: AtomicBool,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
@@ -446,6 +448,11 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
 /// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4 and q2 (0 to 3) as stored. The turbo
 /// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
 pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
+
+fn cuda_qsa_gather_threshold(value: Option<&str>, supported_kv: bool) -> Option<usize> {
+    let min = value?.trim().parse::<usize>().ok()?;
+    (min > 0 && supported_kv).then_some(min)
+}
 
 /// Shared memory one `attn_prefill_gather` launch requests: `G * hd` query values, four warp partials of `hd`, the
 /// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
@@ -868,7 +875,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1533,6 +1540,7 @@ impl Backend for Gpu {
             tk_part: Default::default(),
             tk_out: Default::default(),
             graphs: Default::default(),
+            graphs_full: Default::default(),
             capturing: Default::default(),
             ring,
             marks: Default::default(),
@@ -1797,12 +1805,23 @@ impl Backend for Gpu {
         // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
-        if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
+        if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
+            || self.graphs_full.load(Relaxed) { return f(); }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.capturing.store(true, Relaxed);
         let r = f();
         self.capturing.store(false, Relaxed);
-        let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
+        let g = match self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) {
+            // No device memory for one more graph: this forward runs uncaptured, as do new shapes until a graph is
+            // dropped. The capture ran nothing, and each caller's `f` starts from the same host state.
+            Err(e) if r.is_ok() && e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY => {
+                if !self.graphs_full.swap(true, Relaxed) {
+                    crate::say!("CUDA graphs: no device memory for another ({} kept), new forward shapes run without one", self.graphs.lock().unwrap().len());
+                }
+                return f();
+            }
+            g => g?,
+        };
         r?;
         let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
         g.launch()?;
@@ -1818,11 +1837,13 @@ impl Backend for Gpu {
     fn capturing(&self) -> bool { self.capturing.load(Relaxed) }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         self.graphs.lock().unwrap().remove(&key);
+        self.graphs_full.store(false, Relaxed);
         Ok(())
     }
     fn graph_clear(&self) -> anyhow::Result<()> {
         self.sync()?;
         self.graphs.lock().unwrap().clear();
+        self.graphs_full.store(false, Relaxed);
         Ok(())
     }
 
@@ -1948,9 +1969,9 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
-        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
-        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
+        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
@@ -2041,8 +2062,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, 0u64, 0u64, hc as i32);
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        launch!(self, "rms_norm", cfg(((nt * hc) as u32, 1), 512, 0), x, n as i32, w, out, n as i32, n as i32, eps, xq, 0u64, hc as i32);
         Ok(())
     }
 
@@ -2379,6 +2400,32 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode),
+                        "attn_prefill_gather: a turbo K/V cache needs the rotated Q");
+        anyhow::ensure!(attn_prefill_gather_fits(nh, nkv, hd),
+                        "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
+        let smem = attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem as usize,
+                        "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+
+    /// Gather consumes the stored f16/Q8/Q4/Q2 KV layout; Turbo KV stores rotated rows and stays on masked attention.
+    fn has_qsa_gather(&self) -> bool {
+        attn_prefill_gather_reads_kv(self.kv_k_mode, self.kv_v_mode)
+    }
+
+    /// CUDA gather is experimental and opt-in. The numeric value is the prompt-position threshold; zero disables it.
+    /// The 64K default measured for Qwen4 is intentionally not implicit so the upstream default remains unchanged.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        let value = std::env::var("STRATA_CUDA_QSA_GATHER").ok();
+        cuda_qsa_gather_threshold(value.as_deref(), self.has_qsa_gather())
+    }
+
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
         anyhow::ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && per <= 32, "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
@@ -2459,7 +2506,7 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, _par: bool) -> anyhow::Result<()> {
         let prof = crate::gpu_model::pf_prof::active();
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
@@ -2503,12 +2550,12 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         if cnt == 0 {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
-            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps);
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt);
+                launch!(self, "hc_write_norm", cfg((hc as u32, nt as u32), 512, 0), r, out, inj, w, xn, n as i32, hc as i32, clear as i32, eps, cnt, xq);
         Ok(())
     }
 
@@ -2643,6 +2690,8 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).
     #[cfg(target_os = "linux")]
@@ -2682,6 +2731,100 @@ mod tests {
         for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    }
+
+    #[test]
+    fn cuda_qsa_gather_requires_a_positive_explicit_threshold() {
+        assert_eq!(super::cuda_qsa_gather_threshold(None, true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("0"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("no"), true), None);
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), true), Some(65536));
+        assert_eq!(super::cuda_qsa_gather_threshold(Some("65536"), false), None);
+    }
+
+    #[test]
+    fn cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA gather test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let (hd, nh, nkv, t) = (256usize, 32usize, 4usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        // Include the CUDA 64K opt-in boundary: the 65536-position threshold makes this chunk eligible while the
+        // rows still exercise causal gathering from the preceding context.
+        for step0 in [127usize, 4095, 65_535] {
+            let mut seed = 0x5eed_u32;
+            let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| random()).collect();
+            let qg: Vec<f32> = (0..t * nh * 2 * hd).map(|_| 2.0 * random()).collect();
+            let rows = (step0 + t) * nkv;
+            let q8 = kv_q8();
+            let row_w = if q8 { hd * 17 / 32 } else { hd };
+            let mut kc = vec![0u16; rows * row_w];
+            let mut vc = vec![0u16; rows * row_w];
+            for dst in [&mut kc, &mut vc] {
+                for r in 0..rows {
+                    if q8 {
+                        for b in 0..hd / 32 {
+                            dst[r * row_w + hd / 2 + b] = half::f16::from_f32(0.004 + random().abs() * 0.006).to_bits();
+                            for i in 0..16 {
+                                let lo = (random() * 24.0) as i8 as u8;
+                                let hi = (random() * 24.0) as i8 as u8;
+                                dst[r * row_w + b * 16 + i] = lo as u16 | ((hi as u16) << 8);
+                            }
+                        }
+                    } else {
+                        for d in 0..hd { dst[r * row_w + d] = half::f16::from_f32(random() * 0.08).to_bits(); }
+                    }
+                }
+            }
+
+            // Sparse four-token cells, including the first context boundary, a 4096-token chunk edge, and the 64K
+            // long-context dispatch boundary.
+            let top = 12usize;
+            let sst = 1 + top * 4 + 4;
+            let nblocks = (step0 + t).div_ceil(4);
+            let mw = (nblocks + 1).div_ceil(32);
+            let mut sel = vec![0i32; t * sst];
+            let mut mask = vec![0u32; t * mw];
+            for r in 0..t {
+                let pos = step0 + r;
+                let complete = pos / 4;
+                let chosen: Vec<usize> = (0..=complete).filter(|b| *b == 0 || b % 3 == r % 3).rev().take(top).collect();
+                let mut cells = Vec::new();
+                for block in chosen.into_iter().rev() {
+                    for key in block * 4..(block * 4 + 4).min(pos + 1) { cells.push(key); }
+                }
+                for key in complete * 4..=pos { cells.push(key); }
+                cells.sort_unstable(); cells.dedup();
+                sel[r * sst] = cells.len() as i32;
+                for (i, key) in cells.iter().copied().enumerate() {
+                    sel[r * sst + 1 + i] = key as i32;
+                    mask[r * mw + (key >> 7)] |= 1u32 << ((key >> 2) & 31);
+                }
+            }
+            let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+            let (gqg, gsel, gm, gs) = (g.alloc(4 * qg.len()).unwrap(), g.alloc(4 * sel.len()).unwrap(), g.alloc(4 * mask.len()).unwrap(), g.alloc(4).unwrap());
+            let (gather_out, masked_out) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+            g.put(&q, &gq, 0).unwrap(); g.put(&qg, &gqg, 0).unwrap();
+            g.put(&kc, &gk, 0).unwrap(); g.put(&vc, &gv, 0).unwrap(); g.put(&sel, &gsel, 0).unwrap();
+            g.put(&mask, &gm, 0).unwrap(); g.put(&[step0 as i32], &gs, 0).unwrap();
+            g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), gqg.addr(), gather_out.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+            g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), gqg.addr(), masked_out.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+            g.sync().unwrap();
+            let gather: Vec<f32> = g.get(&gather_out, 0, q.len()).unwrap();
+            let masked: Vec<f32> = g.get(&masked_out, 0, q.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for (a, b) in gather.iter().zip(&masked) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite QSA attention result");
+                let d = (*a as f64) - (*b as f64);
+                max_abs = max_abs.max(d.abs()); diff_sq += d * d; ref_sq += (*b as f64) * (*b as f64);
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("CUDA QSA gather vs masked: Q8={q8}, ctx={}..{}, max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}", step0, step0 + t);
+            assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention: max_abs={max_abs}, rel_rms={rel_rms}");
+        }
     }
 
     #[test]
