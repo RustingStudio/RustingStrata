@@ -142,6 +142,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](docs/HOSTING.md): running a server for other people.
+- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
 - [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
 - [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
   [benchmark history](docs/README.md#benchmark-history).
