@@ -123,6 +123,7 @@ impl Remote {
         s.set_nodelay(true)?;
         let secs = std::env::var("STRATA_RPC_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         s.set_read_timeout(Some(Duration::from_secs(secs)))?;
+        s.set_write_timeout(Some(Duration::from_secs(secs)))?;
         Ok(Remote { s, addr: addr.to_string(), range: 0..0, chunk: 0 })
     }
 
