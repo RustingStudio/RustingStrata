@@ -21,7 +21,9 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
   `calibrate` accepts the flag and ignores it.
 - Windows paths with a drive letter (`C:\adapters\a.gguf`) work with and without a scale.
 - Only the Qwen-family models take adapters: `qwen3`, `qwen3moe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`.
-  `deepseek41`, `glm5-next` and `gemma4` do not apply `--lora`.
+  `gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`, `gigachat4`, `inkling2_loop`, `inkling2` and `raon1`
+  do not apply `--lora`: the run warns and goes on without it. To use an adapter with them, merge it into the model
+  first with llama.cpp's `llama-export-lora`.
 
 ## Adapter format
 
