@@ -103,6 +103,8 @@ def trial(args, depth, rep, env, cache_dir):
         str(args.exe), "serve", "--model", str(args.model), "--alias", "qwen4-35b-a3b", "--addr", addr,
         "--gpu", "--backend", "cuda", "--ctx", str(depth * 1024), "--kv", "q8", "--chunk", str(chunk),
         "--vram-margin", "512", "--parallel", "1", "--threads", "6", "--mtp", "1", "--arena", "--prefill-cpu",
+        # Greedy, so a rerun gives the same replies (a bare serve samples with the GGUF's general.sampling defaults).
+        "--temp", "0",
     ]
     receipt["command"] = command
     with log_path.open("w", encoding="utf8") as log:

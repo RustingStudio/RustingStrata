@@ -265,7 +265,8 @@ generate_row() {
     shift
     local envs="" out=$LOG_DIR/$row.gen.out log=$LOG_DIR/$row.gen.log rc=0
     if ((${#ROW_ENV[@]})); then envs="${ROW_ENV[*]} "; fi
-    local disp="${envs}strata generate --model \"\$M\" --gpu --backend vulkan $* -n $GEN_N --prompt \"$PROMPT\""
+    # --temp 0: the sanity rows compare greedy output (a bare generate samples with the GGUF's general.sampling defaults).
+    local disp="${envs}strata generate --model \"\$M\" --gpu --backend vulkan --temp 0 $* -n $GEN_N --prompt \"$PROMPT\""
     if ((DRY_RUN)); then
         SANITY_ROWS+=("$row")
         SANITY_STATUS[$row]="dry-run"
@@ -274,7 +275,7 @@ generate_row() {
         return 0
     fi
     set +e
-    env "${ROW_ENV[@]}" "$BIN" generate --model "$MODEL" --gpu --backend vulkan "$@" \
+    env "${ROW_ENV[@]}" "$BIN" generate --model "$MODEL" --gpu --backend vulkan --temp 0 "$@" \
         -n "$GEN_N" --prompt "$PROMPT" >"$out" 2>"$log"
     rc=$?
     set -e
