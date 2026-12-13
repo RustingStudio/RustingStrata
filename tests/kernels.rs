@@ -1772,6 +1772,46 @@ fn gemv_partial_superblocks_and_q2_0() {
     }
 }
 
+/// Q6_K rows of an odd number of super-blocks (768 columns: 630 bytes a row): every other row starts 2 bytes off a
+/// word, where the kernels shift the quants out of three aligned words. The model tensors of the other tests are all
+/// word-aligned. 6146 rows: enough for a dense launch to read several rows a warp, with a partial last block.
+#[test]
+fn q6_k_rows_off_a_word_match_reference() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (ty, rows, cols, nt) = (GgmlType::Q6K, 6146, 768, 3);
+        let data = random_tensor(ty, rows, cols, 7);
+        let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+        let dt = gpu.upload(&t).unwrap();
+        let x = xs(nt * cols + 5)[5..].to_vec();
+        let dx = up(gpu, &x);
+        let want: Vec<f32> = x.chunks(cols).flat_map(|xt| { let mut y = vec![0f32; rows]; t.matvec(&as_seen(ty, xt), &mut y); y }).collect();
+        let dy = gpu.zeros::<f32>(rows).unwrap();
+        gpu.gemv(&dt, dx.addr(), dy.addr()).unwrap();
+        let one = down::<f32>(gpu, &dy);
+        let e = rel_l2(&one, &want[..rows]);
+        assert!(e <= 1e-4, "{bk}: gemv rel err {e}");
+        let dn = gpu.zeros::<f32>(nt * rows).unwrap();
+        gpu.gemvn(&dt, dx.addr(), cols, dn.addr(), rows, nt).unwrap();
+        let got = down::<f32>(gpu, &dn);
+        let e = rel_l2(&got, &want);
+        assert!(e <= 1e-4, "{bk}: gemvn rel err {e}");
+        assert_eq!(got[..rows], one, "{bk}: gemvn input 0 vs gemv");
+        let xq = gpu.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+        gpu.quant_xq(dx.addr(), cols, cols, nt, xq.addr()).unwrap();
+        let dq = gpu.zeros::<f32>(nt * rows).unwrap();
+        gpu.gemvq(&dt, dx.addr(), cols, xq.addr(), dq.addr(), rows, nt).unwrap();
+        assert_eq!(down::<f32>(gpu, &dq), got, "{bk}: gemvq on quant_xq vs gemvn");
+        if gpu.supports_gemv_rows() {
+            let odd: Vec<i32> = (1..rows as i32).step_by(2).collect();
+            let (di, dr) = (up(gpu, &odd), gpu.zeros::<f32>(odd.len()).unwrap());
+            gpu.gemv_rows(&dt, dx.addr(), di.addr(), odd.len(), dr.addr()).unwrap();
+            let sub: Vec<f32> = odd.iter().map(|&r| one[r as usize]).collect();
+            assert_eq!(down::<f32>(gpu, &dr), sub, "{bk}: gemv_rows of the odd rows vs gemv");
+        }
+    }
+}
+
 /// The dense int8 prefill GEMM (quant_q8 + gemmi_*/gemmis_*, `Backend::int8_gemm` with 128-column tiles) against
 /// per-row dot products of `as_seen` x and the dequantized weights. CUDA sums on the int8 tensor-core mma and RDNA
 /// on the 8-bit WMMA; both scale the same per-16 sums and a scale32 type chains its two 16-column steps exactly, so

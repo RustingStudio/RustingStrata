@@ -440,8 +440,15 @@ __device__ __forceinline__ int2 lut16(u32 q, u32 t0, u32 t1, u32 t2, u32 t3) {
 // One half of lut16 for a caller that uses 4 of the 8 values: .x of lut16(q) with sh = 0, .y with sh = 4.
 __device__ __forceinline__ int lut16h(u32 q, u32 sh, u32 t0, u32 t1, u32 t2, u32 t3) {
     q = (q >> sh) & 0x0F0F0F0Fu;
+#if STRATA_HIP
+    // v_perm_b32 selects by byte, which the 4 nibbles already are: no packing into a __byte_perm selector and no
+    // unpacking of it again. Bit 3 of a nibble picks the upper half of the table.
+    u32 sel = q & 0x07070707u, up = ((q >> 3) & 0x01010101u) * 0xFFu;
+    return (int)((__builtin_amdgcn_perm(t1, t0, sel) & ~up) | (__builtin_amdgcn_perm(t3, t2, sel) & up));
+#else
     q = __byte_perm(q | (q >> 4), 0, 0x4420);  // the 4 nibbles in the low 16 bits
     return (int)__byte_perm(__byte_perm(t0, t1, q), __byte_perm(t2, t3, q), 0x3210u | ((q & 0x8888u) >> 1));
+#endif
 }
 #define IQ4NL_T 0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u  // -127 .. -65, ..., 53 .. 113
 __device__ __forceinline__ int2 iq4nl_lut(u32 q) { return lut16(q, IQ4NL_T); }
@@ -979,10 +986,10 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
 }
 
 // A super-block read split in two for gemv_rows_q: load() issues the lane's loads only, dec() decodes the words
-// held. The default keeps QS<T>::get whole (dec does the loads); Q4_K and Q5_K split, so a warp's NR rows of loads
-// go out together. The decode is QI<T>::get's, bit for bit.
+// held. The default keeps QS<T>::get whole (dec does the loads); Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS split, so a warp's
+// NR rows of loads go out together. The decode is QI<T>::get's, bit for bit.
 template <int T> struct QR {
-    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (Q6_K head: 1871 -> 2123 us)
+    static constexpr bool SPLIT = false;  // gemv_rows_q pays only where the loads split (an unsplit Q6_K head: 1871 -> 2123 us)
     const u8* b;
     __device__ __forceinline__ void load(const u8* p, int) { b = p; }
     __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const { QS<T>::get(b, sub, lo, hi, d, m); }
@@ -1027,6 +1034,43 @@ template <> struct QR<13> {
         k4_dm_w(dm, w0, w1, w2, bit, d, m);
         lo = (int)(((q0 >> (4 * h)) & 0x0F0F0F0Fu) | (((h0 >> bit) & 0x01010101u) << 4));
         hi = (int)(((q1 >> (4 * h)) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4));
+    }
+};
+template <> struct QR<14> {  // Q6_K: ld8a2's three words for ql and for qh, the scale byte and d
+    static constexpr bool SPLIT = true;
+    u32 l0, l1, l2, h0, h1, h2, d, sh; int sc;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        int e = sub * 8, n = e >> 7, r = e & 127, qt = r >> 5, l = r & 31;
+        const u8* ql = p + 64 * n + (qt & 1) * 32 + l;
+        // ql and qh are a multiple of 32 apart, so one align offset serves both. Off as pointer arithmetic: see ld8a2.
+        size_t off = (size_t)ql & 3;
+        const u8 *a = ql - off, *c = p + 128 + 32 * n + l - off;
+        sh = (u32)off * 8;
+        l0 = ldu32(a); l1 = ldu32(a + 4); l2 = ldu32(a + (off ? 8 : 4));
+        h0 = ldu32(c); h1 = ldu32(c + 4); h2 = ldu32(c + (off ? 8 : 4));
+        sc = ((const signed char*)p)[192 + 8 * n + (l >> 4) + 2 * qt];
+        d = ld16(p + 208);  // not a word: 4 bytes at 208 end 2 past the last row
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int qt = ((sub * 8) & 127) >> 5, ns = 4 * (qt >> 1), hs = 2 * qt;
+        u32 a = ((__funnelshift_r(l0, l1, sh) >> ns) & 0x0F0F0F0Fu) | (((__funnelshift_r(h0, h1, sh) >> hs) & 0x03030303u) << 4);
+        u32 c = ((__funnelshift_r(l1, l2, sh) >> ns) & 0x0F0F0F0Fu) | (((__funnelshift_r(h1, h2, sh) >> hs) & 0x03030303u) << 4);
+        dd = h2f((u16)d) * (float)sc;
+        lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
+    }
+};
+template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the header and the lane's quants
+    static constexpr bool SPLIT = true;
+    uint2 hd, w;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        hd = *(const uint2*)p; w = *(const uint2*)(p + 8 + 16 * (sub >> 2) + ((sub & 1) * 8));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float&) const {
+        int ib = sub >> 2, r = (sub & 3) * 8;
+        int ls = ((hd.y >> (4 * ib)) & 0xF) | (((hd.x >> (16 + 2 * ib)) & 3) << 4);
+        d = h2f((u16)hd.x) * (float)(ls - 32);
+        u32 sh = r < 16 ? 0 : 4;  // the half of iq4nl_lut this lane uses: QI<23>::get looks up both and drops one
+        lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
 
@@ -1093,6 +1137,65 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
         if (lane == 0) y[(size_t)t * ys + row] = a * sc;
     }
 }
+
+#if STRATA_HIP
+// gemv_row_qn over NR rows of one warp at once, as gemv_rows_q is to gemv_row_q: the NR rows' loads of a super-block
+// go out together and each (row, input) sums in gemv_row_qn's order, so the result is the same bit for bit. Row by
+// row, a verify forward of 2 to 4 tokens left the card waiting on one row's reads at a time. HIP only: this block
+// and GEMVN_ROWS are preprocessed out of the CUDA build, whose source is unchanged by them.
+template <int T, int SBB, bool P, int NR, int NT>
+__device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t rowb, int nw, const signed char* qs, const float* xd,
+                                             float* y, int ys, int row, int cols, float sc = 1.0f) {
+    int lane = threadIdx.x & 31;
+    float acc[NR][NT] = {};
+    auto sb = [&](int s) {
+        QR<T> raw[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) raw[r].load(w + (size_t)r * nw * rowb + (size_t)s * SBB, lane);
+        int2 xq[NT]; float dx[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            xq[t] = *(const int2*)(qs + t * cols + s * 256 + lane * 8);
+            dx[t] = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
+        }
+        __builtin_amdgcn_sched_barrier(0);  // every load above goes out before the first decode below
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            int lo, hi; float d, m = 0.0f;
+            raw[r].dec(lane, lo, hi, d, m);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                acc[r][t] += d * dx[t] * (float)__dp4a(lo, xq[t].x, __dp4a(hi, xq[t].y, 0));
+                if (QI<T>::MIN) acc[r][t] -= m * dx[t] * (float)__dp4a(0x01010101, xq[t].x, __dp4a(0x01010101, xq[t].y, 0));
+            }
+        }
+    };
+    // No `#pragma unroll 2` as in gemv_rows_q: with it gemvn_q5_k spills 24 registers for no gain (gfx1100, ROCm 10.2).
+    for (int s = 0; s < cols >> 8; s++) sb(s);
+    if (P && (cols & 255) > lane * 8) sb(cols >> 8);
+#pragma unroll
+    for (int r = 0; r < NR; r++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            float a = warp_sum(acc[r][t]);
+            if (lane == 0) y[(size_t)t * ys + row + r * nw] = a * sc;
+        }
+}
+// In gemvn_*: the rows of this warp that fill groups of 4, then of 2, advancing r0 past them; the row-by-row loop
+// after it takes what is left. Types whose loads do not split (QR<T>::SPLIT) keep the row-by-row loop, as in gemv_*,
+// and so does an nt outside 2 to 4, which that loop runs as one input.
+#define GEMVN_ROWS_(T, SBB, P, NT) {                                                                            \
+            for (; r0 + 3 * nw < r1; r0 += 4 * nw) gemv_rows_qn<T, SBB, P, 4, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+            for (; r0 + nw < r1; r0 += 2 * nw) gemv_rows_qn<T, SBB, P, 2, NT>(w + r0 * rb, rb, nw, xs, xd, y, ys, r0, cols, sc); \
+        }
+#define GEMVN_ROWS(T, SBB, P)                                                                                   \
+        if constexpr (QR<T>::SPLIT) {                                                                           \
+            size_t rb = ROWB(cols, SBB);                                                                        \
+            if (nt == 2) GEMVN_ROWS_(T, SBB, P, 2) else if (nt == 3) GEMVN_ROWS_(T, SBB, P, 3) else if (nt == 4) GEMVN_ROWS_(T, SBB, P, 4) \
+        }
+#else
+#define GEMVN_ROWS(T, SBB, P)
+#endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
@@ -1244,7 +1347,9 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            if (STRATA_HIP && QR<T>::SPLIT) {  /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only */ \
+            /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
+            /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
+            if (STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) {                                             \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
@@ -1278,6 +1383,7 @@ ITYPES(DEF_IGEMV)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
+            GEMVN_ROWS(T, SBB, P)                                                                               \
             for (int row = r0; row < r1; row += nw) {                                                           \
                 const u8* wr = w + row * ROWB(cols, SBB);                                                       \
                 if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc);                       \
