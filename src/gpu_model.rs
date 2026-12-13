@@ -1088,6 +1088,12 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
+    }
+
+    /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1197,7 +1203,7 @@ impl<'a> GpuModel<'a> {
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
-        } else if std::env::var_os("STRATA_SPEC_SNAP").is_some() {
+        } else if snap {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
             0

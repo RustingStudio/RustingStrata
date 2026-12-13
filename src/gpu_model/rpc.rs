@@ -262,9 +262,8 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
             // A reload frees the old layers first.
             if let Some(old) = g.take() { drop(old); *gpu = Some(open()?); }
             let dev = match gpu.take() { Some(d) => d, None => open()? };
-            // Read by `load_part`: the snapshots a verify writes when the drafts come from n-grams.
-            unsafe { if snap { std::env::set_var("STRATA_SPEC_SNAP", "1") } else { std::env::remove_var("STRATA_SPEC_SNAP") } }
-            let mut gm = GpuModel::load_part(m, dev, ctx, chunk, opts.vram_margin, k, a..e, 1, None)?;
+            // `snap`: the snapshots a verify writes when the drafts come from n-grams.
+            let mut gm = GpuModel::load_part_snap(m, dev, ctx, chunk, opts.vram_margin, k, a..e, 1, None, snap)?;
             gm.kv_window_on = false;
             if opts.fixed_experts { gm.adapt_every = 0; }
             crate::say!("layers {a}-{} loaded", e - 1);
