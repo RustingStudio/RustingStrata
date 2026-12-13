@@ -854,12 +854,18 @@ impl Template {
         }
     }
 
-    /// `render_open` through `j` when there is one. As in llama.cpp, the messages before the last are rendered with
-    /// the generation prompt and the last one's content follows.
+    /// `render_open` through `j` when there is one: the whole chat is rendered and cut where the last message's
+    /// content ends, so a thinking template writes its (closed) think block before the prefill as it does for a reply.
     pub fn prompt_open(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> anyhow::Result<Option<String>> {
         let Some(j) = j else { return Ok(self.render_open(msgs, tools, think, preserve)) };
-        let Some((last, head)) = msgs.split_last().filter(|(m, _)| m.role == "assistant" && m.calls.is_empty()) else { return Ok(None) };
-        Ok(Some(self.prompt(Some(j), head, tools, think, preserve, true)? + &last.content))
+        let Some(last) = msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty()) else { return Ok(None) };
+        // A mark after the content shows where it ends, even when the template trims or reshapes it.
+        const MARK: &str = "\u{1}strata-prefill-end\u{1}";
+        let mut marked = msgs.to_vec();
+        marked.last_mut().unwrap().content = format!("{}{MARK}", last.content);
+        let s = self.prompt(Some(j), &marked, tools, think, preserve, false)?;
+        let end = s.rfind(MARK).ok_or_else(|| anyhow::anyhow!("the chat template drops the assistant prefill"))?;
+        Ok(Some(s[..end].to_string()))
     }
 
     /// The text that starts a tool call in a reply.

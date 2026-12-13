@@ -82,6 +82,12 @@ fn jinja_matches_builtin_on_gguf_templates() {
                 let think = think.unwrap();
                 let want = tpl.render(&q.messages, &q.tools, think, preserve, true);
                 assert_eq!(tpl.prompt(Some(&j), &q.messages, &q.tools, think, preserve, true).unwrap(), want, "{path} {case} think={think} preserve={preserve} {effort:?}");
+                // A prefill: the reply is continued from the text of a last assistant message.
+                let mut msgs = q.messages.clone();
+                if msgs.last().is_some_and(|m| m.role == "assistant") { continue }
+                msgs.push(Msg::new("assistant", "Sure, the answer is"));
+                let want = tpl.render_open(&msgs, &q.tools, think, preserve).unwrap();
+                assert_eq!(tpl.prompt_open(Some(&j), &msgs, &q.tools, think, preserve).unwrap().unwrap(), want, "prefill {path} {case} think={think} preserve={preserve} {effort:?}");
             }
         }
     }
