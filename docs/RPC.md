@@ -5,8 +5,8 @@ layers, the output head and sampling. Use it when one card does not hold the mod
 
 ## Setup
 
-Both machines need the same GGUF file and the same RustingStrata version. They check it when they connect: a worker
-with another file or another version is refused.
+Both machines need the same GGUF file and should run the same RustingStrata version. They check when they connect: a
+worker with another file or another protocol version is refused. Two versions with the same protocol are not caught.
 
 On the worker machine:
 
@@ -38,7 +38,7 @@ The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on t
   SSH tunnel.
 - Each token sends one hidden state each way, about 20 KB for a 27B model. A 4k-token prompt sends about 80 MB, so
   prefill over WiFi is slow. Wired Ethernet is better.
-- `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits for an answer (default 120).
+- `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits on a worker (default 120).
 
 ## What works
 

@@ -148,7 +148,7 @@ impl Remote {
         let b = self.recv(HELLO_OK)?;
         let mut r = Rd(&b);
         let version = r.u32()?;
-        ensure!(version == VERSION, "worker runs a different RustingStrata version (protocol {version}, need {VERSION})");
+        ensure!(version == VERSION, "worker speaks another protocol version ({version}, this machine {VERSION}): update RustingStrata on both");
         Ok(Hello { version, file_size: r.u64()?, header_hash: r.u64()?, n_layer: r.u32()?, free_vram: r.u64()?, backend: r.str()?, device: r.str()? })
     }
 
@@ -453,7 +453,7 @@ mod tests {
         t.join().unwrap();
         let (addr, t) = fake_worker(VERSION + 1, None);
         let e = Remote::connect(&addr).unwrap().hello().unwrap_err().to_string();
-        assert!(e.contains("different RustingStrata version"), "{e}");
+        assert!(e.contains("another protocol version"), "{e}");
         t.join().unwrap();
     }
 
