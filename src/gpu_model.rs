@@ -1830,7 +1830,20 @@ impl<'a> GpuModel<'a> {
                 // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
                 // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
                 // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
-                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
+                // On Windows WDDM, `--vram-margin` triggers strict `VK_EXT_memory_budget` floor checks against
+                // reclaimable `dwm.exe` memory, while omitting it leaves `floor_on = false` so `ExpertCache` can pack
+                // VRAM to 0 MiB free and OOM on the first runtime scratch allocation (or spill weights to PCIe RAM).
+                // Reserve `lazy_scratch + slack` on Windows (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`),
+                // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
+                None => {
+                    let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
+                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
+                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
+                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
+                }
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
