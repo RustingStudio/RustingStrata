@@ -99,6 +99,23 @@ help. `--chunk dynamic` keeps the slots a prompt's buffer would take: on a 16 GB
 expert slots against 6060 with `--chunk 2048`, and its prompts prefill 15-21 % faster once past a few thousand tokens
 (67153 tokens: 59.1 s against 74.0; a 485-token prompt is 6 % slower, its buffer built for the first time).
 
+With a `--vram-margin` the arena leaves the margin free and, on top of it, room for the buffers made after it: the QSA
+scratch, the int8 activation scratch the first long prompt grows (`lazy_scratch`) and the prefill buffers outside the
+slab, each rounded up to the 2 MiB that `hipMalloc` hands out. Before, those buffers came out of the margin, the check
+after the load refused it, and the load halved the chunk down to 256 and then failed: Qwen4-35B-A3B at `--ctx 36864
+--vram-margin 3000` did not load with `--chunk dynamic`. Now it holds a 16384-token buffer. Qwen4-35B-A3B UD-Q4_K_XL,
+`--mtp 2`, 3 GB margin, automatic expert budget, `STRATA_MLOCK_EXPERTS=1`, three rounds of two reps, against the
+default `--chunk 4096`:
+
+| | pp 1K | pp 16K | pp 32K |
+|---|---|---|---|
+| prefill | +6.2 % | +21.7 % | +26.7 % |
+| decode, the 128 tokens after the prompt | -6.0 % | -2.5 % | +0.1 % |
+
+Decode after a prompt is slower while the experts the buffer pushed out come back to the pools. The expert hit rate is
+2.3 points higher, and the host copy of the pushed-out experts costs 4.7 GB of RAM. A fixed `--chunk 8192` gains about
+as much prefill but decodes 8 % slower, since its buffer keeps the slots all the time.
+
 Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
 activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
 It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:

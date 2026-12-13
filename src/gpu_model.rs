@@ -1459,7 +1459,19 @@ impl<'a> GpuModel<'a> {
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
-        let held = vram_margin.max(1536 << 20).max(att_reserve);
+        // Under an enforced margin the arena leaves room on top of it for the buffers made after it (a margin above
+        // `att_reserve` used to hide them there, and the check after the load then halved the chunk): the QSA scratch
+        // (`QsaBufs`: `sel` and `mask` are `qsa_reserve`, plus `score` and each slot's `ring` and `saved`), the int8
+        // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
+        // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
+        // backends that over-reserves a few MB.
+        let post_arena = if floor_on {
+            let (qsa, qsa_bufs) = if qsa_on {
+                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+            } else { (0, 0) };
+            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
+        } else { 0 };
+        let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
