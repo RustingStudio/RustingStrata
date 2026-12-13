@@ -394,7 +394,11 @@ __device__ __forceinline__ void gemv_row(const u8* __restrict__ w, const float* 
                 acc[r][t] += v[0] * a[t].x + v[1] * a[t].y + v[2] * a[t].z + v[3] * a[t].w + v[4] * c[t].x + v[5] * c[t].y + v[6] * c[t].z + v[7] * c[t].w;
         }
     };
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 2
+#else
 #pragma unroll 4
+#endif
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
 #pragma unroll
@@ -970,7 +974,11 @@ __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signe
         acc += d * dx * (float)__dp4a(lo, xq.x, __dp4a(hi, xq.y, 0));
         if (QI<T>::MIN) acc -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
     };
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 2
+#else
 #pragma unroll 4
+#endif
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
     acc = warp_sum(acc);
@@ -1084,7 +1092,11 @@ __device__ __forceinline__ void gemv_row_qn(const u8* __restrict__ w, const sign
             if (QI<T>::MIN) acc[t] -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
         }
     };
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 2
+#else
 #pragma unroll 4
+#endif
     for (int s = 0; s < cols >> 8; s++) sb(s);
     if (P && (cols & 255) > lane * 8) sb(cols >> 8);
 #pragma unroll
@@ -1265,9 +1277,40 @@ ITYPES(DEF_IGEMV)
 // A given xq has its scales xdo bytes after it (a 4-row part of a larger quantized batch keeps that batch's layout).
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
 // token stride is rows2 (gemv and float types too).
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Cap registers to <= 64 (100% occupancy on sm_75) only for the K-quant types that otherwise spill past 64 regs,
+// avoiding unnecessary NVRTC compile time on the remaining types.
+#define SM75_IGEMVN_LB_12 __launch_bounds__(512, 2)
+#define SM75_IGEMVN_LB_13 __launch_bounds__(512, 2)
+#define SM75_IGEMVN_LB_14 __launch_bounds__(512, 2)
+#define SM75_IGEMVN_LB_8
+#define SM75_IGEMVN_LB_10
+#define SM75_IGEMVN_LB_11
+#define SM75_IGEMVN_LB_19
+#define SM75_IGEMVN_LB_29
+#define SM75_IGEMVN_LB_16
+#define SM75_IGEMVN_LB_17
+#define SM75_IGEMVN_LB_22
+#define SM75_IGEMVN_LB_18
+#define SM75_IGEMVN_LB_21
+#define SM75_IGEMVN_LB_23
+#define SM75_IGEMVN_LB_20
+#define SM75_IGEMVN_LB_42
+#define SM75_IGEMVN_LB_34
+#define SM75_IGEMVN_LB_143
+#define SM75_IGEMVN_LB_35
+#define SM75_IGEMVN_LB_2
+#define SM75_IGEMVN_LB_6
+#define SM75_IGEMVN_LB_3
+#define SM75_IGEMVN_LB_7
+#define SM75_IGEMVN_LB_40
+#define SM75_IGEMVN_LB(T) SM75_IGEMVN_LB_##T
+#else
+#define SM75_IGEMVN_LB(T)
+#endif
 #define DEF_IGEMVN(T, NAME, SBB) DEF_IGEMVN_(T, NAME, SBB, false) DEF_IGEMVN_(T, NAME##_p, SBB, true)
 #define DEF_IGEMVN_(T, NAME, SBB, P)                                                                                  \
-    extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs_, float* y, int ys, int rows, int cols, \
+    extern "C" __global__ void SM75_IGEMVN_LB(T) gemvn_##NAME(const u8* w, const float* x, int xs_, float* y, int ys, int rows, int cols, \
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
                                             int rows2, float sc1, float sc2, long long xdo) {                   \
         extern __shared__ __align__(16) signed char sx[];                                                       \
@@ -1294,7 +1337,7 @@ ITYPES(DEF_IGEMVN)
 // draft head's shortlist). x as in gemvn: quantized into shared memory here, or pre-quantized (xq, scales xdo bytes on).
 #define DEF_IGEMVR(T, NAME, SBB) DEF_IGEMVR_(T, NAME, SBB, false) DEF_IGEMVR_(T, NAME##_p, SBB, true)
 #define DEF_IGEMVR_(T, NAME, SBB, P)                                                                                  \
-    extern "C" __global__ void gemvr_##NAME(const u8* w, const int* ids, const float* x, int xs_, float* y, int rows,  \
+    extern "C" __global__ void SM75_IGEMVN_LB(T) gemvr_##NAME(const u8* w, const int* ids, const float* x, int xs_, float* y, int rows,  \
                                             int cols, int rpw, int nt, const signed char* xq, long long xdo,       \
                                             float sc) {                                                         \
         extern __shared__ __align__(16) signed char sx[];                                                       \
@@ -4382,10 +4425,19 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // the sums, which keeps the registers low enough (48, was 119) for 5 blocks an SM: on a 28-SM card all 128 blocks of a 32-head layer run at
 // once instead of in 3 waves. The arithmetic per token is unchanged (bit-identical to the register version).
 // ponytail: sequential scan (latency-bound per token); a chunked WY form would use tensor cores for long prompts.
-extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Turing (sm_75) allows at most 1024 threads/SM (4x256); (256, 5) exceeds that and lets ptxas emit 80 regs (2 blocks/SM).
+// Capping kq to 2048 floats (10.5 KiB total smem) lets 4 blocks/SM fit at <= 64 regs/thread (100% occupancy).
+#define DELTANET_LB __launch_bounds__(256, 4)
+#define DELTANET_KQ_FLOATS 2048
+#else
+#define DELTANET_LB __launch_bounds__(256, 5)
+#define DELTANET_KQ_FLOATS 4096
+#endif
+extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
                                         int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
                                         const float* dtb, const float* ga, const u64* tab) {
-    __shared__ __align__(16) float kq[4096];  // [C][k dk | q dk]
+    __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
     __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
     if (tab) {
@@ -4394,8 +4446,8 @@ extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y
     }
     int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
     int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2;
-    // C tokens a stage: C (2 dk) <= 4096 and C rb <= 512 (rb = 4096 / dk), so C = min(2048 / dk, dk / 8).
-    const int C = min(2048 / dk, dk / 8);
+    // C tokens a stage: C (2 dk) <= DELTANET_KQ_FLOATS and C rb <= 512 (rb = 4096 / dk).
+    const int C = min((DELTANET_KQ_FLOATS / 2) / dk, dk / 8);
     bool act = j0 < dv;  // R divides dv: a warp is all in or all out
     float r[16];
     float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);

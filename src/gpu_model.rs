@@ -3563,11 +3563,30 @@ impl<'a> GpuModel<'a> {
                 g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
             }
             Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
-            Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
+            Some(inj) => {
+                // Pre-quantize wide multi-token `xn` once into unused `a.hg` (4*nt*d bytes >= 9/8*nt*d bytes)
+                // so gemvn runs with 0 dynamic smem instead of re-quantizing across every block.
+                let xq = if nt >= 2 && d >= 4096 && d % 32 == 0
+                    && !matches!(hr.down.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7)
+                {
+                    g.quant_xq(a.xn, d, d, nt, a.hg)?;
+                    a.hg
+                } else { 0 };
+                g.gemvq2(&hr.down, inj, a.xn, d, xq, a.lo, a.inj, nt)?;
+            }
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
-        self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
+        // Pre-quantize multi-token `a.lo` once into unused `a.hq` (written on the next line by hc_mix_q)
+        // so gemvn skips redundant per-block quantizations and barriers on `hr.up`.
+        if !a.gemm && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
+            && !matches!(hr.up.ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7)
+        {
+            g.quant_xq(a.lo, c.hc_rank, c.hc_rank, nt, a.hq)?;
+            g.gemvq(&hr.up, a.lo, c.hc_rank, a.hq, a.hg, d, nt)?;
+        } else {
+            self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
+        }
         g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
         Ok(())
     }
