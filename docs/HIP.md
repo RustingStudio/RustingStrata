@@ -128,6 +128,14 @@ It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0
 Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
 unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
 
+Two producers write the int8 rows themselves, so the GEMM after them skips `quant_q8`. The hyper-connection read's
+norm (`rms_norm_streams_q8`) leaves its 8192-column output quantized for `hc_*_down_inject` and the inject GEMM after
+it (`SAME_X`). The routed experts' gate and up read their input from a second q8 slot (`MOE_GATE_X`, as on CUDA),
+which the down GEMMs between them do not overwrite. Both share `q8_row16` with `quant_q8`, so the rows and the output
+are the same bits (perplexity 4.2083 both, `--fixed-experts`). Per Qwen4 prefill chunk the quantized elements drop by
+78 % and the launches from 1366 to 795. Prefill is 2.7 % faster at pp 4096 and 2.3 % at 32768; decode is unchanged.
+The 515 quantizes a chunk still runs are the routed down projections'.
+
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
 

@@ -10,7 +10,7 @@
 //! against the CPU reference (`cargo test --release hip`). Everything not yet ported returns an error naming the op,
 //! so a run says exactly which kernel is missing instead of computing silently wrong numbers.
 
-use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, SAME_X};
+use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::cuda::{AMAX_PARTS, FA_BK, attn_prefill_smem_bk, dyn_shmem_need, kname, rpw_from, gemv_block_from, tuned};
 use crate::quant::GgmlType;
 use anyhow::{Context, bail};
@@ -128,6 +128,9 @@ pub struct Gpu {
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
     q8: Mutex<(Buf, Option<[u64; 4]>)>,
+    /// The same for the routed experts' gate and up (`MOE_GATE_X`): their down GEMMs quantize other rows into `q8` in
+    /// between, which would otherwise make every step quantize the layer's input again. As on CUDA (`moe_gate_q8`).
+    q8_gate: Mutex<(Buf, Option<[u64; 4]>)>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -577,6 +580,7 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let q8 = alloc_raw(&hip, None, 1)?;
+        let q8_gate = alloc_raw(&hip, None, 1)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
@@ -584,7 +588,7 @@ impl Gpu {
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
-                 q8: Mutex::new((q8, None)) })
+                 q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -844,13 +848,13 @@ impl Gpu {
         if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
         if n_tiles == 0 { return Ok(()) }
         // Only the activation reaches the kernel: SAME_X and BATCHED (the same kernels here) are flags for the host.
-        let (same, act) = (act & SAME_X != 0, act & 3);
+        let (same, moe_gate, act) = (act & SAME_X != 0, act & MOE_GATE_X != 0, act & 3);
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
         // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
         // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
-        let mut q8 = self.q8.lock().unwrap();
+        let mut q8 = if moe_gate { self.q8_gate.lock().unwrap() } else { self.q8.lock().unwrap() };
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
@@ -1188,7 +1192,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8"].map(String::from));
     v
 }
 
@@ -1612,6 +1616,23 @@ impl Backend for Gpu {
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
+    }
+
+    fn rms_norm_streams_q8(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<bool> {
+        let (cols, need) = (hc * n, nt * (hc * n + hc * n / 8 + hc * n / 4));
+        let mut q8 = self.q8.lock().unwrap();
+        q8.1 = None;
+        if !self.wmma_gemm() || !cols.is_multiple_of(128) || !n.is_multiple_of(512) || nt == 0 { return Ok(false); }
+        if q8.0.len() < need {
+            if self.capturing() { return Ok(false); }
+            self.check_floor(need)?;
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), need)?;
+        }
+        let xq = self.ptr(&q8.0);
+        launch!(self, "rms_norm_streams_q8", cfg(((nt * hc) as u32, 1), 512, 0), x, w, out, n as i32, eps, hc as i32, xq);
+        // The key a gemm_dense of `out` (rows hc * n apart) has: the rows are those it would quantize.
+        q8.1 = Some([out, cols as u64, nt as u64, cols as u64]);
+        Ok(true)
     }
 
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {

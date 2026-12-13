@@ -3680,15 +3680,31 @@ impl<'a> GpuModel<'a> {
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
         // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
         let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq() { a.xnq } else { 0 };
+        // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
+        let hip_gemm = a.gemm && g.name() == "hip";
+        let mut xq_done = false;
         match pre {
-            Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()), xq)?,
-            None => g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?,
+            Some((out, clear)) => {
+                let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
+                if hip_gemm && cnt == 0 {
+                    g.hc_write(r, out, a.inj, ne, hc, nt, clear)?;
+                    xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
+                    if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, 0)?; }
+                } else {
+                    g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, cnt, xq)?
+                }
+            }
+            None => {
+                if hip_gemm { xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?; }
+                if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?; }
+            }
         }
         let mut silu_done = false;
         match &hr.inject {
             Some(inj) if a.gemm => {
-                g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, 0)?;
-                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, 0)?;
+                g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, if xq_done { crate::backend::SAME_X } else { 0 })?;
+                // a.xn is still the rows `down` quantized: HIP's int8 GEMM keeps them (CUDA's launches stay as they were).
+                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if g.name() == "hip" { crate::backend::SAME_X } else { 0 })?;
             }
             Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
             Some(inj) => {
