@@ -9,20 +9,22 @@ layout(push_constant) uniform P { F32 x; F32 ye; F32 w; F32 sh; F32 sg; MB mb; I
 // CPU worker (mb_wait); when the wait gives up nothing is added. Workgroup y = token: x, ye, w, slots, sh, sg and the
 // CPU result advance by one token's worth.
 #include "mb_wait.glsl"
-shared bool miss, ok;
 void main() {
     uint seq = uint(p.step.v[1]), tk = gl_WorkGroupID.y, k = p.k, n = p.n;
     bool mbx = uint64_t(p.mb) != 0;
-    if (gl_LocalInvocationID.x == 0) {
+    uint ok_u = 1u, miss_u = 0u;
+    if (gl_SubgroupInvocationID == 0) {
         // The worker answers once for all tokens: tokens without a miss wait too, so all of x is written or none.
+        // Every subgroup waits on its own so each wave executes mb_wait's device-scope Acquire|MakeVisible
+        // directly (AMD proprietary Vulkan drivers read stale BAR words past Wave 0 after a workgroup barrier).
         bool m = false, any = false;
         if (mbx) for (uint j = 0; j < gl_NumWorkGroups.y * k; j++) if (p.slots.v[j] < 0) { any = true; m = m || j / k == tk; }
-        ok = !any || mb_wait(p.mb, seq, p.err);
-        miss = m;
+        ok_u = (!any || mb_wait(p.mb, seq, p.err)) ? 1u : 0u;
+        miss_u = m ? 1u : 0u;
     }
-    // As moe_route's release: barrier() orders only shared memory, so the other invocations need the waiter's
-    // device-scope acquire to read the CPU result (#346: a wave64 GPU read stale words past the first wave).
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    bool ok = subgroupShuffle(ok_u, 0u) != 0u;
+    bool miss = subgroupShuffle(miss_u, 0u) != 0u;
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
     uint i = gl_GlobalInvocationID.x;
     if (i >= n || !ok) return;
     precise float y = 0.0;
