@@ -283,7 +283,7 @@ void quant_x(F32 x, uint xo, uint n, F32 w, float sc, F32 u, U32 q, uint qo, F32
 
 // Mode-dispatched entry points. The *_k / *_v wrappers keep the non-turbo half bit-identical in mixed layouts.
 void kv_put_ex(U16 c, uint e, uint hd, float x, float norm, bool valid, uint mode, uint bits) {
-    if (mode >= 4u) { tq_put(c, e, hd, x, norm, valid, bits, ((e / hd) & 7u) * 8u + ((e % hd) >> 7u)); return; }
+    if (mode >= 4u) { tq_put(c, e, hd, x, norm, valid, bits, gl_LocalInvocationID.x >> 7u); return; }
     if (!valid) return;
     kv_put(c, e, hd, x, mode);
 }

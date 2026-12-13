@@ -195,3 +195,32 @@ fn vulkan_turbo_k_tile_prefill() {
     }
     unsafe { std::env::remove_var("STRATA_VK_NO_COOP") };
 }
+
+#[test]
+fn vulkan_turbo4_matches_cpu_and_f16() {
+    let _lock = common::gpu_lock();
+    let shape: Shape = (4, 2, 128, 16, 3);
+    set("f16", "f16");
+    let Some(vk) = open_vk() else { return };
+    let (_, _, pf_f16, dec_f16) = run(&vk, shape);
+
+    set("turbo4", "turbo4");
+    let Some(vk) = open_vk() else { return };
+    let (kc, _vc, pf_t4, dec_t4) = run(&vk, shape);
+
+    // Compare first KV head of position 0 against CPU reference.
+    let (kv, _vv, _, _, _) = workload(shape);
+    let mut k0: [f32; 128] = kv[0..128].try_into().unwrap();
+    let l2k = k0.iter().map(|x| x * x).sum::<f32>().sqrt();
+    rusting_strata::kv_turbo::rotate_forward(&mut k0);
+    let (codes_k, norm_k) = rusting_strata::kv_turbo::quantize4(&k0, l2k);
+    let mut want_kc = [0u16; 36];
+    for i in 0..32 { want_kc[i] = u16::from_le_bytes([codes_k[2 * i], codes_k[2 * i + 1]]); }
+    want_kc[32] = half::f16::from_f32(norm_k).to_bits();
+    eprintln!("kc[0..8] got={:04x?} want={:04x?}", &kc[0..8], &want_kc[0..8]);
+    eprintln!("kc[32] got={:04x} want={:04x}", kc[32], want_kc[32]);
+
+    eprintln!("turbo4 vs f16: pf={:.4} dec={:.4}", rel_l2(&pf_t4, &pf_f16), rel_l2(&dec_t4, &dec_f16));
+    assert_eq!(&kc[0..33], &want_kc[0..33], "kc bytes mismatch CPU reference");
+    assert!(rel_l2(&dec_t4, &dec_f16) < 0.1, "turbo4 decode diverges from f16");
+}
