@@ -748,8 +748,8 @@ pub trait Backend: Send {
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
     /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
-    /// the hyper-connection read then asks the norm for it.
-    fn hc_norm_xq(&self) -> bool { false }
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
     /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
     /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
     fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }

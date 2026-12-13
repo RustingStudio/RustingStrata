@@ -2138,7 +2138,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn hc_norm_xq(&self) -> bool { true }
+    // The norm quantizes each stream row of n on its own, so its rows are quant_xq's only when n is whole 32-blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
 
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }

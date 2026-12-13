@@ -3733,7 +3733,7 @@ impl<'a> GpuModel<'a> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
         // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
-        let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq() { a.xnq } else { 0 };
+        let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq(ne) { a.xnq } else { 0 };
         // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
         let hip_gemm = a.gemm && g.name() == "hip";
         let mut xq_done = false;
