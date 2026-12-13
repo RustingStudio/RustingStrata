@@ -5693,7 +5693,9 @@ impl Serving {
                                     "n_cache_tokens": saved.len(), "owner": owner,
                                     "search_start": 0, "n_evaluated_tokens": 0})
                             }).collect();
-                            let _ = back.send(Ok(json!({"slots": slots})));
+                            // `n_slots` with the list, as the other two `/slots` replies send it (`Serving::handle`'s
+                            // GPU arm and the inline snapshot arm): a client reads the count from either.
+                            let _ = back.send(Ok(json!({"slots": slots, "n_slots": n})));
                         }
                         _ => unreachable!("only slot, vram and slots jobs are queued here"),
                     }
