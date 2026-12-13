@@ -3,8 +3,8 @@
 //! the head and sampling itself. One forward costs one round trip per worker.
 //!
 //! Plain TCP. A frame is a u32 LE body length, a u8 op and the body (little-endian fields), at most 1 GiB. The worker
-//! answers HELLO, LOAD, STEP and PREFILL; RESET, SAVE_STATE, RESTORE_STATE and ROLLBACK have no answer. On an error
-//! the worker sends ERR and closes the connection.
+//! answers HELLO, LOAD, STEP and PREFILL; RESET, SAVE_STATE, RESTORE_STATE and ROLLBACK have no answer. An error is
+//! answered with ERR, in place of the next answer for a message without one, and the connection stays.
 
 use super::{gq_min, prefill::HandOut, GpuModel};
 use crate::backend::Backend;
@@ -227,7 +227,7 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
     // The first message comes soon; after it, main may stay idle for hours between requests.
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (mut gpu, mut g): (Option<Box<dyn Backend>>, Option<GpuModel<'a>>) = (None, None);
-    let mut first = true;
+    let (mut first, mut pending) = (true, None::<String>);
     let r = loop {
         let f = if first { read_frame_max(&mut s, 64) } else { read_frame(&mut s) };
         if std::mem::take(&mut first) {
@@ -244,14 +244,23 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
             Err(e) => break Err(e.into()),
         };
-        let r = handle(m, open, opts, &mut gpu, &mut g, op, &b).and_then(|a| match a {
-            Some((op, body)) => Ok(write_frame(&mut s, op, &body)?),
-            None => Ok(()),
-        });
-        if let Err(e) = r {
-            let _ = write_frame(&mut s, ERR, &Body::new().str(&format!("{e:#}")).0);
-            break Err(e);
-        }
+        // An error keeps the connection and the layers. One of a message without an answer waits for the next
+        // message that has one, which it answers instead, so main sees it and the two stay in step.
+        let answered = matches!(op, HELLO | LOAD | STEP | PREFILL);
+        let (r, old) = match pending.take() {
+            Some(e) if answered => (Err(anyhow::anyhow!(e)), true),
+            p => { pending = p; (handle(m, open, opts, &mut gpu, &mut g, op, &b), false) }
+        };
+        let w = match r {
+            Ok(Some((op, body))) => write_frame(&mut s, op, &body),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                if !old { crate::say!("error: {e:#}"); }
+                if answered { write_frame(&mut s, ERR, &Body::new().str(&format!("{e:#}")).0) }
+                else { pending.get_or_insert(format!("{e:#}")); Ok(()) }
+            }
+        };
+        if let Err(e) = w { break Err(e.into()); }
     };
     if let Some(c) = g.as_ref().and_then(|g| g.cache.as_ref()) { c.save_profile()?; }
     r

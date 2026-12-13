@@ -103,6 +103,14 @@ fn rpc_matches_local_split() {
             assert_eq!(g, w, "{bk} row {i}");
         }
         assert_eq!(greedy(&mut gm), want_tokens, "{bk}: greedy tokens");
+        // A worker error keeps the session: one of a message without an answer comes back at the next STEP.
+        let d = m.cfg.hc_n.max(1) * m.cfg.n_embd;
+        gm.rpc[0].send(99, &[]).unwrap();
+        let e = gm.rpc[0].step(gm.pos, 1, &mut vec![0.0; d]).unwrap_err().to_string();
+        assert!(e.contains("unknown message 99"), "{e}");
+        let e = gm.rpc[0].step(gm.pos + 5, 1, &mut vec![0.0; d]).unwrap_err().to_string();
+        assert!(e.contains("out of step"), "{e}");
+        assert_eq!(greedy(&mut gm), want_tokens, "{bk}: greedy tokens after worker errors");
         // The worker takes a new client after this one leaves.
         drop(gm);
         let mut gm = load_rpc(&m, &g, &addr, open(bk).unwrap(), b);
