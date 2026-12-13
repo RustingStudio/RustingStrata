@@ -1174,6 +1174,48 @@ fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(St
     })
 }
 
+/// Opening tag of an XML tool parameter: standard `<parameter=key>` (`bare = false`), or tolerant `<key>`
+/// (`bare = true`) when `key` is a declared property in the tool's schema.
+fn xml_param_open<'a>(r: &'a str, props: &Json) -> Option<(&'a str, &'a str, bool)> {
+    if let Some(rest) = r.strip_prefix("<parameter=") {
+        let (k, after) = rest.split_once('>')?;
+        let k = k.trim();
+        return (!k.is_empty()).then_some((k, after, false));
+    }
+    if let Some(rest) = r.strip_prefix('<')
+        && !rest.starts_with('/')
+        && let Some((raw, after)) = rest.split_once('>')
+    {
+        let tag = raw.trim();
+        if !tag.is_empty()
+            && !tag.contains(|c: char| c.is_whitespace() || c == '<' || c == '=')
+            && !matches!(props.get(tag), Json::Null)
+        {
+            return Some((tag, after, true));
+        }
+    }
+    None
+}
+
+/// Closing tag of an XML tool parameter: `<parameter=key>` closes only on `</parameter>`, while a bare `<key>` closes
+/// on `</key>` or `</parameter>`, whichever comes first.
+fn xml_param_close<'a>(x: &'a str, key: &str, bare: bool) -> Option<(&'a str, &'a str)> {
+    let std_pos = x.find("</parameter>").map(|p| (p, "</parameter>".len()));
+    if !bare {
+        let (p, len) = std_pos?;
+        return Some((&x[..p], &x[p + len..]));
+    }
+    let alt = format!("</{key}>");
+    let alt_pos = x.find(&alt).map(|p| (p, alt.len()));
+    let (p, len) = match (std_pos, alt_pos) {
+        (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&x[..p], &x[p + len..]))
+}
+
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
 /// says so, else JSON if it parses as JSON, else a string.
 fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
@@ -1187,8 +1229,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
             if !x.trim().is_empty() { return None; }
             break;
         }
-        let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
-        let (v, x) = x.split_once("</parameter>")?;
+        let (k, x, bare) = xml_param_open(r, props)?;
+        let (v, x) = xml_param_close(x, k, bare)?;
         r = x;
         args.push((k.to_string(), xml_value(v, props.get(k))));
     }
@@ -1209,9 +1251,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
     let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
     let key = |k: &str| serde_json::to_string(k).unwrap();
     let mut s = String::from("{");
-    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
+    let mut saw_param = false;
+    while let Some((k, x, bare)) = xml_param_open(r.trim_start(), props) {
+        saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
-        if let Some((v, x)) = x.split_once("</parameter>") {
+        if let Some((v, x)) = xml_param_close(x, k, bare) {
             s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
             r = x;
             continue;
@@ -1219,8 +1263,14 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         if props.get(k).get("type").as_str() == Some("string") {
             // Hold back a tail that could still be the closing tag, with or without its preceding newline.
             let v = x.strip_prefix('\n').unwrap_or(x);
+            let alt_n = bare.then(|| format!("\n</{k}>"));
+            let alt = bare.then(|| format!("</{k}>"));
             let mut hold = 0;
-            for end in ["\n</parameter>", "</parameter>"] {
+            for end in ["\n</parameter>", "</parameter>"]
+                .into_iter()
+                .chain(alt_n.as_deref())
+                .chain(alt.as_deref())
+            {
                 if let Some(n) = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])) {
                     hold = hold.max(n);
                 }
@@ -1229,6 +1279,11 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
             s += &format!("{sep}{}: {}", key(k), &q[..q.len() - 1]);
         }
         break;
+    }
+    // Hold back the opening `{` until a valid parameter or `</function>` is seen so a malformed call
+    // never leaks a dangling `Raw JSON: {` tool-call delta to the client.
+    if !saw_param && !r.trim_start().starts_with("</function>") {
+        return None;
     }
     Some((name.to_string(), s))
 }
@@ -1369,6 +1424,61 @@ mod think_tests {
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+
+    #[test]
+    fn xml_call_recovers_bare_schema_param_tag_and_avoids_dangling_brace() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[
+            {"type":"function","function":{"name":"todo","parameters":{"properties":
+                {"op":{"type":"string"},"intent":{"type":"string"},"list":{"type":"array"}}}}},
+            {"type":"function","function":{"name":"render","parameters":{"properties":
+                {"body":{"type":"string"},"title":{"type":"string"}}}}}
+        ]"#).unwrap();
+        let check_prefixes = |text: &str, want_fn: &str| -> Json {
+            let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, want_fn);
+            for (p, _) in text.char_indices() {
+                for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+                    assert_eq!(f, &done[k].0);
+                    assert!(done[k].1.starts_with(a.as_str()), "at byte {p}: {a:?} vs {:?}", done[k].1);
+                }
+            }
+            assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+            serde_json::from_str(&done[0].1).unwrap()
+        };
+
+        // 1. Bare `<op>` closed by `</parameter>`, followed by a normal `<parameter=list>`.
+        let bare_param_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</parameter>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_param_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 2. Bare `<op>` closed by `</op>`, followed by a normal `<parameter=list>...</parameter>`:
+        //    must close on whichever comes first (`</op>`) so `list` is not swallowed into `op`.
+        let bare_self_close = "<tool_call>\n<function=todo>\n<op>\ninit\n</op>\n<parameter=list>\n[{\"phase\":\"Build\"}]\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(bare_self_close, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+        assert!(!matches!(args.get("list"), Json::Null));
+
+        // 3. Normal `<parameter=body>` containing HTML `</body>` must close ONLY on `</parameter>`.
+        let html_body = "<tool_call>\n<function=render>\n<parameter=body>\n<html><body>hi</body></html>\n</parameter>\n<parameter=title>\nDemo\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(html_body, "render");
+        assert_eq!(args.get("body").as_str(), Some("<html><body>hi</body></html>"));
+        assert_eq!(args.get("title").as_str(), Some("Demo"));
+
+        // 4. Leading/trailing whitespace around parameter names normalizes cleanly.
+        let ws = "<tool_call>\n<function=todo>\n<parameter=\nop>\ninit\n</parameter>\n</function>\n</tool_call>";
+        let args = check_prefixes(ws, "todo");
+        assert_eq!(args.get("op").as_str(), Some("init"));
+
+        // 5. Unknown malformed tag must NOT leak a dangling `{` streaming tool_call delta.
+        assert!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n<bogus>\nfoo\n</parameter>", &tools).is_empty());
+
+        // 6. Zero-arg call still works cleanly once `</function>` arrives.
+        let zero = "<tool_call>\n<function=todo>\n</function>\n</tool_call>";
+        assert_eq!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n</function>", &tools), vec![("todo".into(), "{".into())]);
+        assert_eq!(Template::Xml.parse_calls(zero, &tools).unwrap().1, vec![("todo".into(), "{}".into())]);
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]
