@@ -9,7 +9,7 @@ use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::GpuModel};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
-use rusting_strata::chat::{Hold, Msg, Template, Think};
+use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -232,6 +232,14 @@ struct Engine {
     /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
+    /// A Jinja chat template file to build the prompt with instead of the model's (chat and `serve`), as llama.cpp's
+    /// `--chat-template-file`. Tool calls and thinking still follow the model's own format.
+    #[arg(long, value_name = "FILE")]
+    chat_template: Option<PathBuf>,
+    /// Build the prompt with the model's own chat template as written, through the Jinja engine, instead of the
+    /// built-in renderer (chat and `serve`).
+    #[arg(long)]
+    jinja: bool,
     /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
@@ -3097,6 +3105,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let g = engine.open_model(&model)?;
             engine.own_reserve(&g);
             engine.own_warn(&g);
+            let (tpl, jinja) = template(&g, &engine)?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {
@@ -3194,7 +3203,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut video_pending = video_input.is_some();
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
-            let tpl = template(&g);
             // The video's vision tokens (nx * ny a group), stamps and markers sit in every prompt, so they count against --ctx.
             let video_cost = match &video_input {
                 Some(v) => v.grids.iter().map(|&(nx, ny)| nx * ny).sum::<usize>()
@@ -3217,7 +3225,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
                 let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
-                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + video_cost + reserve > engine.ctx) };
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.prompt(jinja.as_ref(), m, &[], think, engine.preserve_thinking, true)?)?.len() + video_cost + reserve > engine.ctx) };
                 let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
                 if over(&alone)? {
                     eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
@@ -3238,7 +3246,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
                 if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
                 let mut _live = term::Live::start();
-                let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
+                let prompt = tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, true)?;
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
@@ -3254,7 +3262,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             (ids, logits)
                         }
                         None => {
-                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.render(&msgs, &[], think, engine.preserve_thinking, false))?, &[], &mut _live)?;
+                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live)?;
                             (ids, logits)
                         }
                     },
@@ -5195,11 +5203,25 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 /// Tokens left for a reply: `n`, capped by the context after a `used`-token prompt.
 fn room(e: &Engine, used: usize, n: usize) -> usize { n.min(e.ctx.saturating_sub(used)) }
 
-/// The chat format from the GGUF's `tokenizer.chat_template`.
-fn template(g: &Gguf) -> Template {
-    let t = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+/// The model's template family (tool calls, thinking), and the Jinja template that builds the prompt when
+/// `--chat-template` or `--jinja` asks for one.
+fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
+    let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
+    let t = Template::detect(own);
     detail!("chat template: {t:?}");
-    t
+    let (name, src) = match (&e.chat_template, e.jinja) {
+        (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
+        (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
+        (None, false) => return Ok((t, None)),
+    };
+    let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    anyhow::ensure!(!rusting_strata::config::OWN_ARCHS.contains(&arch), "--chat-template and --jinja work only with Qwen-family models");
+    let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
+        .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
+    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let j = Jinja::new(&name, src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id"), add_bos)?;
+    detail!("chat template {name}: Jinja");
+    Ok((t, Some(j)))
 }
 
 /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown:
@@ -5245,7 +5267,7 @@ fn finish_openai_text(
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
+struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, path: PathBuf }
 
 /// A model of `serve --router`, its file found (`resolve_model`).
 struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, forced: Vec<String> }
@@ -5596,7 +5618,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, name, path } = l;
+        let Loaded { r, tok, tpl, jinja, name, path } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -5617,10 +5639,10 @@ impl Serving {
                         Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, jinja, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5922,6 +5944,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
+    let (tpl, jinja) = template(&g, &engine)?;
     // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
     engine.own_margin()?;
     engine.vision_gpu()?;
@@ -5967,7 +5990,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf() };
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -6381,7 +6404,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
@@ -6407,7 +6430,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let mut _live = term::Live::start();
-            let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
+            let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
@@ -6467,19 +6490,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let open = tpl.render_open(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
-            let n_hist = req.messages.len() - open.is_some() as usize;
-            let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
-            // The system and tools block, which compacted or rewritten conversations keep.
+            let think = req.think.unwrap_or(e.think_default);
+            // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
+            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
+                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+                Ok(x) => x,
+                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            };
+            let n_hist = req.messages.len() - open as usize;
+            // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
+            // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            let system = tpl.prompt(jinja, &req.messages[..n_sys], &req.tools, think, preserve, false).unwrap_or_default();
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let mut hist_ids = Vec::new();
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
                 if images.is_empty() {
                     // The history (for the tokens `chat` reuses) beside the prompt: each is ~30 ms at 64K tokens.
-                    let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                    let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
                     let (ids, h) = rayon::join(|| tok.encode(&prompt), || tok.encode(&history));
                     hist_ids = h?;
                     return Ok((None, None, ids?));
@@ -6490,7 +6519,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
                 let p = build_media_prompt(tok, &grid_only, &media.stamps, &prompt)?;
                 // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
-                let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
                 let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
                 let (first, first_stamps) = media.prefix(n_img);
                 let keep = build_media_prompt(tok, &first, first_stamps, &history).ok()

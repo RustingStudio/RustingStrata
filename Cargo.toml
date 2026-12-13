@@ -39,6 +39,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 indicatif = { version = "0.18.6", default-features = false }
 console = { version = "0.16.6", default-features = false, features = ["std"] }
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "loop_controls", "adjacent_loop_items", "preserve_order"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
+indexmap = "2"
 
 [profile.release]
 opt-level = 3
