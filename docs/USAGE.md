@@ -240,9 +240,13 @@ the whole cache each token.
   on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
   whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
   instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
-- On CUDA and HIP it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention
-  about 30% in TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` (CUDA) or `hipHostRegister`
-  (HIP) error. On Vulkan the allocation is a host-visible buffer; a device with no such memory type fails the load.
+- On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
+  30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or
+  window) is allocated coherent, while a layer only the GPU reads (sparse) is allocated non-coherent — the GPU may
+  cache those pages, which makes its scattered reads ~2.5-3x cheaper, and the allocation no longer requires the
+  device address to equal the host address. If the allocation fails, the load stops with the `cuMemHostRegister`
+  (CUDA) or `hipHostMalloc` (HIP) error. On Vulkan the allocation is a host-visible buffer; a device with no such
+  memory type fails the load.
 - On CUDA and HIP a dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the
   count), and reads its whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8`
   or `q4`; with `q2`, a turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead. On
@@ -250,6 +254,9 @@ the whole cache each token.
 - A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
   to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
   whole cache over PCIe.
+- The MTP head's layer (`n_layer`) keeps its K/V in VRAM whatever `N` is, and its draft and verify rows decode on the
+  GPU: a host-backed head would read its whole cache on the CPU every draft step, which at a long context costs more
+  than the VRAM it frees.
 - Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
   it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
 

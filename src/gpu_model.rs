@@ -1228,6 +1228,13 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
+                let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+                // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
+                let head = il >= c.n_layer;
+                // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
+                // (the decode path tests the same conditions), and not with the KV window dropping positions.
+                let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
+                    && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
@@ -1235,9 +1242,9 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
@@ -1447,8 +1454,10 @@ impl<'a> GpuModel<'a> {
                         kn: Some(lt(il, "nextn.hnorm.weight")?),
                         gate: None,
                         o: lt(il, "attn_output.weight")?,
-                        kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                        vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                        // The head's cache stays in VRAM: its verify rows decode on the GPU, and a host-backed head
+                        // would run its whole cache on the CPU every step (see `mtp_forward`).
+                        kc: (0..ns).map(|_| gpu.alloc(gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                        vc: (0..ns).map(|_| gpu.alloc(gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
                         qsa: None,
                         sink: None,
                     },
@@ -1777,7 +1786,7 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| crate::host_attn::on_host(*il))
+        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
             Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
@@ -3771,7 +3780,7 @@ impl<'a> GpuModel<'a> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
         // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
-        let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq() { a.xnq } else { 0 };
+        let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq(ne) { a.xnq } else { 0 };
         // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
         let hip_gemm = a.gemm && g.name() == "hip";
         let mut xq_done = false;
@@ -4907,11 +4916,9 @@ impl<'a> GpuModel<'a> {
                 g.rope_neox(eg.k.addr(), hd, nt * nkv, nkv, ec.n_rot, h.step_buf.addr(), ec.rope_base)
             })?;
             g.kv_store(eg.k.addr(), eg.v.addr(), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, h.step_buf.addr(), hd)?;
-            if !(crate::host_attn::on_host(self.m.cfg.n_layer)
-                && g.attn_host(eg.q.addr(), kc[self.cur].addr(), vc[self.cur].addr(), 0, eg.att.addr(), h.step_buf.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?) {
-                g.attn_decode_q(eg.q.addr(), kc[self.cur].addr(), vc[self.cur].addr(), 0, eg.att.addr(),
-                    eg.attp.addr(), h.step_buf.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
-            }
+            // The head's cache is VRAM even under `STRATA_KV_HOST` (see its allocation): decode on the GPU.
+            g.attn_decode_q(eg.q.addr(), kc[self.cur].addr(), vc[self.cur].addr(), 0, eg.att.addr(),
+                eg.attp.addr(), h.step_buf.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
             self.mv(o, eg.att.addr(), nh * hd, self.bufs["mix"].addr(), ne, nt)?;
             g.rms_norm_q(x, ne, h.layer.post_norm.as_ref().unwrap().ptr, hp, ne, ne, nt, eps, 0, self.bufs["mix"].addr())?;
             g.batch(&mut || {
@@ -6141,7 +6148,10 @@ mod tests {
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
-/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
-    if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
+/// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
+fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
+    else if cpu_reads { gpu.alloc_host(bytes) }
+    else { gpu.alloc_host_gpu_reads(bytes) }
 }

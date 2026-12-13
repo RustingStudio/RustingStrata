@@ -338,7 +338,7 @@ struct State {
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
-    prof: Option<(vk::QueryPool, Vec<&'static str>, HashMap<&'static str, (u64, usize)>)>,
+    prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -365,7 +365,7 @@ impl Drop for Inner {
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| **k != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
             eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
             for (n, (ticks, c)) in v {
                 let ns = *ticks as f64 * scale;
@@ -862,7 +862,7 @@ impl Inner {
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
                     if i > 0 && t[2 * i] >= t[2 * i - 1] {
-                        let g = tot.entry("_barrier_gap").or_default();
+                        let g = tot.entry("_barrier_gap".to_string()).or_default();
                         g.0 += t[2 * i] - t[2 * i - 1];
                         g.1 += 1;
                     }
@@ -1072,16 +1072,16 @@ impl Vk {
             };
             // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.
             let rd = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
-            let label: &'static str = match name {
+            let label: String = match name {
                 "gemv_q" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemv_q{ty} {}x{}", rd(52), rd(60)).into_boxed_str())
+                    format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
-                "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
-                _ => label,
+                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                _ => label.to_string(),
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
-            let label: &'static str = Box::leak(format!("{label} g{}", groups[0] * groups[1] * groups[2]).into_boxed_str());
+            let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
@@ -1400,9 +1400,7 @@ impl Backend for Vk {
         let heaps = if self.0.igpu {
             igpu_heaps(m)
         } else {
-            let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .context("no device-local heap")?;
-            vec![h]
+            device_local_heaps(m)
         };
         anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
         let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
@@ -2032,6 +2030,19 @@ fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     heaps
 }
 
+/// The device-local heaps of a discrete GPU. RADV splits VRAM around a resizable BAR smaller than the card (an MI50
+/// with an 8 GiB BAR: 24 + 8 GiB), so every heap counts. The first always does; a later one only above 256 MiB: that
+/// is the legacy BAR window, which NVIDIA reports beside a first heap already holding all of VRAM (where a split
+/// driver has it, leaving it out undercounts by at most 256 MiB).
+fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let mut v: Vec<usize> = Vec::new();
+    for h in 0..m.memory_heap_count as usize {
+        let mh = m.memory_heaps[h];
+        if mh.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && (v.is_empty() || mh.size > 256 << 20) { v.push(h); }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2067,6 +2078,40 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn device_local_heaps_sums_all_heaps_when_vram_is_split_around_the_bar_aperture() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        // Heap 0: main device-local VRAM
+        m.memory_heaps[0] = vk::MemoryHeap { size: 24 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        // Heap 1: host/GTT heap
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4 << 30, flags: vk::MemoryHeapFlags::empty() };
+        // Heap 2: second device-local heap — the BAR-visible window
+        // (resizable BAR smaller than total VRAM splits VRAM around the aperture)
+        m.memory_heaps[2] = vk::MemoryHeap { size: 8 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        assert_eq!(device_local_heaps(&m), vec![0, 2]);
+    }
+
+    #[test]
+    fn device_local_heaps_single_heap_card_unchanged() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 2;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 24 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 4 << 30, flags: vk::MemoryHeapFlags::empty() };
+        assert_eq!(device_local_heaps(&m), vec![0]);
+    }
+
+    #[test]
+    fn device_local_heaps_skips_the_small_bar_window() {
+        // NVIDIA without resizable BAR: all of VRAM in heap 0, and a 246 MiB DEVICE_LOCAL window into it in heap 2.
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 12 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        assert_eq!(device_local_heaps(&m), vec![0]);
     }
 }
 
