@@ -525,6 +525,45 @@ impl Drop for Hold {
     }
 }
 
+/// The connections read or queued, capped by `--max-waiting`.
+///
+/// The count is taken once per connection when its request is read, and given back when its reply is written — by the
+/// reader thread on the routes it answers itself, and by `Serving::serve` on the requests the model answers. A route
+/// that answers and falls through to the queue therefore takes a second place back for one connection, and the count
+/// wraps to `usize::MAX`: every later request is then refused, for good, at the cap it never reached. `release` keeps
+/// the count at 0 instead, so the drift shows in the log (once) and the server keeps serving.
+pub struct Conns {
+    /// The connections counted.
+    n: std::sync::atomic::AtomicUsize,
+    /// True once `release` has logged a place given back twice: once, so a wrong count does not flood the log.
+    logged: std::sync::atomic::AtomicBool,
+}
+
+impl Conns {
+    /// Take a place for one connection. The count is what it was before: a caller over the cap gives it straight back.
+    pub fn take(&self) -> usize { self.n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    /// Give one place back. A place given back twice (a route that answered and fell through to the queue) takes the
+    /// count to 0 and no further: one request is refused at the cap instead of every request for good, and the first
+    /// such release is logged — only once, so a wrong count does not flood the log with every request after it.
+    pub fn release(&self, i: usize) {
+        if self.n.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && !self.logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::say!("request {i}: a place was given back twice, the connection count is wrong");
+        }
+        // A place given back twice stops at 0 rather than wrapping to `usize::MAX`.
+        loop {
+            let n = self.n.load(std::sync::atomic::Ordering::Relaxed);
+            if self.n.compare_exchange_weak(n, n.saturating_sub(1), std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() { break; }
+        }
+    }
+    /// The connections counted now.
+    pub fn load(&self) -> usize { self.n.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+impl Default for Conns {
+    fn default() -> Self { Conns { n: std::sync::atomic::AtomicUsize::new(0), logged: std::sync::atomic::AtomicBool::new(false) } }
+}
+
 /// The API keys: `--api-key` (all routes) and the `--api-keys` file (chat and model list only). No key at all
 /// leaves the server open, as for local use.
 #[derive(Clone, Default)]
@@ -858,6 +897,21 @@ impl ChatRequest {
     }
 }
 
+/// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
+/// answer `GET /slots` without queueing behind an in-flight generation (gputaskman polls it; at `--parallel 1` the
+/// model thread is busy generating, so a `/slots` that enqueued would block until the reply finishes).
+#[derive(Clone, serde::Serialize)]
+pub struct SlotSnapshot {
+    pub id: usize,
+    pub n_ctx: usize,
+    pub is_processing: bool,
+    pub n_ctx_processed: usize,
+    pub n_cache_tokens: usize,
+    pub owner: u64,
+    pub search_start: u64,
+    pub n_evaluated_tokens: u64,
+}
+
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
 #[derive(Clone, serde::Serialize)]
@@ -897,6 +951,11 @@ pub struct Stats {
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
+    /// Every slot's llama-server record, published by the model thread (`publish_slots`) so a connection thread can
+    /// answer `GET /slots` from shared state without queueing behind an in-flight generation. `None` before a model
+    /// loads. Kept out of the `/api/stats` JSON (the panel reads `slots` for the count alone); only `/slots` reads it.
+    #[serde(skip)]
+    pub slot_list: Vec<SlotSnapshot>,
     /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
     pub state: &'static str,
     /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
@@ -1094,6 +1153,7 @@ impl Default for Stats {
             model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            slot_list: Vec::new(),
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
