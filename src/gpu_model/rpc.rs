@@ -340,8 +340,11 @@ impl GpuModel<'_> {
         self.cap_k(k)
     }
 
-    fn rpc_check(&self, pos: usize, nt: usize, rows: usize) -> anyhow::Result<()> {
+    fn rpc_check(&mut self, pos: usize, nt: usize, rows: usize) -> anyhow::Result<()> {
         let d = self.m.cfg.hc_n.max(1) * self.m.cfg.n_embd;
+        // Main's own layers failed after this worker ran its step, and main runs it again: the K/V rows are written
+        // again, so going back is enough. Recurrent states cannot go back.
+        if pos < self.pos && !self.has_delta() { self.pos = pos; }
         ensure!(pos == self.pos, "out of step (position {pos}, the worker is at {})", self.pos);
         ensure!(nt > 0 && rows == nt * d, "{rows} values for {nt} rows");
         ensure!(pos + nt <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);

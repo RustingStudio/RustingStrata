@@ -111,6 +111,18 @@ fn rpc_matches_local_split() {
         let e = gm.rpc[0].step(gm.pos + 5, 1, &mut vec![0.0; d]).unwrap_err().to_string();
         assert!(e.contains("out of step"), "{e}");
         assert_eq!(greedy(&mut gm), want_tokens, "{bk}: greedy tokens after worker errors");
+        // Main's own layers failed after the worker ran a step: main runs the step again at its position.
+        if !m.cfg.layers.contains(&rusting_strata::config::LayerKind::Delta) {
+            gm.reset().unwrap();
+            let mut l = gm.prefill(&ids).unwrap();
+            let toks: Vec<u32> = (0..32).map(|i| {
+                let t = ops::argmax(&l) as u32;
+                if i == 3 { gm.rpc[0].step(gm.pos, 1, &mut vec![0.0; d]).unwrap(); }
+                l = gm.step(t).unwrap();
+                t
+            }).collect();
+            assert_eq!(toks, want_tokens, "{bk}: greedy tokens after a step main did not finish");
+        }
         // The worker takes a new client after this one leaves.
         drop(gm);
         let mut gm = load_rpc(&m, &g, &addr, open(bk).unwrap(), b);
