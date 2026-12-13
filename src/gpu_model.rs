@@ -3094,9 +3094,9 @@ impl<'a> GpuModel<'a> {
             crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
             return Ok(());
         }
-        // `row` > 0: the last `spec_step` verified `row` + 1 tokens and kept them, so its snapshots hold the states
-        // inside it. A plain step (row 0) or another drafter leaves the reply whole.
-        let (fed, row) = if drop > 0 && drop <= row && drop < fed.len() && self.ngram.is_none() && !self.has_dflash()
+        // `row` > 0: the last `spec_step` / `hybrid_spec_step` verified `row` + 1 tokens and kept them, so its
+        // snapshots hold the states inside it. A plain step (row 0) or non-MTP drafter leaves the reply whole.
+        let (fed, row) = if drop > 0 && drop <= row && drop < fed.len() && !self.has_dflash()
             && !self.has_ext_draft() && self.tail().mtp.is_some() {
             let keep = row + 1 - drop;
             self.rollback(self.pos - row - 1, keep)?;
@@ -3141,7 +3141,7 @@ impl<'a> GpuModel<'a> {
     /// whitespace keeps the state before it even when the last `spec_step` did not verify all of it.
     pub fn mark_reply(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
         if self.reply_base.is_empty() || fed == 0 || self.pos != self.reply_base.len() + fed || self.windowed(self.cur)
-            || self.ngram.is_some() || self.has_dflash() || self.has_ext_draft() { return Ok(()); }
+            || (self.ngram.is_some() && self.tail().mtp.is_none()) || self.has_dflash() || self.has_ext_draft() { return Ok(()); }
         self.save_reply_state(row)?;
         self.reply_mark = self.pos;
         Ok(())
