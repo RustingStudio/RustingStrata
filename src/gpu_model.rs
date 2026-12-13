@@ -541,7 +541,7 @@ struct DFlashGpu {
     /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
     pend_ctx: usize,
     short: Option<Shortlist>,
-    short_oob: std::cell::Cell<usize>,
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
@@ -663,7 +663,7 @@ struct MtpHead {
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
-    short_oob: std::cell::Cell<usize>,
+    short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
 }
 
@@ -999,6 +999,26 @@ fn after_cache_shrink<T>(ready: anyhow::Result<()>, run: impl FnOnce() -> anyhow
 fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     if draft_head { return &[]; }
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
+}
+
+/// Updates the shortlist out-of-vocabulary sliding window and returns `(new_window, keep_shortlist)`.
+/// - Long prompts (`tokens.len() > 64`): only disable when `> 4` AND `> 5%` of tokens fall outside the shortlist
+///   (disables immediately for CJK/non-Latin prompts without false-triggering on Unicode symbols in 25K-128K code prompts).
+/// - Decode / short sequences (`tokens.len() <= 64`): 64-token rolling bitmask — disables within 5 OOB tokens in a
+///   64-token window without false-triggering on scattered Unicode comments over a long reply.
+fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool) {
+    if tokens.len() > 64 {
+        let oob = tokens.iter().filter(|&&tok| !in_set.get(tok as usize).copied().unwrap_or(false)).count();
+        return (win, !(oob > 4 && oob * 20 > tokens.len()));
+    }
+    for &tok in tokens {
+        let miss = !in_set.get(tok as usize).copied().unwrap_or(false);
+        win = (win << 1) | u64::from(miss);
+        if win.count_ones() > 4 {
+            return (win, false);
+        }
+    }
+    (win, true)
 }
 
 impl<'a> GpuModel<'a> {
@@ -1999,24 +2019,16 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
+        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<u64>, use_c: &std::cell::Cell<bool>| {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
-            for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
-                }
-            }
-            oob_c.set(oob);
+            let (win, keep) = update_short_oob(&sl.in_set, oob_c.get(), tokens);
+            oob_c.set(win);
+            if !keep { use_c.set(false); }
         };
         let t = self.tail();
         if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
-        if let Some(df) = &t.dflash { track(&df.short, &df.short_oob, &df.use_short); }
+        if let Some(d) = &t.dflash { track(&d.short, &d.short_oob, &d.use_short); }
     }
 
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
@@ -6014,6 +6026,33 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+
+    #[test]
+    fn shortlist_oob_sliding_window_and_prompt_ratio() {
+        use super::update_short_oob;
+        let mut in_set = vec![true; 100];
+        in_set[99] = false; // OOB token (e.g. CJK or rare symbol)
+        // 1. Long 25K code prompt with 30 scattered Unicode/OOB tokens (< 5%): stays enabled.
+        let mut long_code = vec![10u32; 25_000];
+        for i in 0..30 { long_code[i * 800] = 99; }
+        assert!(update_short_oob(&in_set, 0, &long_code).1);
+        // 2. Long CJK prompt (20% OOB > 5%): disables immediately.
+        let mut long_cjk = vec![10u32; 1000];
+        for i in (0..1000).step_by(5) { long_cjk[i] = 99; }
+        assert!(!update_short_oob(&in_set, 0, &long_cjk).1);
+        // 3. 20K code decode with 1 OOB symbol every 200 tokens: never triggers > 4 in 64-tok window.
+        let mut win = 0u64;
+        for step in 0..5000 {
+            let toks = if step % 50 == 0 { [99, 10, 11, 12] } else { [10, 11, 12, 13] };
+            let (nw, keep) = update_short_oob(&in_set, win, &toks);
+            assert!(keep, "scattered symbol at step {step} falsely disabled shortlist");
+            win = nw;
+        }
+        // 4. Model switches to CJK during decode: disables within 5 OOB tokens.
+        let (_, keep) = update_short_oob(&in_set, win, &[99, 99, 99, 99, 99]);
+        assert!(!keep);
+    }
+
 
     /// `reset` gives a grown slot's K/V back: the caches return to `kv0` positions and read zero, and the same prompt
     /// after it computes the bits it did before the shrink (also the control that the next test's bitwise
