@@ -701,10 +701,13 @@ fn read_cached_cubin(path: &Path) -> Option<Vec<u8>> {
 fn publish_cubin(dir: &Path, path: &Path, bytes: &[u8]) {
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let tmp = path.with_extension(format!("cubin.tmp-{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        // The pid alone is not unique: two threads of one process (two devices of the same arch, or the tests)
+        // can publish the same key at once and would rename each other's half-written file.
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let tmp = path.with_extension(format!("cubin.tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+        let r = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
+        if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+        r
     };
     if let Err(e) = write() {
         crate::detail!("cubin cache: could not publish {}: {e}", path.display());
