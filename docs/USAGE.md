@@ -254,6 +254,9 @@ the whole cache each token.
 - A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
   to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
   whole cache over PCIe.
+- The MTP head's layer (`n_layer`) keeps its K/V in VRAM whatever `N` is, and its draft and verify rows decode on the
+  GPU: a host-backed head would read its whole cache on the CPU every draft step, which at a long context costs more
+  than the VRAM it frees.
 - Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
   it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
 
