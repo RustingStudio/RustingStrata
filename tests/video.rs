@@ -278,6 +278,21 @@ fn e2e_lone_last_frame() {
     assert_groups(&input, &["<0.3 seconds>", "<1.5 seconds>", "<2.4 seconds>"], dim);
 }
 
+/// The probe-only layout `serve` builds its prompt from agrees with what the encoder then produces, from bytes.
+#[test]
+fn layout_matches_encode_from_bytes() {
+    if !have_ffmpeg() { eprintln!("skip: no /usr/bin/ffmpeg"); return; }
+    let Some(p) = mmproj() else { return };
+    for path in [test_pattern(), clip_25_frames()] {
+        let src = bytes_source(&path);
+        let layout = video::layout(&p, &src).unwrap();
+        let input = rusting_strata::vision::encode_video(&p, &src).unwrap();
+        let stamps: Vec<String> = input.groups.iter().map(|g| g.stamp.clone()).collect();
+        assert_eq!(layout.stamps, stamps, "{}", path.display());
+        assert!(input.groups.iter().all(|g| (g.nx, g.ny) == layout.grid));
+    }
+}
+
 /// `video_prompt` expands one group per grid and keeps the text around the stamps as text.
 #[test]
 fn tokenizer_video_prompt_layout() {

@@ -1815,7 +1815,10 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
             {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}], "max_tokens": 4});
         let count = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
-        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
+        // A video part gets the same answer: the missing projector, not the video.
+        let video = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What happens?"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]}], "max_tokens": 4});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/chat/completions", video), ("/v1/messages/count_tokens", count)] {
             let body = body.to_string();
             let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
             if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }

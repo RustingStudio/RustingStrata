@@ -116,6 +116,25 @@ impl<'de> Deserialize<'de> for Json {
 /// client's history keeps it after dropping the image): only the image parts make this mark.
 pub const IMAGE_MARK: &str = "\u{FFFC}";
 
+/// Prefix of an entry of `Msg::images` that is a video (a `video_url` / `input_video` part), as llama.cpp's server
+/// takes it. The rest is a `data:` or `http(s)` URL, like an image's. One mark stands for the whole video.
+pub const VIDEO_TAG: &str = "video\u{1}";
+
+/// The source of a video entry of `Msg::images`; `None` for an image.
+pub fn video_source(entry: &str) -> Option<&str> { entry.strip_prefix(VIDEO_TAG) }
+
+/// The URL of a `video_url` / `input_video` part. llama.cpp also takes raw base64 in `input_video.data`: it becomes a
+/// data URL here, so a plain path never reaches a file read.
+fn video_entry(p: &Json, key: &str) -> Option<String> {
+    let v = p.get(key);
+    let data = v.get("data").as_str().unwrap_or("");
+    let url = if data.is_empty() { v.get("url").as_str().or_else(|| v.as_str()).unwrap_or("") } else { data };
+    if url.is_empty() { return None; }
+    let raw_b64 = !data.is_empty() && !["data:", "http://", "https://"].iter().any(|s| url.starts_with(s))
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\n' | b'\r'));
+    Some(if raw_b64 { format!("{VIDEO_TAG}data:video/mp4;base64,{}", url.replace(['\n', '\r'], "")) } else { format!("{VIDEO_TAG}{url}") })
+}
+
 /// The image mark of `prompt`: `IMAGE_MARK` when chat messages made it, else `<image>` (a prompt typed with `--image`).
 pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK) { IMAGE_MARK } else { "<image>" } }
 
@@ -153,6 +172,12 @@ impl Msg {
                             images.push(url.to_string());
                             IMAGE_MARK.to_string()
                         }
+                        "video_url" | "input_video" => {
+                            let key = p.get("type").as_str().unwrap_or("");
+                            let Some(entry) = video_entry(p, key) else { continue };
+                            images.push(entry);
+                            IMAGE_MARK.to_string()
+                        }
                         "image" => {
                             let src = p.get("source");
                             let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
@@ -177,7 +202,7 @@ impl Msg {
             _ => bail!("bad content"),
         };
         // Messages come from the network: a plain path would make the server read a local file.
-        if let Some(u) = images.iter().find(|u| !["data:", "http://", "https://"].iter().any(|p| u.starts_with(p))) {
+        if let Some(u) = images.iter().map(|u| video_source(u).unwrap_or(u)).find(|u| !["data:", "http://", "https://"].iter().any(|p| u.starts_with(p))) {
             bail!("image source {u:?} is not a data: or http(s) URL");
         }
         let calls = match m.get("tool_calls") {
@@ -1194,6 +1219,32 @@ mod think_tests {
         let req = |url: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes());
         assert!(req("/etc/hostname").is_err());
         assert_eq!(req("data:image/png;base64,AA==").unwrap().messages[0].images.len(), 1);
+    }
+
+    #[test]
+    fn video_parts_are_tagged_sources_under_one_mark() {
+        let q = |part: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"what happens?"}},{part}]}}]}}"#).as_bytes());
+        // llama.cpp's `input_video` takes raw base64 in `data`, or a URL; `video_url` is an alias of it.
+        for part in [
+            r#"{"type":"input_video","input_video":{"data":"AAAA"}}"#,
+            r#"{"type":"input_video","input_video":{"url":"data:video/mp4;base64,AAAA"}}"#,
+            r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}"#,
+        ] {
+            let m = &q(part).unwrap().messages[0];
+            assert_eq!(m.images, [format!("{VIDEO_TAG}data:video/mp4;base64,AAAA")], "{part}");
+            assert_eq!(m.content.matches(IMAGE_MARK).count(), 1);
+            assert_eq!(video_source(&m.images[0]), Some("data:video/mp4;base64,AAAA"));
+        }
+        let m = &q(r#"{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}"#).unwrap().messages[0];
+        assert_eq!(video_source(&m.images[0]), Some("https://example.com/a.mp4"));
+        // A path, a file URL or a path-shaped `data` is never read as a file.
+        for bad in ["/etc/hostname", "file:///etc/hostname", "../x.mp4"] {
+            let r = q(&format!(r#"{{"type":"video_url","video_url":{{"url":"{bad}"}}}}"#));
+            assert!(r.is_err(), "{bad}");
+        }
+        let m = &q(r#"{"type":"input_video","input_video":{"data":"/etc/hostname"}}"#).unwrap().messages[0];
+        assert!(video_source(&m.images[0]).unwrap().starts_with("data:video/mp4;base64,"), "a path-shaped `data` is only ever base64");
+        assert!(video_source("data:image/png;base64,AA==").is_none());
     }
 
     #[test]

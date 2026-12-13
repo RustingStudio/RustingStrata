@@ -519,6 +519,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
         let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
+            anyhow::ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for inkling2");
             let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
             let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
                 Some(e) => e.clone(),
