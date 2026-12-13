@@ -2999,12 +2999,18 @@ impl<'a> GpuModel<'a> {
         if self.tail().drafts_off.is_some() { return Ok(()) }
         if !self.saved_ids.is_empty()
             && path.exists()
-            && self.parked.first().is_some_and(|pk| pk.owner == self.saved_owner && pk.ids == self.saved_ids)
+            && self.parked.iter().take(2).any(|pk| pk.owner == self.saved_owner && pk.ids == self.saved_ids)
         {
             return Ok(());
         }
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+            // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
+            // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
+            // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
+            // the reply, so the reply does not drop it.
+            let stash = self.stash_parked(&pk)?;
             self.insert_parked(pk);
+            if let Some(st) = stash { self.insert_parked(st); }
             self.save_prompt_cache()?;
         }
         Ok(())
@@ -3193,27 +3199,32 @@ impl<'a> GpuModel<'a> {
         Ok(loaded)
     }
 
+    /// The stash that `pk` (a snapshot of the saved state) continues, the history before a kept reply, as a parked
+    /// state of its own: its KV rows are `pk`'s first ones. None when the saved state does not continue the stash.
+    /// ponytail: a second state with its KV rows again; a stash-only record would be smaller.
+    fn stash_parked(&self, pk: &Parked) -> anyhow::Result<Option<Parked>> {
+        let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3))
+            else { return Ok(None) };
+        let n = s.3.len();
+        let (mut parts, mut p) = (vec![], Some(self));
+        while let Some(q) = p {
+            let s = q.sys.as_ref().context("stash missing in a part")?;
+            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+            parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
+            p = q.next.as_deref();
+        }
+        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false }))
+    }
+
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
     /// the file size.
     pub fn save_slot(&mut self, s: usize, path: &std::path::Path) -> anyhow::Result<(usize, u64)> {
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
         let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
-        // The stash the saved state continues (the history before a kept reply) goes too: its KV rows are the
-        // saved state's first ones, so a restored slot can also answer that history again (a regenerate).
-        // ponytail: written as a second state with its KV rows again; a stash-only record would be smaller.
-        let mut stash = None;
-        if let Some(s) = self.sys.as_ref().filter(|s| self.sys_owner == self.saved_owner && s.3.len() < pk.ids.len() && pk.ids.starts_with(&s.3)) {
-            let n = s.3.len();
-            let (mut parts, mut p) = (vec![], Some(&*self));
-            while let Some(q) = p {
-                let s = q.sys.as_ref().context("stash missing in a part")?;
-                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
-                parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
-                p = q.next.as_deref();
-            }
-            stash = Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false });
-        }
+        // The stash the saved state continues (the history before a kept reply) goes too, so a restored slot can
+        // also answer that history again (a regenerate).
+        let stash = self.stash_parked(&pk)?;
         self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
     }

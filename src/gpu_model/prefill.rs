@@ -2227,6 +2227,40 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cache_keeps_the_history_before_a_kept_reply() {
+        // A kept reply's state supersedes the state at the end of its history, but a next turn that renders the
+        // reply differently (its reasoning dropped) continues only that history. In memory the stash serves it;
+        // after a restart the prompt cache file must too.
+        let path = write_tiny_mtp_gguf("pc_stash", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_stash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("stash.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            // History [1, 2, 3] (kept), generation prompt [4], then a reply token 5 kept as the saved state.
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.prefill(&[5]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5], gm.owner, true);
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&file).unwrap();
+        // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
+        assert_eq!(reused, 3, "the history before the kept reply must survive a restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
         let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
         let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
