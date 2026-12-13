@@ -1718,15 +1718,6 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
 fn sanitize_cache_stem(raw: &str) -> String {
     const MAX_BYTES: usize = 120;
     let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
@@ -1761,7 +1752,7 @@ fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
     }
     let safe = sanitize_cache_stem(&stem(model));
     let id_path = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
-    let hash = fnv1a64(id_path.as_os_str().as_encoded_bytes());
+    let hash = rusting_strata::gguf::fnv1a64(id_path.as_os_str().as_encoded_bytes());
     cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
