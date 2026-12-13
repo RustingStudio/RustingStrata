@@ -535,10 +535,28 @@ fn find_sibling_looks_one_folder_up() {
     let two = rusting_strata::vision::find_sibling(&model);
     std::fs::write(sub.join("mmproj-F32.gguf"), projector()).unwrap();
     let near = rusting_strata::vision::find_sibling(&model);
+    // The model's width must match the projector's output one folder up: another model's projector is not taken.
+    std::fs::remove_file(dir.join("mmproj-BF16.gguf")).unwrap();
+    std::fs::remove_file(sub.join("mmproj-F32.gguf")).unwrap();
+    let text_model = |n_embd: u32| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        s(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); s(&mut b, "qwen3");
+        s(&mut b, "qwen3.embedding_length"); b.extend(4u32.to_le_bytes()); b.extend(n_embd.to_le_bytes());
+        b
+    };
+    std::fs::write(&model, text_model(32)).unwrap();
+    let other = rusting_strata::vision::find_sibling(&model);
+    std::fs::write(&model, text_model(64)).unwrap();
+    let same = rusting_strata::vision::find_sibling(&model);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(one, Some(dir.join("mmproj-F16.gguf")));
     assert_eq!(two, None);
     assert_eq!(near, Some(sub.join("mmproj-F32.gguf")));
+    assert_eq!(other, None);
+    assert_eq!(same, Some(dir.join("mmproj-F16.gguf")));
 }
 
 /// A text model GGUF with the vision tower embedded (`clip.vision.*` keys under its own architecture) is its own
