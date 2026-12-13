@@ -14,11 +14,17 @@ layout(constant_id = 1) const bool HAS_RES = true;
 layout(constant_id = 2) const bool HAS_ROPE = true;
 layout(constant_id = 3) const bool HAS_KV = true;
 shared float tqk[512], tqv[512];
-void rotate(inout float s[512], uint base, uint lane, bool inv) {
-    vec4 a = vec4(s[base + 4u * lane], s[base + 4u * lane + 1u], s[base + 4u * lane + 2u], s[base + 4u * lane + 3u]);
+void rotate_k(uint base, uint lane, bool inv) {
+    vec4 a = vec4(tqk[base + 4u * lane], tqk[base + 4u * lane + 1u], tqk[base + 4u * lane + 2u], tqk[base + 4u * lane + 3u]);
     a = tq_wht4(a, lane, inv);
-    s[base + 4u * lane] = a.x; s[base + 4u * lane + 1u] = a.y;
-    s[base + 4u * lane + 2u] = a.z; s[base + 4u * lane + 3u] = a.w;
+    tqk[base + 4u * lane] = a.x; tqk[base + 4u * lane + 1u] = a.y;
+    tqk[base + 4u * lane + 2u] = a.z; tqk[base + 4u * lane + 3u] = a.w;
+}
+void rotate_v(uint base, uint lane, bool inv) {
+    vec4 a = vec4(tqv[base + 4u * lane], tqv[base + 4u * lane + 1u], tqv[base + 4u * lane + 2u], tqv[base + 4u * lane + 3u]);
+    a = tq_wht4(a, lane, inv);
+    tqv[base + 4u * lane] = a.x; tqv[base + 4u * lane + 1u] = a.y;
+    tqv[base + 4u * lane + 2u] = a.z; tqv[base + 4u * lane + 3u] = a.w;
 }
 void main() {
     uint r = gl_WorkGroupID.x, xo = r * p.xs, oo = r * p.os, h = 0;
@@ -75,18 +81,21 @@ void main() {
         if (TQ_K || TQ_V) {
             uint g = gl_LocalInvocationID.x >> 5u, lane = gl_LocalInvocationID.x & 31u;
             if (g < p.n / 128u) {
-                if (TQ_K) rotate(tqk, g * 128u, lane, false);
-                if (TQ_V) rotate(tqv, g * 128u, lane, false);
+                if (TQ_K) rotate_k(g * 128u, lane, false);
+                if (TQ_V) rotate_v(g * 128u, lane, false);
             }
             barrier();
         }
-        for (i = gl_LocalInvocationID.x; i < p.n; i += 256) {
-            float ko = TQ_K ? tqk[i] : p.o.v[oo + i], vo = TQ_V ? tqv[i] : p.v.v[r * p.n + i];
-            uint slot = (r & 7u) * 8u + ((i / p.n) >> 7u);
-            float sk = TQ_K ? sqrt_(tq_group_reduce(ko * ko, slot)) : 1.0;
-            float sv = TQ_V ? sqrt_(tq_group_reduce(vo * vo, slot)) : 1.0;
-            kv_put_ex(kc, e + i, p.n, ko, sk, true, KV_MODE, TQ_KBITS);
-            kv_put_ex(vc, e + i, p.n, vo, sv, true, VKV_MODE, TQ_VBITS);
+        uint n_it = ((p.n + 255u) / 256u) * 256u;
+        for (i = gl_LocalInvocationID.x; i < n_it; i += 256) {
+            bool valid = i < p.n;
+            float ko = valid ? (TQ_K ? tqk[i] : p.o.v[oo + i]) : 0.0;
+            float vo = valid ? (TQ_V ? tqv[i] : p.v.v[r * p.n + i]) : 0.0;
+            uint slot = gl_LocalInvocationID.x >> 7u;
+            float sk = TQ_K ? sqrt_(tq_group_reduce(valid ? ko * ko : 0.0, slot)) : 1.0;
+            float sv = TQ_V ? sqrt_(tq_group_reduce(valid ? vo * vo : 0.0, slot)) : 1.0;
+            kv_put_ex(kc, e + min(i, p.n - 1u), p.n, ko, sk, valid, KV_MODE, TQ_KBITS);
+            kv_put_ex(vc, e + min(i, p.n - 1u), p.n, vo, sv, valid, VKV_MODE, TQ_VBITS);
         }
 }
 }
