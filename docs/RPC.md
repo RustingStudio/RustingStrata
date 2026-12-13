@@ -34,8 +34,11 @@ The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on t
 
 - The worker listens on 127.0.0.1:50052 unless `--addr` says otherwise. `--addr 0.0.0.0:50052` takes other machines;
   open the port in the worker's firewall.
-- There is no password and no encryption. Use `0.0.0.0` on a network you trust only, or keep the default and use an
-  SSH tunnel.
+- Set the same `STRATA_RPC_KEY=some-secret` on both machines, and the worker takes only a main machine with that key.
+  Without it, anyone who can reach the port can use the worker's GPU, and the worker warns when it listens on more
+  than 127.0.0.1.
+- The connection is not encrypted, and the key goes over it as plain text. Use it on a network you trust, or keep the
+  default address and use an SSH tunnel.
 - Each token sends one hidden state each way, about 20 KB for a 27B model. A 4k-token prompt sends about 80 MB, so
   prefill over WiFi is slow. Wired Ethernet is better.
 - `STRATA_RPC_TIMEOUT` sets how many seconds the main machine waits on a worker (default 120).

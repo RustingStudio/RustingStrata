@@ -2682,6 +2682,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
             say!("listening on {}", l.local_addr()?);
+            if !l.local_addr()?.ip().is_loopback() && rusting_strata::gpu_model::rpc::key().is_empty() {
+                say!("warning: no STRATA_RPC_KEY, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
+            }
             let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
                 fixed_experts: engine.fixed_experts, vram_margin: margin };
             rusting_strata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;

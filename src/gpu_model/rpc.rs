@@ -16,8 +16,20 @@ use std::ops::Range;
 use std::time::Duration;
 
 /// Bumped when a frame changes: both machines must run the same protocol.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAGIC: &[u8] = b"STRATA-RPC";
+
+/// The shared key from `STRATA_RPC_KEY`, empty when unset. A worker with a key takes only clients that send the same.
+pub fn key() -> Vec<u8> { std::env::var("STRATA_RPC_KEY").unwrap_or_default().into_bytes() }
+
+/// Compares in time that does not depend on where the keys differ.
+fn same_key(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
+
+/// A first frame is a HELLO with the magic and, when the worker has a key, the same key.
+fn hello_ok(b: &[u8], want: &[u8]) -> bool {
+    let mut r = Rd(b);
+    r.bytes().is_ok_and(|m| m == MAGIC) && r.u32().is_ok() && r.bytes().is_ok_and(|k| want.is_empty() || same_key(k, want))
+}
 const MAX_FRAME: usize = 1 << 30;
 
 pub const HELLO: u8 = 1;
@@ -144,7 +156,7 @@ impl Remote {
     }
 
     pub fn hello(&mut self) -> anyhow::Result<Hello> {
-        self.send(HELLO, &Body::new().bytes(MAGIC).u32(VERSION).0)?;
+        self.send(HELLO, &Body::new().bytes(MAGIC).u32(VERSION).bytes(&key()).0)?;
         let b = self.recv(HELLO_OK)?;
         let mut r = Rd(&b);
         let version = r.u32()?;
@@ -228,16 +240,22 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
     // The first message comes soon; after it, main may stay idle for hours between requests.
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (mut gpu, mut g): (Option<Box<dyn Backend>>, Option<GpuModel<'a>>) = (None, None);
-    let (mut first, mut pending) = (true, None::<String>);
+    let (mut first, mut pending, want) = (true, None::<String>, key());
     let r = loop {
-        let f = if first { read_frame_max(&mut s, 64) } else { read_frame(&mut s) };
+        let f = if first { read_frame_max(&mut s, 64 + want.len().max(256)) } else { read_frame(&mut s) };
         if std::mem::take(&mut first) {
             // Anyone on the network can connect: only a HELLO gets further.
             let (op, b) = f.as_ref().map_err(|e| match e.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => anyhow::anyhow!("sent nothing for 10 s"),
                 _ => anyhow::anyhow!("{e}"),
             })?;
-            ensure!(*op == HELLO && Rd(b).bytes().is_ok_and(|m| m == MAGIC), "not a RustingStrata client");
+            // An old client sends no key: its version is checked by the client against HELLO_OK, so let it through
+            // only when the worker has no key.
+            if !(*op == HELLO && (hello_ok(b, &want) || want.is_empty() && Rd(b).bytes().is_ok_and(|m| m == MAGIC))) {
+                let msg = if *op == HELLO && !want.is_empty() { "wrong STRATA_RPC_KEY: give both machines the same key" } else { "not a RustingStrata client" };
+                let _ = write_frame(&mut s, ERR, &Body::new().str(msg).0);
+                bail!("{msg}");
+            }
             s.set_read_timeout(None)?;
         }
         let (op, b) = match f {
@@ -421,6 +439,17 @@ mod tests {
         let mut v = ((MAX_FRAME + 1) as u32).to_le_bytes().to_vec();
         v.push(STEP);
         assert_eq!(read_frame(&mut &v[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn hello_checks_the_key() {
+        let hello = |k: &[u8]| Body::new().bytes(MAGIC).u32(VERSION).bytes(k).0;
+        assert!(hello_ok(&hello(b""), b""));
+        assert!(hello_ok(&hello(b"abc"), b""));
+        assert!(hello_ok(&hello(b"abc"), b"abc"));
+        assert!(!hello_ok(&hello(b"abd"), b"abc"));
+        assert!(!hello_ok(&hello(b""), b"abc"));
+        assert!(!hello_ok(&Body::new().bytes(b"OTHER").u32(VERSION).bytes(b"abc").0, b"abc"));
     }
 
     /// A fake worker on a local socket: it answers HELLO with `version`, then reads one frame and closes.
