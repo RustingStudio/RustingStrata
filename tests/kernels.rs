@@ -3324,7 +3324,7 @@ fn topk_rows_matches_host() {
         let small = up(gpu, &[1.0f32; 64]);
         assert!(gpu.topk_rows(small.addr(), 8, 1, 9).unwrap().is_none(), "{bk} k > n must return None");
         assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
-        assert!(gpu.topk_rows(small.addr(), 4, 17, 1).unwrap().is_none(), "{bk} rows > 16 must return None");
+        assert!(gpu.topk_rows(small.addr(), 1, 33, 1).unwrap().is_none(), "{bk} rows past the cap (16 CUDA, 32 Vulkan) must return None");
         assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
     }
 }
