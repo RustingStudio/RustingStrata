@@ -42,8 +42,8 @@ The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on t
 
 ## What works
 
-Generate, chat and serve with one conversation, greedy and sampled, MTP drafts, n-gram drafts, MoE models, and a local
-multi-GPU split with it.
+Generate, chat and serve with one conversation, greedy and sampled, n-gram drafts, and a local multi-GPU split with it.
+MoE models and MTP drafts should work but have not been tested over the network yet.
 
 These are refused with `--rpc`: `--parallel` above 1, images, `--prompt-cache` and slot save/restore,
 `--chunk dynamic`, EAGLE3, DFlash and `--draft-model`, models with PLE layers, and the models that do not run on the
