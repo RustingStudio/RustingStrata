@@ -6970,7 +6970,7 @@ mod preset_tests {
         let e = &rf.entries;
         let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
         assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
-        assert_eq!((e[0].engine.temp, e[1].engine.temp), (0.3, 0.0), "a section's sampling flag reaches its model only");
+        assert_eq!((e[0].engine.temp, e[1].engine.temp), (Some(0.3), None), "a section's sampling flag reaches its model only");
         assert_eq!((e[0].engine.ple.as_deref(), e[1].engine.ple.as_deref()), (Some(std::path::Path::new("t.gguf")), None), "a section's ple reaches its model only");
         assert_eq!((e[0].engine.think_temp, e[0].engine.answer_temp, e[1].engine.think_temp), (Some(0.9), Some(0.6), None), "a section's think-temp and answer-temp reach its model only");
         assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string(), "think_temp".to_string(), "answer_temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
