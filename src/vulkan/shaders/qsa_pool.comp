@@ -3,7 +3,7 @@ layout(local_size_x = 128) in;
 #include "common.glsl"
 // QSA key pooling, as qsa_pool in kernels.cu (see there). Workgroup i = block step[0] / 4 + i when this call completes
 // it; invocation d owns dim d. Workgroup 0, the only one reading the ring, then stores this call's last 32 keys.
-layout(push_constant) uniform P { F32 ik; F32 ring; F32 pool; F32 w; I32 step; double ts; uint t; uint n_rot; float eps; } p;
+layout(push_constant) uniform P { F32 ik; F32 ring; F32 pool; F32 w; I32 step; TS_T ts; uint t; uint n_rot; float eps; } p;
 shared float sx[128];
 void main() {
     uint d = gl_LocalInvocationID.x, p0 = uint(p.step.v[0]), b = p0 / 4 + gl_WorkGroupID.x;
@@ -20,7 +20,7 @@ void main() {
         float y = sx[d];
         if (d < p.n_rot) {
             float sn, cs;
-            rope_cs(double(4 * b), p.ts, i, sn, cs);
+            rope_cs(POS_T(4 * b), p.ts, i, sn, cs);
             y = d < half_ ? sx[d] * cs - sx[d + half_] * sn : sx[d - half_] * sn + sx[d] * cs;
         }
         p.pool.v[b * 128 + d] = y;

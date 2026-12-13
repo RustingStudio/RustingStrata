@@ -235,16 +235,37 @@ pub fn is_mmproj(path: &Path) -> bool {
 /// Find `mmproj*.gguf` next to a text model: the first one (by name) that opens as a projector this build
 /// knows. A file that does not (another model's projector, such as a `pixtral` one) is skipped with a
 /// warning, so a text-only run is not stopped by it; `--mmproj` still names a file explicitly.
+/// With none there, the parent folder is tried (Hugging Face layouts keep the shards in a quant subfolder and the
+/// projector one level up), and its projector is taken only when it is the one file there that opens and, when the
+/// model says its width, gives that width (a shared models folder can hold another model's projector).
 pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
     let dir = model.parent()?;
-    let mut found: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path()))
+    let clip = |p: &std::path::PathBuf| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
+        Ok(c) => Some(c.cfg),
+        Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); None }
+    };
+    if let Some(p) = mmproj_files(dir).into_iter().find(|p| clip(p).is_some()) { return Some(p); }
+    let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
+    let files = mmproj_files(up);
+    if files.is_empty() { return None; }
+    let n_embd = Gguf::head(model).ok().and_then(|g| {
+        let arch = g.meta.get("general.architecture")?.as_str()?.to_string();
+        g.meta.get(&format!("{arch}.embedding_length"))?.as_u64()
+    });
+    let mut found: Vec<_> = files.into_iter()
+        .filter(|p| clip(p).is_some_and(|c| n_embd.is_none_or(|n| c.projection_dim as u64 == n)))
+        .collect();
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// The `mmproj*.gguf` files in `dir`, by name.
+fn mmproj_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut found: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
         .collect();
     found.sort();
-    found.into_iter().find(|p| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
-        Ok(_) => true,
-        Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
-    })
+    found
 }
 
 /// A text model GGUF that also carries a vision tower: `clip.vision.*` metadata under a non-clip architecture.

@@ -70,6 +70,17 @@ fn gpt2_byte(c: char) -> Option<u8> {
     (0..256u32).filter(|&b| !printable(b)).nth(c.checked_sub(256)? as usize).map(|b| b as u8)
 }
 
+/// Drops merges whose parts or result are not in the vocab: `BPE::build` refuses them, llama.cpp loads them and never applies them.
+/// The result is `a + b`, as the crate builds it with no `continuing_subword_prefix`.
+fn known_merges(vocab: &HashMap<String, u32>, merges: Vec<(String, String)>) -> Vec<(String, String)> {
+    let n = merges.len();
+    let kept: Vec<_> = merges.into_iter()
+        .filter(|(a, b)| vocab.contains_key(a) && vocab.contains_key(b) && vocab.contains_key(&format!("{a}{b}")))
+        .collect();
+    if kept.len() < n { crate::detail!("tokenizer: skipped {} merges with tokens not in the vocab", n - kept.len()); }
+    kept
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
@@ -95,6 +106,7 @@ impl Tokenizer {
             .map(|m| m.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).context("bad merge"))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+        let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
         let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
 
@@ -149,6 +161,7 @@ impl Tokenizer {
             .map(|v| v.as_str().and_then(|m| m.split_once(' ')).map(|(a, b)| (a.to_string(), b.to_string())).context("bad merge"))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+        let merges = known_merges(&vocab, merges);
         let bpe = BPE::builder().vocab_and_merges(vocab, merges).byte_fallback(true).unk_token("<unk>".into()).build().map_err(|e| anyhow!("{e}"))?;
         let mut inner = tokenizers::Tokenizer::new(bpe);
         inner.with_normalizer(Some(Replace::new(" ", "\u{2581}").map_err(|e| anyhow!("{e}"))?));
@@ -236,5 +249,24 @@ mod tests {
         assert_eq!(super::gpt2_byte('\u{100}'), Some(0));
         assert_eq!(super::gpt2_byte('\u{143}'), Some(173));  // the last of the 68 remapped bytes
         assert_eq!(super::gpt2_byte('\u{144}'), None);
+    }
+
+    #[test]
+    fn merges_outside_the_vocab_are_dropped() {
+        use tokenizers::Model;
+        use tokenizers::models::bpe::BPE;
+        let vocab: std::collections::HashMap<String, u32> =
+            ["a", "b", "c", "ab", "abc"].iter().enumerate().map(|(i, t)| (t.to_string(), i as u32)).collect();
+        let m = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let good = vec![m("a", "b"), m("ab", "c")];
+        let mut all = good.clone();
+        all.insert(1, m("b", "c"));  // "bc" is not in the vocab
+        all.push(m("x", "a"));  // "x" is not in the vocab
+        assert!(BPE::builder().vocab_and_merges(vocab.clone(), all.clone()).build().is_err());
+        let kept = super::known_merges(&vocab, all);
+        assert_eq!(kept, good);
+        let ids = |merges| BPE::builder().vocab_and_merges(vocab.clone(), merges).build().unwrap()
+            .tokenize("abcab").unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(kept), ids(good));
     }
 }

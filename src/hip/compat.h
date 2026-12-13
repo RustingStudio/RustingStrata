@@ -80,6 +80,36 @@ __device__ __forceinline__ int vadd4(int a, int b) {
 // CUDA whenever the lanes a participating lane exchanges with are participating too, which is how kernels.cu uses it
 // (`quant8` shuffles inside groups of four active lanes; the rest pass 0xffffffff).
 template <typename T> __device__ __forceinline__ T shfl_xor_sync(unsigned, T v, int lane_mask, int width = 32) { return __shfl_xor(v, lane_mask, width); }
+// xor_lanes<M>(v) == shfl_xor_sync(full mask, v, M) for a 32-bit v, with the mask as a template parameter so nothing
+// can branch: M = 1, 2, 4, 8 is DPP row_xmask (lane i of a 16-lane row reads lane i ^ M of it), M = 16 is v_permlanex16
+// (the other row), anything else `ds_bpermute_b32`. Both are plain data moves, so the bits equal __shfl_xor's.
+// kernels.cu calls it from the warp reductions, written out without a loop. `-DSTRATA_HIP_DPP=0` (env STRATA_HIP_DPP=0)
+// turns it back into __shfl_xor for an A/B.
+#ifndef STRATA_HIP_DPP
+#define STRATA_HIP_DPP 1
+#endif
+#if STRATA_HIP_DPP && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_update_dpp) && __has_builtin(__builtin_amdgcn_permlanex16)
+#define STRATA_HIP_USE_DPP 1
+#else
+#define STRATA_HIP_USE_DPP 0
+#endif
+template <typename T> struct is_word32 { static constexpr bool value = false; };
+template <> struct is_word32<float> { static constexpr bool value = true; };
+template <> struct is_word32<int> { static constexpr bool value = true; };
+template <> struct is_word32<unsigned> { static constexpr bool value = true; };
+template <int M, typename T> __device__ __forceinline__ T xor_lanes(T v) {
+#if STRATA_HIP_USE_DPP
+    if constexpr (is_word32<T>::value && (M == 1 || M == 2 || M == 4 || M == 8 || M == 16)) {
+        union { T t; int i; } u; u.t = v;
+        // DppCtrl::ROW_XMASK_FIRST = 0x160 (llvm/lib/Target/AMDGPU/SIDefines.h). permlanex16 is (old, src, sel_lo, sel_hi,
+        // fi, bc): lane i of a row takes lane sel[i] of the other row, the identity selects giving i ^ 16.
+        if constexpr (M == 16) u.i = __builtin_amdgcn_permlanex16(u.i, u.i, 0x76543210u, 0xfedcba98u, false, false);
+        else u.i = __builtin_amdgcn_update_dpp(u.i, u.i, 0x160 | M, 0xf, 0xf, false);
+        return u.t;
+    }
+#endif
+    return __shfl_xor(v, M, 32);
+}
 template <typename T> __device__ __forceinline__ T shfl_down_sync(unsigned, T v, unsigned d, int width = 32) { return __shfl_down(v, d, width); }
 template <typename T> __device__ __forceinline__ T shfl_up_sync(unsigned, T v, unsigned d, int width = 32) { return __shfl_up(v, d, width); }
 template <typename T> __device__ __forceinline__ T shfl_sync(unsigned, T v, int src, int width = 32) { return __shfl(v, src, width); }
@@ -198,6 +228,7 @@ __device__ __forceinline__ strata_i8 strata_i8_zero() {
 #endif
 
 }  // namespace strata_hip
+using strata_hip::xor_lanes;
 
 #define __dp4a(a, b, c) (strata_hip::dp4a((a), (b), (c)))
 #define __byte_perm(x, y, s) (strata_hip::byte_perm((x), (y), (s)))

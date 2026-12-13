@@ -99,6 +99,23 @@ help. `--chunk dynamic` keeps the slots a prompt's buffer would take: on a 16 GB
 expert slots against 6060 with `--chunk 2048`, and its prompts prefill 15-21 % faster once past a few thousand tokens
 (67153 tokens: 59.1 s against 74.0; a 485-token prompt is 6 % slower, its buffer built for the first time).
 
+With a `--vram-margin` the arena leaves the margin free and, on top of it, room for the buffers made after it: the QSA
+scratch, the int8 activation scratch the first long prompt grows (`lazy_scratch`) and the prefill buffers outside the
+slab, each rounded up to the 2 MiB that `hipMalloc` hands out. Before, those buffers came out of the margin, the check
+after the load refused it, and the load halved the chunk down to 256 and then failed: Qwen4-35B-A3B at `--ctx 36864
+--vram-margin 3000` did not load with `--chunk dynamic`. Now it holds a 16384-token buffer. Qwen4-35B-A3B UD-Q4_K_XL,
+`--mtp 2`, 3 GB margin, automatic expert budget, `STRATA_MLOCK_EXPERTS=1`, three rounds of two reps, against the
+default `--chunk 4096`:
+
+| | pp 1K | pp 16K | pp 32K |
+|---|---|---|---|
+| prefill | +6.2 % | +21.7 % | +26.7 % |
+| decode, the 128 tokens after the prompt | -6.0 % | -2.5 % | +0.1 % |
+
+Decode after a prompt is slower while the experts the buffer pushed out come back to the pools. The expert hit rate is
+2.3 points higher, and the host copy of the pushed-out experts costs 4.7 GB of RAM. A fixed `--chunk 8192` gains about
+as much prefill but decodes 8 % slower, since its buffer keeps the slots all the time.
+
 Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
 activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
 It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
@@ -110,6 +127,14 @@ It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0
 
 Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
 unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
+
+Two producers write the int8 rows themselves, so the GEMM after them skips `quant_q8`. The hyper-connection read's
+norm (`rms_norm_streams_q8`) leaves its 8192-column output quantized for `hc_*_down_inject` and the inject GEMM after
+it (`SAME_X`). The routed experts' gate and up read their input from a second q8 slot (`MOE_GATE_X`, as on CUDA),
+which the down GEMMs between them do not overwrite. Both share `q8_row16` with `quant_q8`, so the rows and the output
+are the same bits (perplexity 4.2083 both, `--fixed-experts`). Per Qwen4 prefill chunk the quantized elements drop by
+78 % and the launches from 1366 to 795. Prefill is 2.7 % faster at pp 4096 and 2.3 % at 32768; decode is unchanged.
+The 515 quantizes a chunk still runs are the routed down projections'.
 
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
@@ -161,6 +186,29 @@ Four changes carry the difference:
   worker's mailbox, HIP's 2 MiB rounding of each buffer). Without it the after-load check failed by a few MB.
 - `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
   VRAM for experts.
+
+The warp reductions (`warp_sum`, `warp_max`, `warp_min` and the unsigned forms, `warp_sum_scatter`) are written out
+with the xor offset as a template argument (`xor_lanes<M>` in `compat.h`): offsets 1 to 8 become a DPP `row_xmask`
+move and 16 a `v_permlanex16`, where `__shfl_xor` goes through `ds_bpermute` and the LDS crossbar. Both are plain data
+moves in the same order, so the output is bit-identical (also checked on gfx1151). Qwen4-35B-A3B at `--mtp 2`, three
+rounds: decode +1.1 % after pp 512 and +2.0 % after pp 4096 (noise 0.4 %), prefill unchanged. The other
+`__shfl_xor_sync` sites (softmax, flash attention, the `quant8` groups, top-k) still use `ds_bpermute`.
+
+Decode with experts on the CPU leaves the GPU waiting in `moe_combine` until the worker's result is in. On gfx12 a
+kernel launched before the combine reads the next layer's dense weights in that wait (its hyper-connection read, then
+the mixer's projections, the first 48 MiB), one dword per 128-byte line, so they are in L2 and the 64 MB Infinity
+Cache when that layer's GEMVs run. It returns at once when every expert of the token is resident and stops when the
+worker's done flag shows up, so it does not delay the combine. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 2`, 6000 MB of expert
+slots, three rounds, decode against no prefetch (noise 0.6 %; prefill unchanged):
+
+| `STRATA_DENSE_PREFETCH` | decode after pp 512 | decode after pp 4096 |
+|---|---|---|
+| 48 (default) | +1.7 % | +2.3 % |
+| 64 | +2.0 % | +2.3 % |
+| 96 | +1.9 % | +2.2 % |
+
+The expert prefetch CUDA uses (`STRATA_MOE_PREFETCH`, the next token's predicted experts) stays off on HIP: as loads
+on the same stream it decoded 4.5-5.7 % slower.
 
 ## Run GigaChat 4 on a 16 GB card
 
@@ -379,11 +427,16 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
+| `STRATA_HIP_DPP=0` | The warp reductions shuffle through `ds_bpermute` again instead of DPP and `v_permlanex16`. Same output, decode 1-2 % slower. |
+| `STRATA_DENSE_PREFETCH=N` | gfx12: MiB of the next layer's dense weights read while the combine waits for the CPU experts (default 48, `0` off). |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
+| `STRATA_KPROF=1` | Times every launch (no capture, one wait per launch) and prints the per-kernel table at exit. |
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
 | `STRATA_QSA_GATHER_WMMA=0` | The QSA prefill gather runs the fp32 kernel instead of the f16 WMMA one (gfx12). Prefill 11-12 % slower at 16-32K. |
+| `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. Not with a turbo K/V cache. |
+| `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
 | `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
 | `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
@@ -402,6 +455,16 @@ Environment variables for tests and tuning.
 | `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. |
 | `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |
 | `STRATA_GEMV_LOADW` | Load width of the GEMV kernels, `0` or `1`. |
+
+### CUDA QSA gather numerics
+
+The opt-in CUDA gather and the default masked/tile attention are not expected to be byte-identical. Gather retains Q
+and softmax weights in FP32 and sums in a different order; the masked tensor-core path rounds those operands to
+FP16 for its MMAs. This can change low-order values and eventually a greedy token choice. With
+`STRATA_CUDA_QSA_GATHER` unset or zero, dispatch stays on the masked route. The CUDA test
+`cuda_qsa_gather_matches_masked_attention_at_sparse_and_causal_boundaries` compares both routes at sparse-selection
+and causal/chunk boundaries and currently requires relative RMS error below 0.02 and maximum absolute error below
+0.01. This is a numerical tolerance check, not a claim of bitwise parity.
 
 ## Credits
 

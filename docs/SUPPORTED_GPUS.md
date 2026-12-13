@@ -84,11 +84,14 @@ Decode: 17.9 / 17.4 / 16.3 tok/s.
 | Turing | sm_75 | CUDA | `cargo test` compiles the whole source with NVRTC for sm_75, with and without `MMA_FMA`. |
 | Volta | sm_70 | CUDA | Same with an NVRTC 12.x. Skipped on CUDA 13. |
 
+## Intel Arc (Vulkan, experimental)
+
+Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants (`*_nofp64.spv`) run on it. Tested on an Arc A770 with Mesa 26.2.5: see [INTEL_ARC.md](INTEL_ARC.md) for numbers, tuning flags and known limits.
+
 ## Not supported
 
 | GPU | Why |
 | --- | --- |
-| Intel Arc | Vulkan driver has no `shaderFloat64`. |
 | NVIDIA Pascal and older (CUDA) | No tensor cores. Use `--backend vulkan`; not tested. |
 | GPUs without Vulkan 1.3 and subgroup size 32 or 64 | The Vulkan backend needs both. |
 
