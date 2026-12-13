@@ -48,10 +48,12 @@ pub fn read(root: &Path, dir: &str, id: &str) -> R<Value> {
 
 /// Saves `v` (an object with a valid `id`) in `dir` through a temporary file renamed into place.
 pub fn write(root: &Path, dir: &str, v: &Value) -> R<()> {
-    let f = file(root, dir, v["id"].as_str().unwrap_or_default())?;
     if !v.is_object() { return Err(("400 Bad Request", "must be an object".into())); }
+    let f = file(root, dir, v["id"].as_str().unwrap_or_default())?;
     std::fs::create_dir_all(f.parent().unwrap()).map_err(io)?;
-    let tmp = f.with_extension(format!("{}.tmp", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = f.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| { let _ = std::fs::remove_file(&tmp); io(e) })
 }
 
@@ -65,11 +67,14 @@ pub fn delete(root: &Path, dir: &str, id: &str) -> R<()> {
 /// Saves a project. A `folder` (a folder on this computer the project's commands work in) must pass
 /// `sandbox::project_folder` (no other project's folder overlaps it); it is kept as its full real path.
 pub fn project_write(root: &Path, p: &Value) -> R<()> {
+    if !p.is_object() { return Err(("400 Bad Request", "must be an object".into())); }
+    let id = p["id"].as_str().unwrap_or_default();
+    let _ = file(root, PROJECTS, id)?;
     let mut p = p.clone();
     match &p["folder"] {
         Value::Null => {}
         Value::String(f) if f.is_empty() => {}
-        Value::String(f) => { let r = crate::sandbox::project_folder(root, p["id"].as_str().unwrap_or_default(), f)?; p["folder"] = r.to_string_lossy().into(); }
+        Value::String(f) => { let r = crate::sandbox::project_folder(root, id, f)?; p["folder"] = r.to_string_lossy().into(); }
         _ => return Err(("400 Bad Request", "folder must be a path".into())),
     }
     write(root, PROJECTS, &p)
@@ -186,5 +191,41 @@ mod tests {
         assert_eq!(projects(&root).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(real.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_chat_never_collide() {
+        let root = std::env::temp_dir().join(format!("strata-chats-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root = std::sync::Arc::new(root);
+        let handles: Vec<_> = (0..8).map(|t| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    let payload = "x".repeat(64 + (t * 17 + n) % 512);
+                    let v = json!({"id": "chat0001", "title": format!("t{t}-{n}"), "at": n, "body": payload});
+                    write(&root, CHATS, &v).unwrap_or_else(|e| panic!("thread {t} iter {n}: {e:?}"));
+                }
+            })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        let saved = read(&root, CHATS, "chat0001").unwrap();
+        assert_eq!(saved["id"], "chat0001");
+        let leftover_tmp: Vec<_> = std::fs::read_dir(root.join(CHATS)).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
+        let _ = std::fs::remove_dir_all(&*root);
+    }
+
+    #[test]
+    fn project_write_validates_object_and_id_before_folder() {
+        let root = std::env::temp_dir().join(format!("strata-projects-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(project_write(&root, &json!("not-an-object")).unwrap_err(), ("400 Bad Request", "must be an object".into()));
+        assert_eq!(
+            project_write(&root, &json!({"id": "BAD", "folder": "/no/such/folder/here"})).unwrap_err(),
+            ("400 Bad Request", "id must be 6 to 40 letters a-z and digits".into())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -92,7 +92,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => {
                 let ty = v.split(';').next().unwrap_or_default().trim();
-                json = v.starts_with("application/json");
+                json = ty.eq_ignore_ascii_case("application/json");
                 form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
             }
             "forwarded" | "x-real-ip" => proxied = true,
@@ -761,9 +761,9 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::Null => Ok(None),
         x => x.as_u64().filter(|&n| n >= min).map(Some).with_context(|| format!("{k} must be an integer >= {min}")),
     };
-    let num = |k: &str, ok: fn(f64) -> bool, want: &str| match &v[k] {
+    let num = |k: &str, ok: fn(f32) -> bool, want: &str| match &v[k] {
         Value::Null => Ok(None),
-        x => x.as_f64().filter(|&f| ok(f)).map(|f| Some(f as f32)).with_context(|| format!("{k} must be {want}")),
+        x => x.as_f64().map(|f| f as f32).filter(|&f| f.is_finite() && ok(f)).map(Some).with_context(|| format!("{k} must be {want}")),
     };
     let max_tokens = int("max_completion_tokens", 1)?.or(int("max_tokens", 1)?).map(|n| n as usize);
     if int("n", 1)?.is_some_and(|n| n != 1) { bail!("only n = 1 is supported"); }
@@ -888,6 +888,22 @@ pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Val
     let id = who.map_or(u64::MAX, |w| w.id);
     if let Some(a) = v["slots"].as_array_mut() { a.retain(|x| x["owner"].as_u64() == Some(id)); }
     v
+}
+
+/// Inline `GET /slots` answer from the model thread's last snapshot (used at `--parallel 1` on the connection thread
+/// so polling does not queue behind an active reply). Matches `handle()`'s status codes: 503 while no model is loaded,
+/// loading or auto-unloaded, 501 when a loaded CPU/own-backend model exposes no slot state, and 200 otherwise.
+pub fn inline_slots_reply(st: &Stats, who: Option<&Who>) -> (&'static str, Value) {
+    if st.model.is_none() || st.loading || st.unloaded {
+        return ("503 Service Unavailable", serde_json::json!({"error": {"message": "no model loaded", "type": "server_error"}}));
+    }
+    if st.slot_list.is_empty() {
+        return ("501 Not Implemented", serde_json::json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}}));
+    }
+    let mut slots = st.slot_list.clone();
+    // One slot at `--parallel 1`: busy while a reply runs.
+    if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+    ("200 OK", slots_for(serde_json::json!({"slots": slots, "n_slots": slots.len()}), who))
 }
 
 /// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
