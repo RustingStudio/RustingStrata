@@ -235,16 +235,28 @@ pub fn is_mmproj(path: &Path) -> bool {
 /// Find `mmproj*.gguf` next to a text model: the first one (by name) that opens as a projector this build
 /// knows. A file that does not (another model's projector, such as a `pixtral` one) is skipped with a
 /// warning, so a text-only run is not stopped by it; `--mmproj` still names a file explicitly.
+/// With none there, the parent folder is tried (Hugging Face layouts keep the shards in a quant subfolder and the
+/// projector one level up), and its projector is taken only when it is the one file there that opens.
 pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
     let dir = model.parent()?;
-    let mut found: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path()))
+    let opens = |p: &std::path::PathBuf| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
+        Ok(_) => true,
+        Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
+    };
+    if let Some(p) = mmproj_files(dir).into_iter().find(opens) { return Some(p); }
+    let up = dir.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })?;
+    let mut found: Vec<_> = mmproj_files(up).into_iter().filter(opens).collect();
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// The `mmproj*.gguf` files in `dir`, by name.
+fn mmproj_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut found: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
         .collect();
     found.sort();
-    found.into_iter().find(|p| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
-        Ok(_) => true,
-        Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
-    })
+    found
 }
 
 /// A text model GGUF that also carries a vision tower: `clip.vision.*` metadata under a non-clip architecture.

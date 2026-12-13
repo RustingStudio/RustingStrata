@@ -497,6 +497,50 @@ fn find_sibling_skips_unknown_projector() {
     assert_eq!(found, None);
 }
 
+/// A Hugging Face layout: shards in a quant subfolder, the projector one level up. The parent folder is used only
+/// when exactly one file there opens as a projector.
+#[test]
+fn find_sibling_looks_one_folder_up() {
+    fn s(b: &mut Vec<u8>, x: &str) { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); }
+    fn projector() -> Vec<u8> {
+        let strs = [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.projector_type", "qwen3vl_merger")];
+        let ints = [("embedding_length", 64u32), ("attention.head_count", 4), ("block_count", 1), ("feed_forward_length", 128),
+            ("image_size", 64), ("patch_size", 16), ("projection_dim", 64)];
+        let floats = [("clip.vision.image_mean", [0.5f32; 3]), ("clip.vision.image_std", [0.5; 3])];
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(((strs.len() + ints.len() + floats.len() + 1) as u64).to_le_bytes());
+        for (k, v) in strs { s(&mut b, k); b.extend(8u32.to_le_bytes()); s(&mut b, v); }
+        for (k, v) in ints { s(&mut b, &format!("clip.vision.{k}")); b.extend(4u32.to_le_bytes()); b.extend(v.to_le_bytes()); }
+        s(&mut b, "clip.vision.attention.layer_norm_epsilon");
+        b.extend(6u32.to_le_bytes());
+        b.extend(1e-6f32.to_le_bytes());
+        for (k, v) in floats {
+            s(&mut b, k);
+            b.extend(9u32.to_le_bytes());
+            b.extend(6u32.to_le_bytes());
+            b.extend(3u64.to_le_bytes());
+            for x in v { b.extend(x.to_le_bytes()); }
+        }
+        b
+    }
+    let dir = std::env::temp_dir().join(format!("strata-sibling-up-{}", std::process::id()));
+    let sub = dir.join("Q8_0");
+    std::fs::create_dir_all(&sub).unwrap();
+    let model = sub.join("model-00001-of-00002.gguf");
+    std::fs::write(dir.join("mmproj-F16.gguf"), projector()).unwrap();
+    let one = rusting_strata::vision::find_sibling(&model);
+    std::fs::write(dir.join("mmproj-BF16.gguf"), projector()).unwrap();
+    let two = rusting_strata::vision::find_sibling(&model);
+    std::fs::write(sub.join("mmproj-F32.gguf"), projector()).unwrap();
+    let near = rusting_strata::vision::find_sibling(&model);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(one, Some(dir.join("mmproj-F16.gguf")));
+    assert_eq!(two, None);
+    assert_eq!(near, Some(sub.join("mmproj-F32.gguf")));
+}
+
 /// A text model GGUF with the vision tower embedded (`clip.vision.*` keys under its own architecture) is its own
 /// projector; a plain text model is not.
 #[test]
