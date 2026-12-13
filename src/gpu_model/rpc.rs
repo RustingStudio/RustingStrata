@@ -42,11 +42,14 @@ pub fn write_frame(w: &mut impl Write, op: u8, body: &[u8]) -> io::Result<()> {
     w.write_all(&b)
 }
 
-pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> { read_frame_max(r, MAX_FRAME) }
+
+/// `read_frame` of a body up to `max` bytes.
+fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<(u8, Vec<u8>)> {
     let mut h = [0u8; 5];
     r.read_exact(&mut h)?;
     let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
-    if n > MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("message of {n} bytes"))); }
+    if n > max { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("message of {n} bytes"))); }
     let mut b = vec![0u8; n];
     r.read_exact(&mut b)?;
     Ok((h[4], b))
@@ -226,8 +229,16 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
     let (mut gpu, mut g): (Option<Box<dyn Backend>>, Option<GpuModel<'a>>) = (None, None);
     let mut first = true;
     let r = loop {
-        let f = read_frame(&mut s);
-        if std::mem::take(&mut first) { s.set_read_timeout(None)?; }
+        let f = if first { read_frame_max(&mut s, 64) } else { read_frame(&mut s) };
+        if std::mem::take(&mut first) {
+            // Anyone on the network can connect: only a HELLO gets further.
+            let (op, b) = f.as_ref().map_err(|e| match e.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => anyhow::anyhow!("sent nothing for 10 s"),
+                _ => anyhow::anyhow!("{e}"),
+            })?;
+            ensure!(*op == HELLO && Rd(b).bytes().is_ok_and(|m| m == MAGIC), "not a RustingStrata client");
+            s.set_read_timeout(None)?;
+        }
         let (op, b) = match f {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
@@ -267,6 +278,7 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
             ensure!(kv == opts.kv, "the worker runs --kv {} and the main machine {kv}: give both the same --kv", opts.kv);
             ensure!(llama == opts.llama_numerics, "give both machines the same --llama-numerics");
             ensure!(a < e && e < m.cfg.n_layer, "layers {a}..{e} of {}: a worker runs some of the layers before the last", m.cfg.n_layer);
+            ensure!((1..=1 << 24).contains(&ctx) && chunk <= ctx && k <= 64, "load of {ctx} positions, chunk {chunk}, {k} drafts: out of range");
             // A reload frees the old layers first.
             if let Some(old) = g.take() { drop(old); *gpu = Some(open()?); }
             let dev = match gpu.take() { Some(d) => d, None => open()? };

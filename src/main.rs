@@ -2021,8 +2021,8 @@ enum Cmd {
     RpcWorker {
         #[arg(long)]
         model: PathBuf,
-        /// Address to listen on.
-        #[arg(long, default_value = "0.0.0.0:50052")]
+        /// Address to listen on. 0.0.0.0:50052 takes other machines.
+        #[arg(long, default_value = "127.0.0.1:50052")]
         addr: String,
         #[command(flatten)]
         engine: Engine,
