@@ -10,7 +10,8 @@ use half::f16;
 use rayon::prelude::*;
 
 /// `bs` holds the sums of the 16 groups of 16 `qs`, for the min terms of Q2_K and Q4_K.
-pub struct Q8K { d: f32, qs: [i8; 256], bs: [i16; 16] }
+#[cfg_attr(target_feature = "avx2", repr(C, align(32)))]
+pub struct Q8K { qs: [i8; 256], bs: [i16; 16], d: f32 }
 
 /// Signs of IQ2/IQ3 sub-blocks as ±1 bytes, indexed by the 7-bit sign field.
 static SIGNS: [[i8; 8]; 128] = {
@@ -30,20 +31,31 @@ pub fn quantize_q8k(x: &[f32]) -> Vec<Q8K> {
 }
 
 fn quantize_q8k_block(b: &[f32]) -> Q8K {
-    let mut pad = [0f32; 256];
-    let b = if b.len() == 256 { b } else { pad[..b.len()].copy_from_slice(b); &pad[..] };
-    // The first value of largest magnitude (a max over |v| first, which vectorizes).
-    let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
-    if amax == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
-    let max = *b.iter().find(|v| v.abs() == amax).unwrap();
+    let mut pad;
+    let b: &[f32; 256] = if let Ok(block) = b.try_into() { block } else {
+        pad = [0.0; 256];
+        pad[..b.len()].copy_from_slice(b);
+        &pad
+    };
+    // The first value of largest magnitude.
+    #[cfg(target_feature = "avx2")]
+    let max = avx2::signed_peak(b);
+    #[cfg(not(target_feature = "avx2"))]
+    let max = {
+        let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
+        if amax == 0.0 { 0.0 } else { *b.iter().find(|v| v.abs() == amax).unwrap() }
+    };
+    if max == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
     let is = -127.0 / max;
     let mut qs = [0i8; 256];
     #[cfg(target_feature = "avx2")]
     avx2::quant_block(is, b, &mut qs);
     #[cfg(not(target_feature = "avx2"))]
     for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
-    let mut bs = [0i16; 16];
-    for (s, c) in bs.iter_mut().zip(qs.chunks_exact(16)) { *s = c.iter().map(|&v| v as i16).sum(); }
+    #[cfg(target_feature = "avx2")]
+    let bs = avx2::group_sums(&qs);
+    #[cfg(not(target_feature = "avx2"))]
+    let bs = std::array::from_fn(|i| qs[i * 16..i * 16 + 16].iter().map(|&v| v as i16).sum());
     Q8K { d: 1.0 / is, qs, bs }
 }
 
@@ -676,6 +688,57 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
     } }
+    /// Largest magnitude with the sign of the *first* matching element.
+    /// The running maximum is the second MAXPS operand to ignore NaNs.
+    #[inline(always)]
+    pub(super) fn signed_peak(b: &[f32; 256]) -> f32 {
+        unsafe {
+            let sign = _mm256_set1_ps(-0.0);
+            let mut acc = [_mm256_setzero_ps(); 4];
+            for block in b.chunks_exact(32) {
+                for j in 0..4 {
+                    let a = _mm256_andnot_ps(sign, _mm256_loadu_ps(block.as_ptr().add(8 * j)));
+                    acc[j] = _mm256_max_ps(a, acc[j]);
+                }
+            }
+            let hi = _mm256_max_ps(_mm256_max_ps(acc[0], acc[1]), _mm256_max_ps(acc[2], acc[3]));
+            let hi = _mm_max_ps(_mm256_castps256_ps128(hi), _mm256_extractf128_ps::<1>(hi));
+            let hi = _mm_max_ps(hi, _mm_movehl_ps(hi, hi));
+            let amax = _mm_cvtss_f32(_mm_max_ss(hi, _mm_movehdup_ps(hi)));
+            if amax == 0.0 { return 0.0; }
+            for block in b.chunks_exact(8) {
+                let v = _mm256_andnot_ps(sign, _mm256_loadu_ps(block.as_ptr()));
+                let matched = _mm256_cmp_ps::<_CMP_EQ_OQ>(v, _mm256_set1_ps(amax));
+                let mask = _mm256_movemask_ps(matched);
+                if mask != 0 { return block[mask.trailing_zeros() as usize]; }
+            }
+            unreachable!()
+        }
+    }
+
+    /// The two 128-bit lanes hold sums of the even and odd 16-byte groups,
+    /// respectively. Interleave them once after the horizontal reductions.
+    #[inline(always)]
+    pub(super) fn group_sums(q: &[i8; 256]) -> [i16; 16] {
+        unsafe {
+            let group = |i: usize| {
+                let x = _mm256_loadu_si256(q.as_ptr().add(i * 32).cast());
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), x), _mm256_set1_epi16(1))
+            };
+            let four = |i: usize| _mm256_hadd_epi32(
+                _mm256_hadd_epi32(group(i), group(i + 1)),
+                _mm256_hadd_epi32(group(i + 2), group(i + 3)),
+            );
+            let packed = _mm256_packs_epi32(four(0), four(4));
+            let even = _mm256_castsi256_si128(packed);
+            let odd = _mm256_extracti128_si256::<1>(packed);
+            let mut out = [0i16; 16];
+            _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_unpacklo_epi16(even, odd));
+            _mm_storeu_si128(out.as_mut_ptr().add(8).cast(), _mm_unpackhi_epi16(even, odd));
+            out
+        }
+    }
+
     /// qs = round(is * b), as the scalar path (|is * b| <= 127, so the saturating packs equal its min(127)).
     pub fn quant_block(is: f32, b: &[f32], qs: &mut [i8; 256]) { unsafe {
         let s = _mm256_set1_ps(is);
@@ -1554,6 +1617,13 @@ mod avx2 {
             for j in 0..b.len() / 34 { *sumf += d16(&b[34 * j..]) * y.d * hsum_i32(s(j)) as f32; }
             return;
         }
+        #[cfg(target_feature = "f16c")]
+        let d = {
+            let half = |i: usize| i16::from_le_bytes([b[i], b[i + 1]]);
+            let halves = _mm_setr_epi16(half(0), half(34), half(68), half(102), half(136), half(170), half(204), half(238));
+            _mm256_mul_ps(_mm256_cvtph_ps(halves), _mm256_set1_ps(y.d))
+        };
+        #[cfg(not(target_feature = "f16c"))]
         let d = _mm256_mul_ps(_mm256_setr_ps(d16(b), d16(&b[34..]), d16(&b[68..]), d16(&b[102..]), d16(&b[136..]), d16(&b[170..]), d16(&b[204..]), d16(&b[238..])), _mm256_set1_ps(y.d));
         for v in std::mem::transmute::<__m256, [f32; 8]>(_mm256_mul_ps(d, _mm256_cvtepi32_ps(hsum8(std::array::from_fn(s))))) { *sumf += v; }
     } }
@@ -1898,14 +1968,74 @@ mod avx2 {
         sumf
     }
 
+    /// Each lane of the result is the exact integer dot for one 32-element
+    /// Q8_0 block. Horizontal operations in AVX2 stay within 128-bit halves.
+    #[inline(always)]
+    unsafe fn sum_q8x4(v: [__m256i; 4]) -> __m128 {
+        unsafe {
+            let s = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+            _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn q8_products(w: __m256i, q: __m256i) -> __m256i {
+        unsafe {
+            let p = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(q, w));
+            _mm256_madd_epi16(p, _mm256_set1_epi16(1))
+        }
+    }
+
+    /// Parallelize four independent row sums. Within each row keep the
+    /// block scales, products and sequential floating-point adds unchanged.
+    #[inline(always)]
+    pub(crate) fn q8_rows4(w: &[u8], rb: usize, xq: &[Q8K]) -> [f32; 4] {
+        assert_eq!(w.len(), 4 * rb);
+        assert_eq!(rb, 272 * xq.len());
+        unsafe {
+            let mut acc = _mm_setzero_ps();
+            for (i, y) in xq.iter().enumerate() {
+                for j in 0..8 {
+                    let block = w.as_ptr().add(i * 272 + j * 34);
+                    let scales = |r: usize| (block.add(r * rb) as *const i16).read_unaligned();
+                    #[cfg(target_feature = "f16c")]
+                    let d = _mm_cvtph_ps(_mm_setr_epi16(scales(0), scales(1), scales(2), scales(3), 0, 0, 0, 0));
+                    #[cfg(not(target_feature = "f16c"))]
+                    let d = _mm_setr_ps(
+                        half::f16::from_bits(scales(0) as u16).to_f32(), half::f16::from_bits(scales(1) as u16).to_f32(),
+                        half::f16::from_bits(scales(2) as u16).to_f32(), half::f16::from_bits(scales(3) as u16).to_f32());
+                    let q = q8(y, j * 32);
+                    let s = sum_q8x4(std::array::from_fn(|r| {
+                        q8_products(_mm256_loadu_si256(block.add(r * rb + 2).cast()), q)
+                    }));
+                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_mul_ps(d, _mm_set1_ps(y.d)), s));
+                }
+            }
+            let mut out = [0.0; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), acc);
+            out
+        }
+    }
+
     /// `dot_q8_0` of one row with four activations (see `super::int_dot4`).
     #[inline(always)]
     pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        let mut sumf = [0f32; 4];
-        for (i, b) in row.chunks(272).enumerate() {
-            for k in 0..4 { unsafe { q8_0_8(b, &xq[k][i], &mut sumf[k]) } }
+        unsafe {
+            let mut acc = _mm_setzero_ps();
+            for (i, b) in row.chunks(272).enumerate() {
+                let ys = xq.map(|x| &x[i]);
+                let scales = _mm_setr_ps(ys[0].d, ys[1].d, ys[2].d, ys[3].d);
+                for (j, block) in b.chunks_exact(34).enumerate() {
+                    let w = _mm256_loadu_si256(block.as_ptr().add(2).cast());
+                    let s = sum_q8x4(std::array::from_fn(|r| q8_products(w, q8(ys[r], j * 32))));
+                    let d = _mm_mul_ps(_mm_set1_ps(d16(block)), scales);
+                    acc = _mm_add_ps(acc, _mm_mul_ps(d, s));
+                }
+            }
+            let mut out = [0.0; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), acc);
+            out
         }
-        sumf
     }
 
     pub fn dot_q5k(row: &[u8], xq: &[Q8K]) -> f32 {
@@ -3130,8 +3260,32 @@ fn ptq1r_tiles(ty: GgmlType) -> bool {
     cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
 }
 
+/// True when `dot` returned by `int_dot` is the exact `avx2` kernel `target`, so fast-path dispatch respects
+/// `STRATA_SCALAR`, `STRATA_CPU_SHARED_INT`, and `STRATA_AVX512`.
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn uses_avx2_dot(dot: fn(&[u8], &[Q8K]) -> f32, target: fn(&[u8], &[Q8K]) -> f32) -> bool {
+    std::ptr::fn_addr_eq(dot, target)
+}
+
 pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &[Q8K]) -> f32) {
     let rb = t.ty.row_bytes(t.cols as u64);
+    #[cfg(target_feature = "avx2")]
+    if t.ty == GgmlType::Q8_0 && rb == xq.len() * 272 && uses_avx2_dot(dot, avx2::dot_q8_0) {
+        return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
+            let mut k = 0;
+            while k + 4 <= ys.len() {
+                let r = c * 32 + k;
+                let v = avx2::q8_rows4(&t.data[r * rb..(r + 4) * rb], rb, xq);
+                for j in 0..4 { ys[k + j] = v[j] * t.scale; }
+                k += 4;
+            }
+            for k in k..ys.len() {
+                let r = c * 32 + k;
+                ys[k] = dot(&t.data[r * rb..(r + 1) * rb], xq) * t.scale;
+            }
+        });
+    }
     #[cfg(target_feature = "avx2")]
     if ptq1r_tiles(t.ty) {
         // Eight rows a tile: the activation is read once for the eight.
@@ -3199,7 +3353,21 @@ pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> 
                     j += 4;
                 }
                 _ => {
-                    for r in 0..ys.len() / n { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
+                    let nr = ys.len() / n;
+                    #[cfg(target_feature = "avx2")]
+                    if t.ty == GgmlType::Q8_0 && rb == xq[j].len() * 272 && uses_avx2_dot(dot, avx2::dot_q8_0) {
+                        let mut r = 0;
+                        while r + 4 <= nr {
+                            let r0 = c * ROWS + r;
+                            let v = avx2::q8_rows4(&t.data[r0 * rb..(r0 + 4) * rb], rb, &xq[j]);
+                            for k in 0..4 { ys[(r + k) * n + j] = v[k] * t.scale; }
+                            r += 4;
+                        }
+                        for r in r..nr { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
+                        j += 1;
+                        continue;
+                    }
+                    for r in 0..nr { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
                     j += 1;
                 }
             }
@@ -4335,6 +4503,127 @@ mod tests {
             assert!((got512 - got256).abs() <= 1e-5 * got256.abs().max(1.0), "{} n={n}: avx512={got512} vs avx2={got256}", ty.name());
             for got in [got512, got256] {
                 assert!(((got as f64 - want) / want.abs().max(0.05)).abs() < 1e-5, "{} n={n}: {got} vs {want} (avx512={got512}, avx2={got256})", ty.name());
+            }
+        }
+    }
+
+    #[test]
+    fn quantize_q8k_avx2_matches_scalar_reference() {
+        let ref_quant = |b: &[f32]| -> Q8K {
+            let mut pad = [0f32; 256];
+            let b = if b.len() == 256 { b } else { pad[..b.len()].copy_from_slice(b); &pad[..] };
+            let amax = b.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            if amax == 0.0 { return Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] }; }
+            let max = *b.iter().find(|v| v.abs() == amax).unwrap();
+            let is = -127.0 / max;
+            let mut qs = [0i8; 256];
+            for (q, &v) in qs.iter_mut().zip(b) { *q = ((is * v).round_ties_even() as i32).min(127) as i8; }
+            let bs = std::array::from_fn(|i| qs[i * 16..i * 16 + 16].iter().map(|&v| v as i16).sum());
+            Q8K { d: 1.0 / is, qs, bs }
+        };
+
+        let mut cases: Vec<Vec<f32>> = vec![
+            vec![0.0; 256],
+            vec![-0.0; 256],
+            vec![f32::NAN; 256],
+            (0..256).map(|i| ((i * 37) % 101) as f32 * 0.13 - 6.5).collect(),
+            (0..113).map(|i| ((i * 29) % 83) as f32 * 0.25 - 10.0).collect(),
+            vec![1.0e-30; 256],
+        ];
+        let mut tie_pos_first = vec![0.25f32; 256];
+        tie_pos_first[17] = 3.5;
+        tie_pos_first[17 + 64] = -3.5;
+        cases.push(tie_pos_first);
+
+        let mut tie_neg_first = vec![0.25f32; 256];
+        tie_neg_first[23] = -3.5;
+        tie_neg_first[200] = 3.5;
+        cases.push(tie_neg_first);
+
+        for (idx, c) in cases.iter().enumerate() {
+            let got = quantize_q8k_block(c);
+            let want = ref_quant(c);
+            assert_eq!(got.d.to_bits(), want.d.to_bits(), "case {idx} scale mismatch");
+            assert_eq!(got.qs, want.qs, "case {idx} qs mismatch");
+            assert_eq!(got.bs, want.bs, "case {idx} bs mismatch");
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            let mut with_nans: [f32; 256] = std::array::from_fn(|i| (i as f32 - 120.0) * 0.05);
+            with_nans[0] = f32::NAN;
+            with_nans[31] = f32::NAN;
+            with_nans[128] = f32::NAN;
+            with_nans[255] = f32::NAN;
+            let amax = with_nans.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            let want_peak = *with_nans.iter().find(|v| v.abs() == amax).unwrap();
+            assert_eq!(avx2::signed_peak(&with_nans).to_bits(), want_peak.to_bits());
+            assert_eq!(avx2::signed_peak(&[f32::NAN; 256]).to_bits(), 0.0f32.to_bits());
+
+            let all_min = [-128i8; 256];
+            assert_eq!(avx2::group_sums(&all_min), [-2048i16; 16]);
+            let all_max = [127i8; 256];
+            assert_eq!(avx2::group_sums(&all_max), [2032i16; 16]);
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn avx2_q8_0_rows4_and_dot4_bit_exact() {
+        for (rows, cols) in [(4usize, 256usize), (7, 512), (37, 256), (36, 672)] {
+            let rb = GgmlType::Q8_0.row_bytes(cols as u64);
+            let mut data = vec![0u8; rows * rb];
+            let mut st = 0x1234_5678u32;
+            let mut next = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); st };
+            for r in 0..rows {
+                for b in 0..rb / 34 {
+                    let o = r * rb + b * 34;
+                    let d = half::f16::from_f32(((next() >> 24) as f32 - 120.0) * 0.005).to_le_bytes();
+                    data[o..o + 2].copy_from_slice(&d);
+                    for j in 0..32 {
+                        data[o + 2 + j] = if r == 0 && b == 0 && j < 4 { (-128i8) as u8 } else { (next() >> 24) as u8 };
+                    }
+                }
+            }
+            let t = Tensor { data: &data, ty: GgmlType::Q8_0, cols, rows, scale: 1.25 };
+            let xq: Vec<Vec<Q8K>> = (0..5).map(|k| {
+                let x: Vec<f32> = (0..cols).map(|i| ((i * 17 + k * 31) % 97) as f32 * 0.29 - 14.0).collect();
+                quantize_q8k(&x)
+            }).collect();
+
+            if rb == 272 * xq[0].len() {
+                for r in (0..rows).step_by(4).filter(|&r| r + 4 <= rows) {
+                    let got4 = avx2::q8_rows4(&data[r * rb..(r + 4) * rb], rb, &xq[0]);
+                    for j in 0..4 {
+                        let want = dot_q8_0(&data[(r + j) * rb..(r + j + 1) * rb], &xq[0]);
+                        assert_eq!(got4[j].to_bits(), want.to_bits(), "q8_rows4 rows={rows} cols={cols} r={}", r + j);
+                    }
+                }
+            }
+            for r in 0..rows {
+                let got4 = avx2::dot4_q8_0(&data[r * rb..(r + 1) * rb], [&xq[0], &xq[1], &xq[2], &xq[3]]);
+                for k in 0..4 {
+                    let want = dot_q8_0(&data[r * rb..(r + 1) * rb], &xq[k]);
+                    assert_eq!(got4[k].to_bits(), want.to_bits(), "dot4_q8_0 rows={rows} cols={cols} r={r} k={k}");
+                }
+            }
+
+            let mut y = vec![0f32; rows];
+            matvec_q8k(&t, &xq[0], &mut y, avx2::dot_q8_0);
+            for r in 0..rows {
+                let want = dot_q8_0(&data[r * rb..(r + 1) * rb], &xq[0]) * t.scale;
+                assert_eq!(y[r].to_bits(), want.to_bits(), "matvec rows={rows} cols={cols} r={r}");
+            }
+
+            if !prefer_shared_int() {
+                for n in 1..=5 {
+                    let got = matmul_q8k(&t, &xq[..n], avx2::dot_q8_0);
+                    for k in 0..n {
+                        for r in 0..rows {
+                            let want = dot_q8_0(&data[r * rb..(r + 1) * rb], &xq[k]) * t.scale;
+                            assert_eq!(got[k][r].to_bits(), want.to_bits(), "matmul n={n} k={k} r={r} cols={cols}");
+                        }
+                    }
+                }
             }
         }
     }
