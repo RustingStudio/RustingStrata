@@ -1127,6 +1127,11 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
+                let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+                // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
+                // (the decode path tests the same conditions), and not with the KV window dropping positions.
+                let cpu_reads = !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
+                    && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
@@ -1134,9 +1139,9 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                    qsa: if qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok() {
+                    kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads)).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads)).collect::<anyhow::Result<_>>()?,
+                    qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
@@ -1303,8 +1308,8 @@ impl<'a> GpuModel<'a> {
                         kn: Some(lt(il, "nextn.hnorm.weight")?),
                         gate: None,
                         o: lt(il, "attn_output.weight")?,
-                        kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
-                        vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
+                        kc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2, crate::host_attn::on_host(il))).collect::<anyhow::Result<_>>()?,
+                        vc: (0..ns).map(|_| kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(ctx * eg_kv, ec.head_dim) * 2, crate::host_attn::on_host(il))).collect::<anyhow::Result<_>>()?,
                         qsa: None,
                         sink: None,
                     },
@@ -5758,7 +5763,10 @@ mod tests {
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
-/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
-fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
-    if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+/// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer. `cpu_reads`: the CPU
+/// decodes this layer's attention, so the cache must stay coherent with it; otherwise only the GPU reads it.
+fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize, cpu_reads: bool) -> anyhow::Result<Buf> {
+    if !crate::host_attn::on_host(il) { gpu.alloc(bytes) }
+    else if cpu_reads { gpu.alloc_host(bytes) }
+    else { gpu.alloc_host_gpu_reads(bytes) }
 }

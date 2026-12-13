@@ -24,9 +24,9 @@ pub const MEMCPY_D2H: c_int = 2;
 pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
+/// AMD-only: the GPU may cache these pages (no snooping); the CPU must not read them without a sync/refresh.
+pub const HOST_MALLOC_NONCOHERENT: u32 = 0x8000_0000;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
-/// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns.
-pub const HOST_REGISTER_MAPPED: u32 = 2;
 pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;
 pub const STREAM_NON_BLOCKING: u32 = 1;
