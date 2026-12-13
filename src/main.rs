@@ -1000,7 +1000,7 @@ impl Engine {
                     if let Some((min, max)) = auto.as_mut() {
                         let next = ((*max / 2) / 256 * 256).max(*min);
                         if next < *max {
-                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it)");
+                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
                             *max = next;
                             retried = true;
                         }
