@@ -171,6 +171,22 @@ moves in the same order, so the output is bit-identical (also checked on gfx1151
 rounds: decode +1.1 % after pp 512 and +2.0 % after pp 4096 (noise 0.4 %), prefill unchanged. The other
 `__shfl_xor_sync` sites (softmax, flash attention, the `quant8` groups, top-k) still use `ds_bpermute`.
 
+Decode with experts on the CPU leaves the GPU waiting in `moe_combine` until the worker's result is in. On gfx12 a
+kernel launched before the combine reads the next layer's dense weights in that wait (its hyper-connection read, then
+the mixer's projections, the first 48 MiB), one dword per 128-byte line, so they are in L2 and the 64 MB Infinity
+Cache when that layer's GEMVs run. It returns at once when every expert of the token is resident and stops when the
+worker's done flag shows up, so it does not delay the combine. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 2`, 6000 MB of expert
+slots, three rounds, decode against no prefetch (noise 0.6 %; prefill unchanged):
+
+| `STRATA_DENSE_PREFETCH` | decode after pp 512 | decode after pp 4096 |
+|---|---|---|
+| 48 (default) | +1.7 % | +2.3 % |
+| 64 | +2.0 % | +2.3 % |
+| 96 | +1.9 % | +2.2 % |
+
+The expert prefetch CUDA uses (`STRATA_MOE_PREFETCH`, the next token's predicted experts) stays off on HIP: as loads
+on the same stream it decoded 4.5-5.7 % slower.
+
 ## Run GigaChat 4 on a 16 GB card
 
 ```bash
@@ -389,6 +405,7 @@ Environment variables for tests and tuning.
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
 | `STRATA_HIP_DPP=0` | The warp reductions shuffle through `ds_bpermute` again instead of DPP and `v_permlanex16`. Same output, decode 1-2 % slower. |
+| `STRATA_DENSE_PREFETCH=N` | gfx12: MiB of the next layer's dense weights read while the combine waits for the CPU experts (default 48, `0` off). |
 | `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
 | `STRATA_KPROF=1` | Times every launch (no capture, one wait per launch) and prints the per-kernel table at exit. |
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |

@@ -1195,7 +1195,7 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch"].map(String::from));
     v
 }
 
@@ -2207,6 +2207,14 @@ impl Backend for Gpu {
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
+
+    fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }
+
+    /// One block per CU of 256 threads, one 128-byte line a thread a round (2 MiB a round).
+    fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
+        launch!(self, "dense_prefetch", cfg((2 * self.sms as u32, 1), 256, 0), mb, slots, kt as i32, step, ranges, nr as i32);
+        Ok(())
+    }
 
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
         let mut c = Self::grid(n);

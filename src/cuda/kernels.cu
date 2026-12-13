@@ -7418,6 +7418,41 @@ extern "C" __global__ void moe_prefetch(const int* ids, int k, const int* table,
 #endif
 }
 
+// Read the next layer's dense weights into L2 / the Infinity Cache while the GPU would wait for the CPU worker (HIP,
+// STRATA_DENSE_PREFETCH). Launched right before moe_combine on the same stream. A layer whose `kt` slots all hit
+// returns at once. Else each block touches one 128-byte line per thread for the ranges in `ranges` (nr pairs of
+// device address and byte length, in the order the next layer reads them), a round of gridDim.x * blockDim.x lines at a
+// time, and stops as soon as the worker's done flag (mb[16] == step[1]) shows up. A hint only: no output.
+#if STRATA_HIP
+extern "C" __global__ void dense_prefetch(const unsigned int* mb, const int* slots, int kt, const int* step,
+                                          const unsigned long long* ranges, int nr) {
+    __shared__ int go;
+    if (threadIdx.x == 0) {
+        int m = 0;
+        for (int j = 0; j < kt; j++) m |= slots[j] < 0;
+        go = m && ((volatile const unsigned int*)mb)[16] != (unsigned int)step[1];
+    }
+    __syncthreads();
+    if (!go) return;
+    unsigned int acc = 0;
+    const int per_round = gridDim.x * blockDim.x;
+    for (int r = 0; r < nr; r++) {
+        const char* p = (const char*)ranges[2 * r];
+        const long long lines = (long long)(ranges[2 * r + 1] >> 7);
+        for (long long base = 0; base < lines; base += per_round) {
+            // One poll of the host mailbox per round and block, not per thread.
+            if (threadIdx.x == 0) go = ((volatile const unsigned int*)mb)[16] != (unsigned int)step[1];
+            __syncthreads();
+            if (!go) { r = nr; break; }
+            long long i = base + blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < lines) acc ^= *(const unsigned int*)(p + (i << 7));
+            __syncthreads();
+        }
+    }
+    asm volatile("" ::"v"(acc));
+}
+#endif
+
 // x += sum_j w[j] ye[j] + sigmoid(sg) sh + cpu. If a slot missed, wait for the CPU worker's done flag first.
 // grid.y = token: x, ye, w, slots, sh, sg and the CPU result advance by one token's worth.
 extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w, int k, const float* sh,
