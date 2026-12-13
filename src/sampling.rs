@@ -45,10 +45,9 @@ pub struct Resolved {
     pub warning: Option<&'static str>,
 }
 
-/// The warning for a GGUF with no `general.sampling.temp` (or other sampling keys) and no `--temp` flag: the
-/// engine stays greedy, which a user who expected the model's own settings should hear once.
-pub const NO_DEFAULTS: &str = "warning: the GGUF has no general.sampling.* defaults; decoding is greedy (temp 0). \
-Pass --temp, --top-k and --top-p for sampling.";
+/// The note for a GGUF with no `general.sampling.temp` and no `--temp` flag: the engine stays greedy. Printed only with
+/// `STRATA_VERBOSE` (many GGUFs carry no sampling keys, and greedy is what such a run always did).
+pub const NO_DEFAULTS: &str = "the GGUF sets no sampling defaults: greedy unless --temp";
 
 /// The numeric GGUF value as an `f32`, also when it was stored as an integer; `None` for any other type.
 fn number(v: &Value) -> Option<f64> {

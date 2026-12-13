@@ -1097,11 +1097,15 @@ impl Engine {
             repeat: self.repeat_penalty, last_n: self.penalty_last_n }
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
-    /// say so once. A GGUF that sets no temperature warns: decoding then stays greedy unless a flag says otherwise.
+    /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2) decode greedily and
+    /// never read the sampler, so they print neither line.
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
-        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { say!("{line}"); }
+        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
     fn chunk(&self) -> usize {
         match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }

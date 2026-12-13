@@ -273,9 +273,11 @@ and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention
 
 The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,
 `penalty_repeat`, `penalty_last_n`); a flag given on the command line overrides its key, and a request field
-overrides both. Decoding is greedy only when the GGUF sets no `general.sampling.temp` and no `--temp` is given; the
-engine then warns that it has no sampling defaults and stays greedy. A bare `serve` on a model whose GGUF sets
-`temp` (Qwen4's sets 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily. The
+overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp` and no `--temp` is given (with
+`STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
+1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
+step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
+`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 uses them. The
 penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
 call.
 
