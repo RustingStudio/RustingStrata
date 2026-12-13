@@ -1,6 +1,7 @@
 // One subgroup routes one token: softmax over the n <= 32 * R logits at p[b ..] (lane holds i = lane + 32 r), top-k
 // (ties to the lower index), renormalized weights. Lane j < k gets the j-th expert's id and weight.
-const uint R = 16;
+// R = ceil(n / 32): the host passes 8 for up to 256 experts, which halves the registers the loops below hold (16 = up to 512).
+layout(constant_id = 1) const uint R = 16;
 void topk(F32 p, uint b, uint n, uint k, float extra_scale, uint lane, out int id, out float w, uint sigmoid) {
     float v[R];
     for (uint r = 0; r < R; r++) { uint i = lane + 32 * r; v[r] = i < n ? p.v[b + i] : -1.0 / 0.0; }
