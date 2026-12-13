@@ -2003,7 +2003,8 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
-    /// Interactive chat on stdin (greedy unless --temp; on the GPU each turn prefills only what follows the previous turn's messages).
+    /// Interactive chat on stdin (samples with the GGUF's general.sampling defaults, greedy if it has none or with
+    /// --temp 0; on the GPU each turn prefills only what follows the previous turn's messages).
     Chat {
         #[arg(long)]
         model: PathBuf,
@@ -2035,8 +2036,9 @@ enum Cmd {
         check: bool,
     },
     /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
-    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
-    /// greedy when left out. A request that
+    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored;
+    /// left out, the flags and then the GGUF's general.sampling defaults apply (greedy if neither sets a temperature).
+    /// A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
@@ -2231,7 +2233,7 @@ enum Cmd {
         #[arg(long)]
         models_dir: Option<PathBuf>,
     },
-    /// Text generation (greedy unless --temp).
+    /// Text generation (the GGUF's general.sampling defaults, greedy if it has none or with --temp 0).
     Generate {
         #[arg(long)]
         model: PathBuf,
