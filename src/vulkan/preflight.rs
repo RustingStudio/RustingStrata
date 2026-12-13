@@ -79,7 +79,7 @@ impl Vk {
             for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
                 let _ = self.0.pipeline(&mut st, "rms_norm", &[&[self.0.llama][..], &flags].concat());
             }
-            for name in ["swiglu_q", "quant_xq"] {
+            for name in ["swiglu_q", "quant_xq", "hc_write_norm", "hc_mix_q"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
             }
         }
