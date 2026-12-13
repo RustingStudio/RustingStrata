@@ -16,10 +16,11 @@ const LAZY_FIXED: usize = 32 << 20;
 
 /// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
 /// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
-/// (a Qwen4-35B-A3B part reaches 8192 columns: 44 MiB at a 4096-token chunk), and as much again for the MoE gate's copy.
+/// (the hyper-connection read of Qwen4-35B-A3B takes its `hc_n * n_embd` = 8192 columns: 44 MiB at a 4096-token chunk),
+/// and the MoE gate's copy of the routed experts' input, `n_embd` columns.
 fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
-    let cols = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
-    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) * 2
+    let cols = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
+    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
 }
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
@@ -1551,7 +1552,19 @@ impl<'a> GpuModel<'a> {
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
         let pf_extras = prefill::Scratch::extra_bytes(m, auto_cap.min(ctx));
-        let held = vram_margin.max(1536 << 20).max(att_reserve);
+        // Under an enforced margin the arena leaves room on top of it for the buffers made after it (a margin above
+        // `att_reserve` used to hide them there, and the check after the load then halved the chunk): the QSA scratch
+        // (`QsaBufs`: `sel` and `mask` are `qsa_reserve`, plus `score` and each slot's `ring` and `saved`), the int8
+        // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
+        // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
+        // backends that over-reserves a few MB.
+        let post_arena = if floor_on {
+            let (qsa, qsa_bufs) = if qsa_on {
+                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+            } else { (0, 0) };
+            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
+        } else { 0 };
+        let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
