@@ -298,7 +298,6 @@ pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
         1 => n * 17 / 32,
         2 | 4 | 6 => n * 9 / 32,
         7 => n * 11 / 32,
-        8 => n * 3 / 8,
         5 => {
             let hd = hd.max(1);
             3 * n / 16 + (n / hd) * hd.div_ceil(128)
