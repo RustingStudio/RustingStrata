@@ -215,10 +215,14 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
+    /// warp_sum uses the native subgroup add (spec constant FAST_SUM; on Intel).
+    fast_sum: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
+    /// Down experts and their combine in one dispatch (moe_down_combine): not on Intel, where moe_gemv_q + moe_combine is faster.
+    fuse_down: bool,
     /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
     /// deltanet subgroup size (32, or 16 on Intel; the kernel needs dk / (4 NC) lanes at most).
@@ -626,6 +630,8 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
+        let fuse_down = !intel;
+        let fast_sum = intel;
         let gemv_wgs = if intel { 128 } else { 0 };
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
@@ -633,7 +639,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, fast_sum, fuse_down, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -954,8 +960,9 @@ impl Inner {
             .chain([vk::SpecializationMapEntry::default().constant_id(15).offset(4 * n).size(4),
                     vk::SpecializationMapEntry::default().constant_id(16).offset(4 * n + 4).size(4),
                     vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n + 8).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4)]).collect();
-        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32)]).flat_map(|v| v.to_le_bytes()).collect();
+                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(17).offset(4 * n + 16).size(4)]).collect();
+        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32), &(self.fast_sum as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
@@ -1069,10 +1076,10 @@ impl Vk {
                 ("gemv_q", Some(14)) => "gemv_q:Q6_K",
                 ("gemv_q", Some(8)) => "gemv_q:Q8_0",
                 ("gemv_q", Some(18)) => "gemv_q:IQ3_XXS",
-                ("moe_gemv_q", Some(18)) => "moe_gemv_q:IQ3_XXS",
-                ("moe_gemv_q", Some(11)) => "moe_gemv_q:Q3_K",
-                ("moe_down_combine", Some(18)) => "moe_down_combine:IQ3_XXS",
-                ("moe_down_combine", Some(11)) => "moe_down_combine:Q3_K",
+                ("moe_gemv_q", Some(i)) | ("moe_down_combine", Some(i)) => {
+                    let n = GgmlType::from_u32(i).map_or(String::from("?"), |t| t.name().to_string());
+                    Box::leak(format!("{name}:{n}").into_boxed_str())
+                }
                 _ => name,
             };
             // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.
@@ -1624,6 +1631,12 @@ impl Backend for Vk {
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
     }
+    /// All `hc` streams of `nt` tokens in one dispatch (rows t * hc + s; each row sums as the per-stream calls do).
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        self.run("rms_norm", &[self.0.llama, 0, 0, 0, 1], [nt * hc, 1, 1], &[&x, &w, &out, &0u64, &(n as u32), &(n as u32), &(n as u32), &eps, &0u64, &0f64, &(hc as u32), &0u32, &0u64, &0u64, &0u64, &0u64, &0u64])?;
+        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
+        Ok(())
+    }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }
@@ -2007,7 +2020,7 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
@@ -2035,9 +2048,11 @@ impl Vk {
             self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
             self.1.addr()
         };
+        // Two tokens (an MTP verify step) share an expert in about one MoE call of five: the one-slot kernel reads it twice (the
+        // second read comes from the L2) and is faster than the deduplicating variant, which costs registers and two barriers.
         let max_nm = match max_dup.min(17) {
-            0 | 1 => 1u32,
-            2..=4 => 4,
+            0..=2 => 1u32,
+            3..=4 => 4,
             5..=8 => 8,
             _ => 17,
         };
