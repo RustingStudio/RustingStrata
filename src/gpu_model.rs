@@ -81,6 +81,7 @@ mod arena;
 mod host_share;
 mod prefill;
 pub mod pf_prof;
+pub mod rpc;
 
 use host_share::{HOST_BLOCKS, HostShare};
 
@@ -887,6 +888,9 @@ pub struct GpuModel<'a> {
     /// The part on the next device of a model split by layers (`load_split`): this part's hidden state goes to it
     /// through host memory, and the last part computes the logits. Public calls go to the first part.
     next: Option<Box<GpuModel<'a>>>,
+    /// Workers on other machines that run the layers before `first` (`--rpc`), in layer order. Only the first part
+    /// holds them: it sends the embeddings through them and goes on with their rows.
+    pub rpc: Vec<rpc::Remote>,
     /// The VRAM this part's load left free (`--vram-margin`): what `vram_reserve(None)` keeps free again.
     vram_margin: usize,
     /// The current slot (`load_slots`), whose state the other methods use, and the others' (entry `cur` is stale).
@@ -928,7 +932,7 @@ pub fn split_shares(spec: &str, n: usize) -> anyhow::Result<Vec<f64>> {
 }
 
 /// The ends of the layer ranges (after a leading 0) of `n` layers split in proportion to `share`.
-fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
+pub fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     let total: f64 = share.iter().sum();
     let (mut ends, mut acc) = (vec![0], 0.0);
     for f in share { acc += f; ends.push((acc / total * n as f64).round() as usize); }
@@ -1025,6 +1029,11 @@ impl<'a> GpuModel<'a> {
     /// `load_split_margins` with `--chunk dynamic`: `auto` is `(min, max)` tokens of the per-prompt prefill slab,
     /// which then shares its arena with the expert pools (see `pf_set`).
     pub fn load_split_auto(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_split_from(m, gpus, ctx, chunk, vram_margin, split, k, ns, auto, 0)
+    }
+
+    /// `load_split_auto` of the layers `start..` only (the ones before run on `--rpc` workers).
+    pub fn load_split_from(m: &'a Model<'a>, gpus: Vec<Box<dyn Backend>>, ctx: usize, chunk: usize, vram_margin: &[usize], split: Option<&[f64]>, k: usize, ns: usize, auto: Option<(usize, usize)>, start: usize) -> anyhow::Result<GpuModel<'a>> {
         ensure!(vram_margin.len() == gpus.len(), "{} VRAM margin(s) for {} device(s)", vram_margin.len(), gpus.len());
         ensure!(split.is_none_or(|s| s.len() == gpus.len()), "{} layer share(s) for {} device(s)", split.map_or(0, |s| s.len()), gpus.len());
         let n = m.cfg.n_layer;
@@ -1032,7 +1041,7 @@ impl<'a> GpuModel<'a> {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
             let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
-            return Self::load_part(m, g, ctx, chunk, margin, kk, 0..n, nn, auto);
+            return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1042,7 +1051,7 @@ impl<'a> GpuModel<'a> {
         let k = if gpus.len() > 1 && m.cfg.eagle3.is_some() { crate::say!("EAGLE3 draft head: not available with a multi-GPU layer split, decoding without drafts"); 0 }
             else if gpus.len() > 1 && m.cfg.dflash.is_some() { crate::say!("DFlash draft model: not available with a multi-GPU layer split, decoding without drafts"); 0 }
             else { k };
-        let ends = split_ends(&share, n);
+        let ends: Vec<usize> = split_ends(&share, n - start).into_iter().map(|e| e + start).collect();
         // The PLE layers share one history ring, which lives on one device.
         let ple: Vec<usize> = (0..n).filter(|&il| m.w.layer(il, "ple_key.weight").is_ok()).collect();
         let mut parts = vec![];
@@ -1079,6 +1088,12 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
+    }
+
+    /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1188,7 +1203,7 @@ impl<'a> GpuModel<'a> {
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
-        } else if std::env::var_os("STRATA_SPEC_SNAP").is_some() {
+        } else if snap {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
             0
@@ -1885,7 +1900,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1939,6 +1954,7 @@ impl<'a> GpuModel<'a> {
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
+        for r in &mut self.rpc { r.send(rpc::RESET, &[])?; }
         if let Some(n) = self.next.as_mut() { n.reset()?; }
         Ok(())
     }
@@ -2015,6 +2031,7 @@ impl<'a> GpuModel<'a> {
     /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
     pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        ensure!(self.rpc.is_empty(), "images do not work with --rpc");
         let r = self.prefill_image_body(p, embs, hashes, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
@@ -2263,7 +2280,7 @@ impl<'a> GpuModel<'a> {
         let s = self.cur;
         if self.windowed(s) { return Ok(()) }
         let e = match self.kv_need(s, upto) { Ok(()) => return Ok(()), Err(e) => e };
-        if !e.is::<KvNoRoom>() || self.next.is_some() { return Err(e) }
+        if !e.is::<KvNoRoom>() || self.next.is_some() || !self.rpc.is_empty() { return Err(e) }
         // The window drops the first positions, BOS and the system prompt with them: only when asked for.
         if !self.kv_window_on { return Err(e) }
         // Vulkan's QSA kernels have no window offset: a sparse-attention model there keeps the out-of-VRAM error.
@@ -2805,7 +2822,8 @@ impl<'a> GpuModel<'a> {
     /// Put the embeddings of `tokens` into `x` (repeated per hyper-connection stream) and their PLE input into "emb".
     fn put_embed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let hc = self.m.cfg.hc_n.max(1);
-        let emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect();
+        let mut emb: Vec<f32> = tokens.iter().flat_map(|&t| self.m.embed(t).repeat(hc)).collect();
+        for r in &mut self.rpc { r.step(self.pos, tokens.len(), &mut emb)?; }
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
@@ -2936,6 +2954,7 @@ impl<'a> GpuModel<'a> {
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
         self.saved_ids.clear();
+        for r in &mut self.rpc { r.send(rpc::SAVE_STATE, &[])?; }
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
         Ok(())
     }
@@ -3010,7 +3029,7 @@ impl<'a> GpuModel<'a> {
     /// `save_state` inside a reply (`row`: the hidden row of the last token fed). The state saved at the end of the
     /// history moves to the host stash first.
     fn save_reply_state(&mut self, row: usize) -> anyhow::Result<()> {
-        if !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
+        if self.rpc.is_empty() && !self.saved_ids.is_empty() && self.saved_pos == self.saved_ids.len() && self.saved_owner == self.owner {
             let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
             let mut p = Some(&mut *self);
             while let Some(q) = p {
@@ -3050,6 +3069,11 @@ impl<'a> GpuModel<'a> {
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
+        // ponytail: a worker's state has no host copy, so `--rpc` keeps no stash; the saved state is the prompt's.
+        if !self.rpc.is_empty() {
+            (self.saved_ids, self.saved_owner, self.sys) = (ids.to_vec(), self.owner, None);
+            return Ok(());
+        }
         if self.windowed(self.cur) {
             crate::detail!("stash: a windowed slot {} keeps no stash", self.cur);
             let mut p = Some(&mut *self);
@@ -3089,8 +3113,8 @@ impl<'a> GpuModel<'a> {
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
-        // A window's rows are not the positions of its ids.
-        if n == 0 || self.saved_pos != n || self.windowed(self.cur) {
+        // A window's rows are not the positions of its ids; a worker's state has no host copy.
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
@@ -3247,6 +3271,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
         ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
         ensure!(!path.is_dir(), "{}: is a directory", path.display());
         if let Some(parent) = path.parent()
@@ -3377,6 +3402,7 @@ impl<'a> GpuModel<'a> {
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
     /// the file size.
     pub fn save_slot(&mut self, s: usize, path: &std::path::Path) -> anyhow::Result<(usize, u64)> {
+        ensure!(self.rpc.is_empty(), "saving a slot does not work with --rpc");
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
         let pk = self.snapshot_saved(usize::MAX)?.context("the slot holds no cached prompt")?;
@@ -3390,6 +3416,7 @@ impl<'a> GpuModel<'a> {
     /// Make the state in `path` (`save_slot`) slot `s`'s saved state, owned by `owner`: the next prompt that
     /// continues it starts from there. Returns its tokens.
     pub fn restore_slot(&mut self, s: usize, path: &std::path::Path, owner: u64) -> anyhow::Result<usize> {
+        ensure!(self.rpc.is_empty(), "restoring a slot does not work with --rpc");
         ensure!(s < self.slots().max(1), "no slot {s}");
         let mut states = self.read_states(path)?.into_iter();
         let mut pk = states.next().context("no saved state in the file")?;
@@ -3458,8 +3485,10 @@ impl<'a> GpuModel<'a> {
         self.restore_state()
     }
 
+    /// Whether the model has recurrent layers, on this part or not: every part, and an `rpc-worker`, then takes
+    /// the same rollback path.
     fn has_delta(&self) -> bool {
-        self.parts().any(|p| p.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })))
+        self.m.cfg.layers.contains(&LayerKind::Delta)
     }
 
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
@@ -3478,6 +3507,7 @@ impl<'a> GpuModel<'a> {
         if !self.has_delta() {
             ensure!((1..=self.tmax()).contains(&keep) && start + keep <= self.pos, "rollback: keep {keep} of verify at {start}");
             self.pos = start + keep;
+            self.rpc_rollback(start, keep)?;
             if let Some(n) = self.next.as_mut() { n.rollback(start, keep)?; }
             return Ok(());
         }
@@ -3532,7 +3562,13 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = start + keep;
+        self.rpc_rollback(start, keep)?;
         if let Some(n) = self.next.as_mut() { n.rollback(start, keep)?; }
+        Ok(())
+    }
+
+    fn rpc_rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        for r in &mut self.rpc { r.send(rpc::ROLLBACK, &rpc::Body::new().u64(start as u64).u64(keep as u64).0)?; }
         Ok(())
     }
 
@@ -3587,6 +3623,7 @@ impl<'a> GpuModel<'a> {
             df.pos = self.pos;
             df.pend_ctx = 0;
         }
+        for r in &mut self.rpc { r.send(rpc::RESTORE_STATE, &[])?; }
         if let Some(n) = self.next.as_mut() { n.restore_state()?; }
         Ok(())
     }
@@ -3674,7 +3711,8 @@ impl<'a> GpuModel<'a> {
             }
         }
         flush()?;
-        if self.next.is_some() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
+        // A part without the head (one before another part, or an `rpc-worker`'s) leaves its rows in `x`.
+        if self.output.is_none() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
         let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);

@@ -621,6 +621,7 @@ cards run one after the other: one request gets more memory, not twice the speed
   prints the card of every index (`cuda device 1: ...` or `vulkan device 1: ...`).
 - The MTP head runs on the last device. EAGLE3 heads decode without drafts on a split.
 - `--backend hip` runs one device and refuses `--device 0,1`.
+- `--rpc HOST:PORT` runs the first layers on a GPU in another machine. See [RPC.md](RPC.md).
 - `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
   `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
 - AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to

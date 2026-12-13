@@ -495,6 +495,18 @@ impl Gguf {
         self.meta.get(key).with_context(|| format!("missing GGUF key {key}"))
     }
 
+    /// Total size of the model's files and a hash of their headers and sizes: two machines that compare these run
+    /// the same file without hashing gigabytes of weights.
+    pub fn header_hash(&self) -> (u64, u64) {
+        let (mut size, mut bytes) = (0u64, Vec::new());
+        for (m, off) in &self.files {
+            size += m.0.len() as u64;
+            bytes.extend_from_slice(&m.0[..*off]);
+            bytes.extend_from_slice(&(m.0.len() as u64).to_le_bytes());
+        }
+        (size, fnv1a64(&bytes))
+    }
+
     /// Raw bytes of a tensor. Panics on an unsupported type; `Weights::validate` checks types first.
     pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
         let ty = GgmlType::from_u32(t.ty).unwrap();
@@ -1042,6 +1054,16 @@ fn preload_ple_fits(mapped: u64, len: u64, budget: u64) -> bool {
 /// Pure gating predicate for `STRATA_PRELOAD_PLE`: enabled, local FS, and whole model + PLE shard fit in RAM budget.
 fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u64, budget: u64) -> bool {
     enabled && !on_net_fs && preload_ple_fits(mapped, len, budget)
+}
+
+/// FNV-1a, 64-bit: a stable hash (the std hasher is not stable across versions).
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 #[cfg(test)]
