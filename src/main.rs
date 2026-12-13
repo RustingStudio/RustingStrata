@@ -3095,7 +3095,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Connections are read on their own threads, so a client that is slow to send its request does not hold
             // up the others; complete requests run one at a time, in arrival order.
             let (tx, rx) = std::sync::mpsc::channel();
-            let open_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Counted, not just capped: a connection whose place is taken twice (an inline route that answers and
+            // falls through to the queue) would take the count below zero and leave every later request a 503. The
+            // count is logged instead, so the drift shows in the log while the cap still holds.
+            let open_conns = std::sync::Arc::new(serve::Conns::default());
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
@@ -3111,8 +3114,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
-                let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
+                let n = oc.load();
+                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load() == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
                 else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
@@ -3128,8 +3131,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     continue;
                 }
                 // ponytail: one cap on connections read or queued (each may hold an 8 MB body), not one per key.
-                if open_conns.fetch_add(1, Relaxed) >= max_waiting {
-                    open_conns.fetch_sub(1, Relaxed);
+                if open_conns.take() >= max_waiting {
+                    open_conns.release(i);
                     say!("request {i}: {max_waiting} requests already waiting, answered 503");
                     let b = json!({"error": {"message": "server busy, retry later", "type": "overloaded_error"}}).to_string();
                     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
@@ -3165,7 +3168,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                        oc.fetch_sub(1, Relaxed);
+                        oc.release(i);
                     };
                     // `--cors-origin`: every response head carries the CORS lines, and a browser's preflight is
                     // answered before the key check (it carries no key); the request after it still needs the key.
@@ -3173,7 +3176,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Ok(r) = &q && r.method == "OPTIONS" && serve::CORS_ORIGINS.get().is_some() {
                         let _ = serve::cors(&c);
                         let _ = write!(&c, "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", serve::cors_lines(&r.origin, &r.cors_headers));
-                        oc.fetch_sub(1, Relaxed);
+                        oc.release(i);
                         return;
                     }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
@@ -3181,7 +3184,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let (model, loading, slots, unloaded, name, max_context) = { let g = st.lock().unwrap();
                             (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded,
                              g.model.clone().unwrap_or_else(|| g.file.clone()), g.ctx) };
-                        let waiting = oc.load(Relaxed) - 1;
+                        let waiting = oc.load().saturating_sub(1);
                         // A model that `--auto-unload` freed still answers chats (after its load), so it is "ok".
                         return if unloaded { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
                             else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
@@ -3192,9 +3195,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if let Ok(r) = &q && r.method == "GET" && matches!(r.path.as_str(), "/api/stats" | "/metrics") && let k = k.read().unwrap().clone()
                         && (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin) {
                         if r.path == "/metrics" {
-                            let b = st.lock().unwrap().prometheus(oc.load(Relaxed) - 1, t0.elapsed().as_secs());
+                            let b = st.lock().unwrap().prometheus(oc.load().saturating_sub(1), t0.elapsed().as_secs());
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                            oc.fetch_sub(1, Relaxed);
+                            oc.release(i);
                             return;
                         }
                         let mut g = st.lock().unwrap();
@@ -3232,7 +3235,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 if status.starts_with('5') { say!("request {i}: {}", serde_json::from_slice::<serde_json::Value>(&b).unwrap_or_default()["error"]["message"].as_str().unwrap_or(status)); }
                                 let _ = write!(&c, "HTTP/1.1 {status}\r\n{head}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n", b.len(), cors = serve::cors(&c));
                                 let _ = c.write_all(&b);
-                                oc.fetch_sub(1, Relaxed);
+                                oc.release(i);
                                 return;
                             }
                             if route != "/api/mcp/call" { return reply(hub.list(r.method == "POST"), "200 OK"); }
@@ -3268,12 +3271,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             } else {
                                 let _ = c.shutdown(std::net::Shutdown::Write);
                             }
-                            oc.fetch_sub(1, Relaxed);
+                            oc.release(i);
                             return;
                         }
                         Ok(r) if r.method == "GET" && r.path == "/" && !no_webui && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{PAGE}", PAGE.len(), cors = serve::cors(&c));
-                            oc.fetch_sub(1, Relaxed);
+                            oc.release(i);
                             return;
                         }
                         // The KaTeX files of the page (math in replies), under /katex/ with the same checks as the page.
@@ -3283,7 +3286,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             && let Some((_, ty, b)) = serve::KATEX.iter().find(|&(n, _, _)| *n == file) => {
                             let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nCache-Control: max-age=31536000, immutable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
                             let _ = c.write_all(b);
-                            oc.fetch_sub(1, Relaxed);
+                            oc.release(i);
                             return;
                         }
                         Ok(_) if who.is_none() =>
@@ -3322,6 +3325,29 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             drop(state);
                             return reply(b, "200 OK");
                         }
+                        // gputaskman polls `GET /slots` between tasks; answered here from the model thread's snapshot
+                        // (`publish_slots`), so it does not queue behind the reply being generated and its timeout does
+                        // not abort the connection (WSAECONNABORTED 10053 / WSAECONNRESET 10054). The snapshot is taken
+                        // on the model thread, so its `is_processing` may be one request old while a reply runs. Under
+                        // `--parallel` the per-slot `held` state stays live there, so this route queues instead.
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/slots")
+                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                            let st = st.lock().unwrap();
+                            if st.loading || st.slot_list.is_empty() {
+                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
+                            }
+                            if host.parallel > 1 {
+                                drop(st);
+                                // Re-send the job for the reply itself: the connection thread must not answer here, or
+                                // the request would have to be handled twice.
+                                let _ = tx.send((c, q, i, None));
+                                return;
+                            }
+                            // The reply ends the arm: falling through would queue this connection a second time, and
+                            // `Serving::serve` would then take one place off `open_conns` for it as well (an underflow
+                            // that leaves the queue full for good).
+                            return reply(json!({"slots": st.slot_list, "n_slots": st.slot_list.len()}), "200 OK");
+                        }
                         _ => {}
                     }
                     // A customer key over `--max-per-key` is refused here, before it takes a place in the queue.
@@ -3332,7 +3358,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 say!("request {i}: {} already has {cap} requests open, answered 429", w.name);
                                 let b = json!({"error": {"message": format!("this key already has {cap} requests open, retry later"), "type": "rate_limit_error"}}).to_string();
                                 let _ = write!(&c, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                                oc.fetch_sub(1, Relaxed);
+                                oc.release(i);
                                 return;
                             }
                         },
@@ -3443,7 +3469,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) if w.is_none() && s.parked.lock().unwrap().is_some() => {
                         say!("loading {}: {e:#}", p.display());
                         let (mut c, ..) = s.parked.lock().unwrap().take().unwrap();
-                        s.waiting.fetch_sub(1, Relaxed);
+                        // This request took its place when its connection was accepted; here the load failed and the
+                        // reply ends it. Its index is not in scope, so the count only says which request it was.
+                        s.waiting.release(0);
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
@@ -4974,7 +5002,8 @@ struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: Stri
 struct Serving {
     /// Complete requests, with their key's place when `--max-per-key` counts it (freed once answered).
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<(TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::Hold>)>>,
-    waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The connections read or queued, given back once each when its reply is written.
+    waiting: std::sync::Arc<serve::Conns>,
     /// Set by SIGTERM.
     stop: &'static std::sync::atomic::AtomicBool,
     addr: String,
@@ -5061,7 +5090,7 @@ impl Serving {
             }
             let mut next = None;
             let res = handle(c, q, l.as_deref_mut(), e, self, i, &mut next);
-            self.waiting.fetch_sub(1, Relaxed);
+            self.waiting.release(i);
             if chat { last = Instant::now(); }
             if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
             if let Some(action) = next { return match action { Action::Load(p, w) => Next::Load(p, w), Action::Unload(w) => Next::Unload(w) }; }
@@ -5085,7 +5114,7 @@ impl Serving {
     }
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
-    fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load(Relaxed) == 0 }
+    fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load() == 0 }
     /// The model's name in `/v1/models` and the replies: `--alias`, else the file name without `.gguf`.
     fn name(&self, p: &Path) -> String { self.alias.clone().unwrap_or_else(|| stem(p)) }
     fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap()) }
@@ -5343,7 +5372,7 @@ impl Serving {
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
                                     .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
                                 drop((l, hold));
-                                self.waiting.fetch_sub(1, Relaxed);
+                                self.waiting.release(i);
                                 if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
                                 if let Some(action) = nx { queue_action(next, action); }
                                 if chat { *last.lock().unwrap() = Instant::now(); }
@@ -5655,10 +5684,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     Ok(next)
 }
 
-/// The side panel's device memory, expert cache and MTP counts.
+/// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
-        Runner::Gpu(g) => gpu_model_stats(g, s),
+        Runner::Gpu(g) => { gpu_model_stats(g, s); let none: &[bool] = &[]; publish_slots(g, s.busy, none, s); }
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
@@ -5693,6 +5722,23 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+}
+
+/// Publish every slot's llama-server record into the shared `Stats` (`slot_list`), read on the connection thread by
+/// `GET /slots`. Called on the model thread where the GPU state is owned, so the read never races a generation. The
+/// snapshot is taken between requests and at each request's end; a connection thread polling `/slots` mid-generation
+/// gets the last one (as `/api/stats` serves live counters while a reply runs, the slot detail is a snapshot).
+fn publish_slots(g: &GpuModel, busy: usize, held: &[bool], s: &mut serve::Stats) {
+    let ctx = g.ctx();
+    let n = g.slots();
+    s.slot_list = (0..n).map(|i| {
+        let (saved, owner) = g.slot_saved(i);
+        // Under `--parallel` a slot is busy while its owner holds it (`held`); at `--parallel 1` the single active
+        // slot is busy whenever a reply is in flight. gputaskman reads `is_processing` to know a slot is occupied.
+        let processing = if held.is_empty() { busy > 0 && i + 1 == n } else { held.get(i).copied().unwrap_or(false) };
+        serve::SlotSnapshot { id: i, n_ctx: ctx, is_processing: processing, n_ctx_processed: saved.len(),
+            n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
+    }).collect();
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -6580,6 +6626,43 @@ mod interface_tests {
         let args = super::interface_args(&mut &b"\n\nn\n\n"[..], models.clone(), 2).unwrap();
         assert_eq!(args, ["chat", "--model", "/m/a.gguf"]);
         assert!(super::interface_args(&mut &b"1\n"[..], models, 1).is_err(), "the input ended before the last answer");
+    }
+}
+
+#[cfg(test)]
+mod conns_tests {
+    use super::serve::Conns;
+
+    /// The connections count of `--max-waiting`: one place taken per connection, one given back per reply, so a
+    /// connection counted twice (`GET /slots` answering and falling through to the queue used to do that) costs a
+    /// request and a log line, not a permanent 503 for every request after it.
+    #[test]
+    fn one_place_is_given_back_per_connection() {
+        let c = Conns::default();
+        assert_eq!((c.take(), c.take(), c.take(), c.load()), (0, 1, 2, 3));
+        for i in 0..3 { c.release(i); }
+        assert_eq!(c.load(), 0);
+        // The next connection is counted from 0 again, so the cap is not full for good.
+        assert_eq!(c.take(), 0);
+    }
+
+    #[test]
+    fn a_place_given_back_twice_stops_at_zero() {
+        let c = Conns::default();
+        c.take();
+        c.release(1);
+        c.release(2);  // the double release of one connection
+        c.release(3);
+        assert_eq!(c.load(), 0, "the count does not wrap to usize::MAX");
+        assert_eq!(c.take(), 0, "the cap still accepts requests");
+    }
+
+    #[test]
+    fn the_count_is_taken_before_the_cap_refuses() {
+        let (c, cap) = (Conns::default(), 2);
+        // `take` returns the count before it, which is what the cap compares: 0 and 1 are under it.
+        let over = (0..=cap).filter(|_| c.take() >= cap).count();
+        assert_eq!((over, c.load()), (1, cap + 1));
     }
 }
 
