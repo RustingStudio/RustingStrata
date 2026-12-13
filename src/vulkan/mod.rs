@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -1979,6 +1980,21 @@ impl Backend for Vk {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("qsa_pool", &[], [t / 4 + 1, 1, 1], &[&ik, &ring, &pool, &w, &step, &Ts(ts, self.0.fp64), &(t as u32), &(n_rot as u32), &eps])
     }
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        ensure!(hd == 256, "Vulkan QSA gather: head_dim {hd} unsupported");
+        ensure!(nkv > 0 && nh % nkv == 0, "Vulkan QSA gather: {nh} heads on {nkv} KV heads");
+        let g = nh / nkv;
+        ensure!(matches!(g, 1 | 2 | 4 | 8 | 12 | 16), "Vulkan QSA gather: query group {g} unsupported");
+        ensure!(self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4, "Vulkan QSA gather: turbo K/V needs the rotated Q");
+        ensure!(!self.0.wave64, "Vulkan QSA gather: wave64 devices are not supported");
+        // 16 * 256 query values, four warp partials, 16 * 32 scores and three 16-word scalars.
+        let smem = (16 * 256 + 4 * 256 + 16 * 32 + 3 * 16) * 4;
+        ensure!(smem <= self.0.smem_limit as usize, "Vulkan QSA gather needs {smem} B of shared memory, {} allowed", self.0.smem_limit);
+        self.run("attn_prefill_gather", &[0, g as u32], [t, nkv, 1],
+            &[&q, &kc, &vc, &qg, &out, &step, &(nh as u32), &(nkv as u32), &scale, &sel, &(sst as u32)])
+    }
+    fn has_qsa_gather(&self) -> bool { !self.0.wave64 && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
         self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;

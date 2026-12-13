@@ -1,0 +1,136 @@
+#version 460
+// QSA gather prefill on Vulkan, after attn_prefill_gather in kernels.cu: one workgroup per
+// (query token, KV head). A query attends only the cells in its qsa_select cell-list row,
+// so the cost is flat in context depth instead of sweeping every key tile.
+//
+// This is the head_dim 256 / four-warp version. The query group G = nh / nkv is a
+// specialization constant, limited to the groups the caller's fit check allows.
+layout(local_size_x = 128) in;
+#include "common.glsl"
+
+layout(constant_id = 1) const uint G = 8;
+const uint HD = 256;
+const uint PER = 8;
+const uint C = 32;
+const uint W = 4;
+const uint J = 8;
+const uint MAXG = 16;
+
+layout(push_constant) uniform P {
+    F32 q;
+    U16 kc;
+    U16 vc;
+    F32 qg;
+    F32 o;
+    I32 step;
+    uint nh;
+    uint nkv;
+    float scale;
+    I32 sel;
+    uint sst;
+} p;
+
+shared float sq[MAXG * HD];
+shared float sacc[W * HD];
+shared float ss[MAXG * C];
+shared float sc[MAXG];
+shared float sm[MAXG];
+shared float sl[MAXG];
+
+void main() {
+    uint qi = gl_WorkGroupID.x;
+    uint kvh = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint w = WARP;
+    uint lane = LANE;
+
+    int n = p.sel.v[qi * p.sst];
+    bool dense = n < 0;
+    if (dense) n = p.step.v[0] + int(qi) + 1;
+
+    // All G query heads of this KV head, copied once.
+    for (uint i = tid; i < G * HD; i += 128u) {
+        sq[i] = p.q.v[(qi * p.nh + kvh * G) * HD + i];
+    }
+    if (tid < G) {
+        sm[tid] = -uintBitsToFloat(0xff800000u);
+        sl[tid] = 0.0;
+    }
+    barrier();
+
+    float acc[MAXG][PER];
+    for (uint i = 0; i < G; i++) {
+        for (uint d = 0; d < PER; d++) acc[i][d] = 0.0;
+    }
+
+    for (int c0 = 0; c0 < n; c0 += int(C)) {
+        // Each warp owns J cells of this 32-cell chunk. A lane owns PER dimensions.
+        float kf[J][PER];
+        for (uint j = 0; j < J; j++) {
+            int t = c0 + int(w * J + j);
+            for (uint d = 0; d < PER; d++) kf[j][d] = 0.0;
+            if (uint(t) < uint(n)) {
+                int cell = dense ? t : p.sel.v[qi * p.sst + 1 + t];
+                uint r = (uint(cell) * p.nkv + kvh) * HD + lane * PER;
+                for (uint d = 0; d < PER; d++) kf[j][d] = ldkv(p.kc, r + d, HD, KV_MODE);
+            }
+        }
+        for (uint j = 0; j < J; j++) {
+            int t = c0 + int(w * J + j);
+            for (uint i = 0; i < G; i++) {
+                float s = 0.0;
+                for (uint d = 0; d < PER; d++) s = fma(sq[i * HD + lane * PER + d], kf[j][d], s);
+                s = warp_sum(s);
+                if (lane == 0) ss[i * C + w * J + j] = uint(t) < uint(n) ? s * p.scale : -uintBitsToFloat(0xff800000u);
+            }
+        }
+        barrier();
+
+        // Online softmax over this chunk. Warp w owns heads w, w + W, ...
+        for (uint i = w; i < G; i += W) {
+            float si = sm[i];
+            float x = ss[i * C + lane];
+            float mn = max(si, warp_max(x));
+            float cs = si == -uintBitsToFloat(0xff800000u) ? 0.0 : expf_(si - mn);
+            float e = expf_(x - mn);
+            ss[i * C + lane] = e;
+            float l = sl[i] * cs + warp_sum(e);
+            if (lane == 0) {
+                sm[i] = mn;
+                sl[i] = l;
+                sc[i] = cs;
+            }
+        }
+        barrier();
+        for (uint i = 0; i < G; i++) {
+            for (uint d = 0; d < PER; d++) acc[i][d] *= sc[i];
+        }
+
+        for (uint j = 0; j < J; j++) {
+            int t = c0 + int(w * J + j);
+            if (uint(t) >= uint(n)) continue;
+            int cell = dense ? t : p.sel.v[qi * p.sst + 1 + t];
+            uint r = (uint(cell) * p.nkv + kvh) * HD + lane * PER;
+            float vf[PER];
+            for (uint d = 0; d < PER; d++) vf[d] = ldkv(p.vc, r + d, HD, VKV_MODE);
+            for (uint i = 0; i < G; i++) {
+                float e = ss[i * C + w * J + j];
+                for (uint d = 0; d < PER; d++) acc[i][d] = fma(e, vf[d], acc[i][d]);
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0; i < G; i++) {
+        for (uint d = 0; d < PER; d++) sacc[w * HD + lane * PER + d] = acc[i][d];
+        barrier();
+        float inv = sl[i] > 0.0 ? 1.0 / sl[i] : 0.0;
+        for (uint x = tid; x < HD; x += 128u) {
+            float o = sacc[x] + sacc[HD + x] + sacc[2u * HD + x] + sacc[3u * HD + x];
+            float gate = uint64_t(p.qg) == 0 ? 1.0
+                : sigmoid(p.qg.v[(qi * p.nh + kvh * G + i) * 2u * HD + HD + x]);
+            p.o.v[(qi * p.nh + kvh * G + i) * HD + x] = o * inv * gate;
+        }
+        barrier();
+    }
+}
