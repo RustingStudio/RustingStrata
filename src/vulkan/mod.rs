@@ -338,7 +338,7 @@ struct State {
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
-    prof: Option<(vk::QueryPool, Vec<&'static str>, HashMap<&'static str, (u64, usize)>)>,
+    prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -365,7 +365,7 @@ impl Drop for Inner {
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| **k != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
             eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
             for (n, (ticks, c)) in v {
                 let ns = *ticks as f64 * scale;
@@ -866,7 +866,7 @@ impl Inner {
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
                     if i > 0 && t[2 * i] >= t[2 * i - 1] {
-                        let g = tot.entry("_barrier_gap").or_default();
+                        let g = tot.entry("_barrier_gap".to_string()).or_default();
                         g.0 += t[2 * i] - t[2 * i - 1];
                         g.1 += 1;
                     }
@@ -1076,16 +1076,16 @@ impl Vk {
             };
             // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.
             let rd = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
-            let label: &'static str = match name {
+            let label: String = match name {
                 "gemv_q" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemv_q{ty} {}x{}", rd(52), rd(60)).into_boxed_str())
+                    format!("gemv_q{ty} {}x{}", rd(52), rd(60))
                 }
-                "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
-                _ => label,
+                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
+                _ => label.to_string(),
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
-            let label: &'static str = Box::leak(format!("{label} g{}", groups[0] * groups[1] * groups[2]).into_boxed_str());
+            let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }

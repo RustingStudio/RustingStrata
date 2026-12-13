@@ -69,7 +69,11 @@ impl Vk {
             // the Qwen3.5 / Qwen3-Next models) as the forward passes specialize them.
             for spec in [&[][..], &[0, 8]] { let _ = self.0.pipeline(&mut st, "moe_route", spec); }
             if let Ok((nc, sgs, _)) = self.delta_cfg(128, 128) {
-                for strided in [false, true] { let _ = self.0.pipeline(&mut st, "deltanet", &self.delta_spec(4, nc, sgs, strided)); }
+                // `(snapshot stride, strided)` as the forward passes ask: stride 1 (a decode step) and 4 (the snapshots of a
+                // prompt). The two differ in the key on every device that has a non-default `(nc, sgs)`, as Intel Arc has.
+                for (stride, strided) in [(1, false), (4, false), (4, true)] {
+                    let _ = self.0.pipeline(&mut st, "deltanet", &self.delta_spec(stride, nc, sgs, strided));
+                }
             }
             // rms_norm: (llama numerics, residual, RoPE, K/V store) as `rms_norm_q` and `rms_norm_rope_kv` pass them.
             for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
