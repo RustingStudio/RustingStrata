@@ -1,0 +1,77 @@
+#version 460
+// gemm_f_dp with a small per-invocation tile, after llama.cpp's mul_mm (see gemmi_mm.comp): a 128 position x 64 row workgroup
+// tile of 512 invocations, each computing 4 positions x 4 rows. Same push constants, grid, tile lists and activations, and per
+// output the same f16 products summed with fma in k order as gemm_f_dp: the same bits. No subgroup operation.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+const uint XM = 128, BK = 64, PW = (BK + 8) / 2;  // positions of a tile; smem pitch in words (2 halves each)
+shared uint xh[XM * PW], wh[64 * PW];
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+// W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of row tid / 8 (512 invocations: 64 rows x 8 parts).
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
+    uint sb = kb / 4, part = kb % 4, r = tid / 8, j = tid % 8;
+    float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sb * SBB, part * 8 + j, v);
+    [[unroll]] for (uint e = 0; e < 4; e++) wv[e] = h2(v[2 * e], v[2 * e + 1]);
+}
+void stw(uint tid, uint wv[4]) {
+    [[unroll]] for (uint e = 0; e < 4; e++) wh[(tid / 8) * PW + (tid % 8) * 4 + e] = wv[e];
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x, n0 = gl_WorkGroupID.x * 64, m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint64_t t = p.tiles.v[2 * gl_WorkGroupID.y + 1];
+        wt = U8(p.tiles.v[2 * gl_WorkGroupID.y]); m0 = uint(t); cnt = uint(t >> 32);
+    } else {
+        wt = U8(p.wd); m0 = gl_WorkGroupID.y * XM; cnt = min(XM, p.nd - m0);
+    }
+    load_tables();
+    uint tx = tid & 15, ty = tid >> 4;  // rows 4 tx .. 4 tx + 3, positions 4 ty .. 4 ty + 3
+    float acc[4][4];
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0;
+    // X: invocation converts 4 floats at column xc of rows tid / 16 + 32 q per step (xb: offsets in vec4, ~0 past cnt).
+    uint xc = (tid & 15) * 4, xb[XM / 32];
+    [[unroll]] for (uint q = 0; q < XM / 32; q++) {
+        uint r = (tid >> 4) + 32 * q;
+        xb[q] = r < cnt ? ((uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + r]) : m0 + r) * p.xs + xc) / 4 : ~0u;
+    }
+    uint wv[4];
+    ldw(wt, n0, 0, tid, wv);
+    stw(tid, wv);
+    for (uint kb = 0; kb < p.nk; kb++) {
+        [[unroll]] for (uint q = 0; q < XM / 32; q++) {
+            uint r = (tid >> 4) + 32 * q;
+            vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4] : vec4(0.0);
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));  // x past the f16 range is clamped, not made inf (inf * 0 would be NaN)
+            xh[r * PW + xc / 2] = h2(v.x, v.y); xh[r * PW + xc / 2 + 1] = h2(v.z, v.w);
+        }
+        barrier();
+        if (kb + 1 < p.nk) ldw(wt, n0, kb + 1, tid, wv);
+        if (ty * 4 < cnt) {
+            [[dont_unroll]] for (uint k = 0; k < BK / 2; k++) {
+                vec2 xv[4], wf[4];
+                [[unroll]] for (uint i = 0; i < 4; i++) xv[i] = unpackHalf2x16(xh[(ty * 4 + i) * PW + k]);
+                [[unroll]] for (uint j = 0; j < 4; j++) wf[j] = unpackHalf2x16(wh[(tx * 4 + j) * PW + k]);
+                [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++)
+                    acc[i][j] = fma(xv[i].y, wf[j].y, fma(xv[i].x, wf[j].x, acc[i][j]));
+            }
+        }
+        barrier();
+        if (kb + 1 < p.nk) stw(tid, wv);
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++)
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            uint r = ty * 4 + i, n = n0 + tx * 4 + j;
+            if (r >= cnt || n >= p.rows) continue;
+            uint o = (m0 + r) * p.ys + n;
+            float v = acc[i][j] * p.sc;
+            p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+        }
+}

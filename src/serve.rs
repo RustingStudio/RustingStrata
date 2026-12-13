@@ -855,6 +855,29 @@ impl ChatRequest {
     pub fn drop_sampling(&mut self) {
         (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
             self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+        (self.think_temperature, self.answer_temperature) = Default::default();
+    }
+
+    /// `serve --router`: forget the request's sampling fields for the flags (`temp`, `top_k`, ...) the router file set.
+    pub fn drop_sampling_of(&mut self, flags: &[String]) {
+        for f in flags {
+            match f.as_str() {
+                "temp" => self.temperature = None,
+                "think_temp" => self.think_temperature = None,
+                "answer_temp" => self.answer_temperature = None,
+                "top_k" => self.top_k = None,
+                "top_p" => self.top_p = None,
+                "min_p" => self.min_p = None,
+                "presence_penalty" => self.presence_penalty = None,
+                "frequency_penalty" => self.frequency_penalty = None,
+                "repeat_penalty" => self.repeat_penalty = None,
+                "penalty_last_n" => self.penalty_last_n = None,
+                "dry_multiplier" => self.dry_multiplier = None,
+                "dry_base" => self.dry_base = None,
+                "dry_allowed_length" => self.dry_allowed_length = None,
+                _ => {}
+            }
+        }
     }
 }
 
