@@ -71,25 +71,33 @@ fn q8_fast_enabled() -> bool {
     std::env::var_os("STRATA_HA_Q8_FAST").is_some_and(|v| v != "0")
 }
 
-/// (max, sum, acc[nh * hd] in `perm` order) of positions `p0..p1` for one token; `q` is in `perm` order.
-/// All `nt` tokens at once (each cache row is read once for all of them): `q` is [token][head][hd], token t sees
-/// positions up to `lim[t]`; results are [token][head].
-fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize, q8_fast: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+fn fast_q8_supported(a: &HostAttn) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if q8_fast && a.mode == 1 && a.hd == 256
+    return a.mode == 1 && a.hd == 256 && (1..=4).contains(&a.nt)
+        && a.nkv > 0 && a.nh % a.nkv == 0 && matches!(a.nh / a.nkv, 1 | 2 | 4 | 6 | 8)
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
-        && std::is_x86_feature_detected!("f16c")
-    {
-        let grp = a.nh / a.nkv;
+        && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = a; false }
+}
+
+/// (max, sum, acc[nh * hd] in `perm` order) of positions `p0..p1` for one token; `q` is in `perm` order.
+/// All `nt` tokens at once (each cache row is read once for all of them): `q` is [token][head][hd], token t sees
+/// positions up to `lim[t]`; results are [token][head within the tile]. Only the
+/// fast Q8 path takes a subset of the query heads.
+fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize, q8_fast: bool, heads: std::ops::Range<usize>) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    #[cfg(target_arch = "x86_64")]
+    if q8_fast && fast_q8_supported(a) {
+        let grp = (a.nh / a.nkv).min(heads.len());
         macro_rules! go8 { ($($g:literal),*; $($t:literal),*) => { go8!(@g [$($g),*] [$($t),*]) };
             (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go8!(@t $g $ts), )* _ => None } };
-            (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => Some(unsafe { avx2::chunk_q8::<$g, $t>(a, q, lim, p0, p1) }), )* _ => None } };
+            (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => Some(unsafe { avx2::chunk_q8::<$g, $t>(a, q, lim, p0, p1, heads) }), )* _ => None } };
         }
         if let Some(r) = go8!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = q8_fast;
+    let _ = (q8_fast, heads);
     #[cfg(target_arch = "x86_64")]
     if a.mode == 2 && a.hd % 32 == 0 && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
         let grp = a.nh / a.nkv;
@@ -313,7 +321,7 @@ static PROF: std::sync::Mutex<(u32, f64, usize, f64)> = std::sync::Mutex::new((0
 
 pub fn run(a: &HostAttn) {
     let t0 = std::time::Instant::now();
-    run_inner(a);
+    run_inner(a, pool(), q8_fast_enabled());
     if std::env::var_os("STRATA_HA_PROF").is_some() {
         let mut p = PROF.lock().unwrap();
         p.0 += 1; p.1 += t0.elapsed().as_secs_f64(); p.2 += a.nt;
@@ -336,26 +344,77 @@ fn pool() -> &'static rayon::ThreadPool {
     })
 }
 
-fn run_inner(a: &HostAttn) {
+/// Keep the 1024-position softmax boundaries fixed. When there are too few
+/// chunks to fill the pool, give each task a contiguous subset of query heads.
+/// Splitting within a KV group repeats dequantization. Use whole KV groups
+/// once there are enough chunks to occupy the workers, and skip splitting
+/// entirely for long contexts.
+fn q8_head_width(a: &HostAttn, n: usize, threads: usize) -> usize {
+    if threads < 2 || n * a.nt < 64 || a.nh < 2 { return a.nh; }
+    let chunks = n.div_ceil(CHUNK);
+    let grp = a.nh / a.nkv;
+    let max_tiles = if chunks * 2 < threads {
+        8
+    } else if chunks < threads {
+        4
+    } else if chunks < 2 * threads && chunks != threads {
+        2
+    } else {
+        return a.nh;
+    };
+    let target = a.nh.div_ceil(max_tiles).max(2);
+    for w in target..=a.nh {
+        if a.nh % w != 0 { continue; }
+        if w % grp == 0 || (grp % w == 0 && matches!(w, 2 | 4 | 6 | 8)) {
+            return w;
+        }
+    }
+    a.nh
+}
+
+fn run_inner(a: &HostAttn, workers: &rayon::ThreadPool, q8_fast: bool) {
     let (nh, hd, nt) = (a.nh, a.hd, a.nt);
     let lim: Vec<usize> = (0..nt).map(|t| unsafe { *(a.step as *const i32).add(2 * t) } as usize).collect();
     let q0 = unsafe { std::slice::from_raw_parts(a.q as *const f32, nt * nh * hd) };
-    let mut q = vec![0f32; nt * nh * hd];
-    for r in 0..nt * nh { for i in 0..hd { q[r * hd + perm(a.mode, i)] = q0[r * hd + i]; } }
+    // Only Q4 changes the order of components within a head.
+    let mut permuted;
+    let q = if a.mode == 2 {
+        permuted = vec![0f32; nt * nh * hd];
+        for r in 0..nt * nh { for i in 0..hd { permuted[r * hd + perm(a.mode, i)] = q0[r * hd + i]; } }
+        &permuted[..]
+    } else { q0 };
     let n = lim.iter().max().unwrap() + 1;
-    let q8_fast = q8_fast_enabled();
-    let parts: Vec<_> = pool().install(|| (0..n.div_ceil(CHUNK)).into_par_iter().map(|c| chunk(a, &q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), q8_fast)).collect());
+    let nc = n.div_ceil(CHUNK);
+    let width = if q8_fast && fast_q8_supported(a) {
+        q8_head_width(a, n, workers.current_num_threads())
+    } else { nh };
+    let groups = nh / width;
+    // Indexed collection keeps each head's position chunks in increasing
+    // order regardless of which worker finishes first.
+    let parts: Vec<_> = workers.install(|| (0..groups * nc).into_par_iter().map(|job| {
+        let c = job % nc;
+        let start = (job / nc) * width;
+        chunk(a, q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), q8_fast, start..start + width)
+    }).collect());
     let part = unsafe { std::slice::from_raw_parts_mut(a.part as *mut f32, nt * nh * (hd + 2)) };
     for r in 0..nt * nh {
-        let mm = parts.iter().map(|p| p.0[r]).fold(f32::NEG_INFINITY, f32::max);
+        let group = (r % nh) / width;
+        let row = (r / nh) * width + r % width;
+        let rows = &parts[group * nc..(group + 1) * nc];
+        let mm = rows.iter().map(|p| p.0[row]).fold(f32::NEG_INFINITY, f32::max);
         let o = &mut part[r * (hd + 2)..(r + 1) * (hd + 2)];
         o.fill(0.0);
         let mut l = 0.0;
-        for p in &parts {
-            if p.0[r] == f32::NEG_INFINITY { continue; }
-            let w = (p.0[r] - mm).exp();
-            l += p.1[r] * w;
-            for i in 0..hd { o[i] += p.2[r * hd + perm(a.mode, i)] * w; }
+        for p in rows {
+            if p.0[row] == f32::NEG_INFINITY { continue; }
+            let w = (p.0[row] - mm).exp();
+            l += p.1[row] * w;
+            let x = &p.2[row * hd..(row + 1) * hd];
+            if a.mode == 2 {
+                for i in 0..hd { o[i] += x[perm(a.mode, i)] * w; }
+            } else {
+                for (out, &v) in o[..hd].iter_mut().zip(x) { *out += v * w; }
+            }
         }
         o[hd] = mm;
         o[hd + 1] = l;
@@ -445,11 +504,64 @@ mod avx2 {
         }
     }
 
+    /// Keep the fast path's -88 cutoff and left-to-right sum. Computing
+    /// independent weights in a separate pass lets LLVM vectorize fexp.
+    #[inline(always)]
+    unsafe fn softmax_q8(s: &mut [f32]) -> (f32, f32, bool) {
+        unsafe {
+            // MAXPS takes the second operand for unordered inputs. Putting
+            // the running maximum there ignores NaNs like the scalar loop.
+            let mut lanes = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut blocks = s.chunks_exact(8);
+            for b in &mut blocks { lanes = _mm256_max_ps(_mm256_loadu_ps(b.as_ptr()), lanes); }
+            let mut maxima = [0.0; 8];
+            _mm256_storeu_ps(maxima.as_mut_ptr(), lanes);
+            let mut mh = f32::NEG_INFINITY;
+            for &v in maxima.iter().chain(blocks.remainder()) { if v > mh { mh = v; } }
+            // Among tied zeros the original loop kept the sign of the first.
+            if mh == 0.0 { mh = *s.iter().find(|&&v| v == 0.0).unwrap(); }
+            if mh == f32::NEG_INFINITY { s.fill(0.0); return (mh, 0.0, false); }
+            let mut sparse = false;
+            for x in s.iter_mut() {
+                let dx = *x - mh;
+                sparse |= dx < -88.0;
+                *x = if dx < -88.0 { 0.0 } else { fexp(dx) };
+            }
+            (mh, s.iter().copied().fold(0.0, |a, x| a + x), !sparse)
+        }
+    }
+
+    /// Two heads use the same 16 contiguous values. Each pass holds four
+    /// YMM accumulators per head and reuses each load across both heads.
+    /// `v` points to 16 aligned, dequantized rows of 256 floats. `w` and
+    /// `out` span two heads at strides of n and 256 respectively.
+    #[inline(always)]
+    unsafe fn value_pair(v: *const f32, w: *const f32, n: usize, out: *mut f32) {
+        unsafe {
+            for c in (0..256).step_by(32) {
+                let mut acc = [[_mm256_setzero_ps(); 4]; 2];
+                for r in 0..2 {
+                    for b in 0..4 { acc[r][b] = _mm256_loadu_ps(out.add(r * 256 + c + b * 8)); }
+                }
+                for j in 0..16 {
+                    let weights = [_mm256_set1_ps(*w.add(j)), _mm256_set1_ps(*w.add(n + j))];
+                    for b in 0..4 {
+                        let vals = _mm256_load_ps(v.add(j * 256 + c + b * 8));
+                        for r in 0..2 { acc[r][b] = _mm256_fmadd_ps(weights[r], vals, acc[r][b]); }
+                    }
+                }
+                for r in 0..2 {
+                    for b in 0..4 { _mm256_storeu_ps(out.add(r * 256 + c + b * 8), acc[r][b]); }
+                }
+            }
+        }
+    }
+
     /// AVX2+FMA+F16C q8 host-KV decode attention chunk for `hd == 256`.
     /// Uses 8-position K tiles (8 independent YMM accumulators hiding 4-cycle FMA latency and sharing each `q` load
     /// across 8 positions) and 16-position V tiles (8 YMM output accumulators kept in registers across all 16
     /// positions, cutting L1d output loads/stores by 16x and skipping exact-zero softmax weights). Each K/V cache
-    /// row is read from DRAM and dequantized once across all `T` tokens and `G` GQA heads.
+    /// row is shared across all `T` tokens and `G` query heads in this tile.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn chunk_q8<const G: usize, const T: usize>(
         a: &HostAttn,
@@ -457,26 +569,28 @@ mod avx2 {
         lim: &[usize],
         p0: usize,
         p1: usize,
+        heads: std::ops::Range<usize>,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (nh, nkv, hd) = (a.nh, a.nkv, 256usize);
+        // Output rows are local to this tile. The Q and KV strides always
+        // come from the original layout, including for the second token.
+        let (nh, nkv, hd) = (heads.len(), heads.len() / G, 256usize);
+        debug_assert!(heads.end <= a.nh && heads.start % G == 0 && nh % G == 0);
+        debug_assert!(heads.len() == G || G == a.nh / a.nkv);
+        let kv0 = heads.start / (a.nh / a.nkv);
         let rb = hd + hd / 16; // 272 bytes
         let n = p1 - p0;
         let rows = T * nh;
         let kc = a.kc as *const u8;
         let vc = a.vc as *const u8;
-        let qp = q.as_ptr();
+        let qp = unsafe { q.as_ptr().add(heads.start * hd) };
         let min_lim = lim.iter().copied().min().unwrap_or(0);
         let max_lim = lim.iter().copied().max().unwrap_or(0);
         let pe_all = p1.min(max_lim + 1);
-        // On full chunks (every token sees every position in p0..p1), K-scores overwrite 100% of `sc`,
-        // avoiding a dead NEG_INFINITY memset across up to 192 KiB per chunk.
-        let mut sc = if p1 <= min_lim + 1 {
-            let mut v = Vec::with_capacity(rows * n);
-            unsafe { v.set_len(rows * n); }
-            v
-        } else {
-            vec![f32::NEG_INFINITY; rows * n]
-        };
+        // Full chunks overwrite every score. For a causal tail, initialize
+        // the masked positions as well. Only expose initialized floats below.
+        let mut sc = Vec::<f32>::with_capacity(rows * n);
+        if p1 > min_lim + 1 { sc.resize(rows * n, f32::NEG_INFINITY); }
+        let scores = sc.as_mut_ptr();
 
         unsafe {
             // K-scores: direct register-only loop for T==1 (zero L1 store/load overhead);
@@ -488,12 +602,12 @@ mod avx2 {
                     let off = p - p0;
                     for g in 0..nkv {
                         if p + 4 < pe0 {
-                            let pf = kc.add(((p + 4) * nkv + g) * rb) as *const i8;
+                            let pf = kc.add(((p + 4) * a.nkv + kv0 + g) * rb) as *const i8;
                             _mm_prefetch(pf, _MM_HINT_T0);
                             _mm_prefetch(pf.add(128), _MM_HINT_T0);
                             _mm_prefetch(pf.add(256), _MM_HINT_T0);
                         }
-                        let r = kc.add((p * nkv + g) * rb);
+                        let r = kc.add((p * a.nkv + kv0 + g) * rb);
                         let d8 = _mm256_cvtph_ps(_mm_loadu_si128(r.add(256) as *const __m128i));
                         let mut ds = [0f32; 8];
                         _mm256_storeu_ps(ds.as_mut_ptr(), d8);
@@ -516,7 +630,7 @@ mod avx2 {
                             }
                         }
                         for h in 0..G {
-                            *sc.get_unchecked_mut((g * G + h) * n + off) = hsum256(acc[h]) * a.scale;
+                            *scores.add((g * G + h) * n + off) = hsum256(acc[h]) * a.scale;
                         }
                     }
                 }
@@ -527,13 +641,13 @@ mod avx2 {
                 let mut p = p0;
                 while p + 8 <= pe_all {
                     if p + 12 < pe_all {
-                        let pf = kc.add(((p + 12) * nkv + g) * rb) as *const i8;
+                        let pf = kc.add(((p + 12) * a.nkv + kv0 + g) * rb) as *const i8;
                         _mm_prefetch(pf, _MM_HINT_T0);
                         _mm_prefetch(pf.add(128), _MM_HINT_T0);
                         _mm_prefetch(pf.add(256), _MM_HINT_T0);
                     }
                     for j in 0..8 {
-                        deq_q8_256(kc.add(((p + j) * nkv + g) * rb), kbase.add(j * 256));
+                        deq_q8_256(kc.add(((p + j) * a.nkv + kv0 + g) * rb), kbase.add(j * 256));
                     }
                     let k0 = kbase as *const f32;
                     let k1 = kbase.add(256) as *const f32;
@@ -549,7 +663,7 @@ mod avx2 {
                         if p > lt { continue; }
                         for h in 0..G {
                             let row = t * nh + g * G + h;
-                            let qh = qp.add(row * 256);
+                            let qh = qp.add((t * a.nh + g * G + h) * 256);
                             let mut a0 = _mm256_setzero_ps();
                             let mut a1 = _mm256_setzero_ps();
                             let mut a2 = _mm256_setzero_ps();
@@ -571,7 +685,7 @@ mod avx2 {
                                 a7 = _mm256_fmadd_ps(qv, _mm256_load_ps(k7.add(c)), a7);
                                 c += 8;
                             }
-                            let dst = sc.as_mut_ptr().add(row * n + off);
+                            let dst = scores.add(row * n + off);
                             let vals = [
                                 hsum256(a0) * a.scale, hsum256(a1) * a.scale,
                                 hsum256(a2) * a.scale, hsum256(a3) * a.scale,
@@ -589,13 +703,13 @@ mod avx2 {
                 // Tail (< 8 positions)
                 while p < pe_all {
                     let off = p - p0;
-                    deq_q8_256(kc.add((p * nkv + g) * rb), kbase);
+                    deq_q8_256(kc.add((p * a.nkv + kv0 + g) * rb), kbase);
                     let kp = kbase as *const f32;
                     for t in 0..T {
                         if p > *lim.get_unchecked(t) { continue; }
                         for h in 0..G {
                             let row = t * nh + g * G + h;
-                            let qh = qp.add(row * 256);
+                            let qh = qp.add((t * a.nh + g * G + h) * 256);
                             let mut a0 = _mm256_setzero_ps();
                             let mut a1 = _mm256_setzero_ps();
                             let mut c = 0usize;
@@ -604,7 +718,7 @@ mod avx2 {
                                 a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh.add(c + 8)), _mm256_load_ps(kp.add(c + 8)), a1);
                                 c += 16;
                             }
-                            *sc.get_unchecked_mut(row * n + off) = hsum256(_mm256_add_ps(a0, a1)) * a.scale;
+                            *scores.add(row * n + off) = hsum256(_mm256_add_ps(a0, a1)) * a.scale;
                         }
                     }
                     p += 1;
@@ -612,27 +726,25 @@ mod avx2 {
             }
             }
 
+            // Every row is now initialized through n positions by the T == 1
+            // loop, the eight-position loop plus its tail, or the resize above.
+            sc.set_len(rows * n);
+
             // Fast softmax cutoff at -88.0 (< 6e-39 -> 0.0) so V accumulation skips cold DRAM rows
             // (opt-in via STRATA_HA_Q8_FAST; default chunk_generic uses fexp's -87.0 clamp).
+            let mut dense = true;
             let mut m = vec![f32::NEG_INFINITY; rows];
             let mut l = vec![0f32; rows];
             for r in 0..rows {
                 let s = &mut sc[r * n..(r + 1) * n];
-                let mut mh = f32::NEG_INFINITY;
-                for &v in s.iter() { if v > mh { mh = v; } }
-                m[r] = mh;
-                if mh == f32::NEG_INFINITY {
-                    s.fill(0.0);
-                    continue;
-                }
-                let mut sum = 0.0f32;
-                for x in s.iter_mut() {
-                    let dx = *x - mh;
-                    let w = if dx < -88.0 { 0.0 } else { fexp(dx) };
-                    *x = w;
-                    sum += w;
-                }
+                let valid = (lim[r / nh] + 1).saturating_sub(p0).min(n);
+                // Causal padding affects only the last tiles. Keep dense
+                // pairs available for the prefix shared by all tokens.
+                s[valid..].fill(0.0);
+                let (max, sum, all_active) = softmax_q8(&mut s[..valid]);
+                m[r] = max;
                 l[r] = sum;
+                dense &= all_active;
             }
 
             // V accumulation: 16-position tiles per KV group g (16 KiB L1d-resident), 8 YMM accumulators in registers.
@@ -645,6 +757,21 @@ mod avx2 {
                 let mut p = p0;
                 while p < pe_all {
                     let p_end = (p + 16).min(pe_all);
+
+                    // Only complete dense tiles can bypass the sparse gather.
+                    if dense && G % 2 == 0 && p_end <= min_lim + 1 && p_end - p == 16 {
+                        for j in 0..16 {
+                            deq_q8_256(vc.add(((p + j) * a.nkv + kv0 + g) * rb), vbase.add(j * 256));
+                        }
+                        for t in 0..T {
+                            for h in (0..G).step_by(2) {
+                                let row = t * nh + g * G + h;
+                                value_pair(vbase, sc.as_ptr().add(row * n + (p - p0)), n, outp.add(row * 256));
+                            }
+                        }
+                        p = p_end;
+                        continue;
+                    }
                     let mut n_act = 0usize;
                     for pp in p..p_end {
                         let off = pp - p0;
@@ -659,7 +786,7 @@ mod avx2 {
                             if any_nz { break; }
                         }
                         if any_nz {
-                            deq_q8_256(vc.add((pp * nkv + g) * rb), vbase.add(n_act * 256));
+                            deq_q8_256(vc.add((pp * a.nkv + kv0 + g) * rb), vbase.add(n_act * 256));
                             active_idx[n_act] = off;
                             n_act += 1;
                         }
@@ -753,6 +880,61 @@ mod tests {
     }
 
     #[test]
+    fn q8_head_tiles_preserve_all_rows_and_chunk_order() {
+        let (nh, nkv, hd, n) = (16, 2, 256, 2 * CHUNK + 11);
+        let kc = make_q8_cache(n, nkv, hd, 983);
+        let vc = make_q8_cache(n, nkv, hd, 449);
+        let pool = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let one = pool(1);
+        for (nt, gain) in [(1, 0.03), (3, 0.03), (4, 4.0)] {
+            let q: Vec<f32> = (0..nt * nh * hd).map(|i| ((i * 73 % 127) as f32 - 63.0) * gain).collect();
+            // Some tokens end in the previous chunk. Exercise the case where
+            // the entire last chunk of a particular row is masked.
+            let step: Vec<i32> = (0..nt).flat_map(|t| [(n - 1 - 17 * (nt - t - 1)) as i32, 0]).collect();
+            let mut out = vec![0f32; nt * nh * (hd + 2)];
+            let a = HostAttn {
+                q: q.as_ptr() as usize, step: step.as_ptr() as usize, part: out.as_mut_ptr() as usize,
+                kc: kc.as_ptr() as usize, vc: vc.as_ptr() as usize,
+                nh, nkv, hd, nt, scale: 1.0 / 16.0, mode: 1,
+            };
+            if !fast_q8_supported(&a) { return; }
+            run_inner(&a, &one, true);
+            let reference: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+            for (threads, width) in [(2, 8), (4, 4), (8, 2)] {
+                assert_eq!(q8_head_width(&a, n, threads), width);
+                out.fill(f32::NAN);
+                run_inner(&a, &pool(threads), true);
+                for (row, (actual, &expected)) in out.iter().zip(&reference).enumerate() {
+                    assert_eq!(actual.to_bits(), expected, "nt={nt}, width={width}, index={row}");
+                }
+            }
+        }
+        // Also verify generalized head tiling on (32, 8) and (24, 4) GQA shapes.
+        for (nh, nkv, exp_widths) in [(32usize, 8usize, [(2usize, 16usize), (4, 8), (8, 4)]), (24, 4, [(2, 12), (4, 6), (8, 6)])] {
+            let kc = make_q8_cache(n, nkv, hd, 313);
+            let vc = make_q8_cache(n, nkv, hd, 719);
+            let q: Vec<f32> = (0..3 * nh * hd).map(|i| ((i * 53 % 113) as f32 - 56.0) * 0.03).collect();
+            let step: Vec<i32> = (0..3).flat_map(|t| [(n - 1 - 11 * (2 - t)) as i32, 0]).collect();
+            let mut out = vec![0f32; 3 * nh * (hd + 2)];
+            let a = HostAttn {
+                q: q.as_ptr() as usize, step: step.as_ptr() as usize, part: out.as_mut_ptr() as usize,
+                kc: kc.as_ptr() as usize, vc: vc.as_ptr() as usize,
+                nh, nkv, hd, nt: 3, scale: 1.0 / 16.0, mode: 1,
+            };
+            run_inner(&a, &one, true);
+            let reference: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+            for (threads, width) in exp_widths {
+                assert_eq!(q8_head_width(&a, n, threads), width, "nh={nh} nkv={nkv} threads={threads}");
+                out.fill(f32::NAN);
+                run_inner(&a, &pool(threads), true);
+                for (row, (actual, &expected)) in out.iter().zip(&reference).enumerate() {
+                    assert_eq!(actual.to_bits(), expected, "nh={nh} nkv={nkv} width={width} index={row}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn avx2_q8_matches_generic_all_t() {
         #[cfg(target_arch = "x86_64")]
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c")) {
@@ -774,14 +956,14 @@ mod tests {
             };
             let (m0, l0, o0) = chunk_generic(&a, &q, &lim, 0, n);
             // Default (`q8_fast = false`) stays bit-exact with `chunk_generic`.
-            let (m_def, l_def, o_def) = chunk(&a, &q, &lim, 0, n, false);
+            let (m_def, l_def, o_def) = chunk(&a, &q, &lim, 0, n, false, 0..a.nh);
             assert_eq!(m0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), m_def.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             assert_eq!(l0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), l_def.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             assert_eq!(o0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), o_def.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
             // Opt-in fast AVX2 path (`q8_fast = true`) matches within FP rounding on both full and partial chunks.
             for (p0, p1) in [(0usize, 128usize), (0, n)] {
                 let (m0, l0, o0) = chunk_generic(&a, &q, &lim, p0, p1);
-                let (m1, l1, o1) = chunk(&a, &q, &lim, p0, p1, true);
+                let (m1, l1, o1) = chunk(&a, &q, &lim, p0, p1, true, 0..a.nh);
                 assert_eq!(m0.len(), m1.len());
                 assert_eq!(l0.len(), l1.len());
                 assert_eq!(o0.len(), o1.len());
@@ -819,10 +1001,10 @@ mod tests {
             }
             let ms_gen = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
 
-            let _ = pool().install(|| (0..n.div_ceil(CHUNK)).into_par_iter().map(|c| chunk(&a, &q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), true)).collect::<Vec<_>>());
+            let _ = pool().install(|| (0..n.div_ceil(CHUNK)).into_par_iter().map(|c| chunk(&a, &q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), true, 0..a.nh)).collect::<Vec<_>>());
             let t1 = std::time::Instant::now();
             for _ in 0..5 {
-                let _ = pool().install(|| (0..n.div_ceil(CHUNK)).into_par_iter().map(|c| chunk(&a, &q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), true)).collect::<Vec<_>>());
+                let _ = pool().install(|| (0..n.div_ceil(CHUNK)).into_par_iter().map(|c| chunk(&a, &q, &lim, c * CHUNK, ((c + 1) * CHUNK).min(n), true, 0..a.nh)).collect::<Vec<_>>());
             }
             let ms_avx = t1.elapsed().as_secs_f64() * 1e3 / 5.0;
             println!("host_attn q8 129K nt={nt}: generic={ms_gen:.2} ms | avx2={ms_avx:.2} ms | speedup={:.2}x", ms_gen / ms_avx);
