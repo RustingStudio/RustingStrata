@@ -10,6 +10,9 @@
 layout(constant_id = 14) const bool W64 = false;
 // 1 on AMD devices (including wave32 RADV) so quantizer reciprocals use exact double division.
 layout(constant_id = 13) const bool RCP_D = false;
+// 1 where the native subgroup reduction beats the shuffle butterfly (Intel: every subgroupShuffleXor is an indirect register read, about
+// 12 instructions): warp_sum then adds in the device's own order, a few ulp off the CUDA butterfly (KLD against llama.cpp unchanged).
+layout(constant_id = 17) const bool FAST_SUM = false;
 #define LANE (W64 ? (gl_SubgroupInvocationID & 31u) : gl_SubgroupInvocationID)
 #define WARP (W64 ? (gl_SubgroupID * (gl_SubgroupSize / 32u) + gl_SubgroupInvocationID / 32u) : gl_SubgroupID)
 #define NWARPS ((gl_WorkGroupSize.x + 31u) / 32u)
@@ -81,8 +84,10 @@ float log1p_(float a) {
 float softplus(float x) { return x > 20.0 ? x : log1p_(expf_(x)); }
 
 // Reductions over each logical 32-lane warp, including either half of a 64-lane subgroup.
-uint warp_max_uint(uint v) { for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
-uint warp_min_uint(uint v) { for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
+// Integer extrema do not depend on the order, so the native reduction (one instruction, not five dependent shuffles)
+// gives the same bits; with 64 lanes a warp is half a subgroup, which only the butterfly covers.
+uint warp_max_uint(uint v) { if (!W64) return subgroupMax(v); for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
+uint warp_min_uint(uint v) { if (!W64) return subgroupMin(v); for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
 uint warp_scan(uint v) {
     uint lane = gl_SubgroupInvocationID & 31u, base = gl_SubgroupInvocationID & ~31u;
     for (uint o = 1; o < 32; o <<= 1) { uint x = subgroupShuffle(v, base + (lane >= o ? lane - o : lane)); if (lane >= o) v += x; }
@@ -90,7 +95,7 @@ uint warp_scan(uint v) {
 }
 
 // Sums, maxima and minima over a subgroup of 32 in the butterfly order of CUDA warp_sum / warp_max.
-float warp_sum(float v) { for (uint o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
+float warp_sum(float v) { if (FAST_SUM && !W64) return subgroupAdd(v); for (uint o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
 float warp_max(float v) { for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o)); return v; }
 float warp_min(float v) { for (uint o = 16; o > 0; o >>= 1) v = min(v, subgroupShuffleXor(v, o)); return v; }
 
