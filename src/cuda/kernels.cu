@@ -22,6 +22,18 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
+#if STRATA_HIP
+// HIP: the xor reductions are written out (offsets 16, 8, 4, 2, 1, the CUDA loops' order) so xor_lanes<M> gets its mask
+// as a template argument: DPP / v_permlanex16 instead of ds_bpermute, and no runtime dispatch.
+#define STRATA_XOR_REDUCE(T, v, OP) \
+    v = OP(v, xor_lanes<16>(v)); v = OP(v, xor_lanes<8>(v)); v = OP(v, xor_lanes<4>(v)); v = OP(v, xor_lanes<2>(v)); v = OP(v, xor_lanes<1>(v))
+#define STRATA_ADD(a, b) ((a) + (b))
+__device__ __forceinline__ float warp_sum(float v) { STRATA_XOR_REDUCE(float, v, STRATA_ADD); return v; }
+__device__ __forceinline__ float warp_max(float v) { STRATA_XOR_REDUCE(float, v, fmaxf); return v; }
+__device__ __forceinline__ unsigned warp_max_u(unsigned v) { STRATA_XOR_REDUCE(unsigned, v, max); return v; }
+__device__ __forceinline__ unsigned warp_min_u(unsigned v) { STRATA_XOR_REDUCE(unsigned, v, min); return v; }
+__device__ __forceinline__ float warp_min(float v) { STRATA_XOR_REDUCE(float, v, fminf); return v; }
+#else
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
     return v;
@@ -39,6 +51,7 @@ __device__ __forceinline__ unsigned warp_min_u(unsigned v) {
     for (int o = 16; o > 0; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffff, v, o));
     return v;
 }
+#endif
 // Sum over the whole block; every thread gets the result. blockDim.x must be a multiple of 32.
 __device__ float block_sum(float v) {
     __shared__ float s[32];
@@ -5067,10 +5080,12 @@ template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, i
     }
 }
 #endif
+#if !STRATA_HIP
 __device__ __forceinline__ float warp_min(float v) {
     for (int o = 16; o > 0; o >>= 1) v = fminf(v, __shfl_xor_sync(0xffffffff, v, o));
     return v;
 }
+#endif
 // One value into the cache at value offset e. M is this half's cache mode; BITS matters only for turbo modes.
 template <int M, int BITS = TQ_KBITS>
 __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
@@ -5377,20 +5392,34 @@ __device__ __forceinline__ float hraw(const unsigned* r, int d) { return h2f((u1
 // Sum v[0 .. N) over the warp; lane l returns the sum of v[l / (32 / N)]. Lanes trade halves of v instead of
 // reducing each value alone: 31 shuffles for N = 32 instead of 160. Recursion on the half size S keeps every
 // index constant, so v stays in registers.
+#if STRATA_HIP
+template <int O> __device__ __forceinline__ float xor_sum_down(float r) {
+    if constexpr (O >= 1) { r += xor_lanes<O>(r); return xor_sum_down<O / 2>(r); }
+    return r;
+}
+#endif
 template <int N, int S = N / 2> __device__ __forceinline__ float warp_sum_scatter(float* v) {
     if constexpr (S >= 1) {
         bool hi = threadIdx.x & (S * 32 / N);
 #pragma unroll
         for (int i = 0; i < S; i++) {
             float keep = hi ? v[i + S] : v[i], send = hi ? v[i] : v[i + S];
+#if STRATA_HIP
+            v[i] = keep + xor_lanes<S * 32 / N>(send);
+#else
             v[i] = keep + __shfl_xor_sync(0xffffffff, send, S * 32 / N);
+#endif
         }
         return warp_sum_scatter<N, S / 2>(v);
     } else {
         float r = v[0];
+#if STRATA_HIP
+        return xor_sum_down<16 / N>(r);
+#else
 #pragma unroll
         for (int o = 16 / N; o >= 1; o /= 2) r += __shfl_xor_sync(0xffffffff, r, o);
         return r;
+#endif
     }
 }
 
