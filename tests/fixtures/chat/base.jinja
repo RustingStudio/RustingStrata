@@ -1,0 +1,33 @@
+{#- A small hand-written template that uses what HF templates commonly use. -#}
+{{- bos_token }}
+{%- set ns = namespace(sys='') %}
+{%- if messages[0].role == 'system' %}
+    {%- set ns.sys = messages[0].content.strip() %}
+    {%- set messages = messages[1:] %}
+{%- endif %}
+{%- if strftime_now('%Y-%m-%d %H:%M:%S %b %B %%')|length < 26 %}{{- raise_exception('bad date') }}{% endif %}
+{%- if ns.sys %}
+{{- 'System: ' + ns.sys + '\n' }}
+{%- endif %}
+{%- if tools %}
+{%- for t in tools %}
+{{- 'Tool: ' + {'name': t.function.name, 'n': loop.index} | tojson + '\n' }}
+{%- endfor %}
+{%- endif %}
+{%- for m in messages %}
+    {%- if m.role not in ['user', 'assistant'] %}
+        {{- raise_exception('unknown role ' + m.role) }}
+    {%- endif %}
+    {%- set name = 'User' if m.role == 'user' else 'Bot' %}
+    {%- if m.content.startswith('/') %}
+{{- name + ' (command): ' + m.content.split(' ')[0] + '\n' }}
+    {%- else %}
+{{- name + ': ' + m.content | trim + '\n' }}
+    {%- endif %}
+    {%- for k, v in (m.tool_calls or [{}])[0].items() if k == 'function' %}
+{{- 'Call: ' + v.name + ' ' + v.arguments | tojson + '\n' }}
+    {%- endfor %}
+    {%- if loop.last and add_generation_prompt %}
+{{- 'Bot:' }}
+    {%- endif %}
+{%- endfor %}

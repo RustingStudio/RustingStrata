@@ -301,6 +301,20 @@ the tokens of the reply, and not inside a tool call.
 0.99 (Inkling 2). Any other value stops the start. `none` turns thinking off. The levels act only on models whose
 template reads one. Qwen4 takes `xhigh`, `high` and `low`.
 
+### Chat template
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--chat-template FILE` | the model's | Builds the prompt with a Jinja template file (`chat` and `serve`), like llama.cpp's `--chat-template-file`. |
+| `--jinja` | off | Builds the prompt with the model's own template as written, instead of the built-in renderer. |
+
+Use `--chat-template` for a finetune's or base model's template, or your own edits. Tool calls and thinking still
+follow the model's own format, so a template that changes the tool-call format breaks tool calls. The template sees
+what llama.cpp gives it: `messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`, `enable_thinking`,
+`preserve_thinking` and `reasoning_effort`, plus `raise_exception` and `strftime_now` (UTC). An error in the template
+stops the start with the file and line. In `serve`, an error the template raises for a request gives `400`. Both
+flags work with the Qwen-family models only.
+
 ### Speed
 
 | Flag | Default | What it does |
@@ -515,7 +529,8 @@ reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":
   new text.
 - A prompt longer than the context gets `400` with `prompt is too long: N tokens, the limit is M (the request exceeds
   the available context size; raise --ctx)`. Agents such as Pi start their compaction on it.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`.
+- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`. See [Chat template](#chat-template)
+  to use another.
 - Inkling 2 with thinking off makes the reply start with the answer, except in a request that declares tools.
   Per-model thinking levels are in [MODELS.md](MODELS.md).
 - `POST /tokenize` takes `{"content": "text", "add_special": false, "with_pieces": false}` and gives

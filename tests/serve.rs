@@ -1,4 +1,4 @@
-use rusting_strata::chat::{Hold, Json, Msg, Template};
+use rusting_strata::chat::{Hold, Jinja, Json, Msg, Template};
 use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
 /// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
@@ -25,6 +25,95 @@ fn prompts_match_llama_cpp() {
             }
         }
     }
+}
+
+/// The fixture templates rendered by the Jinja engine (`--chat-template`) give llama.cpp's prompts exactly (one noted
+/// exception): this checks the context (messages, tools, calls, thinking) is the one llama.cpp passes.
+#[test]
+fn jinja_prompts_match_llama_cpp() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next", "minicpm5"] {
+        let src = read(&format!("{name}.jinja"));
+        let tpl = Template::detect(Some(&src));
+        // llama.cpp drops the BOS the template prints and adds it when tokenizing; MiniCPM5 asks for it.
+        let bos = if name == "minicpm5" { "<s>" } else { "" };
+        let j = Jinja::new(name, src, bos, "", !bos.is_empty()).unwrap();
+        let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
+        for (case, body) in &reqs {
+            // llama.cpp prints a list argument as its items run together and an object as nothing; we print both.
+            if case == "value_types" && name == "minicpm5" { continue }
+            let got = chat_request(body.dump().as_bytes()).and_then(|q| tpl.prompt(Some(&j), &q.messages, &q.tools, q.think.unwrap_or(false), false, true));
+            match want[case].as_str() {
+                Some(w) => assert_eq!(got.unwrap(), format!("{bos}{w}"), "{name} {case}"),
+                None => assert!(got.is_err(), "{name} {case} should be rejected"),
+            }
+        }
+    }
+}
+
+/// The chat templates of GGUFs on this machine, rendered by the Jinja engine, give the built-in renderer's prompt
+/// for the fixture requests. Skips the files that are missing.
+#[test]
+fn jinja_matches_builtin_on_gguf_templates() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let Json::Obj(reqs) = serde_json::from_str(&std::fs::read_to_string(format!("{dir}requests.json")).unwrap()).unwrap() else { panic!() };
+    let home = std::env::var("HOME").unwrap_or_default();
+    for path in [
+        format!("{home}/models/Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf"),
+        format!("{home}/models/Qwen3-0.6B-Q8_0.gguf"),
+        "/mnt/ollama/models/bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf".into(),
+    ] {
+        let Ok(g) = rusting_strata::gguf::Gguf::open(std::path::Path::new(&path)) else { continue };
+        let Some(src) = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()) else { continue };
+        let tpl = Template::detect(Some(src));
+        let j = Jinja::new(&path, src.into(), "", "", false).unwrap();
+        for (case, body) in &reqs {
+            // The built-in renderer keeps a later system message that Qwen's template drops or refuses.
+            if case == "two_systems" { continue }
+            let Ok(q) = chat_request(body.dump().as_bytes()) else { continue };
+            // Qwen4's template keeps a `<think>` block written into a reply's content; the built-in one moves it out.
+            if matches!(tpl, Template::Qwen4 { .. }) && q.messages.iter().any(|m| m.content.contains("</think>")) { continue }
+            for (think, preserve, effort) in [(false, false, None), (true, false, None), (true, true, None), (true, false, Some("xhigh")), (true, true, Some("low")), (false, false, Some("off"))] {
+                // The built-in renderer keeps earlier think blocks for templates that have no `preserve_thinking`.
+                if preserve && !src.contains("preserve_thinking") { continue }
+                let (tpl, think) = tpl.with_effort(effort, Some(think));
+                let think = think.unwrap();
+                let want = tpl.render(&q.messages, &q.tools, think, preserve, true);
+                assert_eq!(tpl.prompt(Some(&j), &q.messages, &q.tools, think, preserve, true).unwrap(), want, "{path} {case} think={think} preserve={preserve} {effort:?}");
+                // A prefill: the reply is continued from the text of a last assistant message.
+                let mut msgs = q.messages.clone();
+                if msgs.last().is_some_and(|m| m.role == "assistant") { continue }
+                msgs.push(Msg::new("assistant", "Sure, the answer is"));
+                let want = tpl.render_open(&msgs, &q.tools, think, preserve).unwrap();
+                assert_eq!(tpl.prompt_open(Some(&j), &msgs, &q.tools, think, preserve).unwrap().unwrap(), want, "prefill {path} {case} think={think} preserve={preserve} {effort:?}");
+            }
+        }
+    }
+}
+
+/// A hand-written template: Python string and dict methods, namespace, slicing, dict-literal `tojson`, image marks
+/// passing through, `raise_exception`, and load errors that name the file and line.
+#[test]
+fn jinja_base_template() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let src = std::fs::read_to_string(format!("{dir}base.jinja")).unwrap();
+    let j = Jinja::new("base.jinja", src, "<s>", "</s>", true).unwrap();
+    let body = r#"{"messages": [{"role": "system", "content": " Be kind. "}, {"role": "user", "content": [{"type": "text", "text": "Look"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "f", "arguments": "{\"b\": 1.5, \"a\": [true, null]}"}}]},
+        {"role": "user", "content": "/help me"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}"#;
+    let q = chat_request(body.as_bytes()).unwrap();
+    let got = Template::Xml.prompt(Some(&j), &q.messages, &q.tools, true, false, true).unwrap();
+    let want = format!("<s>System: Be kind.\nTool: {{\"name\": \"f\", \"n\": 1}}\nUser: Look\n{}\nBot: \nCall: f {{\"b\": 1.5, \"a\": [true, null]}}\nUser (command): /help\nBot:", rusting_strata::chat::IMAGE_MARK);
+    assert_eq!(got, want);
+    let bad = [Msg::new("user", "hi"), Msg::new("tool", "x")];
+    let e = j.render(&bad, &[], true, false, None, true).unwrap_err().to_string();
+    assert!(e.contains("base.jinja") && e.contains("unknown role tool"), "{e}");
+    let e = Jinja::new("bad.jinja", "hi\n\n{% if x %}".into(), "", "", false).err().unwrap().to_string();
+    assert!(e.starts_with("chat template bad.jinja line 3"), "{e}");
 }
 
 #[test]
