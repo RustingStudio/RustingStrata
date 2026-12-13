@@ -860,6 +860,18 @@ fn per_key_holds() {
     assert!(open.lock().unwrap().is_empty());
 }
 
+#[test]
+fn slots_list_shows_a_customer_key_only_its_own_slots() {
+    use rusting_strata::serve::slots_for;
+    let v = serde_json::json!({"n_slots": 3, "slots": [{"id": 0, "owner": 0}, {"id": 1, "owner": 7}, {"id": 2, "owner": 9}]});
+    let ids = |v: serde_json::Value| v["slots"].as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let who = |id, admin| Who { name: String::new(), id, admin };
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(0, true)))), [0, 1, 2]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(7, false)))), [1]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(5, false)))), Vec::<u64>::new());
+    assert_eq!(ids(slots_for(v, None)), Vec::<u64>::new());
+}
+
 /// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
 #[test]
 fn serve_allows_configured_host_names() {

@@ -3723,7 +3723,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             let mut slots = st.slot_list.clone();
                             // One slot at `--parallel 1`: busy while a reply runs.
                             if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
-                            return reply(json!({"slots": slots, "n_slots": slots.len()}), "200 OK");
+                            return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
                         }
                         _ => {}
                     }
@@ -6573,7 +6573,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}})),
             };
-            match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
+            match res { Ok(v) => send(&mut w, "200 OK", serve::slots_for(v, Some(&who))), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
         }
         ("GET", "/api/download") => send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())),
         ("POST", "/api/download/cancel") => { s.dl.lock().unwrap().cancel = true; send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())) }

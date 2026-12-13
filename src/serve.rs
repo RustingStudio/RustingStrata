@@ -881,6 +881,15 @@ impl ChatRequest {
     }
 }
 
+/// `GET /slots` as `who` may see it: an admin key (or no keys at all) gets every slot, a customer key only the
+/// slots it owns, so it cannot read another key's owner id or cached prompt length.
+pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Value {
+    if who.is_some_and(|w| w.admin) { return v; }
+    let id = who.map_or(u64::MAX, |w| w.id);
+    if let Some(a) = v["slots"].as_array_mut() { a.retain(|x| x["owner"].as_u64() == Some(id)); }
+    v
+}
+
 /// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
 /// answer `GET /slots` without queueing behind an in-flight generation (gputaskman polls it; at `--parallel 1` the
 /// model thread is busy generating, so a `/slots` that enqueued would block until the reply finishes).
