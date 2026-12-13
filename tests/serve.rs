@@ -860,6 +860,18 @@ fn per_key_holds() {
     assert!(open.lock().unwrap().is_empty());
 }
 
+#[test]
+fn slots_list_shows_a_customer_key_only_its_own_slots() {
+    use rusting_strata::serve::slots_for;
+    let v = serde_json::json!({"n_slots": 3, "slots": [{"id": 0, "owner": 0}, {"id": 1, "owner": 7}, {"id": 2, "owner": 9}]});
+    let ids = |v: serde_json::Value| v["slots"].as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let who = |id, admin| Who { name: String::new(), id, admin };
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(0, true)))), [0, 1, 2]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(7, false)))), [1]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(5, false)))), Vec::<u64>::new());
+    assert_eq!(ids(slots_for(v, None)), Vec::<u64>::new());
+}
+
 /// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
 #[test]
 fn serve_allows_configured_host_names() {
@@ -1086,6 +1098,17 @@ fn serve_slot_save_restore() {
             let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
+            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            let list = {
+                let mut c = std::net::TcpStream::connect(&addr).unwrap();
+                write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut s = String::new();
+                c.read_to_string(&mut s).unwrap();
+                json(&s)
+            };
+            if list["n_slots"] != slots || !list["slots"].as_array().is_some_and(|a| a.iter().any(|x| x["n_cache_tokens"].as_u64() > Some(0))) {
+                return Err(format!("GET /slots after chat A: {list}"))
+            }
             let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
                 .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0)).ok_or("no slot saved A")?;
             let bad = post("/slots/0?action=restore", r#"{"filename":"../a.bin"}"#);
@@ -1933,4 +1956,91 @@ fn parses_vram_reserve() {
     for bad in [&br#"{"reserve_mib": -1}"#[..], br#"{"reserve_mib": 1.5}"#, br#"{"reserve_mib": "8000"}"#, br#"{"reserve_mib": true}"#, b"", b"not json"] {
         assert!(req(bad).is_err(), "{}", String::from_utf8_lossy(bad));
     }
+}
+
+/// `serve --router`: duplicate sections pointing to the same file via dot segments are refused, `/api/models`
+/// deduplicates routed models and reports each model's own `image` flag, and `/api/load` validates options against the
+/// target section's engine without registering a rejected `path`.
+#[test]
+fn serve_router_dedup_per_model_image_and_load_validation() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-serve-router-{}", std::process::id()));
+    let cfg = dir.join("cfg");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&cfg).unwrap();
+    for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
+
+    // Duplicate-file check must catch `..` aliases for the same file on disk.
+    let dup = cfg.join("dup.toml");
+    std::fs::write(&dup, "[one]\nmodel = '../a.gguf'\n[two]\nmodel = '../cfg/../a.gguf'\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--router"]).arg(&dup).arg("--models-dir").arg(&dir).output().unwrap();
+    assert!(!out.status.success(), "duplicate router file should be refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("one section per model file"), "{stderr}");
+
+    let router = cfg.join("router.toml");
+    std::fs::write(&router, format!(
+        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
+        dir.join("mmproj-fake.gguf").display()
+    )).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let key = "root-0123456789abcdef";
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--router"]).arg(&router)
+        .args(["--addr", &addr, "--api-key", key, "--models-dir"]).arg(&dir)
+        .arg("--mcp").arg(dir.join("mcp.json"))
+        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let req = |method: &str, path: &str, body: &str| -> (String, serde_json::Value) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), serde_json::from_str(body).unwrap_or_default())
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (st, v) = req("GET", "/api/models", "");
+        assert!(st.contains("200"), "{st} {v}");
+        let models = v["models"].as_array().unwrap();
+        let got: Vec<(&str, bool)> = models.iter()
+            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
+            .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(got, [("vision", true), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+
+        // Loading `big` (`device = [0, 1]`) with a 2-device `vram_margin` must validate against `big`'s engine
+        // (proceeding to the GGUF open -> 500, not 400 for 1 device).
+        let (st, v) = req("POST", "/api/load", r#"{"model":"big","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("500"), "expected big load validation to pass and fail opening dummy GGUF, got {st} {v}");
+
+        // Loading `vision` (`device = 0`) with a 2-device `vram_margin` must be rejected up front as 400.
+        let (st, v) = req("POST", "/api/load", r#"{"model":"vision","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("400"), "expected 400 for 2-device margin on 1-device vision section, got {st} {v}");
+
+        // Loading a routed file by its absolute `path` must still resolve to its routed section for validation and dedup.
+        let body = serde_json::json!({"path": dir.join("a.gguf"), "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("400"), "expected 400 for 2-device margin via absolute path to 1-device vision, got {st} {v}");
+        let body = serde_json::json!({"path": dir.join("b.gguf"), "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("500"), "expected path load of 2-device big to pass validation and hit dummy GGUF open, got {st} {v}");
+
+        // A rejected `options` payload alongside `path` must not register `path` in `/api/models`.
+        let far = std::env::temp_dir().join(format!("strata-serve-router-far-{}.gguf", std::process::id()));
+        std::fs::write(&far, b"GGUFjunk").unwrap();
+        let body = serde_json::json!({"path": far, "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("400"), "{st} {v}");
+        let (_, m) = req("GET", "/api/models", "");
+        assert!(!m["models"].as_array().unwrap().iter().any(|x| x["id"].as_str() == far.to_str()), "rejected load must not register path");
+        let (st, h) = req("GET", "/health", "");
+        assert!(st.contains("503") && h["status"] == "no model", "server must remain healthy: {st} {h}");
+        let _ = std::fs::remove_file(&far);
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
 }
