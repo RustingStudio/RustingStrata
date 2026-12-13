@@ -101,7 +101,7 @@ struct Engine {
     /// gives one per device in `--device` order, and `0:512,1:256` gives one per GPU index.
     #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
-    /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; greedy output unchanged, sampling keeps its distribution)
+    /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; sampling keeps its distribution, greedy output can differ at a near tie)
     /// [default: calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
     mtp: Option<usize>,

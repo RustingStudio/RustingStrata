@@ -4476,7 +4476,8 @@ impl<'a> GpuModel<'a> {
 
     /// Speculative decode with MTP or DFlash. `t` is the next token (picked from the last logits), predicted by hidden row `row`.
     /// Drafts `k` tokens after `t`, verifies [t, drafts..] in one forward and keeps the drafts up to the first one the
-    /// main model rejects (`rollback`). Greedy equals plain `step` decoding; sampling keeps the exact target distribution.
+    /// main model rejects (`rollback`). Greedy picks the target's argmax of the verify forward, which can differ from plain
+    /// `step` decoding at a near tie (other kernels, adaptive draft length); sampling keeps the exact target distribution.
     pub fn spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         if self.tail().dflash.is_some() {
             return self.dflash_spec_step(t, smp);
