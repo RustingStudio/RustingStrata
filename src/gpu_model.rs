@@ -667,10 +667,28 @@ struct MtpHead {
     use_short: std::cell::Cell<bool>,
 }
 
+fn parse_mtp_adapt_thresh(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.split(',').filter_map(|p| p.trim().parse::<u32>().ok());
+    Some((it.next()?, it.next()?))
+}
+
+fn graded_draft_len(k: usize, hits12: u32, hi: u32, mid: u32) -> usize {
+    if hits12 >= hi { k } else if hits12 >= mid { k.min(2) } else { 1 }
+}
+
 /// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
 /// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
+/// Optional `STRATA_MTP_ADAPT_THRESH=hi,mid` (e.g. `7,5`) enables a graded curve on partially-resident MTP runs:
+/// `hits12 >= hi` -> `k`, `hits12 >= mid` -> `k.min(2)`, else `1` (default `(11, 11)` matches prior behavior).
 fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
     if k <= 1 { return k; }
+    if partially_resident && !is_eagle {
+        static THRESH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        let (hi, mid) = *THRESH.get_or_init(|| {
+            std::env::var("STRATA_MTP_ADAPT_THRESH").ok().and_then(|s| parse_mtp_adapt_thresh(&s)).unwrap_or((11, 11))
+        });
+        return graded_draft_len(k, hits12, hi, mid);
+    }
     let low = if partially_resident {
         hits12 < if is_eagle { 7 } else { 11 }
     } else {
@@ -5660,7 +5678,7 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, DraftGate, GpuModel,
+        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
     use crate::gguf::Gguf;
@@ -5883,6 +5901,16 @@ mod tests {
         // Partial MoE, EAGLE3 keeps its own threshold.
         assert!(adaptive_pause_after_miss(3, 1, true, true));
         assert!(!adaptive_pause_after_miss(4, 1, true, true));
+        // Graded partial-MoE MTP thresholds: default (11, 11) matches prior cliff; (7, 5) steps k -> 2 -> 1.
+        assert_eq!(parse_mtp_adapt_thresh("7,5"), Some((7, 5)));
+        assert_eq!(parse_mtp_adapt_thresh("10, 8"), Some((10, 8)));
+        assert_eq!(parse_mtp_adapt_thresh("bad"), None);
+        assert_eq!(graded_draft_len(3, 11, 11, 11), 3);
+        assert_eq!(graded_draft_len(3, 10, 11, 11), 1);
+        assert_eq!(graded_draft_len(3, 7, 7, 5), 3);
+        assert_eq!(graded_draft_len(3, 6, 7, 5), 2);
+        assert_eq!(graded_draft_len(3, 5, 7, 5), 2);
+        assert_eq!(graded_draft_len(3, 4, 7, 5), 1);
     }
 
     #[test]
