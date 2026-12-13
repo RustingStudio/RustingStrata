@@ -218,9 +218,17 @@ pub fn serve_worker<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<
 /// One client's connection: its model lives until the client leaves.
 fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backend>>, opts: &WorkerOpts, mut s: TcpStream) -> anyhow::Result<()> {
     s.set_nodelay(true)?;
+    // A main machine that goes away without closing the connection (WiFi drop, sleep) is noticed in about a minute.
+    socket2::SockRef::from(&s).set_tcp_keepalive(&socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10)).with_retries(3))?;
+    // The first message comes soon; after it, main may stay idle for hours between requests.
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (mut gpu, mut g): (Option<Box<dyn Backend>>, Option<GpuModel<'a>>) = (None, None);
+    let mut first = true;
     let r = loop {
-        let (op, b) = match read_frame(&mut s) {
+        let f = read_frame(&mut s);
+        if std::mem::take(&mut first) { s.set_read_timeout(None)?; }
+        let (op, b) = match f {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
             Err(e) => break Err(e.into()),
