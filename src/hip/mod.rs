@@ -2752,8 +2752,7 @@ mod tests {
         // Cell lists of row r (position step0 + r): whole 4-cell blocks (the mask's granularity), ascending, up to
         // sst's 2052 cells; block 0 stays so no row has an empty list (qsa_select never writes one).
         let sst = 1 + 2052 + 4;
-        let nbs = ((step0 + t) / 4 + 1).div_ceil(32);
-        let mw = (nbs + 1).div_ceil(32);
+        let mw = (step0 + t).div_ceil(128);  // one mask word a 32 blocks of 4 cells
         let mut sel = vec![0i32; t * sst];
         for r in 0..t {
             let p = (step0 + r) as i32;
