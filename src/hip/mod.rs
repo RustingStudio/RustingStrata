@@ -28,12 +28,15 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
 /// `STRATA_KPROF`: wall time of every kernel launch (the stream is drained before and after it), summed by kernel
-/// name and launch shape and printed when the `Gpu` drops. Debugging only: no graphs, and every launch waits.
+/// name and launch shape and printed once, when the first `Gpu` drops (the table is all devices'). Debugging only: no
+/// graphs, and every launch waits.
 static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
 static KPROF_T: Mutex<std::collections::BTreeMap<String, (f64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn kprof_dump() {
-    let t = KPROF_T.lock().unwrap();
+    // Taken out, so the next device to drop finds it empty and does not print the same table again.
+    let t = std::mem::take(&mut *KPROF_T.lock().unwrap());
+    if t.is_empty() { return; }
     let mut v: Vec<_> = t.iter().collect();
     v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let tot: f64 = v.iter().map(|e| e.1.0).sum();
@@ -2135,7 +2138,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn hc_norm_xq(&self) -> bool { true }
+    // The norm quantizes each stream row of n on its own, so its rows are quant_xq's only when n is whole 32-blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
 
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
