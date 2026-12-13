@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::GpuModel};
+use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
@@ -261,6 +261,9 @@ struct Engine {
     /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
     #[arg(long)]
     split: Option<String>,
+    /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
+    #[arg(long, value_delimiter = ',')]
+    rpc: Vec<String>,
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
@@ -651,6 +654,9 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
+        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
+            anyhow::bail!("--rpc needs a Qwen-family model");
+        }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
@@ -994,17 +1000,26 @@ impl Engine {
         } else {
             unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
         }
-        // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
-        let split = match split_arg(self.split.as_deref(), self.device.len())? {
-            Some(s) => Some(s),
-            None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
-        };
         let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
+        let (remotes, start, split) = if self.rpc.is_empty() {
+            // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
+            let split = match split_arg(self.split.as_deref(), self.device.len())? {
+                Some(s) => Some(s),
+                None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
+            };
+            (vec![], 0, split)
+        } else {
+            anyhow::ensure!(self.parallel <= 1, "--parallel does not work with --rpc");
+            anyhow::ensure!(!auto_given, "--chunk dynamic does not work with --rpc");
+            anyhow::ensure!(self.prompt_cache.is_none(), "--prompt-cache does not work with --rpc");
+            self.rpc_load(m, &bk, k)?
+        };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_auto(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto) {
+            match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && vram_short(&e) => {
@@ -1035,6 +1050,12 @@ impl Engine {
             (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
             _ => {}
         }
+        if !remotes.is_empty() {
+            let line = remotes.iter().map(|(r, _, _)| format!("{}-{} on {}", r.range.start, r.range.end - 1, r.addr)).collect::<Vec<_>>().join(", ");
+            say!("layers {line}, {start}-{} on this machine", m.cfg.n_layer - 1);
+            let k = g.set_rpc(remotes);
+            if k < mtp { mtp = k; self.mtp = Some(mtp); }
+        }
         let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts());
         if post_capped < g.k {
             let actual = g.cap_k(post_capped);
@@ -1046,6 +1067,8 @@ impl Engine {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
+        // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
+        if !self.rpc.is_empty() { self.cache_ram = 0; }
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
@@ -1060,6 +1083,41 @@ impl Engine {
         }
         Ok(Runner::Gpu(Box::new(g)))
     }
+    /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
+    /// `--split` (workers first) or by free VRAM. Returns the workers with their rollback snapshots and draft length,
+    /// the first local layer, and the local devices' shares.
+    #[allow(clippy::type_complexity)]
+    fn rpc_load(&self, m: &Model<'_>, bk: &[Box<dyn backend::Backend>], k: usize) -> anyhow::Result<(Vec<(Remote, usize, usize)>, usize, Option<Vec<f64>>)> {
+        rusting_strata::gpu_model::rpc::refuse(m)?;
+        let hash = m.w.g.header_hash();
+        let mut conns = vec![];
+        for a in &self.rpc {
+            let mut r = Remote::connect(a)?;
+            let h = r.hello()?;
+            rusting_strata::gpu_model::rpc::check_model(a, &h, hash)?;
+            detail!("worker {a}: {} {} ({}), {} MB free", h.backend, h.device, h.n_layer, h.free_vram >> 20);
+            conns.push((r, h.free_vram as f64));
+        }
+        let n = self.rpc.len() + bk.len();
+        let share = match split_arg(self.split.as_deref(), n)? {
+            Some(s) => s,
+            None => conns.iter().map(|c| Ok(c.1)).chain(bk.iter().map(|b| Ok(b.mem_info()?.0 as f64))).collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let ends = rusting_strata::gpu_model::split_ends(&share, m.cfg.n_layer);
+        let start = ends[self.rpc.len()];
+        anyhow::ensure!(start < m.cfg.n_layer, "this machine gets no layers (see --split)");
+        let (kk, kv) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
+        let mut out = vec![];
+        for (i, (mut r, _)) in conns.into_iter().enumerate() {
+            let range = ends[i]..ends[i + 1];
+            anyhow::ensure!(!range.is_empty(), "worker {} gets no layers (see --split)", r.addr);
+            let (nsnap, rk) = r.load(range, self.ctx, self.chunk(), k, &format!("{kk}/{kv}"), self.llama_numerics, snap)?;
+            out.push((r, nsnap, rk));
+        }
+        Ok((out, start, (bk.len() > 1).then(|| share[self.rpc.len()..].to_vec())))
+    }
+
     fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
         let types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
         anyhow::ensure!((1..=rusting_strata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
@@ -1959,6 +2017,16 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve layers of a model to another machine.
+    RpcWorker {
+        #[arg(long)]
+        model: PathBuf,
+        /// Address to listen on.
+        #[arg(long, default_value = "0.0.0.0:50052")]
+        addr: String,
+        #[command(flatten)]
+        engine: Engine,
+    },
     /// Print model config and tensor type histogram.
     Info {
         #[arg(long)]
@@ -2581,6 +2649,35 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
         Cmd::Update { check } => rusting_strata::update::run(check)?,
+        Cmd::RpcWorker { model, addr, mut engine } => {
+            anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
+            anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
+            engine.gpu = true;
+            let g = engine.open_model(&model)?;
+            anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::config::OWN_ARCHS.contains(&a)),
+                "--rpc needs a Qwen-family model");
+            let m = engine.load_inference_model(&g, None)?;
+            rusting_strata::gpu_model::rpc::refuse(&m)?;
+            if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
+            if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
+            let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            set_kv_env(&k, &v);
+            if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
+            rusting_strata::backend::set_margin_floor(engine.margin_given());
+            let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
+            let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+            let (kind, dev) = (engine.backend.clone(), engine.device[0]);
+            let open = || -> anyhow::Result<Box<dyn backend::Backend>> {
+                let b = backend::open(kind.as_deref(), dev)?;
+                b.preflight(&types, false)?;
+                Ok(b)
+            };
+            let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
+            say!("listening on {}", l.local_addr()?);
+            let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
+                fixed_experts: engine.fixed_experts, vram_margin: margin };
+            rusting_strata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
+        }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
             println!("{:#?}", ModelConfig::from_gguf(&g)?);
@@ -2650,6 +2747,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
         Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+            anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);

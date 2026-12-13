@@ -16,7 +16,7 @@ use super::pf_prof::{self, Pp};
 #[derive(Default)]
 pub(super) struct HandOut {
     buf: Option<Box<dyn crate::backend::SharedHost>>,
-    xs: Vec<f32>,
+    pub(super) xs: Vec<f32>,
     pe: Vec<f32>,
     n: usize,
 }
@@ -708,7 +708,7 @@ impl GpuModel<'_> {
 
     /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
-    fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
+    pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
@@ -747,6 +747,7 @@ impl GpuModel<'_> {
                     m.embed_into(tk, first);
                     for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                 });
+                for r in &mut self.rpc { r.prefill(self.pos, toks, &mut e)?; }
                 owned = (e, pe);
                 (&owned.0, &owned.1)
             }
