@@ -511,7 +511,7 @@ impl Runner<'_> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
-            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
@@ -5931,7 +5931,7 @@ impl Serving {
                                 (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, hashes, *sys, *keep, &mut between)]
+                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }

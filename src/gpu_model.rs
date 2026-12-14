@@ -2062,14 +2062,21 @@ impl<'a> GpuModel<'a> {
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
     /// through `step_embed` with their M-RoPE positions. `step` then uses the RoPE offset for text past the image.
     pub fn prefill_image(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        Ok(self.prefill_image_with(p, embs, &[], 0, 0, &mut |_| Ok(()))?.0)
+        Ok(self.prefill_image_with(p, embs, &[], 0, &mut |_| Ok(()))?.0)
     }
 
     /// `prefill_image` with `prefill_cached`'s prefix cache and `between` every 64 tokens (the other slots' decode
     /// steps, under `--parallel`; this slot is made current again after it). `hashes` name each image's source
     /// (`Prompt::cache_keys`), so a cached prefix is reused across an image only when it is the same image; the
     /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
-    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
+    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        self.prefill_image_cached_with(p, embs, hashes, 0, keep, between)
+    }
+
+    /// Like `prefill_image_with`, also saving the first `sys` rows for requests with different images.
+    /// The system prefix must be within `keep` and end before the first image, otherwise it is ignored.
+    pub fn prefill_image_cached_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         ensure!(self.rpc.is_empty(), "images do not work with --rpc");
         let r = self.prefill_image_body(p, embs, hashes, sys, keep, between);

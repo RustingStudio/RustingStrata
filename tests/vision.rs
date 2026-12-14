@@ -130,15 +130,15 @@ fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
     for (name, gpu) in common::backends() {
         let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
         let want = gm.prefill_image(&b, &embs).unwrap();
-        assert_eq!(gm.prefill_image_with(&a, &embs, &[7], 0, keep_a, &mut |_| Ok(())).unwrap().1, 0, "{name}");
-        let (got, reused) = gm.prefill_image_with(&b, &embs, &[7], 0, keep_b, &mut |_| Ok(())).unwrap();
+        assert_eq!(gm.prefill_image_with(&a, &embs, &[7], keep_a, &mut |_| Ok(())).unwrap().1, 0, "{name}");
+        let (got, reused) = gm.prefill_image_with(&b, &embs, &[7], keep_b, &mut |_| Ok(())).unwrap();
         assert_eq!(reused, keep_a, "{name}: the first turn's history is reused");
         let d = want.iter().zip(&got).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
         eprintln!("{name}: reused {reused} of {} rows, max logit diff {d} (range {range})", b.ids.len());
         assert_eq!(ops::argmax(&want), ops::argmax(&got), "{name}");
         assert!(d <= 0.05 * range, "{name}: max logit diff {d} vs range {range}");
-        assert_eq!(gm.prefill_image_with(&b, &embs, &[8], 0, keep_b, &mut |_| Ok(())).unwrap().1, 0, "{name}: another image");
+        assert_eq!(gm.prefill_image_with(&b, &embs, &[8], keep_b, &mut |_| Ok(())).unwrap().1, 0, "{name}: another image");
     }
 }
 
@@ -169,10 +169,14 @@ fn qwen35_2b_gpu_image_prompt_reuses_the_system_prompt() {
     let keep = prompt(&format!("{sys}{user}"), n1).ids.len();
     for (name, gpu) in common::backends() {
         let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
-        let want = gm.prefill_image(&b, &[e2.clone()]).unwrap();
-        assert_eq!(gm.prefill_image_with(&a, &[e1.clone()], &[7], sys_ids.len(), keep, &mut |_| Ok(())).unwrap().1, 0, "{name}");
-        let (got, reused) = gm.prefill_image_with(&b, &[e2.clone()], &[8], sys_ids.len(), keep, &mut |_| Ok(())).unwrap();
+        let want = gm.prefill_image(&b, std::slice::from_ref(&e2)).unwrap();
+        assert_eq!(gm.prefill_image_cached_with(&a, std::slice::from_ref(&e1), &[7], sys_ids.len(), keep, &mut |_| Ok(())).unwrap().1, 0, "{name}");
+        let (got, reused) = gm.prefill_image_cached_with(&b, std::slice::from_ref(&e2), &[8], sys_ids.len(), keep, &mut |_| Ok(())).unwrap();
         assert_eq!(reused, sys_ids.len(), "{name}: the system prompt is reused across images");
+        // The original API can still reuse the full history. The stash is private to the owner.
+        assert_eq!(gm.prefill_image_with(&b, std::slice::from_ref(&e2), &[8], keep, &mut |_| Ok(())).unwrap().1, keep);
+        gm.owner += 1;
+        assert_eq!(gm.prefill_image_cached_with(&b, std::slice::from_ref(&e2), &[8], sys_ids.len(), keep, &mut |_| Ok(())).unwrap().1, 0);
         let d = want.iter().zip(&got).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
         eprintln!("{name}: reused {reused} of {} rows, max logit diff {d} (range {range})", b.ids.len());
