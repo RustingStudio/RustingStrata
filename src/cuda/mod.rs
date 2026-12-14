@@ -147,7 +147,7 @@ pub struct Gpu {
     fns: HashMap<String, CudaFunction>,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
-    /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
+    /// Pascal (sm_61) and TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
     dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
@@ -178,6 +178,8 @@ pub struct Gpu {
     pub int8_mma: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
     turing: bool,
+    /// sm_61 (Pascal): the CUDA-core path of the GTX 16 cards, and 48 KB of shared memory a block.
+    pascal: bool,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -467,6 +469,9 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 /// Shared memory one `ink_attn_prefill_128_wm` launch requests: the FA tile at its fixed shapes (64 queries,
 /// 32 keys, head_dim 128) plus the f32 score staging and the 64 x 32 relative-bias rows.
 pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
+/// `attn_prefill_smem` for Pascal at head_dim 256: 16 keys like Turing, every row unpadded (`PQ` in
+/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there.
+fn attn_prefill_smem_pascal() -> usize { 2 * (FA_BQ + 2 * 16) * 256 }
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
@@ -477,13 +482,14 @@ fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
         nvrtc.0, nvrtc.1, cc.0, cc.1))
 }
 
-/// The user-facing error for a device older than Volta, `None` for sm_70 and newer. The kernels need sm_70
-/// instructions (`__nanosleep`, `mma`): without this check NVRTC fails deep in the source on Pascal (sm_6x) and older
-/// (`identifier "__nanosleep" is undefined`). Checked before anything is compiled.
+/// The user-facing error for a device older than Pascal sm_61, `None` for sm_61 and newer. The int8 prefill GEMM of
+/// the CUDA-core path needs `__dp4a` (sm_61+). Pascal has no tensor cores and no `__nanosleep`: it compiles the
+/// `MMA_FMA` source of the GTX 16 cards with `strata_nanosleep` for the mailbox waits, on 48 KB of shared memory a
+/// block. Checked before anything is compiled.
 fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
-    (cc < (7, 0)).then(|| format!(
-        "{name} is sm_{}{}: the CUDA backend requires sm_70 or newer (Volta, Turing, Ampere and later); \
-         Pascal and older cards have no tensor cores and are not supported",
+    (cc < (6, 1)).then(|| format!(
+        "{name} is sm_{}{}: the CUDA backend requires sm_61 or newer (Pascal, Volta, Turing, Ampere and later); \
+         older cards have no __dp4a and are not supported",
         cc.0, cc.1))
 }
 
@@ -491,7 +497,7 @@ fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
 /// `gemm_fma` is passed explicitly so the log reflects the cubin actually compiled, not the env at print time.
 fn device_log(device: usize, name: &str, arch: &str, cc: (i32, i32), gemm_fma: bool) -> String {
     let path = match (cc, gemm_fma) {
-        (c, _) if c < (7, 0) => " (pre-Volta, not supported)",  // not reached from `Gpu::new`: `min_arch_error`
+        (c, _) if c < (7, 0) => " (Pascal, CUDA-core FMA)",  // no tensor cores: MMA_FMA and the __dp4a int8 GEMM
         (c, false) if c < (7, 5) => " (Volta, m8n8k4)",
         (c, true) if c < (7, 5) => " (Volta fallback)",
         (c, true) if c < (8, 0) => " (Turing, CUDA-core FMA)",
@@ -512,9 +518,9 @@ fn no_tensor_cores(name: &str) -> bool {
 /// 1660 SUPER the f16 prefill ran ~3.5x slower than llama.cpp's. On sm_75 such a card, or `gemm_fma`
 /// (`STRATA_GEMM_FMA`) on any sm_75 card, compiles the CUDA-core branch of `mma16816` instead (`MMA_FMA` in
 /// kernels.cu, covering the f16 prefill GEMM and the prefill attention); `keep_tc` (`STRATA_GEMM_TC=1`) keeps the
-/// tensor cores.
+/// tensor cores. Pascal (sm_61) always takes the CUDA-core branch: it has no tensor cores.
 fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool {
-    cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name))
+    (cc >= (6, 1) && cc < (7, 0)) || (cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name)))
 }
 
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
@@ -871,20 +877,22 @@ impl Gpu {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
         }
         let int8_mma = maj >= 8;
+        let pascal = maj < 7;
         let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
             .unwrap_or(48 << 10).max(48 << 10) as u32;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
         let gemm_fma = gemm_fma();
         let name = ctx.name().unwrap_or_default();
         let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
-        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
+        let fma_path = if pascal || (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
+        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
+        if dp4a_gemm { crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + f16x2 prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -897,8 +905,11 @@ impl Gpu {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
-            // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
+            // Turing (64 KB) and Pascal (48 KB) run the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
+            let need = match need {
+                Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))),
+                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal())),
+                x => x };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
@@ -906,7 +917,7 @@ impl Gpu {
             }
             // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
             // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
-            let co = if maj < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
+            let co = if maj == 7 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
             if let Some(p) = co {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
                     .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
@@ -930,7 +941,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1590,6 +1601,7 @@ impl Backend for Gpu {
             kv_v_mode: self.kv_v_mode,
             int8_mma: self.int8_mma,
             turing: self.turing,
+            pascal: self.pascal,
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -2443,9 +2455,9 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
-        let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
-        let smem = attn_prefill_smem_bk(hd, bk) as u32;
+        // Turing and Pascal keep 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
+        let bk = if (self.turing || self.pascal) && hd == 256 { 16 } else { FA_BK };
+        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal() } else { attn_prefill_smem_bk(hd, bk) } as u32;
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
@@ -2962,6 +2974,35 @@ mod tests {
         super::ptx(&fma, "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
     }
 
+    /// Compile-only check of the Pascal (sm_61) source: the GTX 16 CUDA-core branch with no `mma` at all, the
+    /// 16-key head_dim 256 prefill tile without row padding, `strata_nanosleep` for the mailbox waits.
+    #[test]
+    fn nvrtc_compiles_full_source_for_sm61() {
+        if !super::nvrtc::present() {
+            crate::say!("skipping: NVRTC library not present");
+            return;
+        }
+        match super::nvrtc::version() {
+            Some((12, _)) => {}
+            v => {
+                crate::say!("skipping: NVRTC {v:?} is not 12.x; CUDA 13.x cannot target sm_61 and its diagnostics differ");
+                return;
+            }
+        }
+        let src = super::device_source(0, 0, false, true);
+        super::ptx(&src, "sm_61", (6, 1)).unwrap_or_else(|e| panic!("sm_61 must compile: {e:#}"));
+        super::ptx(&super::device_source(1, 1, false, true), "sm_61", (6, 1)).unwrap_or_else(|e| panic!("sm_61 kv_q8 must compile: {e:#}"));
+    }
+
+    #[test]
+    fn pascal_takes_the_cuda_core_path() {
+        for keep_tc in [false, true] {
+            assert!(super::turing_fma("Tesla P40", (6, 1), false, keep_tc), "STRATA_GEMM_TC={keep_tc}");
+        }
+        assert_eq!(super::attn_prefill_smem_pascal(), 48 << 10);
+        assert!(super::attn_prefill_smem(128) < 48 << 10 && super::attn_prefill_smem(64) < 48 << 10);
+    }
+
     /// CPU-only: the 12 (source, arch) pairs compiled by the two full-source tests must map to distinct cubin
     /// cache keys, since they share one cache directory and a collision would make one test reuse another
     /// variant's cubin. Explicit `Tune::def()` and a fixed tag keep this independent of the caller's environment;
@@ -3098,26 +3139,26 @@ mod tests {
     }
 
     #[test]
-    fn min_arch_error_rejects_pascal_and_older() {
-        let msg = super::min_arch_error("NVIDIA GeForce GTX 1080 Ti", (6, 1)).expect("sm_61 is not supported");
-        assert!(msg.contains("GTX 1080 Ti") && msg.contains("sm_61") && msg.contains("sm_70"), "{msg}");
-        for cc in [(3, 5), (5, 2), (6, 0), (6, 2)] {
+    fn min_arch_error_rejects_pre_pascal() {
+        let msg = super::min_arch_error("NVIDIA Tesla P100", (6, 0)).expect("sm_60 is not supported");
+        assert!(msg.contains("Tesla P100") && msg.contains("sm_60") && msg.contains("sm_61"), "{msg}");
+        for cc in [(3, 5), (5, 2), (6, 0)] {
             assert!(super::min_arch_error("x", cc).is_some(), "sm_{}{}", cc.0, cc.1);
         }
     }
 
     #[test]
-    fn min_arch_error_allows_volta_and_newer() {
-        for cc in [(7, 0), (7, 2), (7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
+    fn min_arch_error_allows_pascal_and_newer() {
+        for cc in [(6, 1), (6, 2), (7, 0), (7, 2), (7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
             assert_eq!(super::min_arch_error("x", cc), None, "sm_{}{}", cc.0, cc.1);
         }
     }
 
     #[test]
-    fn device_log_does_not_call_pascal_volta() {
+    fn device_log_names_pascal() {
         for fma in [false, true] {
-            let line = super::device_log(0, "NVIDIA GeForce GTX 1080 Ti", "sm_61", (6, 1), fma);
-            assert_eq!(line, "cuda device 0: NVIDIA GeForce GTX 1080 Ti, sm_61 (pre-Volta, not supported)");
+            let line = super::device_log(0, "Tesla P40", "sm_61", (6, 1), fma);
+            assert_eq!(line, "cuda device 0: Tesla P40, sm_61 (Pascal, CUDA-core FMA)");
         }
     }
 

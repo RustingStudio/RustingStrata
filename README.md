@@ -72,13 +72,13 @@ updated with that package manager.
 
 | Backend | Needs |
 |---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
+| CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
 | Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
 | HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
 
 - The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
   use.
-- CUDA 13 dropped Volta, so a V100 needs the 12.x toolkit. Pascal and older cards use Vulkan.
+- CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
 - NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
   under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
 - A Vulkan driver without one of the features is refused at start, with the list of what it lacks.

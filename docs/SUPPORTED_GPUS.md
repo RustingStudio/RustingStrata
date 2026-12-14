@@ -27,6 +27,7 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA L40S 48 GB | Ada, sm_89 | Vulkan | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | CUDA | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | Vulkan | Full test suite passes | yugt | |
+| NVIDIA Tesla P40 24 GB | Pascal, sm_61 (GP102) | CUDA | Runs, parity measured | szliyang | `MMA_FMA` on CUDA cores (Pascal has no `mma`) with the `__dp4a` prefill GEMM. Driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal). See the [P40 section](#tesla-p40-24-gb). |
 
 The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8) on Vulkan.
 
@@ -48,6 +49,7 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 | L40S 48 GB | Vulkan | 8571 | 185 | 317 with MTP 2 | 197 |
 | H100 NVL 94 GB | CUDA | 9131 | 246 | 498 with MTP 2 (H100 80 GB) | 265 |
 | H100 NVL 94 GB | Vulkan | 6428 | 192 | 363 with MTP 2 (H100 80 GB) | 216 |
+| Tesla P40 24 GB | CUDA | 612 | 35.7 | 52.5 with MTP 1 | 35.7 |
 
 - RTX 3060: MTP on, all but ~1% of expert reads hit the GPU cache.
 - V100 CUDA: the bring-up run.
@@ -77,12 +79,32 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 
 Decode: 17.9 / 17.4 / 16.3 tok/s.
 
+### Tesla P40 24 GB
+
+`MMA_FMA` (CUDA-core FMA; Pascal has no `mma`) with the native `__dp4a` prefill GEMM, 48 KB of shared memory a block
+(16-key unpadded `head_dim` 256 prefill tile; register-copy K/V decode). Driver 550.120, NVRTC 12.4 (CUDA 13 dropped
+Pascal), Xeon E5-2690 v2, CUDA graphs on, measured at v1.8.3 (`--pp 512,4096,16384 --tg 128`, 2-pass mean on the first
+three models):
+
+| Model | Prefill, pp 512 / 4096 / 16384 (tok/s) | Decode (tok/s) | Notes |
+| --- | --- | --- | --- |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | 804.9 / 240.1 / 68.2 | 37.9 / 34.8 / 27.8 | Perplexity 9.7125; 32-token greedy matches CPU |
+| `Qwen3.5-4B-Q4_K_M` (`head_dim` 256) | 1213.9 / 680.7 / 253.5 | 37.0 / 36.1 / 34.4 | Perplexity 8.4868; 32-token greedy matches CPU |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL` | 911.8 / 612.0 / 211.7 | 36.8 / 35.7 / 34.3 | All 10,240 experts resident (`--mtp 0`) |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL --mtp 1` | 898.0 / 606.4 / 210.9 | 54.0 / 52.6 / 49.8 | Calibrated choice (score 1.1409) |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL --mtp 2` | 903.7 / 605.1 / 210.9 | 62.5 / 60.9 / 57.5 | |
+
+Known Pascal limits on 48 KB shared memory: QSA tile-skip windowing (`su[32]`) is compiled out (`attn_prefill_t` falls
+back to the full sweep as on HIP); `--kv turbo3` runs on `head_dim` 128 (`Qwen3-4B`) while `head_dim` 256 prefill
+exceeds 48 KB with the extra 4 KB `tro` staging array (`CUDA_ERROR_INVALID_VALUE`).
+
 ## Compiles, not run
 
 | GPU class | Arch | Backend | What is checked |
 | --- | --- | --- | --- |
 | Turing | sm_75 | CUDA | `cargo test` compiles the whole source with NVRTC for sm_75, with and without `MMA_FMA`. |
 | Volta | sm_70 | CUDA | Same with an NVRTC 12.x. Skipped on CUDA 13. |
+| Pascal | sm_61 | CUDA | `nvrtc_compiles_full_source_for_sm61` with an NVRTC 12.x (`MMA_FMA`, f16 and kv_q8). Skipped on CUDA 13. |
 
 ## Intel Arc (Vulkan, experimental)
 
@@ -92,7 +114,8 @@ Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants
 
 | GPU | Why |
 | --- | --- |
-| NVIDIA Pascal and older (CUDA) | No tensor cores. Use `--backend vulkan`; not tested. |
+| NVIDIA Maxwell and older (CUDA) | The int8 prefill GEMM needs `__dp4a` (sm_61+). Pascal (sm_61) runs the CUDA-core path; see the Tested table. |
+| NVIDIA Pascal (Vulkan) | The driver reports no `shaderFloat16` (NVIDIA opens it from Volta on); the kernels read f16. |
 | GPUs without Vulkan 1.3 and subgroup size 32 or 64 | The Vulkan backend needs both. |
 
 ## Architecture tiers (CUDA)
@@ -103,6 +126,7 @@ Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants
 | sm_75 with tensor cores | `mma.m16n8k8` (two steps per k16) | no | register copy | 64 KB |
 | sm_75 without tensor cores (TU116/TU117) | `MMA_FMA`, with `fma.rn.f16x2` prefill attention | `__dp4a` (IQ2_XS and IQ2_S included) | register copy | 64 KB |
 | sm_70 | `mma.m8n8k4` (`GEMM_TC`), or CUDA-core FMA with `STRATA_GEMM_FMA=1` | no | register copy | 96 KB opt-in |
+| sm_61 | `MMA_FMA` always (no tensor cores, no `mma`) | `__dp4a` | register copy | 48 KB; the head_dim 256 prefill tile runs at 16 keys without row padding |
 
 TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 

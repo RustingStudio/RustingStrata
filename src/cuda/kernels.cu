@@ -6,6 +6,23 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+// Pascal (sm_60 to sm_62): no tensor cores, no `__nanosleep`, and 48 KB of shared memory a block. 1 in `#if` and
+// in code alike (the `defined` form only works in a `#if`).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define STRATA_PASCAL 1
+#else
+#define STRATA_PASCAL 0
+#endif
+// The mailbox waits sleep on the clock there; Volta and later have the instruction.
+#if STRATA_PASCAL
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
+    long long t0 = clock64(), d = ns + ns / 2;  // cycles; Pascal clocks at 1.5 GHz or less, so the wait is at least ns
+    while (clock64() - t0 < d) {}
+}
+#else
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) { __nanosleep(ns); }
+#endif
+
 #if STRATA_HIP
 // AMD: the ISA converts f16 in one instruction, the compiler emits it for these.
 __device__ __forceinline__ float h2f(u16 h) { return (float)*(const _Float16*)&h; }
@@ -4355,7 +4372,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7471,7 +7488,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7751,9 +7768,9 @@ extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride, 
 #endif
 #define FA_BK_DEFAULT FA_BK
 // Turing's 64 KB shared memory cannot hold the HD = 256 tile at 32 keys either: 16 fit (the kernel keeps the same
-// 64 queries a block and four warps). The HIP build has the same 64 KB a workgroup, and its score staging tile comes
-// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile.
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
+// 64 queries a block and four warps). Pascal has 48 KB a block and the HIP build has 64 KB with its score staging
+// tile on top of qs/ks/vs/ps, so both take the same 16-key tile.
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_PASCAL || STRATA_HIP
 #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
 #else
 #define FA_BK_FOR(HD) FA_BK_DEFAULT
@@ -7771,7 +7788,9 @@ template <int HD>
 __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win, int ts) {
-    constexpr int PQ = HD + 8;
+    // Pascal has 48 KB of shared memory a block: the padded HD = 256 tile is 53.8 KB even at 16 keys, so there
+    // every row loses its padding (exactly 48 KB, `attn_prefill_smem_pascal`) and the fragment loads take bank conflicts.
+    constexpr int PQ = STRATA_PASCAL && HD == 256 ? HD : HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
 #if V_MODE >= 4
     // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
@@ -7837,7 +7856,9 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // words (4096 keys) at a time in shared memory. The tiles that remain run in the same order with the same
     // arithmetic, so the output is the sweep's to the bit. Every row the warps read is ORed, padding rows included.
     constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
-#if !STRATA_HIP
+// Pascal's 48 KB block limit leaves no static shared memory alongside the 48 KB HD = 256 tile, so skip the su[32]
+// windowing there (same full-sweep fallback as HIP).
+#if !STRATA_HIP && !STRATA_PASCAL
     __shared__ unsigned su[32];
     int sw0 = -32;  // no window yet: every word index is outside [sw0, sw0 + 32)
     const bool tl = ts && qm;
@@ -7870,7 +7891,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     if (k0 <= last) { ld(k0, ks, kc); ld(k0, vs, vc); }  // no copy left in flight when no row sees any tile
 #endif
     while (k0 <= last) {
-#if !STRATA_HIP
+#if !STRATA_HIP && !STRATA_PASCAL
         const int kn = tl ? next_on(k0 + FA_BKL) : k0 + FA_BKL;  // the tile after this one
 #else
         const int kn = k0 + FA_BKL;
@@ -8942,7 +8963,7 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
     unsigned int s = seq[0], spins = 0;
     while (((volatile const unsigned int*)mb)[16] != s) {
-        __nanosleep(64);
+        strata_nanosleep(64);
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
