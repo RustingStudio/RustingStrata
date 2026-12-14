@@ -243,7 +243,7 @@ struct Engine {
     /// built-in renderer (chat and `serve`).
     #[arg(long)]
     jinja: bool,
-    /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
+    /// Cap tokens inside `<think>` in `chat` and `serve`, then insert the template’s closing `</think>` tag (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
@@ -2932,7 +2932,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, prompt.ends_with("<think>\n")));
+            let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -5134,17 +5135,13 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
-/// Exact token slice length of `fed` to preserve in `keep_reply`:
-/// drops any speculative tokens verified past EOS or past `out_len` (`finish=length` / stop),
-/// and trims trailing whitespace when the reply did not end on EOS.
-fn reply_keep_len(fed: &[u32], out_len: usize, row: usize, eos: &[u32], ends_ws: impl Fn(&[u32]) -> bool) -> usize {
-    let batch_start = fed.len().saturating_sub(row + 1);
-    if let Some(j) = fed[batch_start..].iter().position(|t| eos.contains(t)) {
-        return batch_start + j + 1;
-    }
+/// Keep the EOS only when decode stopped on it. A later draft may also contain
+/// EOS after a length limit or a stop string, past text the caller saw.
+fn reply_keep_len(fed: &[u32], out_len: usize, fed_eos: bool, ends_ws: impl Fn(&[u32]) -> anyhow::Result<bool>) -> anyhow::Result<usize> {
+    if fed_eos { return Ok(out_len + 1); }
     let mut k = out_len.min(fed.len());
-    while k > 0 && ends_ws(&fed[..k]) { k -= 1; }
-    k
+    while k > 0 && ends_ws(&fed[..k])? { k -= 1; }
+    Ok(k)
 }
 
 /// Forced close-think string for `--thinking-budget`: bare `</think>` for templates without surrounding newlines
@@ -5156,7 +5153,7 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
 /// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
-/// while still inside a `<think>` block so the model proceeds directly to the answer without busting Turn 2 KV cache.
+/// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize, bool)>,
@@ -5165,6 +5162,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
+    let mut fed_eos = false;
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
     let (mut in_think, budget, close_nl) = think_cap.unwrap_or((false, 0, true));
     let (mut saw_close, mut tail) = (false, String::new());
@@ -5224,8 +5222,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                // The first token is already in out. Every later step still needs room for next.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -5260,16 +5258,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
-            if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
+            if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
             term::decoded(1);
             if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
-        if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n
-            && (close_nl || !tail.ends_with(char::is_whitespace) || out.len() >= budget + 8)
-        {
+        if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
             let close_str = think_close_str(close_nl, &tail);
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
@@ -5302,7 +5298,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let _ = ng.save_dynamic();
     }
     if let Runner::Gpu(g) = r {
-        let keep = reply_keep_len(&fed, out.len(), row, &eos, |s| tok.decode(s).is_ok_and(|t| t.ends_with(char::is_whitespace)));
+        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
@@ -8975,21 +8971,27 @@ mod dockerignore_tests {
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
         assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
     }
+}
+
+#[cfg(test)]
+mod reply_cache_tests {
+    use super::{reply_keep_len, think_close_str};
+    use rusting_strata::chat::Template;
 
     #[test]
-    fn reply_keep_len_drops_speculative_past_eos_and_limit() {
-        use super::{reply_keep_len, think_close_str};
-        use rusting_strata::chat::Template;
-        let eos = [99u32];
-        let ws = |s: &[u32]| s.last() == Some(&88);
-        // Normal EOS at end of batch: keeps up through EOS.
-        assert_eq!(reply_keep_len(&[1, 2, 99], 2, 1, &eos, ws), 3);
-        // Speculative tokens drafted after EOS inside hybrid_spec_step: drops tokens after EOS.
-        assert_eq!(reply_keep_len(&[1, 2, 3, 99, 4, 5], 3, 3, &eos, ws), 4);
-        // Hit max_tokens (finish=length) with speculative overshoot past out_len: truncates to out_len.
-        assert_eq!(reply_keep_len(&[1, 2, 3, 4, 5], 3, 2, &eos, ws), 3);
-        // Hit max_tokens with trailing whitespace: drops overshoot and trailing whitespace.
-        assert_eq!(reply_keep_len(&[1, 2, 88, 88, 4], 4, 2, &eos, ws), 2);
+    fn only_keep_eos_when_it_ended_the_reply() {
+        let keep = |ids: &[u32], n, ended| reply_keep_len(ids, n, ended, |s| Ok(s.last() == Some(&88))).unwrap();
+        assert_eq!(keep(&[1, 2, 99], 2, true), 3);
+        assert_eq!(keep(&[1, 2, 3, 99, 4, 5], 3, true), 4);
+        assert_eq!(keep(&[1, 2, 3, 4, 5], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 88, 88, 4], 4, false), 2);
+        // EOS after a length limit, or just after a stop string, was never consumed.
+        assert_eq!(keep(&[1, 2, 3, 4, 99], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 3, 99], 3, false), 3);
+    }
+
+    #[test]
+    fn forced_close_matches_template() {
         // Template-aware thinking_budget close string.
         assert_eq!(think_close_str(false, "hello"), "</think>");
         assert_eq!(think_close_str(false, "hello\n"), "</think>");
