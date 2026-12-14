@@ -59,6 +59,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
+    ("ink_attn_prefill_tile", include_bytes!("spv/ink_attn_prefill_tile.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
@@ -1796,13 +1797,24 @@ impl Backend for Vk {
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
         let per_slice = if budget == 0 || kc_new != 0 { nt } else { (budget / pos.saturating_add(nt).max(1)).max(1).min(nt) };
         let sliced = per_slice < nt;
+        // Full layers with a non-turbo cache use the tiled kernel (eight lanes a dot, KV tile in shared once per
+        // 32 queries); SWA chunks and turbo caches keep the per-key kernel. STRATA_INK_ATTN_OLD=1 forces the old one.
+        let tile = std::env::var_os("STRATA_INK_ATTN_OLD").is_none()
+            && kc_new == 0 && vc_new == 0 && win == 0 && hd % 8 == 0
+            && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4;
         for t0 in (0..nt.max(1)).step_by(per_slice.max(1)) {
             let n = per_slice.min(nt - t0);
             let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
-            self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
-                &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd),
-                &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
-            ])?;
+            let args = [
+                &f(q, nh * hd) as &dyn Arg, &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new,
+                &bias, &f(out, nh * hd), &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32),
+                &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+            ];
+            if tile {
+                self.run("ink_attn_prefill_tile", &[0, hd as u32], [n.div_ceil(32), nh, 1], &args)?;
+            } else {
+                self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &args)?;
+            }
             if sliced {
                 let mut st = self.0.st();
                 self.0.submit(&mut st, None, false)?;
