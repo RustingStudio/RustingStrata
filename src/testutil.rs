@@ -64,9 +64,11 @@ pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
 
 /// Write a tiny `qwen3moe` (1 block, 64 wide, 4 experts, every tensor F32) to `path`: the smallest MoE that loads
 /// through `Model::load`, so the expert cache can be built over it without a device.
-pub(crate) fn make_qwen3moe(path: &Path) {
+pub(crate) fn make_qwen3moe(path: &Path) { make_qwen3moe_sized(path, 1, 4) }
+
+/// `make_qwen3moe` with `layers` MoE blocks of `n_expert` experts each.
+pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
     const N: usize = 64;
-    const N_EXPERT: usize = 4;
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -74,14 +76,14 @@ pub(crate) fn make_qwen3moe(path: &Path) {
     let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
     s(&mut kvs, "general.architecture", "qwen3moe");
     s(&mut kvs, "tokenizer.ggml.model", "gpt2");
-    u(&mut kvs, "qwen3moe.block_count", 1);
+    u(&mut kvs, "qwen3moe.block_count", layers as u32);
     u(&mut kvs, "qwen3moe.embedding_length", N as u32);
     u(&mut kvs, "qwen3moe.feed_forward_length", N as u32);
     u(&mut kvs, "qwen3moe.attention.head_count", 1);
     u(&mut kvs, "qwen3moe.attention.head_count_kv", 1);
     u(&mut kvs, "qwen3moe.attention.key_length", N as u32);
     w_kv(&mut kvs, "qwen3moe.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
-    u(&mut kvs, "qwen3moe.expert_count", N_EXPERT as u32);
+    u(&mut kvs, "qwen3moe.expert_count", n_expert as u32);
     u(&mut kvs, "qwen3moe.expert_used_count", 2);
     u(&mut kvs, "qwen3moe.expert_feed_forward_length", N as u32);
 
@@ -106,19 +108,21 @@ pub(crate) fn make_qwen3moe(path: &Path) {
     add_t("token_embd.weight", &[n, 8], 0.02);
     add_t("output_norm.weight", &[n], 0.0);
     add_t("output.weight", &[n, 8], 0.02);
-    add_t("blk.0.attn_norm.weight", &[n], 0.0);
-    add_t("blk.0.ffn_norm.weight", &[n], 0.0);
-    add_t("blk.0.attn_q.weight", &[n, n], 0.01);
-    add_t("blk.0.attn_k.weight", &[n, n], 0.01);
-    add_t("blk.0.attn_v.weight", &[n, n], 0.01);
-    add_t("blk.0.attn_output.weight", &[n, n], 0.01);
-    add_t("blk.0.ffn_gate_inp.weight", &[n, N_EXPERT as u64], 0.01);
-    add_t("blk.0.ffn_gate_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
-    add_t("blk.0.ffn_up_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
-    // A dense tensor between the experts splits their mapped pages into three ranges, as a real file's do.
-    add_t("blk.0.ffn_norm_dense.weight", &[n, n], 0.01);
-    add_t("blk.0.ffn_down_exps.weight", &[n, n, N_EXPERT as u64], 0.01);
-    let n_tensors = 14u64;
+    for l in 0..layers {
+        add_t(&format!("blk.{l}.attn_norm.weight"), &[n], 0.0);
+        add_t(&format!("blk.{l}.ffn_norm.weight"), &[n], 0.0);
+        add_t(&format!("blk.{l}.attn_q.weight"), &[n, n], 0.01);
+        add_t(&format!("blk.{l}.attn_k.weight"), &[n, n], 0.01);
+        add_t(&format!("blk.{l}.attn_v.weight"), &[n, n], 0.01);
+        add_t(&format!("blk.{l}.attn_output.weight"), &[n, n], 0.01);
+        add_t(&format!("blk.{l}.ffn_gate_inp.weight"), &[n, n_expert as u64], 0.01);
+        add_t(&format!("blk.{l}.ffn_gate_exps.weight"), &[n, n, n_expert as u64], 0.01);
+        add_t(&format!("blk.{l}.ffn_up_exps.weight"), &[n, n, n_expert as u64], 0.01);
+        // A dense tensor between the experts splits their mapped pages into three ranges, as a real file's do.
+        add_t(&format!("blk.{l}.ffn_norm_dense.weight"), &[n, n], 0.01);
+        add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[n, n, n_expert as u64], 0.01);
+    }
+    let n_tensors = 3 + 11 * layers as u64;
     let mut gg = Vec::new();
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
