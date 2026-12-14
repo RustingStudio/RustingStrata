@@ -671,6 +671,25 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
+    /// collapse streams with the same constant gate as decode. Scratch holds one tile.
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let tile = if hc == 0 { nt } else { scratch.len() / (4 * n) };
+        for start in (0..nt).step_by(tile) {
+            let rows = tile.min(nt - start);
+            let (src, base) = if hc > 0 {
+                self.hc_mix(x.addr() + (4 * start * hc * n) as u64, gate.addr(), scratch.addr(), n, hc, rows)?;
+                (scratch, 0)
+            } else { (x, start) };
+            self.batch(&mut || {
+                for r in 0..rows {
+                    self.dtod(src, 4 * (base + r) * n, out, 4 * ((start + r) * layers + layer) * n, 4 * n)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
     /// `qg` 0: no output gate.

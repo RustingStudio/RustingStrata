@@ -549,6 +549,15 @@ struct DFlashGpu {
     gate: std::cell::Cell<DraftGate>,
 }
 
+/// For an offloaded eight-token DFlash2 block, two consecutive complete misses
+/// switch to one draft. Two successful probes restore the configured depth.
+fn dflash_probe(block: usize, streak: u8, accepted: usize) -> (usize, u8) {
+    let probing = block == 2;
+    if probing != (accepted > 0) { return (block, 0); }
+    if streak == 0 { return (block, 1); }
+    (if probing { 8 } else { 2 }, 0)
+}
+
 struct Shortlist {
     buf: Buf,
     ids: Vec<u32>,
@@ -2883,7 +2892,7 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
-            let pe: Vec<f32> = tokens.iter().flat_map(|&t| self.m.ple_embed(&mut self.ple_prev, t)).collect();
+            let pe = self.m.ple_batch(&mut self.ple_prev, tokens);
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
         self.note_short_tokens(tokens);
@@ -3619,8 +3628,10 @@ impl<'a> GpuModel<'a> {
         // with more rows than a verify writes, so the rows a later token reads are still the kept ones.
         if self.ple_ring.is_some() {
             self.ple_prev = self.ple_undo.0;
-            let kept: Vec<u32> = self.ple_undo.1.iter().take(keep).copied().collect();
-            for t in kept { self.m.ple_embed(&mut self.ple_prev, t); }
+            // Only the two token IDs are state. Re-reading the table here can fault 16 pages per kept token.
+            for &t in self.ple_undo.1.iter().take(keep) {
+                self.ple_prev = [i64::from(t), self.ple_prev[0]];
+            }
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = keep;
@@ -3812,22 +3823,7 @@ impl<'a> GpuModel<'a> {
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
-                    let n_ids = df.cfg.target_layer_ids.len();
-                    // hc targets (qwen4exp): the drafter reads the plain mean of the hc streams
-                    // (mirrors llama.cpp's hc_stream_mean); hc_mix with a constant large gate
-                    // yields sum * sigmoid(g) / hc = mean.
-                    let src = if self.m.cfg.hc_n > 0 {
-                        g.hc_mix(self.x.addr(), df.dfg.addr(), df.dfm.addr(), ne, self.m.cfg.hc_n, nt)?;
-                        &df.dfm
-                    } else {
-                        &self.x
-                    };
-                    g.batch(&mut || {
-                        for r in 0..nt {
-                            g.dtod(src, 4 * r * ne, &df.feat, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
-                        }
-                        Ok(())
-                    })?;
+                    g.dflash_capture(&self.x, &df.feat, &df.dfg, &df.dfm, ne, c.hc_n, nt, idx, df.cfg.target_layer_ids.len())?;
                 }
             }
         }
@@ -4465,7 +4461,11 @@ impl<'a> GpuModel<'a> {
             && let Some(df) = &self.tail().dflash
         {
             let cur = df.cur_block.get().min(df.cfg.block_size);  // not clamp(8, ..): a block size under 8 would panic
-            if cur <= 8 {
+            if df.cfg.block_size == 8 && df.selector.is_some() && self.k > 1 && self.has_offloaded_experts() {
+                let (block, streak) = dflash_probe(cur, df.low_streak.get(), n);
+                df.cur_block.set(block);
+                df.low_streak.set(streak);
+            } else if cur <= 8 {
                 if n >= 6 || n == k_prop {
                     df.cur_block.set(12.min(df.cfg.block_size));
                 }
@@ -5759,6 +5759,15 @@ mod tests {
     };
     use crate::gguf::Gguf;
     use crate::model::Model;
+
+    #[test]
+    fn dflash_shortens_after_misses_and_recovers_within_cap() {
+        let (mut block, mut streak) = (8, 0);
+        for (accepted, expected) in [(0, 3), (2, 3), (0, 3), (0, 1), (1, 1), (0, 1), (1, 1), (1, 3)] {
+            (block, streak) = super::dflash_probe(block, streak, accepted);
+            assert_eq!((block - 1).min(3), expected);
+        }
+    }
 
     #[test]
     fn draft_head_excludes_saved_image_keys() {

@@ -370,6 +370,9 @@ flags work with the Qwen-family models only.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
   replaces the target's own MTP head. A DFlash file that does not fit the target is refused. `--mtp N` caps the drafts
   per step (default 4, or the block size minus one for DFlash).
+  With partially offloaded experts, the default cap drops to three. Eight-token DFlash2 drafts with a selector
+  try one draft after two blocks with no matches and restore the cap after two consecutive matches.
+  `STRATA_DFLASH_BLOCK` fixes the block size and disables this adjustment.
 - `PATH` is a `.gguf` file, a Hugging Face `.safetensors` file with its `config.json` next to it, or a directory holding
   either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` next to the source.
 - `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`

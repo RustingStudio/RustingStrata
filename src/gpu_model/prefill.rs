@@ -4,7 +4,6 @@
 
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
-use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
@@ -100,15 +99,13 @@ pub(super) struct Scratch {
     feat: Option<Buf>,
     /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
     dflash_feat: Option<Buf>,
-    /// `[chunk, n_embd]` hc stream mean (hc targets), input to the DFlash capture.
-    dflash_mean: Option<Buf>,
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
     staging: Buf,
 }
 
-struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, dflash_mean: usize, ints: usize, tiles: usize, staging: usize }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
 
 fn plan(m: &Model, chunk: usize) -> Plan {
     let c = &m.cfg;
@@ -167,7 +164,6 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         total,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
-        dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
         staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
@@ -193,7 +189,6 @@ impl Scratch {
             slab,
             feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
             dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
-            dflash_mean: (p.dflash_mean > 0).then(|| gpu.zeros::<f32>(p.dflash_mean)).transpose()?,
             ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
             staging: gpu.zeros::<u8>(p.staging)?,
         })
@@ -203,7 +198,7 @@ impl Scratch {
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
         let p = plan(m, chunk);
-        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints) + 8 * p.tiles + p.staging
+        4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + p.staging
     }
 
     pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
@@ -222,7 +217,6 @@ impl Scratch {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
             + self.dflash_feat.as_ref().map_or(0, Buf::len)
-            + self.dflash_mean.as_ref().map_or(0, Buf::len)
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
@@ -731,16 +725,7 @@ impl GpuModel<'_> {
                 // the head part, outside its GPU work, and set the whole pipeline's pace.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
-                let pe: Vec<f32> = match self.ple_ring.is_some() {
-                    false => Vec::new(),
-                    true => {
-                        let (d, heads) = (self.m.cfg.n_embd_ple, self.m.cfg.n_embd / self.m.cfg.n_embd_ple);
-                        let rows: Vec<Vec<u64>> = toks.iter().map(|&tk| self.m.ple_rows(&mut self.ple_prev, tk)).collect();
-                        let mut pe = vec![0f32; toks.len() * d * heads];
-                        pe.par_chunks_mut(d * heads).zip(rows.par_iter()).for_each(|(o, rs)| self.m.ple_read(rs, o));
-                        pe
-                    }
-                };
+                let pe = if self.ple_ring.is_some() { m.ple_batch(&mut self.ple_prev, toks) } else { Vec::new() };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
                     let (first, rest) = o.split_at_mut(ne);
@@ -1501,26 +1486,7 @@ impl GpuModel<'_> {
             if il < c.n_layer {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
-                        let n_ids = df.cfg.target_layer_ids.len();
-                        // hc targets (qwen4exp): collapse the hc streams to their plain mean first
-                        // (mirrors llama.cpp's hc_stream_mean); see the step-side note. hc_mix's gate
-                        // buffer holds TMAX rows, so tile over TMAX-position blocks.
-                        if c.hc_n > 0 {
-                            let dfm = pf.dflash_mean.as_ref().expect("dflash_mean with hc");
-                            let mut done = 0;
-                            while done < t {
-                                let rows = (t - done).min(TMAX);
-                                g.hc_mix(pf.slab.addr() + 4 * (done * c.hc_n * ne) as u64, df.dfg.addr(), dfm.addr() + 4 * (done * ne) as u64, ne, c.hc_n, rows)?;
-                                for r in 0..rows {
-                                    g.dtod(dfm, 4 * (done + r) * ne, dff, 4 * ((done + r) * n_ids + idx) * ne, 4 * ne)?;
-                                }
-                                done += rows;
-                            }
-                        } else {
-                            for r in 0..t {
-                                g.dtod(&pf.slab, 4 * r * ne, dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
-                            }
-                        }
+                        g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
                     }
                 }
             }

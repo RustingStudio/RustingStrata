@@ -942,6 +942,19 @@ impl<'a> Model<'a> {
         emb
     }
 
+    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a short
+    /// verification block can touch dozens of unrelated pages in the mapped table.
+    pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        if let [t] = tokens { return self.ple_embed(prev, *t); }
+        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        let d = self.cfg.n_embd_ple;
+        let mut pe = vec![0f32; rows.len() * d];
+        let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
+        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
+        pe
+    }
+
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
