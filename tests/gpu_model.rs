@@ -318,7 +318,7 @@ fn qwen4_image_prompt_after_cached_system_prompts() {
         gm.adapt_every = 0;
         gm.cache_ram = 1 << 30;
         for s in [&a, &b] { gm.prefill_cached(&[&s[..], &user].concat(), s.len(), s.len()).unwrap(); }
-        let (got, _) = gm.prefill_image_with(&prompt, &[], &[], a.len(), &mut |_| Ok(())).unwrap();
+        let (got, _) = gm.prefill_image_with(&prompt, &[], &[], 0, a.len(), &mut |_| Ok(())).unwrap();
         gm.reset().unwrap();
         let want = gm.prefill_image(&prompt, &[]).unwrap();
         let diff = got.iter().zip(&want).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
@@ -361,7 +361,7 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
         // Another conversation sends an image: the head goes aside for its rows.
         let prompt = rusting_strata::vision::Prompt { ids: b_tokens.clone(), positions: (0..b_tokens.len() as i32).map(|i| [i; 4]).collect(),
             images: vec![], next_position: b_tokens.len() as i32 };
-        gm.prefill_image_with(&prompt, &[], &[], b_keep.len(), &mut |_| Ok(())).unwrap();
+        gm.prefill_image_with(&prompt, &[], &[], 0, b_keep.len(), &mut |_| Ok(())).unwrap();
         // A's next turn takes the head back and reuses A's prefix: the image dropped nothing of A's.
         let (_, reused) = gm.prefill_cached(&a_tokens, sys.len(), a_keep.len()).unwrap();
         eprintln!("{bk}: reused {reused} of {} after another conversation's image prompt", a_keep.len());
