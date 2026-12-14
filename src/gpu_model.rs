@@ -2306,24 +2306,32 @@ impl<'a> GpuModel<'a> {
             resident_before = cache.resident_count();
             if kv_growth_needs_preflight(new, cap) {
                 let free = g.mem_info()?.0;
-                let budget = kv_growth_expert_budget(before, free, replacement_kv, self.vram_margin);
-                if budget < before {
-                    actual_shortfall = before - budget;
-                    crate::detail!("KV growth preflight: alloc={} MiB reserve={} MiB free={} MiB expert_cache={} -> budget={} MiB",
-                        replacement_kv >> 20, self.vram_margin >> 20, free >> 20, before >> 20, budget >> 20);
-                    let resident = cache.resident_count();
-                    if cache.resize(self.m, g, budget)? {
-                        reloads += 1;
-                        h2d_bytes = cache.resident_payload_bytes();
-                        expert_evictions += resident.saturating_sub(cache.resident_count());
-                        expert_refills += cache.resident_count().saturating_sub(resident);
-                        g.graph_clear()?;
+                if free >= replacement_kv {
+                    // The configured margin is a reserve, not a reason to rebuild every expert pool before an
+                    // allocation that already fits. `ExpertCache::resize` recreates the pools and uploads their
+                    // resident payloads, so evict only after a real allocation shortfall or allocator failure.
+                    crate::detail!("KV growth preflight skipped: allocation={} MiB free={} MiB; retaining {} MiB expert pools (reserve={} MiB)",
+                        replacement_kv >> 20, free >> 20, before >> 20, self.vram_margin >> 20);
+                } else {
+                    let budget = kv_growth_expert_budget(before, free, replacement_kv, self.vram_margin);
+                    if budget < before {
+                        actual_shortfall = before - budget;
+                        crate::detail!("KV growth preflight: alloc={} MiB reserve={} MiB free={} MiB expert_cache={} -> budget={} MiB",
+                            replacement_kv >> 20, self.vram_margin >> 20, free >> 20, before >> 20, budget >> 20);
+                        let resident = cache.resident_count();
+                        if cache.resize(self.m, g, budget)? {
+                            reloads += 1;
+                            h2d_bytes = cache.resident_payload_bytes();
+                            expert_evictions += resident.saturating_sub(cache.resident_count());
+                            expert_refills += cache.resident_count().saturating_sub(resident);
+                            g.graph_clear()?;
+                        }
+                        // Dropped expert pools and captured graphs must be returned to CUDA's stream-ordered allocator
+                        // before the replacement KV allocations start.
+                        g.sync_freed()?;
+                        crate::detail!("KV growth preflight result: expert_cache={} MiB resident={} free={} MiB",
+                            cache.slot_bytes_total() >> 20, cache.resident_count(), g.mem_info()?.0 >> 20);
                     }
-                    // Dropped expert pools and captured graphs must be returned to CUDA's stream-ordered allocator
-                    // before the replacement KV allocations start.
-                    g.sync_freed()?;
-                    crate::detail!("KV growth preflight result: expert_cache={} MiB resident={} free={} MiB",
-                        cache.slot_bytes_total() >> 20, cache.resident_count(), g.mem_info()?.0 >> 20);
                 }
             }
         }
