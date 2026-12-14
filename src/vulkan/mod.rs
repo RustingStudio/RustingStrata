@@ -175,6 +175,20 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 
+/// Zero `size` bytes (a multiple of 4) of `buf` from `off`, one vkCmdFillBuffer per GiB. The expert arena of
+/// --chunk dynamic is one buffer above maxBufferSize, and its prefill slab passes 4 GiB (16384 tokens of Qwen4-35B-A3B:
+/// 4240 MB). On RADV (Mesa 26.3.2) one fill of more than 4 GiB left the bytes past 4 GiB as they were: old expert
+/// data, which the combine added into the zero-expected `mo` rows (NaN logits).
+fn fill_zero(dev: &ash::Device, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64) {
+    const PIECE: u64 = 1 << 30;
+    let mut at = 0;
+    while at < size {
+        let n = PIECE.min(size - at);
+        unsafe { dev.cmd_fill_buffer(cb, buf, off + at, n, 0) };
+        at += n;
+    }
+}
+
 /// A tuning flag the user can force: `NAME=1` / `NAME=0` overrides the value picked from the device, unset keeps it.
 fn tune_flag(name: &str, auto: bool) -> bool {
     match std::env::var(name).ok().as_deref() { Some("0") => false, Some(_) => true, None => auto }
@@ -1102,7 +1116,7 @@ impl Vk {
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
-            unsafe { self.0.dev.cmd_fill_buffer(cb, buf, 0, vk::WHOLE_SIZE, 0) };
+            fill_zero(&self.0.dev, cb, buf, 0, (bytes & !3) as u64);
             self.0.barrier(cb, false);
         }
         drop(st);
@@ -1385,7 +1399,7 @@ impl Backend for Vk {
             ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
             if len >= 4 {
                 let cb = self.0.cb(&mut st)?;
-                unsafe { self.0.dev.cmd_fill_buffer(cb, b, o, (len - tail) as u64, 0) };
+                fill_zero(&self.0.dev, cb, b, o, (len - tail) as u64);
                 self.0.barrier(cb, false);
             }
         }
