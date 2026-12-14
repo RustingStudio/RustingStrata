@@ -2062,22 +2062,22 @@ impl<'a> GpuModel<'a> {
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
     /// through `step_embed` with their M-RoPE positions. `step` then uses the RoPE offset for text past the image.
     pub fn prefill_image(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        Ok(self.prefill_image_with(p, embs, &[], 0, &mut |_| Ok(()))?.0)
+        Ok(self.prefill_image_with(p, embs, &[], 0, 0, &mut |_| Ok(()))?.0)
     }
 
     /// `prefill_image` with `prefill_cached`'s prefix cache and `between` every 64 tokens (the other slots' decode
     /// steps, under `--parallel`; this slot is made current again after it). `hashes` name each image's source
     /// (`Prompt::cache_keys`), so a cached prefix is reused across an image only when it is the same image; the
     /// state after `keep` rows is saved for the next turn. Returns the logits and the rows reused.
-    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
+    pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         ensure!(self.rpc.is_empty(), "images do not work with --rpc");
-        let r = self.prefill_image_body(p, embs, hashes, keep, between);
+        let r = self.prefill_image_body(p, embs, hashes, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
-    fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize,
+    fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
@@ -2102,13 +2102,22 @@ impl<'a> GpuModel<'a> {
         crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
         if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
         let keys = p.cache_keys(hashes);
+        // Stash the state at the end of the system prompt, as `prefill_cached` does for text, so the next image
+        // request with the same system prompt (and a different image) resumes there instead of reading it again.
+        // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
+        let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
         let reused = self.cache_begin(&keys, keep)?;
-        if keep > reused {
-            self.prefill_image_range(p, embs, reused, keep, between)?;
+        if sys > reused {
+            self.prefill_image_range(p, embs, reused, sys, between)?;
+            self.stash(&keys[..sys])?;
+        }
+        let from = reused.max(sys);
+        if keep > from {
+            self.prefill_image_range(p, embs, from, keep, between)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
         }
-        let logits = self.prefill_image_range(p, embs, reused.max(keep), p.ids.len(), between)?;
+        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
         self.rope_offset = p.next_position - self.pos as i32;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
