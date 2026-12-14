@@ -615,6 +615,14 @@ impl ExpertCache {
     pub fn resident_count(&self) -> usize {
         if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.owner.len()).sum() }
     }
+    /// Tensor payload currently resident in the device pools (excludes per-slot padding).
+    pub fn resident_payload_bytes(&self) -> usize {
+        if self.mapped { return self.mapped_bytes(); }
+        self.layers.iter().flatten().map(|l| {
+            let bytes: usize = l.mats.iter().map(|m| m.bytes).sum();
+            l.table.iter().filter(|&&slot| slot >= 0).count().saturating_mul(bytes)
+        }).sum()
+    }
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
     /// Smallest non-empty expert pools `resize` can retain (one slot per pool).
     pub fn minimum_slot_bytes(&self) -> usize { self.specs.iter().map(|(bytes, _)| bytes).sum() }

@@ -75,6 +75,21 @@ fn kv_growth_expert_budget(experts: usize, free: usize, replacement_kv: usize, r
     experts.min(experts.saturating_add(free).saturating_sub(replacement_kv.saturating_add(reserve)))
 }
 
+fn kv_growth_needs_preflight(new: usize, cap: usize) -> bool { new > cap }
+
+fn swap_io_pages() -> Option<u64> {
+    let vmstat = std::fs::read_to_string("/proc/vmstat").ok()?;
+    let mut pages = 0u64;
+    for line in vmstat.lines() {
+        let mut fields = line.split_whitespace();
+        let key = fields.next()?;
+        if matches!(key, "pswpin" | "pswpout") {
+            pages = pages.saturating_add(fields.next()?.parse::<u64>().ok()?);
+        }
+    }
+    Some(pages)
+}
+
 #[cfg(test)]
 mod kv_growth_budget_tests {
     use super::kv_growth_expert_budget;
@@ -95,6 +110,13 @@ mod kv_growth_budget_tests {
     #[test]
     fn does_not_request_expert_eviction_when_free_vram_covers_peak_and_reserve() {
         assert_eq!(kv_growth_expert_budget(4096, 8192, 2048, 1024), 4096);
+    }
+
+    #[test]
+    fn shrink_and_same_capacity_never_preflight_expert_eviction() {
+        assert!(!super::kv_growth_needs_preflight(64, 128));
+        assert!(!super::kv_growth_needs_preflight(128, 128));
+        assert!(super::kv_growth_needs_preflight(129, 128));
     }
 }
 
@@ -1766,15 +1788,41 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
+        let swap_before = swap_io_pages();
+        let resident_before: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_count()).sum();
+        let bytes_before: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_payload_bytes()).sum();
+        let pools_before: Vec<usize> = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.slot_bytes_total()).collect();
         let shrunk = self.reset_parts()?;
-        let can_restore = shrunk && self.parts().any(|p| {
-            p.cache.as_ref().is_some_and(|c| !c.mapped() && c.slot_bytes_total() < c.full().0)
-        });
+        // Avoid rebuilding every expert pool for a partial refill that another near-term KV growth would evict
+        // again. Restore loaded residency only when freed KV capacity covers it and the safety margin.
+        let can_restore = if shrunk {
+            let mut possible = false;
+            for p in self.parts() {
+                if let Some(c) = p.cache.as_ref().filter(|c| !c.mapped() && c.slot_bytes_total() < c.full().0) {
+                    possible = true;
+                    let free = p.gpu.mem_info()?.0;
+                    if c.slot_bytes_total().saturating_add(free) < c.full().0.saturating_add(p.vram_margin) {
+                        possible = false;
+                        break;
+                    }
+                }
+            }
+            possible
+        } else { false };
         if can_restore {
             // `vram_reserve` synchronizes released KV buffers, honors the configured margin, and refills the hottest
             // experts using the same placement path as POST /v1/vram. Do this once after every pipeline part reset.
-            let _ = self.vram_reserve(None)?;
+            self.vram_reserve(None)?;
         }
+        let resident_after: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_count()).sum();
+        let bytes_after: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_payload_bytes()).sum();
+        let pools_after: Vec<usize> = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.slot_bytes_total()).collect();
+        let swap_delta = swap_before.zip(swap_io_pages()).map(|(a, b)| b.saturating_sub(a));
+        crate::detail!("KV reset complete: shrunk={} resident={} -> {}, full_cache_reloads={}, H2D_payload={} MiB, duration={} ms, swap_io_delta={} pages",
+            shrunk, resident_before, resident_after, pools_before.iter().zip(&pools_after).filter(|(a, b)| a != b).count(),
+            bytes_after.saturating_sub(bytes_before) >> 20, started.elapsed().as_millis(),
+            swap_delta.map_or_else(|| "unknown".to_owned(), |n| n.to_string()));
         Ok(())
     }
 
@@ -2219,13 +2267,20 @@ impl<'a> GpuModel<'a> {
             return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
         }
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
-        let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
+        let started = std::time::Instant::now();
+        let swap_before = swap_io_pages();
+        let mut vram_peak = g.mem_info().ok().map(|(free, total)| total.saturating_sub(free));
+        let mut grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
             let mut fresh = vec![];
             for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
                 if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                     for b in [&kc[s], &vc[s]] {
                         fresh.push(g.alloc(b.len() / cap * new).map_err(|e| KvNoRoom(format!(
                             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}")))?);
+                        if let Ok((free, total)) = g.mem_info() {
+                            let used = total.saturating_sub(free);
+                            vram_peak = Some(vram_peak.map_or(used, |peak| peak.max(used)));
+                        }
                     }
                 }
             }
@@ -2238,19 +2293,36 @@ impl<'a> GpuModel<'a> {
             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| b.len() / cap * new).sum::<usize>()),
             _ => None,
         }).sum();
+        let mut reloads = 0usize;
+        let mut h2d_bytes = 0usize;
+        let mut actual_shortfall = 0usize;
+        let mut expert_evictions = 0usize;
+        let mut expert_refills = 0usize;
+        let mut cache_before = 0usize;
+        let mut resident_before = 0usize;
         if let Some(cache) = self.cache.as_mut().filter(|cache| !cache.mapped()) {
             let before = cache.slot_bytes_total();
-            if new != cap {
+            cache_before = before;
+            resident_before = cache.resident_count();
+            if kv_growth_needs_preflight(new, cap) {
                 let free = g.mem_info()?.0;
                 let budget = kv_growth_expert_budget(before, free, replacement_kv, self.vram_margin);
                 if budget < before {
-                    crate::say!("KV resize: reserving {} MB for replacement buffers plus {} MB margin; expert cache {} -> at most {} MB",
-                        replacement_kv >> 20, self.vram_margin >> 20, before >> 20, budget >> 20);
-                    if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
+                    actual_shortfall = before - budget;
+                    crate::detail!("KV growth preflight: alloc={} MiB reserve={} MiB free={} MiB expert_cache={} -> budget={} MiB",
+                        replacement_kv >> 20, self.vram_margin >> 20, free >> 20, before >> 20, budget >> 20);
+                    let resident = cache.resident_count();
+                    if cache.resize(self.m, g, budget)? {
+                        reloads += 1;
+                        h2d_bytes = cache.resident_payload_bytes();
+                        expert_evictions += resident.saturating_sub(cache.resident_count());
+                        expert_refills += cache.resident_count().saturating_sub(resident);
+                        g.graph_clear()?;
+                    }
                     // Dropped expert pools and captured graphs must be returned to CUDA's stream-ordered allocator
                     // before the replacement KV allocations start.
                     g.sync_freed()?;
-                    crate::say!("KV resize: expert cache is {} MB ({} experts), {} MB VRAM available for KV",
+                    crate::detail!("KV growth preflight result: expert_cache={} MiB resident={} free={} MiB",
                         cache.slot_bytes_total() >> 20, cache.resident_count(), g.mem_info()?.0 >> 20);
                 }
             }
@@ -2258,30 +2330,55 @@ impl<'a> GpuModel<'a> {
 
         let fresh = match grow(self) {
             Ok(f) => f,
-            Err(first) if self.cache.is_some() && new != cap => {
-                // A failed partial allocation is dropped by `grow`; synchronize it, then use the smallest supported
-                // expert pools for one bounded retry. The old KV buffers and cap remain untouched until all copies
-                // into the replacement have completed.
+            Err(first) if self.cache.is_some() && kv_growth_needs_preflight(new, cap) => {
+                // Release partial replacements, then evict only the remaining measured shortfall.
                 g.sync_freed()?;
-                let cache = self.cache.as_mut().unwrap();
-                if cache.slot_bytes_total() <= cache.minimum_slot_bytes() {
-                    return Err(first);
+                let current = self.cache.as_ref().unwrap().slot_bytes_total();
+                let free = g.mem_info()?.0;
+                let budget = kv_growth_expert_budget(current, free, replacement_kv, self.vram_margin);
+                if budget >= current {
+                    let restore = kv_growth_expert_budget(cache_before, free, 0, self.vram_margin);
+                    let restored = restore > current && self.cache.as_mut().unwrap().resize(self.m, g, restore)?;
+                    if restored { g.graph_clear()?; g.sync_freed()?; }
+                    crate::detail!("KV growth allocation failed without residual shortfall; restored_loaded_cache={}, restore_budget={} MiB",
+                        restored, restore >> 20);
+                    return Err(first.context(format!("replacement KV allocation failed without a measurable expert-cache shortfall (free={} MiB, required={} MiB including reserve)",
+                        free >> 20, replacement_kv.saturating_add(self.vram_margin) >> 20)));
                 }
-                crate::say!("KV resize: allocation still short after preflight; retrying with minimum expert residency");
-                cache.resize(self.m, g, 0)?;
-                g.graph_clear()?;
+                actual_shortfall = actual_shortfall.saturating_add(current - budget);
+                crate::detail!("KV growth retry: measured shortfall={} MiB; expert_cache={} -> {} MiB",
+                    (current - budget) >> 20, current >> 20, budget >> 20);
+                let resident = self.cache.as_ref().unwrap().resident_count();
+                let resized = self.cache.as_mut().unwrap().resize(self.m, g, budget)?;
+                if resized {
+                    reloads += 1;
+                    let cache = self.cache.as_ref().unwrap();
+                    h2d_bytes = h2d_bytes.saturating_add(cache.resident_payload_bytes());
+                    expert_evictions += resident.saturating_sub(cache.resident_count());
+                    expert_refills += cache.resident_count().saturating_sub(resident);
+                    g.graph_clear()?;
+                }
                 g.sync_freed()?;
                 match grow(self) {
                     Ok(f) => f,
                     Err(retry) => {
                         g.sync_freed()?;
-                        crate::say!("KV resize: bounded retry failed; retaining old KV capacity and the reduced expert cache ({retry:#})");
+                        let free = g.mem_info()?.0;
+                        let current = self.cache.as_ref().unwrap().slot_bytes_total();
+                        let restore = kv_growth_expert_budget(current, free, 0, self.vram_margin);
+                        let restored = restore > current && self.cache.as_mut().unwrap().resize(self.m, g, restore)?;
+                        if restored {
+                            g.graph_clear()?;
+                            g.sync_freed()?;
+                        }
+                        crate::detail!("KV growth failed; old KV capacity retained, expert restoration budget={} MiB, restored={}, retry={retry:#}", restore >> 20, restored);
                         return Err(retry.context(format!("replacement KV allocation failed after pre-evicting experts; initial error: {first:#}")));
                     }
                 }
             }
             Err(e) => return Err(e),
         };
+        drop(grow);
 
         // Copy into uncommitted buffers first. A failed transfer cannot leave a mixture of old and new layer caches.
         let mut i = 0;
@@ -2289,7 +2386,7 @@ impl<'a> GpuModel<'a> {
             if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                 for b in [&kc[s], &vc[s]] {
                     if keep { g.dtod(b, 0, &fresh[i], 0, b.len().min(fresh[i].len()))?; }
-                    else { g.memset(&fresh[i])?; }
+                    // Backend::alloc promises zeroed storage for CUDA, HIP, and Vulkan.
                     i += 1;
                 }
             }
@@ -2312,7 +2409,34 @@ impl<'a> GpuModel<'a> {
         g.sync()?;
         drop(old);
         g.sync_freed()?;
-        g.graph_clear()
+        g.graph_clear()?;
+        if new > cap {
+            if let Some(cache) = self.cache.as_mut().filter(|cache| !cache.mapped()) {
+                let free = g.mem_info()?.0;
+                let restore = kv_growth_expert_budget(cache_before, free, 0, self.vram_margin);
+                // Defer partial refills: resize recreates every pool, and another growth would evict them again.
+                let resident = cache.resident_count();
+                if restore >= cache.full().0 && restore > cache.slot_bytes_total() && cache.resize(self.m, g, restore)? {
+                    reloads += 1;
+                    h2d_bytes = h2d_bytes.saturating_add(cache.resident_payload_bytes());
+                    expert_refills += cache.resident_count().saturating_sub(resident);
+                    g.graph_clear()?;
+                    g.sync_freed()?;
+                }
+            }
+        }
+        if let Some(cache) = self.cache.as_ref() {
+            let swap_delta = swap_before.zip(swap_io_pages()).map(|(a, b)| b.saturating_sub(a));
+            let used = g.mem_info().ok().map(|(free, total)| total.saturating_sub(free));
+            vram_peak = vram_peak.max(used);
+            crate::detail!("KV {} complete: {} -> {} rows, alloc_budget={} MiB, expert_shortfall={} MiB, pool_delta={} MiB, resident={} -> {}, experts_evicted={}, experts_refilled={}, full_cache_reloads={}, H2D_payload={} MiB, duration={} ms, VRAM_peak_observed={} MiB, swap_io_delta={} pages",
+                if new > cap { "growth" } else if new < cap { "shrink" } else { "resize" }, cap, new,
+                replacement_kv >> 20, actual_shortfall >> 20, cache_before.abs_diff(cache.slot_bytes_total()) >> 20,
+                resident_before, cache.resident_count(), expert_evictions, expert_refills, reloads, h2d_bytes >> 20,
+                started.elapsed().as_millis(), vram_peak.unwrap_or(0) >> 20,
+                swap_delta.map_or_else(|| "unknown".to_owned(), |n| n.to_string()));
+        }
+        Ok(())
     }
 
     /// Positions the current slot's attention KV holds.
@@ -2420,7 +2544,7 @@ impl<'a> GpuModel<'a> {
                     if cache.resize(g.m, &*g.gpu, want)? {
                         g.gpu.graph_clear()?;
                         g.gpu.sync_freed()?;
-                        crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
+                        crate::detail!("vram resize: expert cache {} -> {} MiB ({} of {} slots), {} MiB of VRAM free",
                             before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
                     }
                 }
@@ -3348,6 +3472,12 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
+        let swap_before = swap_io_pages();
+        let requested_positions = self.parked.get(i).map_or(0, |p| p.ids.len());
+        let resident_before: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_count()).sum();
+        let payload_before: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_payload_bytes()).sum();
+        let pools_before: Vec<usize> = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.slot_bytes_total()).collect();
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }
@@ -3366,7 +3496,17 @@ impl<'a> GpuModel<'a> {
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        self.restore_state()?;
+        let resident_after: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_count()).sum();
+        let payload_after: usize = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.resident_payload_bytes()).sum();
+        let pools_after: Vec<usize> = self.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.slot_bytes_total()).collect();
+        let kv_bytes: usize = self.kv_bufs().iter().map(|(b, _)| b.len()).sum();
+        let swap_delta = swap_before.zip(swap_io_pages()).map(|(a, b)| b.saturating_sub(a));
+        crate::detail!("KV unpark complete: requested={} rows, KV_allocated={} MiB, expert_shortfall={} MiB, resident={} -> {}, full_cache_reloads={}, H2D_payload={} MiB, duration={} ms, swap_io_delta={} pages",
+            requested_positions, kv_bytes >> 20, payload_before.saturating_sub(payload_after) >> 20,
+            resident_before, resident_after, pools_before.iter().zip(&pools_after).filter(|(a, b)| a != b).count(), payload_after.saturating_sub(payload_before) >> 20,
+            started.elapsed().as_millis(), swap_delta.map_or_else(|| "unknown".to_owned(), |n| n.to_string()));
+        Ok(())
     }
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
