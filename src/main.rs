@@ -1220,7 +1220,9 @@ impl Engine {
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
+        if !self.lora.is_empty() && !rusting_strata::inkling2::is_arch(arch) {
+            say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored");
+        }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
@@ -2886,6 +2888,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     mmproj: mmproj.clone(),
                     draft_model: engine.draft_model.clone(),
                     ngram_cfg: engine.ngram_config()?,
+                    lora: engine.lora_specs(),
                 };
                 if image.is_empty() {
                     return rusting_strata::inkling2::chat::generate_opts(&g, &prompt, n, opts);
@@ -3313,6 +3316,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     mmproj: mmproj.clone(),
                     draft_model: engine.draft_model.clone(),
                     ngram_cfg: engine.ngram_config()?,
+                    lora: engine.lora_specs(),
                 };
                 let input = if image.is_empty() {
                     None
@@ -4148,6 +4152,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         max_ctx,
         draft_model: engine.draft_model.clone(),
         ngram_cfg: engine.ngram_config()?,
+        lora: engine.lora_specs(),
         ..Default::default()
     };
     let mut m = opts.build_model(g, &tok)?;
@@ -6152,7 +6157,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
-                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
+                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()?, lora: engine.lora_specs() })?,
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;

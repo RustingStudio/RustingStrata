@@ -16,6 +16,8 @@ pub struct Inkling2Opts {
     pub mmproj: Option<std::path::PathBuf>,
     pub draft_model: Option<std::path::PathBuf>,
     pub ngram_cfg: crate::ngram::NgramConfig,
+    /// `--lora` adapters (`path:scale`) applied to the attention projections.
+    pub lora: Vec<(String, f32)>,
 }
 
 impl Default for Inkling2Opts {
@@ -28,6 +30,7 @@ impl Default for Inkling2Opts {
             mmproj: None,
             draft_model: None,
             ngram_cfg: crate::ngram::NgramConfig::default(),
+            lora: Vec::new(),
         }
     }
 }
@@ -40,7 +43,7 @@ impl Inkling2Opts {
             Some(p) => Some(super::dspark::DsparkDrafter::open(p)?),
             None => None,
         };
-        let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
+        let mut m = Inkling2Model::new_with_ctx_lora(g, self.max_ctx, &self.lora)?;
         m.dspark = dspark;
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
         // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
