@@ -3319,8 +3319,9 @@ impl<'a> GpuModel<'a> {
             // A kept reply supersedes the state at the end of its history (`insert_parked` drops a state the new one
             // continues), but a next turn that renders the reply differently (reasoning dropped) continues only that
             // history: in memory the stash serves it, so the file keeps it too, as `save_slot` does. Parked after
-            // the reply, so the reply does not drop it.
-            let stash = self.stash_parked(&pk)?;
+            // the reply, so the reply does not drop it. Only when `cache_ram` holds both: the stash is parked last,
+            // so it would push the reply out, and the reply is the state a turn that keeps it continues.
+            let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
             self.save_prompt_cache()?;
