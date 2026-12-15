@@ -576,7 +576,7 @@ struct Shortlist {
 
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
 /// addresses, so the two must agree (and fit the target's shared buffers) before anything is allocated.
-pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyhow::Result<()> {
+pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend: &str) -> anyhow::Result<()> {
     let c = &m.cfg;
     let (ne, q, kv, hd, ff) = (dc.n_embd, dc.n_head * dc.head_dim, dc.n_head_kv * dc.head_dim, dc.head_dim, dc.n_ff);
     ensure!(dc.n_layer > 0 && ne == c.n_embd && hd > 0 && dc.n_head_kv > 0 && dc.n_head.is_multiple_of(dc.n_head_kv) && dc.n_head > 0
@@ -585,6 +585,9 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyho
         dc.n_layer, c.n_embd, dc.n_head, dc.n_head_kv, dc.n_rot, dc.mask_token_id);
     let dim = |name: String, rows: usize, cols: usize| -> anyhow::Result<()> {
         let t = m.w.get(&name)?;
+        // Auxiliary drafts bypass the target GGUF type check. F16 is expanded on upload.
+        ensure!(t.ty == GgmlType::F16 || t.ty.gpu(backend),
+            "draft model: {name} has type {}, which the {backend} backend does not support yet", t.ty.name());
         ensure!(t.rows == rows && t.cols == cols, "draft model: {name} is {}x{}, its metadata needs {rows}x{cols}", t.rows, t.cols);
         Ok(())
     };
@@ -1330,7 +1333,7 @@ impl<'a> GpuModel<'a> {
         let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
-                dflash_check(m, &dc)?;
+                dflash_check(m, &dc, gpu.name())?;
                 let df_kv = dc.n_head_kv * dc.head_dim;
                 let df_q = dc.n_head * dc.head_dim;
                 let df_attp = dc.n_head * ATT_SPLITS * (dc.head_dim + 2);
