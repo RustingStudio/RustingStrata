@@ -437,10 +437,27 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
 /// knows the `qs/ks/vs/ps` layout; both `dyn_shmem_need` and `attn_prefill_m` call it.
 fn attn_prefill_smem(hd: usize) -> usize { attn_prefill_smem_bk(hd, FA_BK) }
 
+/// `attn_prefill_smem` for a query tile of `bq` rows and K/V tile depth of `bk` keys.
+pub(crate) const fn attn_prefill_smem_bq_bk(hd: usize, bq: usize, bk: usize) -> usize {
+    let pq = hd + ATTN_SMEM_PAD;
+    2 * (bq + 2 * bk) * pq + 2 * bq * (bk + ATTN_SMEM_PAD)
+}
+
 /// `attn_prefill_smem` for a K/V tile depth of `bk` keys (16 on Turing at head_dim 256, else `FA_BK`).
 pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
-    let pq = hd + ATTN_SMEM_PAD;
-    2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
+    attn_prefill_smem_bq_bk(hd, FA_BQ, bk)
+}
+
+/// Host launch geometry `(bq, bk, threads, dynamic_smem)` for `attn_prefill_{hd}`, matching `FA_BQ_FOR`, `FA_BK_FOR`,
+/// and `FA_THREADS_FOR` in `kernels.cu`.
+pub(crate) const fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
+    if pascal && hd == 256 && !llama {
+        (32, 16, 64, attn_prefill_smem_bq_bk(256, 32, 16))
+    } else if turing && hd == 256 {
+        (FA_BQ, 16, 128, attn_prefill_smem_bk(256, 16))
+    } else {
+        (FA_BQ, FA_BK, 128, attn_prefill_smem_bk(hd, FA_BK))
+    }
 }
 
 /// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
@@ -469,9 +486,6 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 /// Shared memory one `ink_attn_prefill_128_wm` launch requests: the FA tile at its fixed shapes (64 queries,
 /// 32 keys, head_dim 128) plus the f32 score staging and the 64 x 32 relative-bias rows.
 pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
-/// `attn_prefill_smem` for Pascal at head_dim 256: 16 keys like Turing, every row unpadded (`PQ` in
-/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there.
-fn attn_prefill_smem_pascal() -> usize { 2 * (FA_BQ + 2 * 16) * 256 }
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
@@ -892,7 +906,10 @@ impl Gpu {
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm { crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + f16x2 prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }); }
+        if dp4a_gemm {
+            let attn = if pascal { "FP32 CUDA-core" } else { "f16x2" };
+            crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" });
+        }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -905,11 +922,14 @@ impl Gpu {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
-            // Turing (64 KB) and Pascal (48 KB) run the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
+            // Turing (64 KB) runs head_dim 256 prefill attention at 16 keys; Pascal (48 KB, default numerics) runs it
+            // at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
             let need = match need {
-                Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))),
-                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal())),
-                x => x };
+                Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
+                    Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
+                }
+                x => x,
+            };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
                 f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
@@ -2455,14 +2475,18 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing and Pascal keep 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
-        let bk = if (self.turing || self.pascal) && hd == 256 { 16 } else { FA_BK };
-        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal() } else { attn_prefill_smem_bk(hd, bk) } as u32;
+        let llama = llama_numerics();
+        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
+        let name = format!("attn_prefill_{hd}");
+        let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
+        anyhow::ensure!(stat + smem <= self.max_smem as usize,
+            "attention prefill: head_dim {hd}{} needs {} B of shared memory ({stat} B static + {smem} B dynamic), {} B allowed on this device (use --chunk 0)",
+            if llama { " (--llama-numerics)" } else { "" }, stat + smem, self.max_smem);
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
-        launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+        launch!(self, &name, cfg((t.div_ceil(bq) as u32, nh as u32), threads, smem as u32),
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }
@@ -2975,7 +2999,7 @@ mod tests {
     }
 
     /// Compile-only check of the Pascal (sm_61) source: the GTX 16 CUDA-core branch with no `mma` at all, the
-    /// 16-key head_dim 256 prefill tile without row padding, `strata_nanosleep` for the mailbox waits.
+    /// 32-query / 16-key head_dim 256 prefill tile with row padding, `strata_nanosleep` for the mailbox waits.
     #[test]
     fn nvrtc_compiles_full_source_for_sm61() {
         if !super::nvrtc::present() {
@@ -2999,8 +3023,14 @@ mod tests {
         for keep_tc in [false, true] {
             assert!(super::turing_fma("Tesla P40", (6, 1), false, keep_tc), "STRATA_GEMM_TC={keep_tc}");
         }
-        assert_eq!(super::attn_prefill_smem_pascal(), 48 << 10);
-        assert!(super::attn_prefill_smem(128) < 48 << 10 && super::attn_prefill_smem(64) < 48 << 10);
+        assert_eq!(super::attn_prefill_geom(64, true, false, false), (64, 32, 128, 23552));
+        assert_eq!(super::attn_prefill_geom(128, true, false, false), (64, 32, 128, 39936));
+        let (bq, bk, threads, smem) = super::attn_prefill_geom(256, true, false, false);
+        assert_eq!((bq, bk, threads, smem), (32, 16, 64, 35328));
+        assert!(smem + 128 + 2048 <= 48 << 10);
+        assert!(super::attn_prefill_geom(256, true, false, true).3 > 48 << 10);
+        assert_eq!(super::attn_prefill_geom(256, false, true, false), (64, 16, 128, 53760));
+        assert_eq!(super::attn_prefill_geom(256, false, false, false), (64, 32, 128, 72704));
     }
 
     /// CPU-only: the 12 (source, arch) pairs compiled by the two full-source tests must map to distinct cubin

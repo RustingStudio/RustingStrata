@@ -49,7 +49,7 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 | L40S 48 GB | Vulkan | 8571 | 185 | 317 with MTP 2 | 197 |
 | H100 NVL 94 GB | CUDA | 9131 | 246 | 498 with MTP 2 (H100 80 GB) | 265 |
 | H100 NVL 94 GB | Vulkan | 6428 | 192 | 363 with MTP 2 (H100 80 GB) | 216 |
-| Tesla P40 24 GB | CUDA | 612 | 35.7 | 52.5 with MTP 1 | 35.7 |
+| Tesla P40 24 GB | CUDA | 857 | 36.0 | 52.5 with MTP 1 (v1.8.3) | 35.7 (v1.8.3) |
 
 - RTX 3060: MTP on, all but ~1% of expert reads hit the GPU cache.
 - V100 CUDA: the bring-up run.
@@ -81,22 +81,21 @@ Decode: 17.9 / 17.4 / 16.3 tok/s.
 
 ### Tesla P40 24 GB
 
-`MMA_FMA` (CUDA-core FMA; Pascal has no `mma`) with the native `__dp4a` prefill GEMM, 48 KB of shared memory a block
-(16-key unpadded `head_dim` 256 prefill tile; register-copy K/V decode). Driver 550.120, NVRTC 12.4 (CUDA 13 dropped
-Pascal), Xeon E5-2690 v2, CUDA graphs on, measured at v1.8.3 (`--pp 512,4096,16384 --tg 128`, 2-pass mean on the first
-three models):
+`MMA_FMA` (CUDA-core FMA; Pascal has no `mma`) with the native `__dp4a` prefill GEMM, FP32 `mma16816` prefill attention
+(Pascal `fma.rn.f16x2` throughput is 1/64 FP32), and 48 KB of shared memory a block (32-query / 16-key padded
+`head_dim` 256 prefill tile at 64 threads; register-copy K/V decode). Driver 550.120, NVRTC 12.4 (CUDA 13 dropped
+Pascal), Xeon E5-2690 v2, CUDA graphs on, measured at v1.8.4 (`--pp 512,4096 --tg 128 --reps 1`):
 
-| Model | Prefill, pp 512 / 4096 / 16384 (tok/s) | Decode (tok/s) | Notes |
+| Model | Prefill, pp 512 / 4096 (tok/s) | Decode (tok/s) | Notes |
 | --- | --- | --- | --- |
-| `Qwen3-4B-Instruct-2507-Q4_K_M` | 804.9 / 240.1 / 68.2 | 37.9 / 34.8 / 27.8 | Perplexity 9.7125; 32-token greedy matches CPU |
-| `Qwen3.5-4B-Q4_K_M` (`head_dim` 256) | 1213.9 / 680.7 / 253.5 | 37.0 / 36.1 / 34.4 | Perplexity 8.4868; 32-token greedy matches CPU |
-| `Qwen3.6-35B-A3B-UD-Q2_K_XL` | 911.8 / 612.0 / 211.7 | 36.8 / 35.7 / 34.3 | All 10,240 experts resident (`--mtp 0`) |
-| `Qwen3.6-35B-A3B-UD-Q2_K_XL --mtp 1` | 898.0 / 606.4 / 210.9 | 54.0 / 52.6 / 49.8 | Calibrated choice (score 1.1409) |
-| `Qwen3.6-35B-A3B-UD-Q2_K_XL --mtp 2` | 903.7 / 605.1 / 210.9 | 62.5 / 60.9 / 57.5 | |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | 1183.1 / 630.0 | 37.1 / 34.1 | Perplexity 9.7214; 32-token greedy matches CPU |
+| `Qwen3.5-4B-Q4_K_M` (`head_dim` 256) | 1337.2 / 914.4 | 36.1 / 35.2 | Perplexity 8.4947; 32-token greedy matches CPU |
+| `Qwen3.5-4B-Q4_K_M --kv turbo3` | 1263.3 / 785.4 | 35.5 / 33.6 | `head_dim` 256 fits 48 KB (`kv_turbo` 4/4 passed) |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL` | 999.7 / 857.4 | 37.2 / 36.0 | All 10,240 experts resident (`--mtp 0`) |
 
-Known Pascal limits on 48 KB shared memory: QSA tile-skip windowing (`su[32]`) is compiled out (`attn_prefill_t` falls
-back to the full sweep as on HIP); `--kv turbo3` runs on `head_dim` 128 (`Qwen3-4B`) while `head_dim` 256 prefill
-exceeds 48 KB with the extra 4 KB `tro` staging array (`CUDA_ERROR_INVALID_VALUE`).
+QSA tile-skip windowing (`su[32]`) and `--kv turbo*` on `head_dim` 256 fit inside 48 KB (`49,152 B`) with the `32×16`
+tile. The diagnostic `--llama-numerics` prefill path uses the full `64×32` tile and exceeds 48 KB at `head_dim` 256
+(`73,024 B` required vs `49,152 B` limit), failing explicitly with a `--chunk 0` hint.
 
 ## Compiles, not run
 
@@ -126,7 +125,7 @@ Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants
 | sm_75 with tensor cores | `mma.m16n8k8` (two steps per k16) | no | register copy | 64 KB |
 | sm_75 without tensor cores (TU116/TU117) | `MMA_FMA`, with `fma.rn.f16x2` prefill attention | `__dp4a` (IQ2_XS and IQ2_S included) | register copy | 64 KB |
 | sm_70 | `mma.m8n8k4` (`GEMM_TC`), or CUDA-core FMA with `STRATA_GEMM_FMA=1` | no | register copy | 96 KB opt-in |
-| sm_61 | `MMA_FMA` always (no tensor cores, no `mma`) | `__dp4a` | register copy | 48 KB; the head_dim 256 prefill tile runs at 16 keys without row padding |
+| sm_61 | `MMA_FMA`, with FP32 `mma16816` prefill attention (no tensor cores, no `mma`) | `__dp4a` | register copy | 48 KB; 32-query / 16-key `head_dim` 256 prefill tile (64 threads) |
 
 TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 
