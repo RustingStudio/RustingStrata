@@ -36,6 +36,12 @@ const KV_LADDER: usize = 4;
 /// prefill attention reads per 32-key group (with 16-key tiles, HIP at head_dim 256, a tile at an odd 16 reads the
 /// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
 const KV_DROP_STEP: usize = 128;
+
+/// Expert-cache bytes to release so a KV growth of `need` bytes fits on top of `vram_margin` free: after the
+/// release the allocator must still find `vram_margin + need` free (the cache keeps 64 MiB slack).
+fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
+    need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
+}
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
@@ -2437,8 +2443,10 @@ impl<'a> GpuModel<'a> {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
                 // The expert slots take the VRAM the growth needs: give the cache up to this free size (main's own
-                // `ExpertCache::resize`, which refills by the routing counts) and try once more.
-                let short = g.mem_info().map_or(need, |(free, _)| need.saturating_sub(free) + (64 << 20));
+                // `ExpertCache::resize`, which refills by the routing counts) and try once more. The backend's
+                // allocator keeps `vram_margin` free, so the cache must give up enough to cover the margin too,
+                // not just `need - free` (a growth that lands below the margin always fails even after the shrink).
+                let short = g.mem_info().map_or(need, |(free, _)| kv_growth_shrink(need, free, self.vram_margin));
                 let cache = self.cache.as_mut().unwrap();
                 let budget = cache.slot_bytes_total().saturating_sub(short);
                 if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
@@ -6027,6 +6035,22 @@ mod tests {
         assert_eq!(g.take(6), 1); // then it tries one again
         g.feedback(1, 1, 6); // accepted: ramps back
         assert_eq!(g.take(6), 2);
+    }
+
+    /// A KV growth that finds less free VRAM than `vram_margin` must release the margin *and* the growth from
+    /// the expert cache, not just `need - free`: the old formula freed 64 MiB when free was already below the
+    /// margin, so the retry failed with "would cut into the 1024 MiB --vram-margin" (Qwen4 + KV_GROW_MOE).
+    #[test]
+    fn kv_growth_shrink_covers_vram_margin() {
+        let (need, free, margin) = (70usize << 20, 515usize << 20, 1024usize << 20);
+        let short = super::kv_growth_shrink(need, free, margin);
+        assert_eq!(short, (70 + 1024 - 515 + 64) << 20);
+        assert!(free + short >= need + margin, "after the shrink and growth the margin is still free");
+        // When free is below the margin, the old `need - free + 64 MiB` left only 64 MiB after the growth.
+        let old = need.saturating_sub(free).saturating_add(64 << 20);
+        assert!(free + old - need < margin);
+        // A shrink never underflows when free already covers margin + need.
+        assert_eq!(super::kv_growth_shrink(10 << 20, 2000 << 20, margin), 64 << 20);
     }
 
     /// The fast-path method is off without a cache (CPU experts or a dense model): the compile-time check that the
