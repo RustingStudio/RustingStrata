@@ -261,6 +261,10 @@ struct Engine {
     /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
+    /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
+    /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Sets `STRATA_KV_HOST`.
+    #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
+    kv_host: Option<String>,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
@@ -305,6 +309,23 @@ fn parse_kv_arg(s: &str) -> Result<String, String> {
     let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
     if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
     else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+}
+
+fn parse_kv_host(s: &str) -> Result<String, String> {
+    if s == "all" || s.parse::<usize>().is_ok() { Ok(s.to_string()) }
+    else { Err(format!("--kv-host must be `all` or a block number from 0, not {s}")) }
+}
+
+#[cfg(test)]
+mod kv_host_tests {
+    use super::parse_kv_host;
+    #[test]
+    fn kv_host_values() {
+        assert_eq!(parse_kv_host("all"), Ok("all".into()));
+        assert_eq!(parse_kv_host("0"), Ok("0".into()));
+        assert!(parse_kv_host("ALL").is_err());
+        assert!(parse_kv_host("-1").is_err());
+    }
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
@@ -912,6 +933,7 @@ impl Engine {
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
+        if let Some(v) = &self.kv_host { unsafe { std::env::set_var("STRATA_KV_HOST", v) } }  // read by host_attn::on_host
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
