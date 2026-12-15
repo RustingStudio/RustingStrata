@@ -5174,8 +5174,8 @@ __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
 // Single store entry for both halves: `norm` is each group's L2 norm under turbo modes, ignored otherwise.
 template <int M, int BITS>
 __device__ __forceinline__ void kv_store_one(u16* c, size_t e, int hd, float x, float norm) {
-#if TURBO(K_MODE) || TURBO(V_MODE)
-    if constexpr TURBO(M) kv_put_tq<BITS>(c, e, hd, x, norm);
+#if (TURBO(K_MODE) || TURBO(V_MODE))
+    if constexpr (TURBO(M)) kv_put_tq<BITS>(c, e, hd, x, norm);
     else kv_put<M, BITS>(c, e, hd, x);
 #else
     kv_put<M, BITS>(c, e, hd, x);
