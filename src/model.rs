@@ -378,6 +378,15 @@ impl<'a> Model<'a> {
                 && ModelConfig::from_gguf(ag).is_ok()
         });
         let mut w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
+        // Tensor::scale is scalar. Ignoring a separate scale for each expert corrupts both CPU and GPU output.
+        for file in std::iter::once(g).chain(w.aux_g) {
+            for scale in file.tensors.values().filter(|t| t.name.ends_with("_exps.scale") && t.dims.iter().any(|&d| d > 1)) {
+                let weight = format!("{}.weight", scale.name.trim_end_matches(".scale"));
+                if file.tensors.get(&weight).is_some_and(|t| t.ty == 40) {
+                    anyhow::bail!("unsupported NVFP4 per-expert scales in {} ({:?}). Use a different quantization for this model", scale.name, scale.dims);
+                }
+            }
+        }
         // PTQ1_0 rows are copied to the 2-bit PTQ1_0R layout, whose AVX2 tiles decode Ternary Bonsai 27B at 1.7 tok/s
         // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM; STRATA_PTQ1_REPACK=0 keeps
         // the file's layout.
@@ -940,6 +949,19 @@ impl<'a> Model<'a> {
         let mut emb = vec![0f32; self.cfg.n_embd];
         self.ple_read(&rows, &mut emb);
         emb
+    }
+
+    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a short
+    /// verification block can touch dozens of unrelated pages in the mapped table.
+    pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        if let [t] = tokens { return self.ple_embed(prev, *t); }
+        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        let d = self.cfg.n_embd_ple;
+        let mut pe = vec![0f32; rows.len() * d];
+        let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
+        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
+        pe
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
@@ -1976,7 +1998,7 @@ mod tests {
         assert_eq!(df.target_layer_ids, vec![0]);
         assert_eq!(df.layer_swa, vec![true, false]);
         // Metadata that disagrees with the tensors is refused before any GPU buffer is sized from it.
-        crate::gpu_model::dflash_check(&m, df).unwrap();
+        crate::gpu_model::dflash_check(&m, df, "cuda").unwrap();
         for bad in [
             crate::config::DFlashConfig { n_ff: 16, ..df.clone() },
             crate::config::DFlashConfig { head_dim: 8, n_rot: 8, ..df.clone() },
@@ -1984,7 +2006,7 @@ mod tests {
             crate::config::DFlashConfig { conv_kernel_size: 3, ..df.clone() },
             crate::config::DFlashConfig { mask_token_id: u32::MAX, ..df.clone() },
         ] {
-            assert!(crate::gpu_model::dflash_check(&m, &bad).is_err());
+            assert!(crate::gpu_model::dflash_check(&m, &bad, "cuda").is_err());
         }
     }
 
@@ -2105,14 +2127,20 @@ mod tests {
 
         let gt = Gguf::open(&pt).unwrap();
         let ga = Gguf::open(&aux_gguf).unwrap();
-        let m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
+        let mut m = Model::load_with_aux(&gt, Some(&ga), &[]).unwrap();
 
         assert!(m.cfg.eagle3.is_none());
         assert_eq!(m.cfg.n_nextn, 0);
         let df = m.cfg.dflash.as_ref().expect("llamacpp dflash2 config loaded");
         assert_eq!(df.mask_token_id, 42);
         assert_eq!(df.target_layer_ids, vec![0, 1]);
-        crate::gpu_model::dflash_check(&m, df).unwrap();
+        crate::gpu_model::dflash_check(&m, df, "cuda").unwrap();
+
+        let name = "dflash.blk.0.ffn_gate.weight";
+        let gate = m.w.get(name).unwrap();
+        m.w.built.insert(name.into(), Tensor { ty: crate::quant::GgmlType::MXFP4, ..gate });
+        let err = crate::gpu_model::dflash_check(&m, df, "cuda").unwrap_err().to_string();
+        assert!(err.contains(name) && err.contains("MXFP4"), "{err}");
 
         // Same llama.cpp unprefixed DFlash2 draft must also override a target carrying a built-in MTP head (n_nextn > 0).
         let mut mtp_kvs = Vec::new();
@@ -2303,6 +2331,25 @@ mod tests {
     }
 
     #[test]
+    fn nvfp4_per_expert_scales_fail_at_load() {
+        use crate::gguf::TensorInfo;
+        let path = std::env::temp_dir().join(format!("strata_nvfp4_scales_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let mut g = Gguf::open(&path).unwrap();
+        let scale = "blk.0.ffn_gate_exps.scale";
+        let weight = "blk.0.ffn_gate_exps.weight";
+        for (name, ty, dims) in [(weight, 40, vec![64, 1, 256]), (scale, 0, vec![256])] {
+            g.tensors.insert(name.into(), TensorInfo { name: name.into(), dims, ty, offset: 0, file: 0 });
+        }
+        let err = Model::load(&g).err().unwrap().to_string();
+        assert!(err.contains("NVFP4") && err.contains(scale), "{err}");
+        g.tensors.get_mut(scale).unwrap().dims = vec![1];
+        Model::load(&g).unwrap();
+        drop(g);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn cpu_projection_modes() {
         use crate::quant::GgmlType::{F16, F32, Q8_0};
         let path = std::env::temp_dir().join(format!("strata_cpu_projection_{}.gguf", std::process::id()));
@@ -2331,7 +2378,9 @@ mod tests {
             let got = model.mv_cached(&t, &x, &cache);
             let mut reference = vec![0.0; rows];
             t.matvec(&x, &mut reference);
-            if ty == Q8_0 && cols % 256 == 0 {
+            // The integer path where `mv_cached` takes it: Q8_0 in whole 256-column blocks with AVX2, and in its own
+            // 32-value blocks where the shared integer path is the default (no AVX2).
+            if model.integer_kernel(&t).is_some() {
                 assert!(cache.get().is_some());
                 let up = Tensor { scale: 1.25, ..t };
                 assert_eq!(model.mv_cached(&up, &x, &cache), model.mv(&up, &x));

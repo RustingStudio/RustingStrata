@@ -243,7 +243,7 @@ struct Engine {
     /// built-in renderer (chat and `serve`).
     #[arg(long)]
     jinja: bool,
-    /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
+    /// Cap tokens inside `<think>` in `chat` and `serve`, then insert the template’s closing `</think>` tag (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
@@ -507,12 +507,12 @@ impl Runner<'_> {
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
     /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
     /// Returns the logits and the rows reused.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
-            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
-            Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
+            Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
         live.prefill_cached(reused);
@@ -2927,12 +2927,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+            let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3396,14 +3397,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
                         (ids, logits)
                     }
                     None => match &video_input {
                         Some(input) => {
                             let p = build_video_prompt(&tok, input, &video_stamps, &prompt)?;
                             let ids = p.ids.clone();
-                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
                             (ids, logits)
                         }
                         None => {
@@ -3412,7 +3413,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
@@ -5134,19 +5135,36 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
+/// Keep the EOS only when decode stopped on it. A later draft may also contain
+/// EOS after a length limit or a stop string, past text the caller saw.
+fn reply_keep_len(fed: &[u32], out_len: usize, fed_eos: bool, ends_ws: impl Fn(&[u32]) -> anyhow::Result<bool>) -> anyhow::Result<usize> {
+    if fed_eos { return Ok(out_len + 1); }
+    let mut k = out_len.min(fed.len());
+    while k > 0 && ends_ws(&fed[..k])? { k -= 1; }
+    Ok(k)
+}
+
+/// Forced close-think string for `--thinking-budget`: bare `</think>` for templates without surrounding newlines
+/// (Qwen4), or `</think>\n\n` / `\n</think>\n\n` for newline-delimited templates (Qwen3.6 / Xml).
+fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+    if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
-/// while still inside a `<think>` block so the model proceeds directly to the answer.
+/// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
+/// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
+/// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize)>,
+          think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
+    let mut fed_eos = false;
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
-    let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
+    let (mut in_think, budget, close_nl) = think_cap.unwrap_or((false, 0, true));
     let (mut saw_close, mut tail) = (false, String::new());
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
@@ -5198,14 +5216,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
+            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
             Runner::Gpu(g) if free && mtp => {
-                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                // The first token is already in out. Every later step still needs room for next.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -5240,15 +5258,15 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
-            if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
+            if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
             term::decoded(1);
             if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
+            let close_str = think_close_str(close_nl, &tail);
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
             if !close_ids.is_empty() {
@@ -5280,11 +5298,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let _ = ng.save_dynamic();
     }
     if let Runner::Gpu(g) = r {
-        // Templates trim the reply: its trailing whitespace is not in the next history.
-        let mut keep = fed.len();
-        if !fed.last().is_some_and(|t| eos.contains(t)) {
-            while keep > 0 && tok.decode(&fed[..keep])?.ends_with(char::is_whitespace) { keep -= 1; }
-        }
+        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
@@ -5579,12 +5593,23 @@ impl Serving {
         let Ok(r) = q else { return None };
         if !self.wants_model(q) || !self.keys.read().unwrap().who(&r.auth).is_some_and(|w| w.admin) { return None; }
         let want = serde_json::from_slice::<Named>(&r.body).ok()?.model?;
+        Self::other_model(&want, loaded.map(|p| (p, self.name(p))), &self.routed, || self.models())
+    }
+    /// The model named `want` that is not `loaded` (the loaded model's file and name), else None. A `--router`
+    /// section's name comes first, even before the loaded model's file name; `models`, the offered models, are only
+    /// read when no section has the name and the loaded model does not either.
+    fn other_model(want: &str, loaded: Option<(&Path, String)>, routed: &[Routed],
+                   models: impl FnOnce() -> Vec<(String, PathBuf, u64)>) -> Option<PathBuf> {
+        let not_loaded = |p: &Path| loaded.as_ref().is_none_or(|(l, _)| !same_file(p, l));
+        if let Some(r) = routed.iter().find(|r| r.alias == want) {
+            return not_loaded(&r.path).then(|| r.path.clone());
+        }
         // Before the folders are read: most requests name the loaded model.
         // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
-        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want.as_str());
-        if loaded.is_some_and(|p| want == self.name(p) || named(p)) { return None; }
+        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want);
+        if loaded.as_ref().is_some_and(|(p, name)| want == name || named(p)) { return None; }
         // ponytail: two files with one name in different folders: the first of the list is meant.
-        self.models().into_iter().find(|(id, p, _)| named(p) || want == *id).map(|m| m.1).filter(|p| loaded.is_none_or(|l| !same_file(p, l)))
+        models().into_iter().find(|(id, p, _)| named(p) || want == id).map(|m| m.1).filter(|p| not_loaded(p))
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -5613,7 +5638,7 @@ enum Job {
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
     Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
     /// The request is done with its slot.
@@ -5655,9 +5680,9 @@ impl Client {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, keep, owner, gone, back })
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -5928,10 +5953,10 @@ impl Serving {
                                     g.owner = *owner;
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
+                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -6856,7 +6881,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
+                        // The system prompt's length, when the prompt starts with it, for `prefill_image_body` to stash.
+                        let n_sys = if !system.is_empty() && p.ids.starts_with(&sys_ids) { sys_ids.len() } else { 0 };
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, n_sys, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(ids.clone(), &hist_ids,
@@ -6879,7 +6906,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
+                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
@@ -7277,6 +7304,42 @@ mod preset_tests {
         let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn router_section_name_beats_even_the_loaded_filename() {
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let route = |alias: &str, file: &str| super::Routed {
+            alias: alias.into(), path: file.into(), engine: engine.clone(), ctx_given: false, device_given: false, forced: vec![],
+        };
+        for (alias, file) in [("fast", "fast.gguf"), ("big-00001-of-00002", "big-00001-of-00002.gguf")] {
+            let mut routed = [route("legacy", file), route(alias, "new.gguf")];
+            for _ in 0..2 {
+                let pick = |want, loaded: Option<&str>| {
+                    let current = loaded.map(|name| routed.iter().find(|r| r.alias == name).unwrap());
+                    super::Serving::other_model(want, current.map(|r| (r.path.as_path(), r.alias.clone())), &routed,
+                        || routed.iter().map(|r| (r.alias.clone(), r.path.clone(), 0)).collect())
+                };
+                assert_eq!(pick(alias, None), Some("new.gguf".into()));
+                assert_eq!(pick(alias, Some("legacy")), Some("new.gguf".into()));
+                assert_eq!(pick("legacy", Some(alias)), Some(file.into()));
+                assert_eq!(pick(alias, Some(alias)), None);
+                assert_eq!(pick("legacy", Some("legacy")), None);
+                assert_eq!(pick("new", None), Some("new.gguf".into()));
+                assert_eq!(pick("unknown", None), None);
+                routed.reverse();
+            }
+        }
+    }
+    #[test]
+    fn router_section_name_finds_the_loaded_file_by_another_path() {
+        let d = std::env::temp_dir().join(format!("strata-router-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cfg")).unwrap();
+        std::fs::write(d.join("a.gguf"), b"GGUF").unwrap();
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let routed = [super::Routed { alias: "fast".into(), path: d.join("cfg/../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
+        assert_eq!(super::Serving::other_model("fast", Some((&d.join("a.gguf"), "fast".into())), &routed, Vec::new), None);
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
@@ -8954,5 +9017,34 @@ mod dockerignore_tests {
         assert!(is_dockerignored(&rules, ".git/HEAD"));
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
         assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
+    }
+}
+
+#[cfg(test)]
+mod reply_cache_tests {
+    use super::{reply_keep_len, think_close_str};
+    use rusting_strata::chat::Template;
+
+    #[test]
+    fn only_keep_eos_when_it_ended_the_reply() {
+        let keep = |ids: &[u32], n, ended| reply_keep_len(ids, n, ended, |s| Ok(s.last() == Some(&88))).unwrap();
+        assert_eq!(keep(&[1, 2, 99], 2, true), 3);
+        assert_eq!(keep(&[1, 2, 3, 99, 4, 5], 3, true), 4);
+        assert_eq!(keep(&[1, 2, 3, 4, 5], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 88, 88, 4], 4, false), 2);
+        // EOS after a length limit, or just after a stop string, was never consumed.
+        assert_eq!(keep(&[1, 2, 3, 4, 99], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 3, 99], 3, false), 3);
+    }
+
+    #[test]
+    fn forced_close_matches_template() {
+        // Template-aware thinking_budget close string.
+        assert_eq!(think_close_str(false, "hello"), "</think>");
+        assert_eq!(think_close_str(false, "hello\n"), "</think>");
+        assert_eq!(think_close_str(true, "hello"), "\n</think>\n\n");
+        assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
+        assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
+        assert!(Template::Xml.think_close_newlines());
     }
 }

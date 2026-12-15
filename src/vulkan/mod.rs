@@ -711,8 +711,7 @@ impl Inner {
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
-        let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
-            && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let ok = |f: vk::MemoryPropertyFlags, want| mem_type_ok(f, want, self.igpu);
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
         let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
@@ -2050,6 +2049,15 @@ impl Vk {
     }
 }
 
+/// Does memory type `f` serve an allocation wanted for `want`? Memory the GPU does not cache (AMD flags 0xc0) only
+/// when asked for: it would be slow for anything else. On a discrete GPU a DEVICE_LOCAL type serves no HOST
+/// allocation — it would pin VRAM — but on UMA iGPUs (`igpu`) residency means nothing: the Intel Arc 140T exposes
+/// three types, every one carrying DEVICE_LOCAL and two host-visible, with no plain host-visible type at all.
+fn mem_type_ok(f: vk::MemoryPropertyFlags, want: vk::MemoryPropertyFlags, igpu: bool) -> bool {
+    f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
+        && (igpu || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+}
+
 /// Unique Vulkan heap indices usable by `DEVICE` or `HOST` allocations on an integrated GPU (excluding AMD uncached
 /// flags 0xc0). Matches `Inner::buffer`'s fallback from `DEVICE` to `HOST` on APUs with a small BIOS VRAM carveout.
 fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
@@ -2116,6 +2124,27 @@ mod tests {
             heap_index: 1,
         };
         assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+
+    #[test]
+    fn mem_type_ok_serves_host_allocations_from_device_local_types_on_an_intel_uma_igpu() {
+        // Intel Arc 140T (vulkaninfo): one DEVICE_LOCAL heap, three types, every one DEVICE_LOCAL,
+        // two host-visible, no plain host-visible type. A HOST want must not come back empty-handed.
+        let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let coherent = device_local | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = coherent | vk::MemoryPropertyFlags::HOST_CACHED;
+        assert!(!mem_type_ok(device_local, HOST[0], true)); // not host-visible: unusable for HOST anywhere
+        assert!(!mem_type_ok(coherent, HOST[0], true)); // missing HOST_CACHED
+        assert!(mem_type_ok(cached, HOST[0], true));
+        assert!(mem_type_ok(coherent, HOST[1], true));
+        assert!(mem_type_ok(device_local, DEVICE[0], true));
+        // On a discrete GPU the old rule stands: DEVICE_LOCAL types serve no HOST allocation.
+        assert!(!mem_type_ok(cached, HOST[0], false));
+        assert!(mem_type_ok(
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            HOST[0],
+            false
+        ));
     }
 
     #[test]

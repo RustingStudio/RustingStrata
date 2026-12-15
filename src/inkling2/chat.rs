@@ -514,7 +514,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
     let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
     let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
+    let mut req_seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req_seq += 1;
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
         let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
         let mut fresh = std::collections::HashMap::new();
@@ -596,7 +598,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
         });
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+            let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
             if q.stream { c["index"] = k.into(); }
             c
         }).collect();

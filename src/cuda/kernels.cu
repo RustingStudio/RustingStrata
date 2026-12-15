@@ -4706,6 +4706,20 @@ extern "C" __global__ void hc_silu(float* x, float sc, int n) {
     if (i < n) x[i] = silu(x[i] * sc);
 }
 
+// Fold hc_mix and the scatter into one launch per target layer. The gate is constant across tokens.
+extern "C" __global__ void dflash_capture(const float* x, float* dst, const float* gate, int n, int hc, int nt, int layers) {
+    size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= (size_t)nt * n) return;
+    size_t t = j / n, i = j % n;
+    float s = 0.0f;
+    if (hc == 0) s = x[j];
+    else for (int c = 0; c < hc; c++) {
+        size_t k = (size_t)c * n + i;
+        s += x[t * hc * n + k] * sigmoid(gate[k]) / (float)hc;
+    }
+    dst[t * layers * n + i] = s;
+}
+
 // grid.y = tokens: out[t][i] = sum over streams c of xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc (or mHC branch when hc & 0x100).
 extern "C" __global__ void hc_mix(const float* xn, const float* g, float* out, int n, int hc) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;

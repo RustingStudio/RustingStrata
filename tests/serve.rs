@@ -2044,3 +2044,45 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
 }
+
+/// A chat naming a router section must load its file even if an earlier section uses that name as a file stem.
+#[test]
+fn serve_router_section_name_beats_filename() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("strata-router-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let router = dir.join("router.toml");
+    let legacy = "[legacy]\nmodel = 'fast.gguf'\n";
+    let fast = "[fast]\nmodel = 'new.gguf'\n";
+    for config in [[fast, legacy], [legacy, fast]] {
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["fast.gguf", "new.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
+        std::fs::write(&router, config.concat()).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let key = "root-0123456789abcdef";
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--router"]).arg(&router).args(["--addr", &addr.to_string(), "--api-key", key, "--models-dir"]).arg(&dir)
+            .stderr(std::process::Stdio::null()).spawn().unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut c = (0..100).find_map(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()
+                .or_else(|| { std::thread::sleep(Duration::from_millis(50)); None })).expect("server up");
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let body = r#"{"model":"fast","messages":[{"role":"user","content":"Hello"}],"max_tokens":1}"#;
+            write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            // Both dummy files fail to load. The error identifies which one the server tried.
+            let (head, body) = s.split_once("\r\n\r\n").unwrap();
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(head.starts_with("HTTP/1.1 503 ") && v["error"]["message"].as_str().is_some_and(|m| m.starts_with("loading new:")), "{config:?}: {s}");
+        });
+        let _ = p.kill();
+        let _ = p.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+    }
+}
