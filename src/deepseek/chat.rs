@@ -1,4 +1,4 @@
-//! `rustingstrata chat` for DeepSeek-V4.1: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
+//! `rustingstrata chat` for DeepSeek-V4.1: greedy, CUDA or Vulkan for the matvecs and expert staging, KV kept across turns.
 use super::forward::DsModel;
 use crate::{chat::{Msg, Template}, gguf::{Gguf, Value}, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};
@@ -32,14 +32,58 @@ fn every_cuda_device_by_default() {
     assert_eq!(default_devices(4).as_deref(), Some("0,1,2,3"));
 }
 
+fn with_images(text: &str, count: usize) -> String {
+    if count == 0 { return text.into(); }
+    let mark = crate::chat::IMAGE_MARK;
+    if text.contains("<image>") { return text.replace("<image>", mark); }
+    format!("{}{text}", format!("{mark}\n\n").repeat(count))
+}
+
+/// Keep actual features separate from the token history. An image row is never a vocabulary lookup.
+fn prompt(m: &DsModel, tok: &Tokenizer, text: &str, images: &[&str], path: Option<&std::path::Path>, ctx: usize)
+    -> anyhow::Result<(Vec<u32>, Vec<Vec<f32>>)>
+{
+    use crate::vision;
+    use anyhow::{Context, ensure};
+    if images.is_empty() { return Ok((tok.encode(text)?, vec![])); }
+    ensure!(m.supports_images(), "DeepSeek image input needs the 1214 text weights with vision routing bias");
+    let mark = crate::chat::IMAGE_MARK;
+    ensure!(text.matches(mark).count() == images.len(), "image placeholder count differs from the number of images");
+    let p = vision::VisionProjector::open(path.context("DeepSeek images need a deepseek41v mmproj")?)?;
+    ensure!(p.cfg().kind == vision::ProjectorKind::DeepSeek41V, "expected a deepseek41v projector");
+    vision::validate_projection(p.cfg(), m.cfg.n_embd)?;
+    let mut parts = text.split(mark);
+    let mut ids = tok.encode(parts.next().unwrap())?;
+    let mut features = Vec::new();
+    for (src, rest) in images.iter().zip(parts) {
+        ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for deepseek41");
+        let img = vision::load_image(src)?;
+        let (n, _) = p.count_tokens(img.width() as usize, img.height() as usize)?;
+        let tail = tok.encode(rest)?;
+        let total = ids.len() + n + tail.len();
+        ensure!(total <= ctx, "{}", crate::serve::too_long(total, ctx));
+        let (block, _, _) = vision::encode_image(&p, &img)?;
+        ids.extend(std::iter::repeat_n(super::forward::IMAGE, block.len()));
+        features.extend(block);
+        ids.extend(tail);
+    }
+    Ok((ids, features))
+}
+
 /// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
+    generate_images(g, prompt, n, &[], None)
+}
+
+pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj: Option<&std::path::Path>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
     let eos = tok.eos_ids();
-    let mut logits = vec![];
-    logits = m.prefill(&tok.encode(prompt)?);
+    let sources: Vec<_> = images.iter().map(String::as_str).collect();
+    let (ids, features) = prompt(&m, &tok, &with_images(text, images.len()), &sources, mmproj, ctx_limit(g))?;
+    anyhow::ensure!(!ids.is_empty(), "empty prompt");
+    let mut logits = m.prefill_images(&ids, &features)?;
     let (mut out, mut shown) = (vec![], 0);
     for i in 0..n {
         let next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
@@ -59,6 +103,10 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
 }
 
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::Result<()> {
+    chat_images(g, system, n, think, &[], None)
+}
+
+pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, images: &[String], mmproj: Option<&std::path::Path>) -> anyhow::Result<()> {
     ds_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = DsModel::new(g)?;
@@ -77,14 +125,15 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
         // the end-of-sentence token and the next user turn (earlier think blocks stay in the cache).
         let text = if first {
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
-            msgs.push(Msg::new("user", line));
+            msgs.push(Msg::new("user", &with_images(line, images.len())));
             tpl.render(&msgs, &[], think, false, true)
         } else {
             format!("<｜end▁of▁sentence｜><｜User｜>{line}<｜Assistant｜>{}", if think { "<think>" } else { "</think>" })
         };
+        let sources: Vec<_> = if first { images.iter().map(String::as_str).collect() } else { vec![] };
+        let (ids, features) = prompt(&m, &tok, &text, &sources, mmproj, ctx_limit(g))?;
         first = false;
-        let mut logits = vec![];
-        logits = m.prefill(&tok.encode(&text)?);
+        let mut logits = m.prefill_images(&ids, &features)?;
         let (mut out, mut shown) = (vec![], 0);
         for i in 0..n {
             let next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
@@ -116,7 +165,10 @@ fn ctx_limit(g: &Gguf) -> usize {
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
 /// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
+    serve_images(g, tok, name, None)
+}
+
+pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: Option<std::path::PathBuf>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     ds_defaults();
     let mut m = DsModel::new(g)?;
@@ -125,12 +177,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     let ctx = ctx_limit(g);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let ids = tok.encode(&Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
+        let text = Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true);
+        let images: Vec<_> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
+        let (ids, features) = prompt(&m, tok, &text, &images, mmproj.as_deref(), ctx)?;
+        anyhow::ensure!(!ids.is_empty(), "cannot encode prompt");
         anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if images.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let mut logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        let mut logits = crate::serve::alive(c, q.stream, || m.prefill_images(&ids[keep..], &features))?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});

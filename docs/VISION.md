@@ -12,6 +12,18 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |
+| DeepSeek-V4.1-Flash-1214 (`deepseek41v`) | AtomicChat BF16 projector against PyTorch, synthetic decoder tests |
+
+DeepSeek needs the 1214 text shards and matching projector. The older 1017 text weights lack the image routing bias.
+Use `--image` on the first chat turn or send `image_url` blocks to `/v1/chat/completions`. The server recomputes
+image prompts so different images of the same size cannot share stale attention state. Video is unsupported.
+The default limit is 1024 tokens per image, including a start token, one newline per row and an end token.
+
+Run the projector check with the [AtomicChat GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).
+
+```bash
+STRATA_DS_MMPROJ=mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf cargo test --release --test vision deepseek41v_projector
+```
 
 The target is the whole Qwen family: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
 
@@ -130,7 +142,7 @@ video goes where the prompt has `<video>`, else before it; `chat` attaches it to
 ## Not working or planned
 
 - GLM-4V and DeepSeek-OCR projectors are rejected. RustingStrata has no matching text forward for them.
-- DeepSeek V4.1-Flash and GLM-5.3 are text-only upstream, so they take no images.
+- DeepSeek V4.1-Flash-1017 and GLM-5.3 take text only.
 - Audio projectors are out of scope.
 
 ## Environment variables

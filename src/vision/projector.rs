@@ -16,6 +16,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
+#[path = "deepseek.rs"]
+mod deepseek;
+
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
 pub struct VisionProjector {
@@ -32,6 +35,7 @@ impl VisionProjector {
     /// Smart resize and normalize an RGB image for this projector.
     pub fn preprocess(&self, img: &Rgb) -> anyhow::Result<PreprocessedImage> {
         let c = &self.model.cfg;
+        if c.kind == ProjectorKind::DeepSeek41V { return deepseek::preprocess(c, img); }
         if c.kind == ProjectorKind::Inkling2V {
             let align = c.merge_align().max(1);
             let (mut sw, mut sh) = (img.width() as usize, img.height() as usize);
@@ -72,6 +76,11 @@ impl VisionProjector {
     pub fn count_tokens(&self, width: usize, height: usize) -> anyhow::Result<(usize, usize)> {
         let c = &self.model.cfg;
         let align = c.merge_align().max(1);
+        if c.kind == ProjectorKind::DeepSeek41V {
+            let (w, h) = deepseek::size(c, width, height)?;
+            // A flat sequence including the learned start, newline and end embeddings.
+            return Ok((deepseek::tokens(w, h, align), 1));
+        }
         let (w, h) = if c.kind == ProjectorKind::Inkling2V {
             let aw = width.max(1).div_ceil(align) * align;
             let ah = height.max(1).div_ceil(align) * align;
@@ -116,6 +125,7 @@ impl VisionProjector {
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
+            ProjectorKind::DeepSeek41V => deepseek::encode(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
     }
@@ -1074,7 +1084,11 @@ fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_hea
 /// Run the encoder for an image and return features plus the token grid (`nx, ny`).
 pub fn encode_image(projector: &VisionProjector, img: &Rgb) -> anyhow::Result<(Vec<Vec<f32>>, usize, usize)> {
     let pre = projector.preprocess(img).context("preprocess image")?;
-    let (nx, ny) = projector.count_tokens(pre.width, pre.height)?;
+    let (nx, ny) = if projector.cfg().kind == ProjectorKind::DeepSeek41V {
+        (deepseek::tokens(pre.width, pre.height, projector.cfg().merge_align()), 1)
+    } else {
+        projector.count_tokens(pre.width, pre.height)?
+    };
     let feats = projector.encode(&pre)?;
     anyhow::ensure!(feats.len() == nx * ny, "encoder returned {} tokens, expected {}x{}", feats.len(), nx, ny);
     Ok((feats, nx, ny))

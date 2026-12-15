@@ -212,8 +212,10 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard. The others are found next to it.
+- For images use the 1214 release and its [deepseek41v projector](VISION.md).
+- `STRATA_WARMUP=0` skips the 512-token server warm-up. The first request will start with a cold expert cache.
 - Use `--backend vulkan --device 0,1` for two AMD cards. CUDA uses all visible devices by default.
-- Set `STRATA_DS_PROF=1` to see each card’s weight usage, attention layer count and expert cache hits and uploads.
+- Set `STRATA_DS_PROF=1` to see each card's weight usage, attention layer count and expert cache hits and uploads.
   Token embeddings and the Engram lookup table stay in the memory-mapped GGUF.
 - Decoding is greedy.
 - Prompt plus reply is limited by the model's trained context from the GGUF (1,048,576). `STRATA_DS_CTX` lowers it.

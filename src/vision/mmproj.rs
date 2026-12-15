@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// The projector graph named by `clip.projector_type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V }
+pub enum ProjectorKind { Qwen3Vl, Gemma4V, Gemma4Uv, Glm4V, Inkling2V, DeepSeek41V }
 
 impl ProjectorKind {
     pub fn from_name(s: &str) -> Option<Self> {
@@ -19,6 +19,7 @@ impl ProjectorKind {
             "gemma4uv" => Self::Gemma4Uv,
             "glm4v" => Self::Glm4V,
             "inkling2v" => Self::Inkling2V,
+            "deepseek41v" => Self::DeepSeek41V,
             _ => return None,
         })
     }
@@ -30,7 +31,7 @@ pub enum FfnKind { Gelu, GeluErf, GeluQuick, Silu }
 
 /// How patches become image tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MergeKind { SpatialReorder, AvgPool, PatchConv, None }
+pub enum MergeKind { SpatialReorder, AvgPool, PatchConv, Unfold, None }
 
 #[derive(Clone, Debug)]
 pub struct ClipConfig {
@@ -86,7 +87,7 @@ impl ClipConfig {
         let mut patch_size = u("clip.vision.patch_size")?;
         let mut n_merge = match kind {
             ProjectorKind::Qwen3Vl | ProjectorKind::Glm4V | ProjectorKind::Inkling2V => opt_u("clip.vision.spatial_merge_size").unwrap_or(2),
-            ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
+            ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv | ProjectorKind::DeepSeek41V => opt_u("clip.vision.projector.scale_factor").unwrap_or(3),
         };
         if kind == ProjectorKind::Gemma4Uv {
             // The unified variant folds the 3x3 merge into a larger conv patch and has no separate merge.
@@ -113,11 +114,13 @@ impl ClipConfig {
             ProjectorKind::Gemma4V => (true, MergeKind::AvgPool, 100.0),
             ProjectorKind::Gemma4Uv => (true, MergeKind::None, 100.0),
             ProjectorKind::Glm4V => (true, MergeKind::PatchConv, 10_000.0),
+            ProjectorKind::DeepSeek41V => (true, MergeKind::Unfold, 10_000.0),
         };
         let patch_area = patch_size * patch_size * n_merge * n_merge;
         let (min_tok, max_tok) = match kind {
             ProjectorKind::Gemma4V | ProjectorKind::Gemma4Uv => (40, 280),
             ProjectorKind::Inkling2V => (1, 4096),
+            ProjectorKind::DeepSeek41V => (1, 1024),
             _ => (8, 4096),
         };
         // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.

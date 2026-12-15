@@ -111,7 +111,7 @@ pub(crate) mod dev {
     }
 
     /// DeepSeek knows the size of its layer matrices before the first upload.
-    pub(in crate::deepseek) fn init(layer_bytes: Option<usize>) -> Option<&'static Mutex<Dev>> {
+    pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
         let mut on = OPEN.lock().unwrap();
         if on.is_none() {
             let d = open(layer_bytes);
@@ -320,19 +320,32 @@ pub(crate) mod dev {
         assert_eq!(ignored.len(), 1);
     }
 
-    fn layer_room(bytes: usize, budget: usize, total: usize) -> usize {
-        ((bytes as u128 * budget as u128) / total.max(1) as u128).min(budget as u128) as usize
+    /// Take the whole layers closest to this card's share of the remaining plain weights.
+    fn layer_room(layers: &mut &[usize], budget: usize, total: usize) -> usize {
+        let bytes: usize = layers.iter().sum();
+        let target = (bytes as u128 * budget as u128 / total.max(1) as u128) as usize;
+        let mut room = 0;
+        while let Some((&size, rest)) = layers.split_first() {
+            let next = room + size;
+            if next > budget || next.abs_diff(target) > target.abs_diff(room) { break; }
+            room = next;
+            *layers = rest;
+        }
+        room
     }
 
     #[test]
     fn deepseek_splits_plain_weights_inside_the_budget() {
-        assert_eq!(layer_room(9, 16, 36), 4);
-        assert_eq!(layer_room(9, 20, 36), 5);
-        assert_eq!(layer_room(40, 16, 36), 16);
-        assert_eq!(layer_room(9, 0, 0), 0);
+        let mut layers = &[6, 4][..];
+        assert_eq!(layer_room(&mut layers, 16, 36), 6);
+        assert_eq!(layer_room(&mut layers, 20, 20), 4);
+        assert!(layers.is_empty());
+        let mut layers = &[10, 10, 10][..];
+        assert_eq!(layer_room(&mut layers, 0, 0), 0);
+        assert_eq!(layer_room(&mut layers, 16, 20), 10);
     }
 
-    fn open(layer_bytes: Option<usize>) -> Option<Dev> {
+    fn open(layer_bytes: Option<&[usize]>) -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
         if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
@@ -379,9 +392,12 @@ pub(crate) mod dev {
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
-        if let Some(bytes) = layer_bytes.filter(|_| std::env::var_os("STRATA_DS_ROOM_GB").is_none()) {
-            let total = parts.iter().map(|p| p.budget).sum();
-            for p in &mut parts { p.room = layer_room(bytes, p.budget, total); }
+        if let Some(mut layers) = layer_bytes.filter(|_| std::env::var_os("STRATA_DS_ROOM_GB").is_none()) {
+            let mut total = parts.iter().map(|p| p.budget).sum();
+            for p in &mut parts {
+                p.room = layer_room(&mut layers, p.budget, total);
+                total -= p.budget;
+            }
         }
         Some(Dev { parts, ..Default::default() })
     }

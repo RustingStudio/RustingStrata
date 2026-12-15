@@ -1,4 +1,4 @@
-//! Slow single-token CPU reference forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
+//! Hybrid CPU/GPU forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
@@ -34,6 +34,7 @@ struct Layer<'a> {
     ffn_norm: Vec<f32>,
     gate_inp: Mat<'a>,
     bias: Vec<f32>,
+    vision_bias: Option<Vec<f32>>,
     gexps: Mat<'a>,
     uexps: Mat<'a>,
     dexps: Mat<'a>,
@@ -79,6 +80,9 @@ impl Gkv {
     }
 }
 
+/// Image marker for prefill_images. Outside the vocabulary so an image also breaks the next text n-gram.
+pub const IMAGE: u32 = u32::MAX;
+
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
     tok_embd: Mat<'a>,
@@ -111,12 +115,12 @@ impl<'a> DsModel<'a> {
         };
         let mut sizes = vec![0; cfg.n_layer];
         for (name, tensor) in &g.tensors {
-            if tensor.dims.len() != 2 || name.contains("_exps") { continue; }
+            if tensor.dims.len() != 2 || name.contains("_exps") || name.contains(".indexer.") { continue; }
             if let Some(il) = name.strip_prefix("blk.").and_then(|s| s.split('.').next()?.parse::<usize>().ok()) {
                 if let Some(size) = sizes.get_mut(il) { *size += g.bytes(tensor).len(); }
             }
         }
-        super::mat::dev::init(Some(sizes.iter().sum()));
+        super::mat::dev::init(Some(&sizes));
         let mut layers = vec![];
         for (il, size) in sizes.into_iter().enumerate() {
             super::mat::dev_pick(size);
@@ -135,6 +139,8 @@ impl<'a> DsModel<'a> {
                 attn_norm: v("attn_norm.weight")?, sinks: v("attn_sinks.weight")?, q_a_norm: v("attn_q_a_norm.weight")?, kv_a_norm: v("attn_kv_a_norm.weight")?,
                 wq_a: m("attn_q_a.weight")?, wq_b: m("attn_q_b.weight")?, wkv: m("attn_kv.weight")?, wo_a: Mat::load_groups(g, &format!("blk.{il}.attn_output_a.weight"), cfg.o_groups)?, wo_b: m("attn_output_b.weight")?,
                 hc_attn: hcw("attn")?, hc_ffn: hcw("ffn")?, ffn_norm: v("ffn_norm.weight")?, gate_inp: m("ffn_gate_inp.weight")?, bias: v("exp_probs_b.bias")?,
+                vision_bias: g.tensors.contains_key(&format!("blk.{il}.exp_probs_b_vl.bias"))
+                    .then(|| v("exp_probs_b_vl.bias")).transpose()?,
                 gexps: m("ffn_gate_exps.weight")?, uexps: m("ffn_up_exps.weight")?, dexps: m("ffn_down_exps.weight")?,
                 gsh: m("ffn_gate_shexp.weight")?, ush: m("ffn_up_shexp.weight")?, dsh: m("ffn_down_shexp.weight")?,
                 comp, engram, rope: rope_for(cfg.attn[il]),
@@ -296,6 +302,10 @@ impl<'a> DsModel<'a> {
         let qr: Vec<f32> = y0.iter().flat_map(|y| { let mut r = vec![0f32; ql]; rms_norm_w(&y[..ql], &l.q_a_norm, cfg.eps, &mut r); r }).collect();
         if nt == 1 { self.tr("qr_norm", il as i32, &qr); }
 
+        // Source ownership is constant across the chunk.
+        let readers: Vec<_> = (0..self.gkv.len()).filter(|&d| {
+            self.layers[il].comp.is_some() && self.card.iter().zip(&cfg.kv_src).any(|(&card, &src)| card == d && src == il as i32)
+        }).collect();
         // The cache, token after token: the raw row, and on source layers the compressor's pending rows.
         let src = cfg.kv_src[il].max(0) as usize;
         let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
@@ -314,11 +324,17 @@ impl<'a> DsModel<'a> {
                 c.pend_s.push(s);
                 if c.pend_v.len() == ratio {
                     let mut comp = vec![0f32; hd];
-                    for j in 0..hd {
-                        let mx = c.pend_s.iter().map(|s| s[j]).fold(f32::NEG_INFINITY, f32::max);
-                        let ws: Vec<f32> = c.pend_s.iter().map(|s| (s[j] - mx).exp()).collect();
-                        let z: f32 = ws.iter().sum();
-                        comp[j] = ws.iter().zip(&c.pend_v).map(|(w, v)| w / z * v[j]).sum();
+                    if ratio == 1 {
+                        comp.copy_from_slice(&c.pend_v[0]);
+                    } else {
+                        // CSA always combines two rows. Avoid allocating a softmax vector per head dimension.
+                        for j in 0..hd {
+                            let (a, b) = (c.pend_s[0][j], c.pend_s[1][j]);
+                            let mx = a.max(b);
+                            let (a, b) = ((a - mx).exp(), (b - mx).exp());
+                            let z = a + b;
+                            comp[j] = a / z * c.pend_v[0][j] + b / z * c.pend_v[1][j];
+                        }
                     }
                     c.pend_v.clear();
                     c.pend_s.clear();
@@ -327,8 +343,10 @@ impl<'a> DsModel<'a> {
                     rms_norm_w(&comp, &cw.norm, self.cfg.eps, &mut row);
                     if nt == 1 { self.tr("comp_latent", il as i32, &row); }
                     self.layers[il].rope.apply(&mut row, g * ratio, false);
-                    for d in 0..self.gkv.len() {
-                        if self.uses(d)[il] { let g = &mut self.gkv[d]; let r = g.push(&row); g.comp[il].push(r); }
+                    for &d in &readers {
+                        let g = &mut self.gkv[d];
+                        let r = g.push(&row);
+                        g.comp[il].push(r);
                     }
                     self.cache[il].comp.push(row);
                 }
@@ -447,13 +465,22 @@ impl<'a> DsModel<'a> {
         Some((idx, ns, cnt))
     }
 
+    pub(super) fn supports_images(&self) -> bool {
+        self.layers.iter().all(|l| l.vision_bias.as_ref().is_some_and(|b| b.len() == self.cfg.n_expert))
+    }
+
+    fn router_bias(&self, il: usize, token: u32) -> &[f32] {
+        let l = &self.layers[il];
+        if token == IMAGE { l.vision_bias.as_deref().unwrap() } else { &l.bias }
+    }
+
     /// The MoE FFN of one token: `cur` its normed row, `logits` the router's on it.
-    fn ffn(&self, il: usize, cur: &[f32], logits: &[f32]) -> Vec<f32> {
+    fn ffn(&self, il: usize, token: u32, cur: &[f32], logits: &[f32]) -> Vec<f32> {
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         self.tr("ffn_moe_logits", il as i32, &logits);
-        let mut sel = route(&logits, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale);
+        let mut sel = route(&logits, self.router_bias(il, token), cfg.n_used, cfg.weights_norm, cfg.weights_scale);
         // debug: force llama.cpp's expert ids (STRATA_DS_FORCE_TOPK=dir of i32 dumps, prompt tokens only) to separate routing flips from math errors
         if let Some(dir) = std::env::var_os("STRATA_DS_FORCE_TOPK") {
             let pos = self.cache[0].raw.len().saturating_sub(1);
@@ -570,14 +597,14 @@ impl<'a> DsModel<'a> {
 
     /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
     /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
-    fn ffn_batch(&self, il: usize, curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
+    fn ffn_batch(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let (ne, n, lim, lim_sh) = (cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il], cfg.clamp_shexp[il]);
         let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
-        let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).map(|lg| route(lg, &l.bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale)).collect();
+        let sels: Vec<Vec<(usize, f32)>> = logits.chunks_exact(ne).zip(tokens).map(|(lg, &t)| route(lg, self.router_bias(il, t), cfg.n_used, cfg.weights_norm, cfg.weights_scale)).collect();
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
@@ -657,50 +684,68 @@ impl<'a> DsModel<'a> {
     }
 
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true, &mut std::iter::empty()) }
 
     /// Feed prompt tokens; logits of the last one. All but the last run layer-major in chunks of `STRATA_DS_CHUNK`
     /// tokens (default 512, or 1 with a trace or tensor dump).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        self.prefill_rows(toks, &[])
+    }
+
+    /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
+    pub fn prefill_images(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
+        anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
+        anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
+        anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
+        Ok(self.prefill_rows(toks, images))
+    }
+
+    fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+        let mut features = images.iter().map(Vec::as_slice);
         let Some((&last, head)) = toks.split_last() else { return vec![] };
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
-        for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
-        let logits = self.step(last);
+        for c in head.chunks(chunk.max(1)) { self.forward(c, false, &mut features); crate::term::prefilled(c.len()); }
+        let logits = self.forward(&[last], true, &mut features);
+        debug_assert!(features.next().is_none());
         crate::term::prefilled(1);
         logits
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
-    fn forward(&mut self, toks: &[u32], want: bool) -> Vec<f32> {
+    fn forward<'b>(&mut self, toks: &[u32], want: bool, features: &mut dyn Iterator<Item = &'b [f32]>) -> Vec<f32> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         self.toks.extend_from_slice(toks);
         let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
         if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
-            let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
-            (0..4).flat_map(|_| emb.iter().cloned()).collect()
+            let mut x = vec![0f32; 4 * n];
+            if t == IMAGE { x[..n].copy_from_slice(features.next().unwrap()); }
+            else { self.tok_embd.row_into(t as usize, &mut x[..n]); }
+            x.copy_within(..n, n);
+            x.copy_within(..2*n, 2*n);
+            x
         }).collect();
         if nt == 1 { self.tr("hc_init", -1, &xs[0]); }
         // Each token's collapse weights of the previous sublayer.
         let mut pre = vec![[1.0f32, 0.0, 0.0, 0.0]; nt];
         let norm = |x: &[f32], w: &[f32], eps: f32| { let mut o = vec![0f32; x.len()]; rms_norm_w(x, w, eps, &mut o); o };
         let collapse = |x: &[f32], w: &[f32; 4]| { let mut o = vec![0f32; n]; hc_collapse(x, w, &mut o); o };
+        let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
         for il in 0..self.cfg.n_layer {
             let eps = self.cfg.eps;
-            if let Some(e) = self.cfg.engram_index(il) {
+            if let Some(e) = self.cfg.engram_index(il).filter(|_| !text.is_empty()) {
                 let t = std::time::Instant::now();
                 use rayon::prelude::*;
                 let kvw = self.layers[il].engram.as_ref().unwrap().0;
                 let (en, tab, tokens) = (self.cfg.engram.as_ref().unwrap(), self.engram_tab.unwrap(), &self.toks);
-                let mut rs = vec![0.0; nt * kvw.cols];
-                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + i, r);
-                if nt == 1 { fill((0, &mut rs[..])); }
+                let mut rs = vec![0.0; text.len() * kvw.cols];
+                let fill = |(i, r)| Self::engram_rows(en, tab, tokens, e, p0 + text[i], r);
+                if text.len() == 1 { fill((0, &mut rs[..])); }
                 else { rs.par_chunks_mut(kvw.cols).enumerate().for_each(fill); }
                 let kv = rows(&[kvw], &rs.chunks_exact(kvw.cols).collect::<Vec<_>>()).swap_remove(0);
-                for (x, kv) in xs.iter_mut().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, x); }
+                for (&i, kv) in text.iter().zip(kv.chunks_exact(kvw.rows)) { self.engram_apply(il, kv, &mut xs[i]); }
                 prof(6, t);
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
             }
@@ -731,7 +776,7 @@ impl<'a> DsModel<'a> {
             let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, &xs, &[self.layers[il].gate_inp], &nrms);
             prof(5, th);
             let lg = lg.swap_remove(0);
-            let ff = if nt == 1 { self.ffn(il, &nrms[0], &lg) } else { self.ffn_batch(il, &nrms, &lg) };
+            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg) };
             if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
             let th = std::time::Instant::now();
             for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {

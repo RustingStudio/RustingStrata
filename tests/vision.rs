@@ -632,3 +632,34 @@ fn embedded_vision_tower() {
     assert_eq!(a, Some(with));
     assert_eq!(b, None);
 }
+
+/// Flash 1214 BF16 projector. Compare all four cells of a non-square, padded grid with
+/// PyTorch float32 on the same weights (patch linear, ViT, unfold and GELU aligner).
+#[test]
+fn deepseek41v_projector() {
+    let Some(path) = std::env::var_os("STRATA_DS_MMPROJ") else { return };
+    let p = VisionProjector::open(Path::new(&path)).unwrap();
+    if std::env::var_os("STRATA_IMAGE_MIN_TOKENS").is_none() && std::env::var_os("STRATA_IMAGE_MAX_TOKENS").is_none() {
+        let small = p.preprocess(&rusting_strata::vision::Rgb::new(192, 192)).unwrap();
+        assert_eq!((small.width, small.height), (546, 546));
+        assert_eq!(p.count_tokens(192, 192).unwrap(), (184, 1));
+        for (w, h) in [(4000, 3000), (1, 20000), (20000, 1)] {
+            let (n, _) = p.count_tokens(w, h).unwrap();
+            assert!((4..=1024).contains(&n));
+        }
+    }
+    let img = PreprocessedImage {
+        width: 70, height: 56,
+        rgb: (0..70*56*3).map(|i| (i%251) as f32 / 125. - 1.).collect(),
+    };
+    let block = p.encode(&img).unwrap();
+    assert_eq!(block.len(), 8);
+    assert_eq!(block[0], p.model.to_f32("v.token_embd.img_start").unwrap());
+    assert_eq!(block[3], p.model.to_f32("v.image_newline").unwrap());
+    assert_eq!(block[3], block[6]);
+    assert_eq!(block[7], p.model.to_f32("v.token_embd.img_end").unwrap());
+    for (i, expected) in [(1, 2.3806), (2, 2.7789), (4, 1.8931), (5, 1.5764)] {
+        let norm = block[i].iter().map(|x| x*x).sum::<f32>().sqrt();
+        assert!((norm - expected).abs() < 0.002, "row {i}: {norm}");
+    }
+}
