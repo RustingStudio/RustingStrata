@@ -15,7 +15,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
-| [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA | greedy only | pass the first shard |
+| [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
 | [GLM-5.3-Flash](#glm-53-flash-ud-q2_k_xl-119-gb) | `glm5-next` | CUDA | greedy only | pass the first shard |
 | [Hy4-flash](#hy4-flash-iq2_siq2_xxs-85-gb) | `hy_v4_flash` | CUDA or Vulkan | greedy only | pass the first shard |
 | [Kolibri 1.1](#kolibri-11-q4_k_m-434-gb) | `kolibri1` | CUDA or Vulkan | greedy only | |
@@ -212,7 +212,9 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard. The others are found next to it.
-- It needs a CUDA card.
+- Use `--backend vulkan --device 0,1` for two AMD cards. CUDA uses all visible devices by default.
+- Set `STRATA_DS_PROF=1` to see each card’s weight usage, attention layer count and expert cache hits and uploads.
+  Token embeddings and the Engram lookup table stay in the memory-mapped GGUF.
 - Decoding is greedy.
 - Prompt plus reply is limited by the model's trained context from the GGUF (1,048,576). `STRATA_DS_CTX` lowers it.
   It was checked against llama.cpp only up to a 1425-token prompt.

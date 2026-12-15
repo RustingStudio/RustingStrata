@@ -28,7 +28,7 @@ pub(crate) mod dev {
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
     pub(crate) struct Part {
         pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
-        pub(crate) budget: usize, room: usize,
+        pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
         scr: Mutex<Buf>,
@@ -107,9 +107,14 @@ pub(crate) mod dev {
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
     pub fn get() -> Option<&'static Mutex<Dev>> {
+        init(None)
+    }
+
+    /// DeepSeek knows the size of its layer matrices before the first upload.
+    pub(in crate::deepseek) fn init(layer_bytes: Option<usize>) -> Option<&'static Mutex<Dev>> {
         let mut on = OPEN.lock().unwrap();
         if on.is_none() {
-            let d = open();
+            let d = open(layer_bytes);
             *on = Some(d.is_some());
             *DEV.lock().unwrap() = d.unwrap_or_default();
         }
@@ -315,7 +320,19 @@ pub(crate) mod dev {
         assert_eq!(ignored.len(), 1);
     }
 
-    fn open() -> Option<Dev> {
+    fn layer_room(bytes: usize, budget: usize, total: usize) -> usize {
+        ((bytes as u128 * budget as u128) / total.max(1) as u128).min(budget as u128) as usize
+    }
+
+    #[test]
+    fn deepseek_splits_plain_weights_inside_the_budget() {
+        assert_eq!(layer_room(9, 16, 36), 4);
+        assert_eq!(layer_room(9, 20, 36), 5);
+        assert_eq!(layer_room(40, 16, 36), 16);
+        assert_eq!(layer_room(9, 0, 0), 0);
+    }
+
+    fn open(layer_bytes: Option<usize>) -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
         if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
@@ -326,10 +343,10 @@ pub(crate) mod dev {
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
         let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS").ok().and_then(|v| v.parse().ok());
-        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_default();
+        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_else(|_| if layer_bytes.is_some() { "0.8,0.95".into() } else { String::new() });
         let frac = |free: usize| gpu_fraction(&fracs, free);
         let mut bes = vec![];
-        for d in ids {
+        for &d in &ids {
             match crate::backend::open(kind.as_deref(), d) {
                 Ok(be) => bes.push(be),
                 Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
@@ -337,7 +354,7 @@ pub(crate) mod dev {
         }
         let free: Vec<usize> = bes.iter().map(|b| b.mem_info().map_or(1, |m| m.0.max(1))).collect();
         let total: usize = free.iter().sum();
-        let parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
+        let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
             if crate::backend::margin_floor() { be.set_vram_margin(margin_of(i)); }
@@ -350,15 +367,22 @@ pub(crate) mod dev {
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
             // The architecture's reserve (K/V, state, prompt scratch) stays free on top of it.
             let budget = capped_budget(budget, f, margin_of(i), reserve());
-            crate::say!("GPU {i}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
+            let device = ids[i];
+            crate::say!("GPU {device}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
                 f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, reserve() as f64 / 1048576.0);
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
             // `STRATA_DS_ROOM_GB` sets that room by hand (DeepSeek keeps a layer's plain weights on one GPU, so this
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
+            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
         }).collect::<Option<Vec<_>>>()?;
+        // The budget includes both plain weights and experts. At 95% the space outside it can be
+        // smaller than a single layer, which would otherwise send every layer to the last GPU.
+        if let Some(bytes) = layer_bytes.filter(|_| std::env::var_os("STRATA_DS_ROOM_GB").is_none()) {
+            let total = parts.iter().map(|p| p.budget).sum();
+            for p in &mut parts { p.room = layer_room(bytes, p.budget, total); }
+        }
         Some(Dev { parts, ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
@@ -382,6 +406,13 @@ pub(crate) mod dev {
         }
         pub fn bytes(&self) -> usize {
             self.parts.iter().map(|p| p.bytes).sum::<usize>().saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        pub(in crate::deepseek) fn profile_parts(&mut self, cards: &[usize]) {
+            for (i, p) in self.parts.iter_mut().enumerate() {
+                eprintln!("{} device {}: weights {} MiB, attention layers {}, expert matrix hits {} uploads {}",
+                    p.be.name(), p.device, p.bytes >> 20, cards.iter().filter(|&&c| c == i).count(),
+                    std::mem::take(&mut p.hits), std::mem::take(&mut p.fills));
+            }
         }
         pub fn info(&self) -> (&'static str, usize, usize) { (self.parts[0].be.name(), self.ex.len(), self.bytes()) }
         /// Bytes still available under the expert budget (plain weights already subtracted).
@@ -519,6 +550,7 @@ pub(crate) mod dev {
             if let Some(&p) = self.ex.get(&k) {
                 self.exs[p].2 = now;
                 self.exs[p].3 += 1.0;
+                if let Some(part) = self.parts.get_mut(gpu_of(self.exs[p].0)) { part.hits += 1; }
                 EX_LOOKUPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(self.exs[p].0);
             }
@@ -532,6 +564,7 @@ pub(crate) mod dev {
                 .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
             if let Some(d) = pick {
                 let i = self.upload_on(d, data, ty, rows, cols, scale)?;
+                self.parts[d].fills += 1;
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
                 return Some(i);
@@ -549,6 +582,7 @@ pub(crate) mod dev {
             if be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return Some(STAGED); }
             crate::weights::cold(data);
             self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize].scale = scale;
+            self.parts[gpu_of(i)].fills += 1;
             self.ex.remove(&old);
             self.ex.insert(k, p);
             self.exs[p] = (i, k, now, 1.0);
