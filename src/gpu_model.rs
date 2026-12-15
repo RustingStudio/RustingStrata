@@ -37,8 +37,12 @@ const KV_LADDER: usize = 4;
 /// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
 const KV_DROP_STEP: usize = 128;
 
-/// Expert-cache bytes to release so a KV growth of `need` bytes fits on top of `vram_margin` free: after the
-/// release the allocator must still find `vram_margin + need` free (the cache keeps 64 MiB slack).
+/// The old buffers stay live until every replacement has been allocated.
+fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
+    bytes / cap * new
+}
+
+/// Aim to leave the full placement margin and 64 MiB slack after allocating the replacements.
 fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
     need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
 }
@@ -2427,26 +2431,26 @@ impl<'a> GpuModel<'a> {
             for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
                 if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                     for b in [&kc[s], &vc[s]] {
-                        fresh.push(g.alloc(b.len() / cap * new).map_err(|e| KvNoRoom(format!(
+                        fresh.push(g.alloc(kv_replacement_bytes(b.len(), cap, new)).map_err(|e| KvNoRoom(format!(
                             "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}")))?);
                     }
                 }
             }
             Ok(fresh)
         };
-        // Bytes the new caches of every layer need over the old ones.
+        // Peak additional memory while both sets of buffers are live.
         let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
-            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| (b.len() / cap * new).saturating_sub(b.len())).sum::<usize>()),
+            Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
             _ => None,
         }).sum();
         let mut fresh = match grow(self) {
             Ok(f) => f,
             Err(e) if self.cache.is_some() && e.is::<KvNoRoom>() => {
-                // The expert slots take the VRAM the growth needs: give the cache up to this free size (main's own
-                // `ExpertCache::resize`, which refills by the routing counts) and try once more. The backend's
-                // allocator keeps `vram_margin` free, so the cache must give up enough to cover the margin too,
-                // not just `need - free` (a growth that lands below the margin always fails even after the shrink).
-                let short = g.mem_info().map_or(need, |(free, _)| kv_growth_shrink(need, free, self.vram_margin));
+                // Reclaim enough expert slots for the full retry, including the configured margin.
+                let short = g.mem_info().map_or(need, |(free, total)| {
+                    let margin = if crate::backend::margin_floor() && self.vram_margin < total { self.vram_margin } else { 0 };
+                    kv_growth_shrink(need, free, margin)
+                });
                 let cache = self.cache.as_mut().unwrap();
                 let budget = cache.slot_bytes_total().saturating_sub(short);
                 if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
@@ -6038,9 +6042,15 @@ mod tests {
         assert_eq!(g.take(6), 2);
     }
 
-    /// A KV growth that finds less free VRAM than `vram_margin` must release the margin *and* the growth from
-    /// the expert cache, not just `need - free`: the old formula freed 64 MiB when free was already below the
-    /// margin, so the retry failed with "would cut into the 1024 MiB --vram-margin" (Qwen4 + KV_GROW_MOE).
+    #[test]
+    fn kv_retry_needs_the_entire_replacement() {
+        let mib = 1 << 20;
+        let need = super::kv_replacement_bytes(768 * mib, 3072, 4096);
+        assert_eq!(need, 1024 * mib);
+        let short = super::kv_growth_shrink(need, 512 * mib, 512 * mib);
+        assert_eq!(short, 1088 * mib);
+    }
+
     #[test]
     fn kv_growth_shrink_covers_vram_margin() {
         let (need, free, margin) = (70usize << 20, 515usize << 20, 1024usize << 20);
