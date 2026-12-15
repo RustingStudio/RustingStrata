@@ -2344,7 +2344,9 @@ mod tests {
             let got = model.mv_cached(&t, &x, &cache);
             let mut reference = vec![0.0; rows];
             t.matvec(&x, &mut reference);
-            if ty == Q8_0 && cols % 256 == 0 {
+            // The integer path where `mv_cached` takes it: Q8_0 in whole 256-column blocks with AVX2, and in its own
+            // 32-value blocks where the shared integer path is the default (no AVX2).
+            if model.integer_kernel(&t).is_some() {
                 assert!(cache.get().is_some());
                 let up = Tensor { scale: 1.25, ..t };
                 assert_eq!(model.mv_cached(&up, &x, &cache), model.mv(&up, &x));
