@@ -293,3 +293,33 @@ fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
         }
     }
 }
+
+#[test]
+fn dflash_capture_interleaves_layers_across_tiles() {
+    for (bk, g) in common::backends() {
+        let (n, nt, tile, layers) = (259, 11, 3, 5);
+        for hc in [0usize, 4] {
+            let count = nt * n * hc.max(1);
+            let input: Vec<f32> = (0..count).map(|i| (i % 79) as f32 - 40.).collect();
+            let x = g.zeros::<f32>(count).unwrap();
+            g.put(&input, &x, 0).unwrap();
+            let gate = g.zeros::<f32>(tile * n * hc.max(1)).unwrap();
+            g.put(&vec![12f32; tile * n * hc.max(1)], &gate, 0).unwrap();
+            let scratch = g.zeros::<f32>(tile * n).unwrap();
+            let dst = g.zeros::<f32>(nt * layers * n).unwrap();
+            g.dflash_capture(&x, &dst, &gate, &scratch, n, hc, nt, 3, layers).unwrap();
+            let got = g.get::<f32>(&dst, 0, nt * layers * n).unwrap();
+            let mut want = vec![0f32; got.len()];
+            for t in 0..nt {
+                for i in 0..n {
+                    want[(t * layers + 3) * n + i] = if hc == 0 { input[t * n + i] } else {
+                        (0..hc).map(|c| input[(t * hc + c) * n + i] / (1. + (-12f32).exp()) / hc as f32).sum()
+                    };
+                }
+            }
+            for (j, (&a, b)) in got.iter().zip(want).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{bk} hc={hc} at {j}: {a} vs {b}");
+            }
+        }
+    }
+}

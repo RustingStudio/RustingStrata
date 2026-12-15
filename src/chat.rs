@@ -715,6 +715,10 @@ impl Template {
         }
     }
 
+    /// Whether forced `--thinking-budget` close uses newlines (`\n</think>\n\n`, e.g. Qwen3.6) vs bare `</think>`
+    /// (Qwen4 renders `<think>{r.trim()}</think>{c.trim()}` with no newlines around `</think>`).
+    pub fn think_close_newlines(&self) -> bool { !matches!(self, Template::Qwen4 { .. }) }
+
     /// The prompt for `msgs` and `tools` (from `tool_def`). `generate` adds the assistant header the reply follows;
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
     /// every earlier reply, not only of those after the last user turn (Qwen3.6's `preserve_thinking`), so a new user

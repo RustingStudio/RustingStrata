@@ -1602,3 +1602,39 @@ fn gpu_lora_matches_cpu_reference() {
         }
     }
 }
+
+/// STRATA_QWEN4_DFLASH2 points to the converted companion GGUF.
+#[test]
+fn qwen4_dflash2_matches_greedy() {
+    let _gpu = common::gpu_lock();
+    let Some(path) = std::env::var_os("STRATA_QWEN4_DFLASH2") else { return };
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let aux = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let m = Model::load_with_aux(&g, Some(&aux), &[]).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("Write a Rust function that sorts an array of integers.\n```rust\nfn sort").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 16, 1024 << 20, 3).unwrap();
+        assert!(gm.has_dflash());
+        gm.adapt_every = 0;
+        gm.short = 0;
+        let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let mut plain = Vec::new();
+        for _ in 0..48 {
+            plain.push(t);
+            t = gm.step_greedy(t).unwrap();
+        }
+        gm.reset().unwrap();
+        t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let mut spec = Vec::new();
+        while spec.len() < plain.len() {
+            let (block, next, _) = gm.dflash_spec_step(t, &mut ops::Sampler::greedy()).unwrap();
+            spec.extend(block);
+            t = next;
+        }
+        eprintln!("{bk} DFlash2 accepted {}/{}", gm.drafts.1, gm.drafts.0);
+        assert!(gm.drafts.1 > 0);
+        assert_eq!(&spec[..plain.len()], plain, "{bk}");
+    }
+}
