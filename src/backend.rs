@@ -286,6 +286,10 @@ pub trait Backend: Send {
     /// Whether `pin_host` should be given only the experts that can stage (layers with experts outside the slots):
     /// true where registering may copy the pages into RAM (CUDA's fallback for a read-only mapping).
     fn pin_cold_only(&self) -> bool { false }
+    /// `pin_host` for a thread of its own, so the load does not wait for the expert pages' registration
+    /// (`STRATA_MLOCK_EXPERTS`): a `htod` from pages registered meanwhile goes through the staging buffer until then.
+    /// None where the backend registers on the loading thread only.
+    fn pin_host_bg(&self) -> Option<Box<dyn Fn(&[u8]) -> anyhow::Result<bool> + Send>> { None }
     fn side_mark(&self) -> anyhow::Result<usize> { Ok(0) }
     fn main_waits(&self, _side_mark: usize) -> anyhow::Result<()> { Ok(()) }
     fn main_mark(&self) -> anyhow::Result<usize> { Ok(0) }
