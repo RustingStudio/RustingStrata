@@ -2117,6 +2117,10 @@ fn chat_request_rejects_f32_overflow_underflow_and_endpoint_rounding() {
         r#""top_p": 1e-50"#,
         r#""repeat_penalty": 1e-50"#,
         r#""dry_base": 1.00000001"#,
+        // A value outside the request range must not round back into it.
+        r#""top_p": 1.00000001"#,
+        r#""repeat_penalty": 5.00000001"#,
+        r#""temperature": -1e-50"#,
     ] {
         assert!(chat_request(mk(extra).as_bytes()).is_err(), "{extra} should be rejected");
     }

@@ -761,9 +761,10 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::Null => Ok(None),
         x => x.as_u64().filter(|&n| n >= min).map(Some).with_context(|| format!("{k} must be an integer >= {min}")),
     };
-    let num = |k: &str, ok: fn(f32) -> bool, want: &str| match &v[k] {
+    let num = |k: &str, ok: fn(f64) -> bool, want: &str| match &v[k] {
         Value::Null => Ok(None),
-        x => x.as_f64().map(|f| f as f32).filter(|&f| f.is_finite() && ok(f)).map(Some).with_context(|| format!("{k} must be {want}")),
+        x => x.as_f64().filter(|&f| ok(f)).map(|f| f as f32)
+            .filter(|&f| f.is_finite() && ok(f64::from(f))).map(Some).with_context(|| format!("{k} must be {want}")),
     };
     let max_tokens = int("max_completion_tokens", 1)?.or(int("max_tokens", 1)?).map(|n| n as usize);
     if int("n", 1)?.is_some_and(|n| n != 1) { bail!("only n = 1 is supported"); }
