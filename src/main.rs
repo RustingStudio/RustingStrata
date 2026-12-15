@@ -5593,12 +5593,23 @@ impl Serving {
         let Ok(r) = q else { return None };
         if !self.wants_model(q) || !self.keys.read().unwrap().who(&r.auth).is_some_and(|w| w.admin) { return None; }
         let want = serde_json::from_slice::<Named>(&r.body).ok()?.model?;
+        Self::other_model(&want, loaded.map(|p| (p, self.name(p))), &self.routed, || self.models())
+    }
+    /// The model named `want` that is not `loaded` (the loaded model's file and name), else None. A `--router`
+    /// section's name comes first, even before the loaded model's file name; `models`, the offered models, are only
+    /// read when no section has the name and the loaded model does not either.
+    fn other_model(want: &str, loaded: Option<(&Path, String)>, routed: &[Routed],
+                   models: impl FnOnce() -> Vec<(String, PathBuf, u64)>) -> Option<PathBuf> {
+        let not_loaded = |p: &Path| loaded.as_ref().is_none_or(|(l, _)| !same_file(p, l));
+        if let Some(r) = routed.iter().find(|r| r.alias == want) {
+            return not_loaded(&r.path).then(|| r.path.clone());
+        }
         // Before the folders are read: most requests name the loaded model.
         // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
-        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want.as_str());
-        if loaded.is_some_and(|p| want == self.name(p) || named(p)) { return None; }
+        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want);
+        if loaded.as_ref().is_some_and(|(p, name)| want == name || named(p)) { return None; }
         // ponytail: two files with one name in different folders: the first of the list is meant.
-        self.models().into_iter().find(|(id, p, _)| named(p) || want == *id).map(|m| m.1).filter(|p| loaded.is_none_or(|l| !same_file(p, l)))
+        models().into_iter().find(|(id, p, _)| named(p) || want == id).map(|m| m.1).filter(|p| not_loaded(p))
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -7293,6 +7304,42 @@ mod preset_tests {
         let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn router_section_name_beats_even_the_loaded_filename() {
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let route = |alias: &str, file: &str| super::Routed {
+            alias: alias.into(), path: file.into(), engine: engine.clone(), ctx_given: false, device_given: false, forced: vec![],
+        };
+        for (alias, file) in [("fast", "fast.gguf"), ("big-00001-of-00002", "big-00001-of-00002.gguf")] {
+            let mut routed = [route("legacy", file), route(alias, "new.gguf")];
+            for _ in 0..2 {
+                let pick = |want, loaded: Option<&str>| {
+                    let current = loaded.map(|name| routed.iter().find(|r| r.alias == name).unwrap());
+                    super::Serving::other_model(want, current.map(|r| (r.path.as_path(), r.alias.clone())), &routed,
+                        || routed.iter().map(|r| (r.alias.clone(), r.path.clone(), 0)).collect())
+                };
+                assert_eq!(pick(alias, None), Some("new.gguf".into()));
+                assert_eq!(pick(alias, Some("legacy")), Some("new.gguf".into()));
+                assert_eq!(pick("legacy", Some(alias)), Some(file.into()));
+                assert_eq!(pick(alias, Some(alias)), None);
+                assert_eq!(pick("legacy", Some("legacy")), None);
+                assert_eq!(pick("new", None), Some("new.gguf".into()));
+                assert_eq!(pick("unknown", None), None);
+                routed.reverse();
+            }
+        }
+    }
+    #[test]
+    fn router_section_name_finds_the_loaded_file_by_another_path() {
+        let d = std::env::temp_dir().join(format!("strata-router-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cfg")).unwrap();
+        std::fs::write(d.join("a.gguf"), b"GGUF").unwrap();
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let routed = [super::Routed { alias: "fast".into(), path: d.join("cfg/../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
+        assert_eq!(super::Serving::other_model("fast", Some((&d.join("a.gguf"), "fast".into())), &routed, Vec::new), None);
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
