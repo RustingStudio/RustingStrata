@@ -378,6 +378,15 @@ impl<'a> Model<'a> {
                 && ModelConfig::from_gguf(ag).is_ok()
         });
         let mut w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
+        // Tensor::scale is scalar. Ignoring a separate scale for each expert corrupts both CPU and GPU output.
+        for file in std::iter::once(g).chain(w.aux_g) {
+            for scale in file.tensors.values().filter(|t| t.name.ends_with("_exps.scale") && t.dims.iter().any(|&d| d > 1)) {
+                let weight = format!("{}.weight", scale.name.trim_end_matches(".scale"));
+                if file.tensors.get(&weight).is_some_and(|t| t.ty == 40) {
+                    anyhow::bail!("unsupported NVFP4 per-expert scales in {} ({:?}). Use a different quantization for this model", scale.name, scale.dims);
+                }
+            }
+        }
         // PTQ1_0 rows are copied to the 2-bit PTQ1_0R layout, whose AVX2 tiles decode Ternary Bonsai 27B at 1.7 tok/s
         // instead of 0.7 on an i5-8365U. The copy takes 34/28 of the file's bytes in RAM; STRATA_PTQ1_REPACK=0 keeps
         // the file's layout.
@@ -2313,6 +2322,25 @@ mod tests {
             assert!(want.iter().any(|w| w.abs() > 1e-3) && d < 1e-4, "delta off by {d}: {got:?} vs {want:?}");
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn nvfp4_per_expert_scales_fail_at_load() {
+        use crate::gguf::TensorInfo;
+        let path = std::env::temp_dir().join(format!("strata_nvfp4_scales_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let mut g = Gguf::open(&path).unwrap();
+        let scale = "blk.0.ffn_gate_exps.scale";
+        let weight = "blk.0.ffn_gate_exps.weight";
+        for (name, ty, dims) in [(weight, 40, vec![64, 1, 256]), (scale, 0, vec![256])] {
+            g.tensors.insert(name.into(), TensorInfo { name: name.into(), dims, ty, offset: 0, file: 0 });
+        }
+        let err = Model::load(&g).err().unwrap().to_string();
+        assert!(err.contains("NVFP4") && err.contains(scale), "{err}");
+        g.tensors.get_mut(scale).unwrap().dims = vec![1];
+        Model::load(&g).unwrap();
+        drop(g);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
