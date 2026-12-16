@@ -19,7 +19,7 @@ struct GemvArgs {
     float sc1;
     float sc2;
     float silu_sc;       // non-zero: apply silu(val * silu_sc) to matrix A outputs (gemvq2_silu)
-    uint32_t _pad;
+    uint32_t phys_rows;
 };
 
 inline float silu_exact(float x) {
@@ -28,13 +28,55 @@ inline float silu_exact(float x) {
 }
 
 inline uint gemv_wrow(constant GemvArgs& a, uint lr, bool sec) {
-    return (!sec && a.ids_ptr != 0ul) ? uint(((const device int*)a.ids_ptr)[lr]) : lr;
+    if (!sec && a.ids_ptr != 0ul) {
+        int raw = ((const device int*)a.ids_ptr)[lr];
+        if (raw < 0 || (a.phys_rows > 0u && uint(raw) >= a.phys_rows)) return 0xffffffffu;
+        return uint(raw);
+    }
+    return lr;
+}
+
+inline float4 ld_f4(const device float* p, bool aligned16) {
+    return aligned16 ? *((const device float4*)p) : float4(*((const device packed_float4*)p));
+}
+
+inline void ld_f4x2(const device float* p, bool aligned16, thread float4& v0, thread float4& v1) {
+    if (aligned16) {
+        const device float4* p4 = (const device float4*)p;
+        v0 = p4[0]; v1 = p4[1];
+    } else {
+        const device packed_float4* p4 = (const device packed_float4*)p;
+        v0 = float4(p4[0]); v1 = float4(p4[1]);
+    }
+}
+
+inline void ld_f4x4(const device float* p, bool aligned16, thread float4& v0, thread float4& v1, thread float4& v2, thread float4& v3) {
+    if (aligned16) {
+        const device float4* p4 = (const device float4*)p;
+        v0 = p4[0]; v1 = p4[1]; v2 = p4[2]; v3 = p4[3];
+    } else {
+        const device packed_float4* p4 = (const device packed_float4*)p;
+        v0 = float4(p4[0]); v1 = float4(p4[1]); v2 = float4(p4[2]); v3 = float4(p4[3]);
+    }
+}
+
+inline void ld_f4_arr4_pair(const device float* p0, const device float* p1, bool aligned16, thread float4 a[4], thread float4 b[4]) {
+    if (aligned16) {
+        const device float4* q0 = (const device float4*)p0;
+        const device float4* q1 = (const device float4*)p1;
+        a[0] = q0[0]; a[1] = q0[1]; a[2] = q0[2]; a[3] = q0[3];
+        b[0] = q1[0]; b[1] = q1[1]; b[2] = q1[2]; b[3] = q1[3];
+    } else {
+        const device packed_float4* q0 = (const device packed_float4*)p0;
+        const device packed_float4* q1 = (const device packed_float4*)p1;
+        a[0] = float4(q0[0]); a[1] = float4(q0[1]); a[2] = float4(q0[2]); a[3] = float4(q0[3]);
+        b[0] = float4(q1[0]); b[1] = float4(q1[1]); b[2] = float4(q1[2]); b[3] = float4(q1[3]);
+    }
 }
 
 inline void load_f_weight_8(const device uint8_t* p, uint ty, thread float4& w0, thread float4& w1) {
     if (ty == 0u) {
-        const device float4* pf = (const device float4*)p;
-        w0 = pf[0]; w1 = pf[1];
+        ld_f4x2((const device float*)p, (ulong(p) & 15ul) == 0ul, w0, w1);
     } else if (ty == 1u) {
         const device half4* ph = (const device half4*)p;
         w0 = float4(ph[0]); w1 = float4(ph[1]);
@@ -62,6 +104,7 @@ kernel void gemv_f(
     uint64_t rb = rowb_for_ty(FC_TY, a.cols);
     uint64_t sbb = uint64_t(sbb_for_ty(FC_TY));
     const device float* x = (const device float*)a.x_ptr;
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul) && (FC_NT == 1u || (a.x_stride & 3u) == 0u);
     uint n_vec8 = a.cols / 8u;
 
     float acc[4 * 4];
@@ -71,9 +114,7 @@ kernel void gemv_f(
         uint col = s * 8u;
         float4 xv0[4], xv1[4];
         for (uint t = 0u; t < FC_NT; ++t) {
-            const device float4* xp = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + col);
-            xv0[t] = xp[0];
-            xv1[t] = xp[1];
+            ld_f4x2(x + uint64_t(t) * uint64_t(a.x_stride) + col, x_aligned16, xv0[t], xv1[t]);
         }
         for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
             uint row = r0 + rr;
@@ -81,6 +122,7 @@ kernel void gemv_f(
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
                 uint wrow = gemv_wrow(a, lr, sec);
+                if (wrow == 0xffffffffu) continue;
                 const device uint8_t* base = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr);
                 float4 w0, w1;
                 if (FC_TY == 0u || FC_TY == 1u || FC_TY == 30u) {
@@ -150,6 +192,12 @@ kernel void gemv_q_xq(
     uint sbb = sbb_for_ty(FC_TY);
     uint64_t rb = uint64_t(rowb_for_ty(FC_TY, a.cols));
     uint wrow = gemv_wrow(a, lr, second);
+    if (wrow == 0xffffffffu) {
+        if (lane == 0u) {
+            for (uint t = 0u; t < FC_NT; ++t) y[uint64_t(t) * uint64_t(ys) + lr] = 0.0f;
+        }
+        return;
+    }
     const device uint8_t* w = (const device uint8_t*)(second ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
 
     const device uint8_t* xq = (const device uint8_t*)a.x_ptr;
@@ -425,6 +473,7 @@ kernel void gemv_q_f32(
     if (r0 >= tot_rows) return;
 
     const device float* x = (const device float*)a.x_ptr;
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul) && (FC_NT == 1u || (a.x_stride & 3u) == 0u);
     float acc[4 * 4];
     for (uint i = 0u; i < FC_ROWS_PER_SG * FC_NT; ++i) acc[i] = 0.0f;
 
@@ -437,10 +486,9 @@ kernel void gemv_q_f32(
             uint sb = (lane >> 3) & 1u;
             uint k = lane & 7u;
             uint chunk = k >> 1, half_c = k & 1u;
-            uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-            const device float4* x4 = (const device float4*)x;
-            float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-            float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+            uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+            float4 x_lo[4], x_hi[4];
+            ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
             float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
             float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
             for (uint rr = half_w; rr < FC_ROWS_PER_SG; rr += 2u) {
@@ -449,11 +497,14 @@ kernel void gemv_q_f32(
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
                     uint wrow = gemv_wrow(a, lr, sec);
-                    const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
-                    float v = (FC_TY == 12u)
-                        ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
-                        : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
+                    float v = 0.0f;
+                    if (wrow != 0xffffffffu) {
+                        const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
+                            + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
+                        v = (FC_TY == 12u)
+                            ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
+                            : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
+                    }
                     v += simd_shuffle_xor(v, 8u);
                     v += simd_shuffle_xor(v, 4u);
                     v += simd_shuffle_xor(v, 2u);
@@ -473,10 +524,9 @@ kernel void gemv_q_f32(
             uint qw = lane >> 3;
             uint k = lane & 7u;
             uint chunk = k >> 1, half_c = k & 1u;
-            uint b4 = (chunk * 64u + half_c * 16u) >> 2;
-            const device float4* x4 = (const device float4*)x;
-            float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-            float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+            uint elem_lo = chunk * 64u + half_c * 16u;
+            float4 x_lo[4], x_hi[4];
+            ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
             float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
             float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
             uint row = r0 + qw;
@@ -484,10 +534,13 @@ kernel void gemv_q_f32(
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
                 uint wrow = gemv_wrow(a, lr, sec);
-                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
-                float v = (FC_TY == 12u)
-                    ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
-                    : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
+                float v = 0.0f;
+                if (wrow != 0xffffffffu) {
+                    const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
+                    v = (FC_TY == 12u)
+                        ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
+                        : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
+                }
                 v += simd_shuffle_xor(v, 4u);
                 v += simd_shuffle_xor(v, 2u);
                 v += simd_shuffle_xor(v, 1u);
@@ -507,11 +560,9 @@ kernel void gemv_q_f32(
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
                 uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
-                uint b4 = elem_lo >> 2;
                 if (FC_NT == 1u) {
-                    const device float4* x4 = (const device float4*)x;
-                    float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                    float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                    float4 x_lo[4], x_hi[4];
+                    ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
                     float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                     float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -520,6 +571,7 @@ kernel void gemv_q_f32(
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
                             acc[rr] += (FC_TY == 12u)
@@ -534,6 +586,7 @@ kernel void gemv_q_f32(
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
                             uint4 hdr = *((const device uint4*)w);
@@ -570,10 +623,12 @@ kernel void gemv_q_f32(
                                 f_hi[u] = float4(as_type<uchar4>(p1));
                             }
                             for (uint t = 0u; t < FC_NT; ++t) {
-                                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride));
+                                const device float* xt = x + uint64_t(t) * uint64_t(a.x_stride) + elem_lo;
+                                float4 x_lo[4], x_hi[4];
+                                ld_f4_arr4_pair(xt, xt + 32u, x_aligned16, x_lo, x_hi);
                                 float sum_lo = 0.0f, sum_hi = 0.0f, sx_lo = 0.0f, sx_hi = 0.0f;
                                 for (uint u = 0u; u < 4u; ++u) {
-                                    float4 xl = x4[b4 + u], xh = x4[b4 + 8u + u];
+                                    float4 xl = x_lo[u], xh = x_hi[u];
                                     sum_lo += dot(f_lo[u], xl); sum_hi += dot(f_hi[u], xh);
                                     sx_lo += dot(xl, float4(1.0f)); sx_hi += dot(xh, float4(1.0f));
                                 }
@@ -593,9 +648,8 @@ kernel void gemv_q_f32(
             uint k = lane & 7u;
             uint n = k >> 2, qt = k & 3u;
             uint elem_base = sb * 256u + n * 128u + qt * 32u;
-            const device float4* x4 = (const device float4*)(x + elem_base);
-            float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-            float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+            float4 x0[4], x1[4];
+            ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
             float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
             float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
             for (uint rr = half_w; rr < FC_ROWS_PER_SG; rr += 2u) {
@@ -604,9 +658,12 @@ kernel void gemv_q_f32(
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
                     uint wrow = gemv_wrow(a, lr, sec);
-                    const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
-                    float v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
+                    float v = 0.0f;
+                    if (wrow != 0xffffffffu) {
+                        const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
+                            + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
+                        v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
+                    }
                     v += simd_shuffle_xor(v, 8u);
                     v += simd_shuffle_xor(v, 4u);
                     v += simd_shuffle_xor(v, 2u);
@@ -627,9 +684,8 @@ kernel void gemv_q_f32(
             uint k = lane & 7u;
             uint n = k >> 2, qt = k & 3u;
             uint elem_base = n * 128u + qt * 32u;
-            const device float4* x4 = (const device float4*)(x + elem_base);
-            float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-            float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+            float4 x0[4], x1[4];
+            ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
             float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
             float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
             uint row = r0 + qw;
@@ -637,8 +693,11 @@ kernel void gemv_q_f32(
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
                 uint wrow = gemv_wrow(a, lr, sec);
-                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
-                float v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
+                float v = 0.0f;
+                if (wrow != 0xffffffffu) {
+                    const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
+                    v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
+                }
                 v += simd_shuffle_xor(v, 4u);
                 v += simd_shuffle_xor(v, 2u);
                 v += simd_shuffle_xor(v, 1u);
@@ -660,9 +719,8 @@ kernel void gemv_q_f32(
             if (sb < nsb) {
                 uint elem_base = sb * 256u + n * 128u + qt * 32u;
                 if (FC_NT == 1u) {
-                    const device float4* x4 = (const device float4*)(x + elem_base);
-                    float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                    float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                    float4 x0[4], x1[4];
+                    ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
                     float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                     float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -671,6 +729,7 @@ kernel void gemv_q_f32(
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
                             acc[rr] += q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
@@ -683,6 +742,7 @@ kernel void gemv_q_f32(
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* b = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
                             float d = float(*((const device half*)(b + 208u)));
@@ -704,9 +764,11 @@ kernel void gemv_q_f32(
                                 w1[u] = float4(as_type<char4>(qv)) * d1;
                             }
                             for (uint t = 0u; t < FC_NT; ++t) {
-                                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base);
+                                const device float* xt = x + uint64_t(t) * uint64_t(a.x_stride) + elem_base;
+                                float4 x0[4], x1[4];
+                                ld_f4_arr4_pair(xt, xt + 16u, x_aligned16, x0, x1);
                                 float s = 0.0f;
-                                for (uint u = 0u; u < 4u; ++u) s += dot(w0[u], x4[u]) + dot(w1[u], x4[4u + u]);
+                                for (uint u = 0u; u < 4u; ++u) s += dot(w0[u], x0[u]) + dot(w1[u], x1[u]);
                                 acc[rr * FC_NT + t] += s;
                             }
                         }
@@ -724,25 +786,28 @@ kernel void gemv_q_f32(
             uint half_w = lane >> 4;
             uint bi = (lane >> 1) & 7u;
             uint hb = lane & 1u;
-            const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
-            float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
+            float4 xv0, xv1, xv2, xv3;
+            ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
             for (uint rr = half_w; rr < FC_ROWS_PER_SG; rr += 2u) {
                 uint row = r0 + rr;
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
                     uint wrow = gemv_wrow(a, lr, sec);
-                    const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(wrow) * rb + uint64_t(bi) * 34ul;
-                    float d = float(*((const device half*)blk));
-                    uint2 q0 = ld8_a2(blk + 2u + hb * 16u);
-                    uint2 q1 = ld8_a2(blk + 10u + hb * 16u);
-                    float v = d * (
-                        dot(float4(as_type<char4>(q0.x)), xv0) +
-                        dot(float4(as_type<char4>(q0.y)), xv1) +
-                        dot(float4(as_type<char4>(q1.x)), xv2) +
-                        dot(float4(as_type<char4>(q1.y)), xv3)
-                    );
+                    float v = 0.0f;
+                    if (wrow != 0xffffffffu) {
+                        const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
+                            + uint64_t(wrow) * rb + uint64_t(bi) * 34ul;
+                        float d = float(*((const device half*)blk));
+                        uint2 q0 = ld8_a2(blk + 2u + hb * 16u);
+                        uint2 q1 = ld8_a2(blk + 10u + hb * 16u);
+                        v = d * (
+                            dot(float4(as_type<char4>(q0.x)), xv0) +
+                            dot(float4(as_type<char4>(q0.y)), xv1) +
+                            dot(float4(as_type<char4>(q1.x)), xv2) +
+                            dot(float4(as_type<char4>(q1.y)), xv3)
+                        );
+                    }
                     v += simd_shuffle_xor(v, 8u);
                     v += simd_shuffle_xor(v, 4u);
                     v += simd_shuffle_xor(v, 2u);
@@ -769,8 +834,12 @@ kernel void gemv_q_f32(
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
                 uint wrow = gemv_wrow(a, lr, sec);
-                w_rows[rr] = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                    + uint64_t(wrow) * rb + uint64_t(blk_off) * 34ul;
+                if (wrow == 0xffffffffu) {
+                    row_ok[rr] = false;
+                } else {
+                    w_rows[rr] = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
+                        + uint64_t(wrow) * rb + uint64_t(blk_off) * 34ul;
+                }
             }
         }
         uint q_off0 = 2u + hb * 16u;
@@ -779,8 +848,8 @@ kernel void gemv_q_f32(
             for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
                 uint bi = b0 + blk_off;
                 if (bi < nblk) {
-                    const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
-                    float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
+                    float4 xv0, xv1, xv2, xv3;
+                    ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                         if (row_ok[rr]) {
                             const device uint8_t* blk = w_rows[rr];
@@ -815,12 +884,13 @@ kernel void gemv_q_f32(
                             float4 c2 = float4(as_type<char4>(q1.x));
                             float4 c3 = float4(as_type<char4>(q1.y));
                             for (uint t = 0u; t < FC_NT; ++t) {
-                                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base);
+                                float4 xv0, xv1, xv2, xv3;
+                                ld_f4x4(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base, x_aligned16, xv0, xv1, xv2, xv3);
                                 acc[rr * FC_NT + t] += d * (
-                                    dot(c0, x4[0]) +
-                                    dot(c1, x4[1]) +
-                                    dot(c2, x4[2]) +
-                                    dot(c3, x4[3])
+                                    dot(c0, xv0) +
+                                    dot(c1, xv1) +
+                                    dot(c2, xv2) +
+                                    dot(c3, xv3)
                                 );
                             }
                         }
@@ -840,14 +910,15 @@ kernel void gemv_q_f32(
             if (bi < nblk) {
                 uint elem_base = bi * 32u + j * 8u;
                 if (FC_NT == 1u) {
-                    const device float4* x4 = (const device float4*)(x + elem_base);
-                    float4 xv0 = x4[0], xv1 = x4[1];
+                    float4 xv0, xv1;
+                    ld_f4x2(x + elem_base, x_aligned16, xv0, xv1);
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                         uint row = r0 + rr;
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(bi) * uint64_t(bb);
                             float d = float(*((const device half*)blk));
@@ -865,6 +936,7 @@ kernel void gemv_q_f32(
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
                             uint wrow = gemv_wrow(a, lr, sec);
+                            if (wrow == 0xffffffffu) continue;
                             const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                                 + uint64_t(wrow) * rb + uint64_t(bi) * uint64_t(bb);
                             float d = float(*((const device half*)blk));
@@ -873,8 +945,9 @@ kernel void gemv_q_f32(
                             float4 c0 = float4(as_type<char4>(vsub4((q.x >> sh) & 0x0F0F0F0Fu, 0x08080808u)));
                             float4 c1 = float4(as_type<char4>(vsub4((q.y >> sh) & 0x0F0F0F0Fu, 0x08080808u)));
                             for (uint t = 0u; t < FC_NT; ++t) {
-                                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base);
-                                acc[rr * FC_NT + t] += d * (dot(c0, x4[0]) + dot(c1, x4[1]));
+                                float4 xv0, xv1;
+                                ld_f4x2(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base, x_aligned16, xv0, xv1);
+                                acc[rr * FC_NT + t] += d * (dot(c0, xv0) + dot(c1, xv1));
                             }
                         }
                     }
@@ -891,9 +964,7 @@ kernel void gemv_q_f32(
             uint col = s * 256u + lane * 8u;
             float4 xv0[4], xv1[4];
             for (uint t = 0u; t < FC_NT; ++t) {
-                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + col);
-                xv0[t] = x4[0];
-                xv1[t] = x4[1];
+                ld_f4x2(x + uint64_t(t) * uint64_t(a.x_stride) + col, x_aligned16, xv0[t], xv1[t]);
             }
             for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                 uint row = r0 + rr;
@@ -901,6 +972,7 @@ kernel void gemv_q_f32(
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
                     uint wrow = gemv_wrow(a, lr, sec);
+                    if (wrow == 0xffffffffu) continue;
                     const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                         + uint64_t(wrow) * rb + uint64_t(s) * sbb;
                     float v[8];
@@ -917,9 +989,7 @@ kernel void gemv_q_f32(
             uint col = nsb * 256u + lane * 8u;
             float4 xv0[4], xv1[4];
             for (uint t = 0u; t < FC_NT; ++t) {
-                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + col);
-                xv0[t] = x4[0];
-                xv1[t] = x4[1];
+                ld_f4x2(x + uint64_t(t) * uint64_t(a.x_stride) + col, x_aligned16, xv0[t], xv1[t]);
             }
             for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                 uint row = r0 + rr;
@@ -927,6 +997,7 @@ kernel void gemv_q_f32(
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
                     uint wrow = gemv_wrow(a, lr, sec);
+                    if (wrow == 0xffffffffu) continue;
                     const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
                         + uint64_t(wrow) * rb + uint64_t(nsb) * sbb;
                     float v[8];
@@ -974,6 +1045,7 @@ kernel void gemv_q_f32_sk(
     bool sec = (tgid >= a.rows);
     uint lr = sec ? (tgid - a.rows) : tgid;
     const device float* x = (const device float*)a.x_ptr;
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul);
     const device uint8_t* w_base = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr);
 
     float acc = 0.0f;
@@ -987,16 +1059,17 @@ kernel void gemv_q_f32_sk(
         for (uint b0 = 0u; b0 < nblk; b0 += 64u) {
             uint bi = b0 + blk_off;
             if (bi < nblk) {
-                const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
+                float4 xv0, xv1, xv2, xv3;
+                ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
                 const device uint8_t* blk = w_row + uint64_t(bi) * 34ul;
                 float d = float(*((const device half*)blk));
                 uint2 q0 = ld8_a2(blk + 2u + hb * 16u);
                 uint2 q1 = ld8_a2(blk + 10u + hb * 16u);
                 acc += d * (
-                    dot(float4(as_type<char4>(q0.x)), x4[0]) +
-                    dot(float4(as_type<char4>(q0.y)), x4[1]) +
-                    dot(float4(as_type<char4>(q1.x)), x4[2]) +
-                    dot(float4(as_type<char4>(q1.y)), x4[3])
+                    dot(float4(as_type<char4>(q0.x)), xv0) +
+                    dot(float4(as_type<char4>(q0.y)), xv1) +
+                    dot(float4(as_type<char4>(q1.x)), xv2) +
+                    dot(float4(as_type<char4>(q1.y)), xv3)
                 );
             }
         }
@@ -1008,13 +1081,12 @@ kernel void gemv_q_f32_sk(
         uint tid = (simd_id << 5) | lane;
         uint sg_sb = tid >> 3, k = tid & 7u;
         uint chunk = k >> 1, half_c = k & 1u;
-        const device float4* x4 = (const device float4*)x;
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 16u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                float4 x_lo[4], x_hi[4];
+                ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
                 float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                 float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                 const device uint8_t* w = w_row + uint64_t(sb) * uint64_t(sbb);
@@ -1033,9 +1105,9 @@ kernel void gemv_q_f32_sk(
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 16u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                const device float4* x4 = (const device float4*)(x + sb * 256u + n * 128u + qt * 32u);
-                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                float4 x0[4], x1[4];
+                ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
                 float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                 float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                 acc += q6k_coal_step_m(w_row + uint64_t(sb) * 210ul, k, x0, x1, sx0, sx1);
@@ -1044,13 +1116,15 @@ kernel void gemv_q_f32_sk(
     } else if (FC_TY == 0u || FC_TY == 1u || FC_TY == 30u) {
         uint tid = (simd_id << 5) | lane;
         uint n4 = a.cols >> 2;
-        const device float4* x4 = (const device float4*)x;
         if (FC_TY == 0u) {
-            const device float4* w4 = (const device float4*)w_base + uint64_t(lr) * uint64_t(n4);
-            for (uint c4 = tid; c4 < n4; c4 += 128u) acc += dot(w4[c4], x4[c4]);
+            const device float* wf = (const device float*)w_base + uint64_t(lr) * uint64_t(n4 * 4u);
+            const bool w_aligned16 = ((ulong(wf) & 15ul) == 0ul);
+            for (uint c4 = tid; c4 < n4; c4 += 128u) {
+                acc += dot(ld_f4(wf + c4 * 4u, w_aligned16), ld_f4(x + c4 * 4u, x_aligned16));
+            }
         } else if (FC_TY == 1u) {
             const device half4* w4 = (const device half4*)w_base + uint64_t(lr) * uint64_t(n4);
-            for (uint c4 = tid; c4 < n4; c4 += 128u) acc += dot(float4(w4[c4]), x4[c4]);
+            for (uint c4 = tid; c4 < n4; c4 += 128u) acc += dot(float4(w4[c4]), ld_f4(x + c4 * 4u, x_aligned16));
         } else {
             const device ushort4* w4 = (const device ushort4*)w_base + uint64_t(lr) * uint64_t(n4);
             for (uint c4 = tid; c4 < n4; c4 += 128u) {
@@ -1061,7 +1135,7 @@ kernel void gemv_q_f32_sk(
                     as_type<float>(uint(bf.z) << 16),
                     as_type<float>(uint(bf.w) << 16)
                 );
-                acc += dot(wv, x4[c4]);
+                acc += dot(wv, ld_f4(x + c4 * 4u, x_aligned16));
             }
         }
     }
@@ -1092,6 +1166,7 @@ kernel void gemv_q_f32_w1(
     bool sec = (tgid >= a.rows);
     uint lr = sec ? (tgid - a.rows) : tgid;
     const device float* x = (const device float*)a.x_ptr;
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul);
     const device uint8_t* w_base = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr);
 
     float acc = 0.0f;
@@ -1104,16 +1179,17 @@ kernel void gemv_q_f32_w1(
         for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
             uint bi = b0 + blk_off;
             if (bi < nblk) {
-                const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
+                float4 xv0, xv1, xv2, xv3;
+                ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
                 const device uint8_t* blk = w_row + uint64_t(bi) * 34ul;
                 float d = float(*((const device half*)blk));
                 uint2 q0 = ld8_a2(blk + 2u + hb * 16u);
                 uint2 q1 = ld8_a2(blk + 10u + hb * 16u);
                 acc += d * (
-                    dot(float4(as_type<char4>(q0.x)), x4[0]) +
-                    dot(float4(as_type<char4>(q0.y)), x4[1]) +
-                    dot(float4(as_type<char4>(q1.x)), x4[2]) +
-                    dot(float4(as_type<char4>(q1.y)), x4[3])
+                    dot(float4(as_type<char4>(q0.x)), xv0) +
+                    dot(float4(as_type<char4>(q0.y)), xv1) +
+                    dot(float4(as_type<char4>(q1.x)), xv2) +
+                    dot(float4(as_type<char4>(q1.y)), xv3)
                 );
             }
         }
@@ -1124,13 +1200,12 @@ kernel void gemv_q_f32_w1(
         const device uint8_t* w_row = w_base + uint64_t(lr) * rb;
         uint sg_sb = lane >> 3, k = lane & 7u;
         uint chunk = k >> 1, half_c = k & 1u;
-        const device float4* x4 = (const device float4*)x;
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                float4 x_lo[4], x_hi[4];
+                ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
                 float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                 float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                 const device uint8_t* w = w_row + uint64_t(sb) * uint64_t(sbb);
@@ -1148,9 +1223,9 @@ kernel void gemv_q_f32_w1(
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                const device float4* x4 = (const device float4*)(x + sb * 256u + n * 128u + qt * 32u);
-                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                float4 x0[4], x1[4];
+                ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
                 float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                 float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                 acc += q6k_coal_step_m(w_row + uint64_t(sb) * 210ul, k, x0, x1, sx0, sx1);
@@ -1158,13 +1233,15 @@ kernel void gemv_q_f32_w1(
         }
     } else if (FC_TY == 0u || FC_TY == 1u || FC_TY == 30u) {
         uint n4 = a.cols >> 2;
-        const device float4* x4 = (const device float4*)x;
         if (FC_TY == 0u) {
-            const device float4* w4 = (const device float4*)w_base + uint64_t(lr) * uint64_t(n4);
-            for (uint c4 = lane; c4 < n4; c4 += 32u) acc += dot(w4[c4], x4[c4]);
+            const device float* wf = (const device float*)w_base + uint64_t(lr) * uint64_t(n4 * 4u);
+            const bool w_aligned16 = ((ulong(wf) & 15ul) == 0ul);
+            for (uint c4 = lane; c4 < n4; c4 += 32u) {
+                acc += dot(ld_f4(wf + c4 * 4u, w_aligned16), ld_f4(x + c4 * 4u, x_aligned16));
+            }
         } else if (FC_TY == 1u) {
             const device half4* w4 = (const device half4*)w_base + uint64_t(lr) * uint64_t(n4);
-            for (uint c4 = lane; c4 < n4; c4 += 32u) acc += dot(float4(w4[c4]), x4[c4]);
+            for (uint c4 = lane; c4 < n4; c4 += 32u) acc += dot(float4(w4[c4]), ld_f4(x + c4 * 4u, x_aligned16));
         } else {
             const device ushort4* w4 = (const device ushort4*)w_base + uint64_t(lr) * uint64_t(n4);
             for (uint c4 = lane; c4 < n4; c4 += 32u) {
@@ -1175,7 +1252,7 @@ kernel void gemv_q_f32_w1(
                     as_type<float>(uint(bf.z) << 16),
                     as_type<float>(uint(bf.w) << 16)
                 );
-                acc += dot(wv, x4[c4]);
+                acc += dot(wv, ld_f4(x + c4 * 4u, x_aligned16));
             }
         }
     }
@@ -1228,8 +1305,10 @@ kernel void moe_gemv_f(
     if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
     const device uint8_t* w_base = (const device uint8_t*)w_base_u;
 
+    if (a.xg == 0u) return;
     uint tok = slot / a.xg;
     const device float* x = (const device float*)a.x_ptr + uint64_t(tok) * uint64_t(a.x_stride);
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul);
     uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
     if (tgid.z != 0u) y_base_u = uint64_t(int64_t(y_base_u) + a.y2_off);
     device float* y = (device float*)y_base_u;
@@ -1238,8 +1317,8 @@ kernel void moe_gemv_f(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint s = lane; s < n_vec8; s += 32u) {
         uint col = s * 8u;
-        const device float4* xp = (const device float4*)(x + col);
-        float4 xv0 = xp[0], xv1 = xp[1];
+        float4 xv0, xv1;
+        ld_f4x2(x + col, x_aligned16, xv0, xv1);
         for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
             uint row = r0 + rr;
             if (row < a.rows) {
@@ -1287,6 +1366,7 @@ kernel void moe_gemv_q_xq(
     if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
     const device uint8_t* w = (const device uint8_t*)w_base_u + uint64_t(row) * rb;
 
+    if (a.xg == 0u) return;
     uint tok = slot / a.xg;
     const device uint8_t* xq = (const device uint8_t*)a.x_ptr + uint64_t(tok) * uint64_t(a.cols);
     const device float* xd = (const device float*)a.xd_ptr + uint64_t(tok) * uint64_t(a.cols >> 5);
@@ -1349,8 +1429,10 @@ kernel void moe_gemv_q_f32(
     if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
     const device uint8_t* w_base = (const device uint8_t*)w_base_u;
 
+    if (a.xg == 0u) return;
     uint tok = slot / a.xg;
     const device float* x = (const device float*)a.x_ptr + uint64_t(tok) * uint64_t(a.x_stride);
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul);
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (FC_TY == 12u || FC_TY == 13u) {
@@ -1362,10 +1444,9 @@ kernel void moe_gemv_q_f32(
             uint sb = (lane >> 3) & 1u;
             uint k = lane & 7u;
             uint chunk = k >> 1, half_c = k & 1u;
-            uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-            const device float4* x4 = (const device float4*)x;
-            float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-            float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+            uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+            float4 x_lo[4], x_hi[4];
+            ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
             float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
             float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
             uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
@@ -1389,13 +1470,12 @@ kernel void moe_gemv_q_f32(
         }
         uint sg_sb = lane >> 3, k = lane & 7u;
         uint chunk = k >> 1, half_c = k & 1u;
-        const device float4* x4 = (const device float4*)x;
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                float4 x_lo[4], x_hi[4];
+                ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
                 float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                 float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1418,9 +1498,8 @@ kernel void moe_gemv_q_f32(
             uint k = lane & 7u;
             uint n = k >> 2, qt = k & 3u;
             uint elem_base = sb * 256u + n * 128u + qt * 32u;
-            const device float4* x4 = (const device float4*)(x + elem_base);
-            float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-            float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+            float4 x0[4], x1[4];
+            ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
             float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
             float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
             uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
@@ -1446,9 +1525,8 @@ kernel void moe_gemv_q_f32(
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
                 uint elem_base = sb * 256u + n * 128u + qt * 32u;
-                const device float4* x4 = (const device float4*)(x + elem_base);
-                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                float4 x0[4], x1[4];
+                ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
                 float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                 float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1470,8 +1548,8 @@ kernel void moe_gemv_q_f32(
             uint bi = b0 + blk_off;
             if (bi < nblk) {
                 uint elem_base = bi * 32u + j * 8u;
-                const device float4* x4 = (const device float4*)(x + elem_base);
-                float4 xv0 = x4[0], xv1 = x4[1];
+                float4 xv0, xv1;
+                ld_f4x2(x + elem_base, x_aligned16, xv0, xv1);
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                     uint row = r0 + rr;
                     if (row < a.rows) {
@@ -1498,8 +1576,8 @@ kernel void moe_gemv_q_f32(
         uint rem = a.cols & 255u;
         for (uint s = 0u; s < nsb; ++s) {
             uint col = s * 256u + lane * 8u;
-            const device float4* x4 = (const device float4*)(x + col);
-            float4 xv0 = x4[0], xv1 = x4[1];
+            float4 xv0, xv1;
+            ld_f4x2(x + col, x_aligned16, xv0, xv1);
             for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                 uint row = r0 + rr;
                 if (row < a.rows) {
@@ -1514,8 +1592,8 @@ kernel void moe_gemv_q_f32(
         }
         if (rem > lane * 8u) {
             uint col = nsb * 256u + lane * 8u;
-            const device float4* x4 = (const device float4*)(x + col);
-            float4 xv0 = x4[0], xv1 = x4[1];
+            float4 xv0, xv1;
+            ld_f4x2(x + col, x_aligned16, xv0, xv1);
             for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                 uint row = r0 + rr;
                 if (row < a.rows) {
@@ -1588,12 +1666,12 @@ kernel void moe_down_combine_f32(
             if (e < 0 || wj == 0.0f) continue;
             const device uint8_t* w_base = (const device uint8_t*)(a.w_ptr + uint64_t(e) * a.w_stride);
             const device float* hj = h_all + uint64_t(j) * uint64_t(a.cols);
+            const bool h_aligned16 = ((ulong(hj) & 15ul) == 0ul);
             if (FC_TY == 12u || FC_TY == 13u) {
                 uint chunk = k_sub >> 1, half_c = k_sub & 1u;
-                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                const device float4* x4 = (const device float4*)hj;
-                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                float4 x_lo[4], x_hi[4];
+                ld_f4_arr4_pair(hj + elem_lo, hj + elem_lo + 32u, h_aligned16, x_lo, x_hi);
                 float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                 float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                 for (uint u = 0u; u < FC_ROWS_PER_SG / 2u; ++u) {
@@ -1608,9 +1686,9 @@ kernel void moe_down_combine_f32(
                 }
             } else {
                 uint n = k_sub >> 2, qt = k_sub & 3u;
-                const device float4* x4 = (const device float4*)(hj + sb * 256u + n * 128u + qt * 32u);
-                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                float4 x0[4], x1[4];
+                ld_f4_arr4_pair(hj + elem_base, hj + elem_base + 16u, h_aligned16, x0, x1);
                 float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                 float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                 for (uint u = 0u; u < FC_ROWS_PER_SG / 2u; ++u) {
@@ -1652,13 +1730,14 @@ kernel void moe_down_combine_f32(
             float wj = wh[j];
             if (e < 0 || wj == 0.0f) continue;
             const device uint8_t* w_base = (const device uint8_t*)(a.w_ptr + uint64_t(e) * a.w_stride);
-            const device float4* x4 = (const device float4*)(h_all + uint64_t(j) * uint64_t(a.cols));
+            const device float* hj = h_all + uint64_t(j) * uint64_t(a.cols);
+            const bool h_aligned16 = ((ulong(hj) & 15ul) == 0ul);
             for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
                 uint sb = sb_base + sg_sb;
                 if (sb < nsb) {
-                    uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                    float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                    float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                    uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                    float4 x_lo[4], x_hi[4];
+                    ld_f4_arr4_pair(hj + elem_lo, hj + elem_lo + 32u, h_aligned16, x_lo, x_hi);
                     float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                     float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1684,12 +1763,13 @@ kernel void moe_down_combine_f32(
             if (e < 0 || wj == 0.0f) continue;
             const device uint8_t* w_base = (const device uint8_t*)(a.w_ptr + uint64_t(e) * a.w_stride);
             const device float* hj = h_all + uint64_t(j) * uint64_t(a.cols);
+            const bool h_aligned16 = ((ulong(hj) & 15ul) == 0ul);
             for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
                 uint sb = sb_base + sg_sb;
                 if (sb < nsb) {
-                    const device float4* x4 = (const device float4*)(hj + sb * 256u + n * 128u + qt * 32u);
-                    float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                    float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                    uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                    float4 x0[4], x1[4];
+                    ld_f4_arr4_pair(hj + elem_base, hj + elem_base + 16u, h_aligned16, x0, x1);
                     float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                     float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1713,11 +1793,12 @@ kernel void moe_down_combine_f32(
             if (e < 0 || wj == 0.0f) continue;
             const device uint8_t* w_base = (const device uint8_t*)(a.w_ptr + uint64_t(e) * a.w_stride);
             const device float* hj = h_all + uint64_t(j) * uint64_t(a.cols);
+            const bool h_aligned16 = ((ulong(hj) & 15ul) == 0ul);
             for (uint b0 = 0u; b0 < nblk; b0 += 8u) {
                 uint bi = b0 + blk_off;
                 if (bi < nblk) {
-                    const device float4* x4 = (const device float4*)(hj + bi * 32u + j_sub * 8u);
-                    float4 xv0 = x4[0], xv1 = x4[1];
+                    float4 xv0, xv1;
+                    ld_f4x2(hj + bi * 32u + j_sub * 8u, h_aligned16, xv0, xv1);
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                         uint row = r0 + rr;
                         if (row < a.rows) {
@@ -1782,9 +1863,11 @@ kernel void moe_gate_up_swiglu_f32(
     uint r0 = (tgid.x * simds_per_tg + simd_id) * FC_ROWS_PER_SG;
     if (r0 >= a.rows) return;
 
+    if (a.xg == 0u) return;
     const device uint8_t* wg_base = (const device uint8_t*)(a.wg_ptr + uint64_t(e) * a.w_stride);
     const device uint8_t* wu_base = (const device uint8_t*)(a.wu_ptr + uint64_t(e) * a.w_stride);
     const device float* x = (const device float*)a.x_ptr + uint64_t(slot / a.xg) * uint64_t(a.x_stride);
+    const bool x_aligned16 = ((ulong(x) & 15ul) == 0ul);
 
     float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1795,13 +1878,12 @@ kernel void moe_gate_up_swiglu_f32(
         uint64_t rb = uint64_t(nsb) * uint64_t(sbb);
         uint sg_sb = lane >> 3, k = lane & 7u;
         uint chunk = k >> 1, half_c = k & 1u;
-        const device float4* x4 = (const device float4*)x;
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
-                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
-                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                uint elem_lo = sb * 256u + chunk * 64u + half_c * 16u;
+                float4 x_lo[4], x_hi[4];
+                ld_f4_arr4_pair(x + elem_lo, x + elem_lo + 32u, x_aligned16, x_lo, x_hi);
                 float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
                 float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1826,9 +1908,9 @@ kernel void moe_gate_up_swiglu_f32(
         for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
             uint sb = sb_base + sg_sb;
             if (sb < nsb) {
-                const device float4* x4 = (const device float4*)(x + sb * 256u + n * 128u + qt * 32u);
-                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
-                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                float4 x0[4], x1[4];
+                ld_f4_arr4_pair(x + elem_base, x + elem_base + 16u, x_aligned16, x0, x1);
                 float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
                 float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
@@ -1848,8 +1930,8 @@ kernel void moe_gate_up_swiglu_f32(
         for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
             uint bi = b0 + blk_off;
             if (bi < nblk) {
-                const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
-                float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
+                float4 xv0, xv1, xv2, xv3;
+                ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
                 for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                     uint row = r0 + rr;
                     if (row < a.rows) {
