@@ -64,11 +64,38 @@ inline void attn_decode_impl(
     if ((pos + 1 >= a.gq_min) != FC_GQA) return;
 
     float ninf = as_type<float>(0xff800000u);
-    uint so = t * a.sst;
+    uint64_t so = uint64_t(t) * uint64_t(a.sst);
     const device int* sel = (const device int*)a.sel_ptr;
     bool sp = (a.sel_ptr != 0ul) && (sel[so] >= 0);
-    uint base = sp ? 0u : ((a.win > 0) ? uint(max(pos + 1 - a.win, 0)) : 0u);
-    uint n_pos = sp ? uint(sel[so]) : (uint(pos) + 1u - base);
+    uint base = 0u;
+    uint sp_lo = 0u;
+    uint n_pos = 0u;
+    if (sp) {
+        uint sel_len = uint(sel[so]);
+        uint sp_hi = sel_len;
+        if (a.win > 0 && sel_len > 0u) {
+            int lo_pos = max(pos + 1 - a.win, 0);
+            uint lo = 0u, hi = sel_len;
+            while (lo < hi) {
+                uint mid = lo + ((hi - lo) >> 1u);
+                if (sel[so + 1ul + uint64_t(mid)] < lo_pos) lo = mid + 1u;
+                else hi = mid;
+            }
+            sp_lo = lo;
+            lo = sp_lo;
+            hi = sel_len;
+            while (lo < hi) {
+                uint mid = lo + ((hi - lo) >> 1u);
+                if (sel[so + 1ul + uint64_t(mid)] <= pos) lo = mid + 1u;
+                else hi = mid;
+            }
+            sp_hi = lo;
+        }
+        n_pos = sp_hi - sp_lo;
+    } else {
+        base = (a.win > 0) ? uint(max(pos + 1 - a.win, 0)) : 0u;
+        n_pos = uint(pos) + 1u - base;
+    }
     uint per_s = max((n_pos + ns - 1u) / ns, 16u);
     uint p0 = sy * per_s;
     uint p1 = min(n_pos, p0 + per_s);
@@ -129,7 +156,7 @@ inline void attn_decode_impl(
         for (uint j = 0u; j < J; ++j) {
             uint tt = c0 + w * J + j;
             uint c_idx = min(tt, p1 - 1u);
-            uint cell_pos = sp ? uint(sel[so + 1u + c_idx]) : (base + c_idx);
+            uint cell_pos = sp ? uint(sel[so + 1ul + uint64_t(sp_lo + c_idx)]) : (base + c_idx);
             uint64_t elem_off = (uint64_t(cell_pos) * uint64_t(a.nkv) + g) * HD + lane * PER;
             float kf[PER];
             if (tt >= p1) {
@@ -153,24 +180,26 @@ inline void attn_decode_impl(
                 uint64_t row_idx = uint64_t(cell_pos) * uint64_t(a.nkv) + g;
                 uint64_t row_off = row_idx * uint64_t(HD + HD / 16u);
                 const device uint8_t* rp = (const device uint8_t*)kc + row_off;
-                float d_sc = float(((const device half*)(rp + HD))[(lane * PER) >> 5u]);
+                half d_sc = ((const device half*)(rp + HD))[(lane * PER) >> 5u];
                 const device int8_t* qp = (const device int8_t*)(rp + lane * PER);
                 if (PER == 2u) {
                     char2 qv = *((const device char2*)qp);
-                    kf[0] = float(qv.x) * d_sc;
-                    kf[1] = float(qv.y) * d_sc;
+                    float2 kv = float2(half2(qv) * d_sc);
+                    kf[0] = kv.x;
+                    kf[1] = kv.y;
                 } else {
                     const device char4* q4 = (const device char4*)qp;
                     for (uint d = 0u; d < PER / 4u; ++d) {
                         char4 qv = q4[d];
-                        kf[4u * d] = float(qv.x) * d_sc;
-                        kf[4u * d + 1u] = float(qv.y) * d_sc;
-                        kf[4u * d + 2u] = float(qv.z) * d_sc;
-                        kf[4u * d + 3u] = float(qv.w) * d_sc;
+                        float4 kv = float4(half4(qv) * d_sc);
+                        kf[4u * d] = kv.x;
+                        kf[4u * d + 1u] = kv.y;
+                        kf[4u * d + 2u] = kv.z;
+                        kf[4u * d + 3u] = kv.w;
                     }
                 }
             } else {
-                for (uint d = 0u; d < PER; ++d) kf[d] = ldkv(kc, uint(elem_off + d), HD, FC_K_MODE);
+                for (uint d = 0u; d < PER; ++d) kf[d] = ldkv(kc, elem_off + uint64_t(d), HD, FC_K_MODE);
             }
             for (uint i = 0u; i < G; ++i) {
                 float s = 0.0f;
@@ -203,8 +232,8 @@ inline void attn_decode_impl(
             float s = ss[w * C + lane];
             float mx = warp_max_val(s);
             float mn = max(m, mx);
-            float e = expf_(s - mn);
-            float cs = expf_(m - mn);
+            float e = (mn == ninf) ? 0.0f : expf_(s - mn);
+            float cs = (mn == ninf) ? 1.0f : expf_(m - mn);
             ss[w * C + lane] = e;
             l = fma(l, cs, simd_sum(e));
             m = mn;
@@ -215,7 +244,7 @@ inline void attn_decode_impl(
         for (uint j = 0u; j < J; ++j) {
             uint tt = c0 + w * J + j;
             uint c_idx = min(tt, p1 - 1u);
-            uint cell_pos = sp ? uint(sel[so + 1u + c_idx]) : (base + c_idx);
+            uint cell_pos = sp ? uint(sel[so + 1ul + uint64_t(sp_lo + c_idx)]) : (base + c_idx);
             uint64_t elem_off = (uint64_t(cell_pos) * uint64_t(a.nkv) + g) * HD + lane * PER;
             float vf[PER];
             if (tt >= p1) {
@@ -239,24 +268,26 @@ inline void attn_decode_impl(
                 uint64_t row_idx = uint64_t(cell_pos) * uint64_t(a.nkv) + g;
                 uint64_t row_off = row_idx * uint64_t(HD + HD / 16u);
                 const device uint8_t* rp = (const device uint8_t*)vc + row_off;
-                float d_sc = float(((const device half*)(rp + HD))[(lane * PER) >> 5u]);
+                half d_sc = ((const device half*)(rp + HD))[(lane * PER) >> 5u];
                 const device int8_t* qp = (const device int8_t*)(rp + lane * PER);
                 if (PER == 2u) {
                     char2 qv = *((const device char2*)qp);
-                    vf[0] = float(qv.x) * d_sc;
-                    vf[1] = float(qv.y) * d_sc;
+                    float2 vv = float2(half2(qv) * d_sc);
+                    vf[0] = vv.x;
+                    vf[1] = vv.y;
                 } else {
                     const device char4* q4 = (const device char4*)qp;
                     for (uint d = 0u; d < PER / 4u; ++d) {
                         char4 qv = q4[d];
-                        vf[4u * d] = float(qv.x) * d_sc;
-                        vf[4u * d + 1u] = float(qv.y) * d_sc;
-                        vf[4u * d + 2u] = float(qv.z) * d_sc;
-                        vf[4u * d + 3u] = float(qv.w) * d_sc;
+                        float4 vv = float4(half4(qv) * d_sc);
+                        vf[4u * d] = vv.x;
+                        vf[4u * d + 1u] = vv.y;
+                        vf[4u * d + 2u] = vv.z;
+                        vf[4u * d + 3u] = vv.w;
                     }
                 }
             } else {
-                for (uint d = 0u; d < PER; ++d) vf[d] = ldkv(vc, uint(elem_off + d), HD, FC_V_MODE);
+                for (uint d = 0u; d < PER; ++d) vf[d] = ldkv(vc, elem_off + uint64_t(d), HD, FC_V_MODE);
             }
             for (uint i = 0u; i < G; ++i) {
                 float e = ss[i * C + w * J + j];
@@ -356,15 +387,32 @@ kernel void attn_merge_op(
     float M = sk;
     for (uint s = 0u; s < ns; ++s) M = max(M, ws[s]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < ns) ws[tid] = expf_(ws[tid] - M);
+    bool empty = (M == ninf);
+    if (tid < ns) ws[tid] = empty ? 0.0f : expf_(ws[tid] - M);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float L = 0.0f;
-    for (uint s = 0u; s < ns; ++s) L = fma(part[pp + s * (hd + 2u) + hd + 1u], ws[s], L);
-    if (a.sink_ptr != 0ul) L += expf_(sk - M);
+    if (!empty) {
+        for (uint s = 0u; s < ns; ++s) L = fma(part[pp + s * (hd + 2u) + hd + 1u], ws[s], L);
+        if (a.sink_ptr != 0ul) L += expf_(sk - M);
+    }
 
     uint nt = grid_dim.z;
     uint n_total = nh * hd;
+    if (empty || L == 0.0f) {
+        for (uint d = tid; d < hd; d += 256u) {
+            uint64_t out_i = (uint64_t(z) * uint64_t(nh) + h) * hd + d;
+            out[out_i] = 0.0f;
+            if (a.xq_ptr != 0ul) {
+                ((device int8_t*)a.xq_ptr)[out_i] = int8_t(0);
+                if ((lane & 31u) == 0u) {
+                    device float* xd = (device float*)((device uint8_t*)a.xq_ptr + uint64_t(nt) * uint64_t(n_total));
+                    xd[out_i >> 5] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     if (FC_V_MODE >= 4u) {
         threadgroup float ro_s[512];
         for (uint d = tid; d < hd; d += 256u) {
@@ -477,7 +525,7 @@ inline void load_kv_tile(
     } else {
         uint64_t off = (uint64_t(kp) * uint64_t(nkv) + g) * HD + d0;
         for (uint j = 0u; j < PER_LD; ++j) {
-            KVs[kr * HD + d0 + j] = half(ldkv(base_ptr, uint(off + j), HD, mode));
+            KVs[kr * HD + d0 + j] = half(ldkv(base_ptr, off + uint64_t(j), HD, mode));
         }
     }
 }
@@ -775,9 +823,11 @@ inline void attn_prefill_impl(
                         float o_val = my_os[e];
                         if (a.sink_ptr != 0ul) {
                             float mn = max(mr, sk);
-                            float cs = expf_(mr - mn);
-                            lr = fma(lr, cs, expf_(sk - mn));
-                            o_val *= cs;
+                            if (mn != ninf) {
+                                float cs = expf_(mr - mn);
+                                lr = fma(lr, cs, expf_(sk - mn));
+                                o_val *= cs;
+                            }
                         }
                         float ro = (lr > 0.0f) ? (o_val / lr) : 0.0f;
                         Qs[r * HD + d] = half(ro);
@@ -834,9 +884,11 @@ inline void attn_prefill_impl(
                         float o_val = my_os[e];
                         if (a.sink_ptr != 0ul) {
                             float mn = max(mr, sk);
-                            float cs = expf_(mr - mn);
-                            lr = fma(lr, cs, expf_(sk - mn));
-                            o_val *= cs;
+                            if (mn != ninf) {
+                                float cs = expf_(mr - mn);
+                                lr = fma(lr, cs, expf_(sk - mn));
+                                o_val *= cs;
+                            }
                         }
                         float ro = (lr > 0.0f) ? (o_val / lr) : 0.0f;
                         if (a.qg_ptr != 0ul) {

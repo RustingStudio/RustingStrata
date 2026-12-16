@@ -127,9 +127,8 @@ inline float tq_c3(int q) {
 }
 
 inline float tq_c2(int q) {
-    bool p = q >= 2;
-    float m = p ? 0.133462f : 0.039994f;
-    return p ? m : -m;
+    float m = (q == 0 || q == 3) ? 0.133462f : 0.039994f;
+    return (q >= 2) ? m : -m;
 }
 
 inline int tq_nearest(uint bits, float v) {
@@ -148,8 +147,6 @@ inline float tq_group_reduce(float cs, uint tid, uint slot, threadgroup float* t
     float v = simd_sum(cs);
     uint lane = tid & 31u;
     uint w = (tid & 127u) >> 5u;
-    if (lane < 4u) tq_red[4u * slot + lane] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0u) tq_red[4u * slot + w] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float t = (lane < 4u) ? tq_red[4u * slot + lane] : 0.0f;
@@ -159,7 +156,7 @@ inline float tq_group_reduce(float cs, uint tid, uint slot, threadgroup float* t
 
 inline void tq_put(
     device uint16_t* c,
-    uint e,
+    uint64_t e,
     uint hd,
     float x,
     float norm,
@@ -175,12 +172,14 @@ inline void tq_put(
         qnorm = norm * sqrt(128.0f / float(gw));
     }
     int q = tq_nearest(bits, (qnorm > 0.0f) ? (x / qnorm) : 0.0f);
-    uint we = e % hd, g = we >> 7u, w = we & 127u;
+    uint64_t row_idx = e / uint64_t(hd);
+    uint we = uint(e - row_idx * uint64_t(hd));
+    uint g = we >> 7u, w = we & 127u;
     float cen = tq_centroid(bits, q);
     float recon = sqrt(tq_group_reduce(valid ? (cen * cen) : 0.0f, tid, slot, tq_red));
     if (bits == 3u) {
         uint mag = uint(q & 3), sign = uint(q >> 2);
-        uint r = (e / hd) * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
+        uint64_t r = row_idx * uint64_t(3u * hd / 8u + 2u * ((hd + 127u) / 128u));
         uint m4 = mag
             | (simd_shuffle_xor(mag, 1u) << 2)
             | (simd_shuffle_xor(mag, 2u) << 4)
@@ -193,21 +192,21 @@ inline void tq_put(
             | (simd_shuffle_xor(sign, 5u) << 5)
             | (simd_shuffle_xor(sign, 6u) << 6)
             | (simd_shuffle_xor(sign, 7u) << 7);
-        if (valid && (we & 3u) == 0u) ((device uint8_t*)c)[r + (we >> 2)] = uint8_t(m4);
-        if (valid && (we & 7u) == 0u) ((device uint8_t*)c)[r + (hd >> 2) + (we >> 3)] = uint8_t(s8);
-        if (valid && w == 0u) c[(r + 3u * hd / 8u) / 2u + g] = f2h(norm / max(recon, 1e-6f));
+        if (valid && (we & 3u) == 0u) ((device uint8_t*)c)[r + uint64_t(we >> 2)] = uint8_t(m4);
+        if (valid && (we & 7u) == 0u) ((device uint8_t*)c)[r + uint64_t(hd >> 2) + uint64_t(we >> 3)] = uint8_t(s8);
+        if (valid && w == 0u) c[(r + uint64_t(3u * hd / 8u)) / 2ul + uint64_t(g)] = f2h(norm / max(recon, 1e-6f));
         return;
     }
     uint nib = uint(q);
     uint pair = nib | (simd_shuffle_xor(nib, 1u) << 4);
-    uint r = (e / hd) * (hd / 2u + hd / 16u);
-    if (valid && (we & 1u) == 0u) ((device uint8_t*)c)[r + (we >> 1)] = uint8_t(pair);
-    if (valid && w == 0u) c[(r + hd / 2u) / 2u + g] = f2h(norm / max(recon, 1e-6f));
+    uint64_t r = row_idx * uint64_t(hd / 2u + hd / 16u);
+    if (valid && (we & 1u) == 0u) ((device uint8_t*)c)[r + uint64_t(we >> 1)] = uint8_t(pair);
+    if (valid && w == 0u) c[(r + uint64_t(hd / 2u)) / 2ul + uint64_t(g)] = f2h(norm / max(recon, 1e-6f));
 }
 
 inline void kv_put_ex(
     device uint16_t* c,
-    uint e,
+    uint64_t e,
     uint hd,
     float x,
     float norm,
@@ -240,12 +239,13 @@ inline void kv_put_ex(
             | (simd_shuffle_xor(uq, 2u) << 4)
             | (simd_shuffle_xor(uq, 3u) << 6);
         if (valid) {
-            uint w = e % hd;
-            uint r = (e / hd) * (3u * hd / 8u);
-            if ((w & 3u) == 0u) ((device uint8_t*)c)[r + (w >> 2)] = uint8_t(packed);
+            uint64_t row_idx = e / uint64_t(hd);
+            uint w = uint(e - row_idx * uint64_t(hd));
+            uint64_t r = row_idx * uint64_t(3u * hd / 8u);
+            if ((w & 3u) == 0u) ((device uint8_t*)c)[r + uint64_t(w >> 2)] = uint8_t(packed);
             if ((w & 31u) == 0u) {
-                c[(r + hd / 4u) / 2u + (w >> 5)] = dh;
-                c[(r + hd / 4u + hd / 16u) / 2u + (w >> 5)] = mnh;
+                c[(r + uint64_t(hd / 4u)) / 2ul + uint64_t(w >> 5)] = dh;
+                c[(r + uint64_t(hd / 4u + hd / 16u)) / 2ul + uint64_t(w >> 5)] = mnh;
             }
         }
         return;
@@ -258,10 +258,11 @@ inline void kv_put_ex(
         uint nib = uint(clamp(int(qf), -7, 7) + 8);
         uint pair = nib | (simd_shuffle_xor(nib, 1u) << 4);
         if (valid) {
-            uint w = e % hd;
-            uint r = (e / hd) * (hd / 2u + hd / 16u);
-            if ((w & 1u) == 0u) ((device uint8_t*)c)[r + (w >> 1)] = uint8_t(pair);
-            if ((w & 31u) == 0u) c[(r + hd / 2u) / 2u + (w >> 5)] = f2h(d);
+            uint64_t row_idx = e / uint64_t(hd);
+            uint w = uint(e - row_idx * uint64_t(hd));
+            uint64_t r = row_idx * uint64_t(hd / 2u + hd / 16u);
+            if ((w & 1u) == 0u) ((device uint8_t*)c)[r + uint64_t(w >> 1)] = uint8_t(pair);
+            if ((w & 31u) == 0u) c[(r + uint64_t(hd / 2u)) / 2ul + uint64_t(w >> 5)] = f2h(d);
         }
         return;
     }
@@ -271,52 +272,57 @@ inline void kv_put_ex(
     float q = trunc(y);
     if (abs(y - q) >= 0.5f) q += (y >= 0.0f ? 1.0f : -1.0f);
     if (valid) {
-        uint w = e % hd;
-        uint r = (e / hd) * (hd + hd / 16u);
-        ((device uint8_t*)c)[r + w] = uint8_t(int(q) & 255);
-        if ((w & 31u) == 0u) c[(r + hd) / 2u + (w >> 5)] = f2h(d);
+        uint64_t row_idx = e / uint64_t(hd);
+        uint w = uint(e - row_idx * uint64_t(hd));
+        uint64_t r = row_idx * uint64_t(hd + hd / 16u);
+        ((device uint8_t*)c)[r + uint64_t(w)] = uint8_t(int(q) & 255);
+        if ((w & 31u) == 0u) c[(r + uint64_t(hd)) / 2ul + uint64_t(w >> 5)] = f2h(d);
     }
 }
 
-inline float ldkv(const device uint16_t* c, uint off, uint hd, uint mode) {
+inline float ldkv(const device uint16_t* c, uint64_t off, uint hd, uint mode) {
     if (mode == 0u) return h2f(c[off]);
     if (mode >= 4u) {
         uint bits = tq_bits_for_mode(mode);
-        uint we = off % hd;
+        uint64_t row_idx = off / uint64_t(hd);
+        uint we = uint(off - row_idx * uint64_t(hd));
         if (bits == 3u) {
-            uint r = (off / hd) * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
-            float norm = h2f(c[(r + 3u * hd / 8u) / 2u + (we >> 7u)]);
-            uint m = (uint(((const device uint8_t*)c)[r + (we >> 2)]) >> (2u * (we & 3u))) & 3u;
-            uint s = (uint(((const device uint8_t*)c)[r + (hd >> 2) + (we >> 3)]) >> (we & 7u)) & 1u;
+            uint64_t r = row_idx * uint64_t(3u * hd / 8u + 2u * ((hd + 127u) / 128u));
+            float norm = h2f(c[(r + uint64_t(3u * hd / 8u)) / 2ul + uint64_t(we >> 7u)]);
+            uint m = (uint(((const device uint8_t*)c)[r + uint64_t(we >> 2)]) >> (2u * (we & 3u))) & 3u;
+            uint s = (uint(((const device uint8_t*)c)[r + uint64_t(hd >> 2) + uint64_t(we >> 3)]) >> (we & 7u)) & 1u;
             return float(half(tq_centroid(3u, int(m | (s << 2u))) * norm));
         }
-        uint r = (off / hd) * (hd / 2u + hd / 16u);
-        float norm = h2f(c[(r + hd / 2u) / 2u + (we >> 7u)]);
-        uint b = uint(((const device uint8_t*)c)[r + (we >> 1)]);
+        uint64_t r = row_idx * uint64_t(hd / 2u + hd / 16u);
+        float norm = h2f(c[(r + uint64_t(hd / 2u)) / 2ul + uint64_t(we >> 7u)]);
+        uint b = uint(((const device uint8_t*)c)[r + uint64_t(we >> 1)]);
         int q = int(((we & 1u) == 0u) ? (b & 15u) : (b >> 4));
         return float(half(tq_centroid(bits, q) * norm));
     }
     if (mode == 3u) {
-        uint w = off % hd;
-        uint r = (off / hd) * (3u * hd / 8u);
-        uint b = uint(((const device uint8_t*)c)[r + (w >> 2)]);
-        float d = h2f(c[(r + hd / 4u) / 2u + (w >> 5)]);
-        float mn = h2f(c[(r + hd / 4u + hd / 16u) / 2u + (w >> 5)]);
+        uint64_t row_idx = off / uint64_t(hd);
+        uint w = uint(off - row_idx * uint64_t(hd));
+        uint64_t r = row_idx * uint64_t(3u * hd / 8u);
+        uint b = uint(((const device uint8_t*)c)[r + uint64_t(w >> 2)]);
+        float d = h2f(c[(r + uint64_t(hd / 4u)) / 2ul + uint64_t(w >> 5)]);
+        float mn = h2f(c[(r + uint64_t(hd / 4u + hd / 16u)) / 2ul + uint64_t(w >> 5)]);
         uint q = (b >> (2u * (w & 3u))) & 3u;
         return float(half(fma(float(q), d, mn)));
     }
     if (mode == 2u) {
-        uint w = off % hd;
-        uint r = (off / hd) * (hd / 2u + hd / 16u);
-        uint b = uint(((const device uint8_t*)c)[r + (w >> 1)]);
-        float d = h2f(c[(r + hd / 2u) / 2u + (w >> 5)]);
+        uint64_t row_idx = off / uint64_t(hd);
+        uint w = uint(off - row_idx * uint64_t(hd));
+        uint64_t r = row_idx * uint64_t(hd / 2u + hd / 16u);
+        uint b = uint(((const device uint8_t*)c)[r + uint64_t(w >> 1)]);
+        float d = h2f(c[(r + uint64_t(hd / 2u)) / 2ul + uint64_t(w >> 5)]);
         int q = int(((w & 1u) == 0u) ? (b & 15u) : (b >> 4)) - 8;
         return float(half(float(q) * d));
     }
     // Mode 1 (Q8_0)
-    uint w = off % hd;
-    uint r = (off / hd) * (hd + hd / 16u);
-    float d = h2f(c[(r + hd) / 2u + (w >> 5)]);
-    int8_t q = ((const device int8_t*)c)[r + w];
+    uint64_t row_idx = off / uint64_t(hd);
+    uint w = uint(off - row_idx * uint64_t(hd));
+    uint64_t r = row_idx * uint64_t(hd + hd / 16u);
+    float d = h2f(c[(r + uint64_t(hd)) / 2ul + uint64_t(w >> 5)]);
+    int8_t q = ((const device int8_t*)c)[r + uint64_t(w)];
     return float(half(float(q) * d));
 }

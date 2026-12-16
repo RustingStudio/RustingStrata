@@ -279,7 +279,7 @@ kernel void rms_norm_streams_op(
     }
     float sc = 1.0f / sqrt(block_sum(sum, tid, sm) / float(a.n) + a.eps);
 
-    if (a.q_ptr != 0ul) {
+    if (a.q_ptr != 0ul && (a.n & 31u) == 0u) {
         uint simd_id = tid >> 5;
         uint lane = tid & 31u;
         uint d = a.hc * a.n;
@@ -439,7 +439,7 @@ kernel void hc_write_norm_op(
         }
     }
 
-    if (a.q_ptr != 0ul) {
+    if (a.q_ptr != 0ul && (a.n & 31u) == 0u) {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         uint simd_id = tid >> 5;
         uint lane = tid & 31u;
