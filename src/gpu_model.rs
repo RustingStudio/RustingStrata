@@ -1045,7 +1045,7 @@ impl Drop for GpuModel<'_> {
             }
             stream.mark_all_slots_idle();
             if stream.host_pinned {
-                self.gpu.unpin_host(stream.host_slab.as_slice());
+                self.gpu.unpin_host(&stream.host_slab);
                 stream.host_pinned = false;
             }
         }
@@ -1373,7 +1373,7 @@ impl<'a> GpuModel<'a> {
             }
             None => None,
         };
-        let (dense_stream, stream_tensors) = match stream_spec.filter(|&(res, _)| res < c.n_layer) {
+        let (mut dense_stream, stream_tensors) = match stream_spec.filter(|&(res, _)| res < c.n_layer) {
             Some((res, cfg)) => {
                 let (ds, map) = dense_stream::build_dense_stream(m, &*gpu, res, cfg)?;
                 if cfg.mode == WeightStreamMode::Async { gpu.enable_stream_copy(); }
@@ -2169,6 +2169,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
+        if let Some(stream) = &mut dense_stream { stream.pin_slab(&*gpu); }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
@@ -2196,7 +2197,7 @@ impl<'a> GpuModel<'a> {
             stream.health = health;
         }
         stream.saved_valid = false;
-        stream.op_depth = 0;
+        stream.in_operation = false;
         self.saved_pos = 0;
         self.saved_ids.clear();
         self.sys = None;
@@ -2209,22 +2210,10 @@ impl<'a> GpuModel<'a> {
     /// Execute a GPU operation on a streamed dense model within a synchronized health boundary.
     pub(super) fn stream_operation<T>(&mut self, work: impl FnOnce(&mut Self) -> anyhow::Result<T>) -> anyhow::Result<T> {
         self.check_stream_ready()?;
-        let Some(depth) = self.stream.as_ref().map(|s| s.op_depth) else {
-            return work(self);
-        };
-        if depth > 0 {
-            if let Some(s) = self.stream.as_mut() {
-                s.op_depth = depth.checked_add(1).context("stream operation depth overflow")?;
-            }
-            let r = work(self);
-            if let Some(s) = self.stream.as_mut() {
-                s.op_depth = depth;
-            }
-            return r;
-        }
-        if let Some(s) = self.stream.as_mut() {
-            s.op_depth = 1;
-        }
+        let Some(stream) = &mut self.stream else { return work(self) };
+        // Nested calls share the outer operation's timer, drain and failure handling.
+        if stream.in_operation { return work(self); }
+        stream.in_operation = true;
         let op_start = std::time::Instant::now();
         let mut dev_timer = self.gpu.device_timer().ok().flatten();
         let result = work(self).and_then(|value| {
@@ -2250,7 +2239,7 @@ impl<'a> GpuModel<'a> {
             Ok(value)
         });
         if let Some(s) = self.stream.as_mut() {
-            s.op_depth = 0;
+            s.in_operation = false;
         }
         result.map_err(|error| {
             // Drain all outstanding async transfers and compute work before returning an error so no
@@ -2285,7 +2274,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Transfer streamed layer `il`'s packed weights into its assigned reusable staging slot.
-    /// - `sync`: waits for GPU idle, synchronously copies into slot 0, and syncs before compute.
+    /// - `sync`: waits before reusing slot 0 and after each upload.
     /// - `async` (1 or 2 slots): enforces slot consumed-before-overwrite and upload-ready-before-compute
     ///   using GPU-side event/semaphore waits without per-layer global CPU-GPU sync.
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
@@ -2296,83 +2285,64 @@ impl<'a> GpuModel<'a> {
         let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
-        ensure!(
-            slot.state.get() == SlotState::Consumed,
-            "dense stream staging slot {slot_idx} is still in use by layer {:?} (premature reuse prevented before layer {il})",
-            slot.layer.get()
-        );
+        let state = slot.state.get();
+        if let SlotState::InUse(layer) = state {
+            bail!("dense stream staging slot {slot_idx} is still in use by layer {layer} (premature reuse prevented before layer {il})");
+        }
         let bytes = ds.layer_slice(idx)?;
         ensure!(bytes.len() <= slot.buf.len(), "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
 
         match ds.config.mode {
             WeightStreamMode::Sync => {
-                // Synchronous reference baseline: CPU waits for GPU before overwrite and after upload.
-                let t0 = std::time::Instant::now();
-                self.gpu.sync()?;
-                let sync0_ns = t0.elapsed().as_nanos() as u64;
-                let t1 = std::time::Instant::now();
+                // The first upload after an operation drain has no previous reader.
+                let reuse = state == SlotState::Consumed;
+                let mut wait_ns = 0;
+                if reuse {
+                    let start = std::time::Instant::now();
+                    self.gpu.sync()?;
+                    wait_ns = start.elapsed().as_nanos() as u64;
+                }
+                let start = std::time::Instant::now();
                 self.gpu.htod(bytes, &slot.buf, 0)?;
-                let htod_ns = t1.elapsed().as_nanos() as u64;
-                let t2 = std::time::Instant::now();
+                let submit_ns = start.elapsed().as_nanos() as u64;
+                let start = std::time::Instant::now();
                 self.gpu.sync()?;
-                let sync1_ns = t2.elapsed().as_nanos() as u64;
-                slot.state.set(SlotState::ReadyInUse);
-                slot.layer.set(Some(il));
-                ds.last_slot.set(Some(slot_idx));
-                ds.record_transfer(slot_idx, bytes.len(), htod_ns, sync0_ns + sync1_ns, 2, 0, 0, false, false)?;
+                wait_ns += start.elapsed().as_nanos() as u64;
+                ds.record_transfer(slot_idx, bytes.len(), submit_ns, wait_ns, 1 + u64::from(reuse), 0, 0, false, false)?;
             }
             WeightStreamMode::Async => {
-                let other_in_use = ds.slots.iter().enumerate().any(|(i, s)| i != slot_idx && s.state.get() == SlotState::ReadyInUse);
-                let other_consumed_pending = ds.slots.iter().enumerate().any(|(i, s)| i != slot_idx && s.consumed_mark.get().is_some());
-                let ping_pong_switch = ds.slots.len() > 1 && ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
-                let overlap_opportunity = ds.copy_queue_overlap && (other_in_use || (ping_pong_switch && other_consumed_pending));
-
-                let mut consumed_waits = 0u64;
-                let mut wait_ns = 0u64;
-                let xfer_ns = if ds.slots.len() == 1 {
-                    let t_x = std::time::Instant::now();
-                    if slot.needs_consumed_wait.take() {
-                        consumed_waits = 1;
-                        self.gpu.copy_beside(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
-                    } else {
-                        self.gpu.copy_independent(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
-                    }
-                    t_x.elapsed().as_nanos() as u64
+                let switched = ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
+                let mut wait_ns = 0;
+                if let SlotState::Marked(mark) = state {
+                    let start = std::time::Instant::now();
+                    self.gpu.copy_waits(mark)?;
+                    wait_ns = start.elapsed().as_nanos() as u64;
+                }
+                let start = std::time::Instant::now();
+                let mut upload = || self.gpu.htod(bytes, &slot.buf, 0);
+                if !ds.copy_queue_overlap {
+                    // Single-queue Vulkan orders transfers and readers with its native barriers.
+                    upload()?;
+                } else if state == SlotState::Consumed {
+                    self.gpu.copy_beside(&mut upload)?;
                 } else {
-                    if let Some(mark) = slot.consumed_mark.take() {
-                        let t_w = std::time::Instant::now();
-                        self.gpu.copy_waits(mark)?;
-                        wait_ns = wait_ns.saturating_add(t_w.elapsed().as_nanos() as u64);
-                        consumed_waits = 1;
-                    }
-                    let t_x = std::time::Instant::now();
-                    self.gpu.copy_independent(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
-                    t_x.elapsed().as_nanos() as u64
-                };
-
+                    self.gpu.copy_independent(&mut upload)?;
+                }
+                let submit_ns = start.elapsed().as_nanos() as u64;
                 #[cfg(test)]
                 self.inject_stream_fault(StreamFault::BeforeCopyJoin(il))?;
-
-                let t_ready = std::time::Instant::now();
-                self.gpu.copy_join()?;
-                wait_ns = wait_ns.saturating_add(t_ready.elapsed().as_nanos() as u64);
-
-                slot.state.set(SlotState::ReadyInUse);
-                slot.layer.set(Some(il));
-                ds.last_slot.set(Some(slot_idx));
-                ds.record_transfer(
-                    slot_idx,
-                    bytes.len(),
-                    xfer_ns,
-                    wait_ns,
-                    0,
-                    consumed_waits,
-                    1,
-                    overlap_opportunity,
-                    ping_pong_switch,
-                )?;
+                if ds.copy_queue_overlap {
+                    let start = std::time::Instant::now();
+                    self.gpu.copy_join()?;
+                    wait_ns += start.elapsed().as_nanos() as u64;
+                }
+                ds.record_transfer(slot_idx, bytes.len(), submit_ns, wait_ns, 0,
+                    u64::from(state != SlotState::Idle), u64::from(ds.copy_queue_overlap),
+                    ds.copy_queue_overlap && switched, switched)?;
             }
         }
+        slot.state.set(SlotState::InUse(il));
+        ds.last_slot.set(Some(slot_idx));
         ds.active_layer_start.set(Some(std::time::Instant::now()));
         #[cfg(test)]
         self.inject_stream_fault(StreamFault::AfterUpload(il))?;
@@ -2388,24 +2358,22 @@ impl<'a> GpuModel<'a> {
         let slot_idx = ds.slot_for_stream_idx(idx);
         let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
         ensure!(
-            slot.state.get() == SlotState::ReadyInUse && slot.layer.get() == Some(il),
-            "dense stream finish_stream_layer({il}) called while slot {slot_idx} was {:?} (layer {:?})",
-            slot.state.get(),
-            slot.layer.get()
+            slot.state.get() == SlotState::InUse(il),
+            "dense stream finish_stream_layer({il}) called while slot {slot_idx} was {:?}", slot.state.get()
         );
         if let Some(start) = ds.active_layer_start.take() {
             ds.layer_compute_dispatch_ns
                 .set(ds.layer_compute_dispatch_ns.get().saturating_add(start.elapsed().as_nanos() as u64));
         }
-        if ds.config.mode == WeightStreamMode::Async {
-            if ds.slots.len() == 1 {
-                slot.needs_consumed_wait.set(true);
-            } else {
-                let mark = self.gpu.main_mark()?;
-                slot.consumed_mark.set(Some(mark));
-            }
-        }
-        slot.state.set(SlotState::Consumed);
+        slot.state.set(if ds.config.mode == WeightStreamMode::Sync {
+            SlotState::Consumed
+        } else if !ds.copy_queue_overlap {
+            SlotState::Idle
+        } else if ds.slots.len() == 1 {
+            SlotState::Consumed
+        } else {
+            SlotState::Marked(self.gpu.main_mark()?)
+        });
         Ok(())
     }
 

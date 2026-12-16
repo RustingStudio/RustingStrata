@@ -17,11 +17,10 @@ use crate::cpu_worker::TMAX;
 use crate::model::Model;
 use crate::quant::{dequant_row, GgmlType};
 use anyhow::{ensure, Context};
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use memmap2::MmapMut;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
-use std::ptr::NonNull;
 use std::time::Instant;
 
 pub(super) const STREAM_ALIGN: usize = arena::CHUNK_ALIGN;
@@ -166,81 +165,6 @@ pub(crate) fn validate_backend_capability(
     Ok(cap)
 }
 
-/// 4096-byte page-aligned contiguous host RAM buffer owning packed streamed layer weights.
-/// Guarantees exact page alignment for direct DMA registration (`pin_host_rw`) without bleeding
-/// onto neighboring heap allocations, and stable addresses across the lifetime of `GpuModel`.
-pub(super) struct AlignedHostBuf {
-    ptr: NonNull<u8>,
-    len: usize,
-    cap: usize,
-}
-
-// SAFETY: `AlignedHostBuf` exclusively owns its heap allocation and is immutable after packing.
-unsafe impl Send for AlignedHostBuf {}
-unsafe impl Sync for AlignedHostBuf {}
-
-impl AlignedHostBuf {
-    pub(super) fn empty() -> Self {
-        Self {
-            ptr: NonNull::dangling(),
-            len: 0,
-            cap: 0,
-        }
-    }
-
-    pub(super) fn alloc_zeroed(len: usize) -> anyhow::Result<Self> {
-        if len == 0 {
-            return Ok(Self::empty());
-        }
-        let cap = len
-            .checked_next_multiple_of(HOST_PAGE_ALIGN)
-            .context("dense stream host slab alignment overflow")?;
-        let layout = Layout::from_size_align(cap, HOST_PAGE_ALIGN)
-            .context("dense stream host slab layout error")?;
-        // SAFETY: `cap > 0` and `HOST_PAGE_ALIGN` is a non-zero power of two.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw)
-            .with_context(|| format!("allocate {cap} page-aligned host bytes for dense stream slab"))?;
-        Ok(Self { ptr, len, cap })
-    }
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        if self.cap == 0 {
-            &[]
-        } else {
-            // SAFETY: `self.ptr` points to `self.cap` valid initialized bytes.
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.cap) }
-        }
-    }
-
-    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
-        if self.cap == 0 {
-            &mut []
-        } else {
-            // SAFETY: `self.ptr` points to `self.cap` exclusively owned initialized bytes.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) }
-        }
-    }
-
-    pub(super) fn payload_len(&self) -> usize {
-        self.len
-    }
-
-    pub(super) fn alloc_len(&self) -> usize {
-        self.cap
-    }
-}
-
-impl Drop for AlignedHostBuf {
-    fn drop(&mut self) {
-        if self.cap > 0 {
-            let layout = Layout::from_size_align(self.cap, HOST_PAGE_ALIGN).unwrap();
-            // SAFETY: allocated with the identical `layout` in `alloc_zeroed`.
-            unsafe { dealloc(self.ptr.as_ptr(), layout) };
-        }
-    }
-}
-
 /// Sequence health state for streamed dense execution.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum StreamHealth {
@@ -252,39 +176,22 @@ pub(super) enum StreamHealth {
 /// Per-slot staging lifecycle state (ready/consumed ownership guard).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SlotState {
-    /// Slot is free or its previous consumer has queued a consumed event; safe to stage next layer.
+    Idle,
+    InUse(usize),
+    /// Single slot, previous reader on the main queue.
     Consumed,
-    /// Upload queued into slot and compute ready-wait issued; layer compute is actively using this slot.
-    ReadyInUse,
+    /// Double buffering, wait only for this slot's reader.
+    Marked(usize),
 }
 
 pub(super) struct StagingSlot {
     pub(super) buf: Buf,
     pub(super) state: Cell<SlotState>,
-    pub(super) layer: Cell<Option<usize>>,
-    /// Main compute-queue event mark recorded when the last consumer of this slot finished queueing.
-    /// Used in double-buffer async mode (`copy_waits`) so copy waits only on this slot's previous reader.
-    pub(super) consumed_mark: Cell<Option<usize>>,
-    /// Used in single-buffer async mode (`copy_beside`) once this slot has been read in the current pass.
-    pub(super) needs_consumed_wait: Cell<bool>,
 }
 
 impl StagingSlot {
     fn new(buf: Buf) -> Self {
-        Self {
-            buf,
-            state: Cell::new(SlotState::Consumed),
-            layer: Cell::new(None),
-            consumed_mark: Cell::new(None),
-            needs_consumed_wait: Cell::new(false),
-        }
-    }
-
-    pub(super) fn mark_idle(&self) {
-        self.state.set(SlotState::Consumed);
-        self.layer.set(None);
-        self.consumed_mark.set(None);
-        self.needs_consumed_wait.set(false);
+        Self { buf, state: Cell::new(SlotState::Idle) }
     }
 }
 
@@ -321,25 +228,9 @@ impl WeightLayout {
     }
 
     pub(super) fn view(&self, buf: &Buf) -> anyhow::Result<Buf> {
-        let end = self
-            .offset
-            .checked_add(self.bytes)
-            .context("dense stream tensor end overflow")?;
-        ensure!(
-            end <= buf.len(),
-            "dense stream tensor view [{}..{end}) exceeds staging buffer ({} bytes)",
-            self.offset,
-            buf.len()
-        );
-        let addr = buf
-            .addr()
-            .checked_add(u64::try_from(self.offset)?)
-            .context("dense stream device address overflow")?;
-        ensure!(
-            addr.is_multiple_of(STREAM_ALIGN as u64),
-            "misaligned dense stream tensor view at {addr:#x}"
-        );
-        Ok(Buf::new(addr, self.bytes, buf.clone()))
+        let view = buf.view(self.offset, self.bytes)?;
+        ensure!(view.addr().is_multiple_of(STREAM_ALIGN as u64), "misaligned dense stream tensor view");
+        Ok(view)
     }
 }
 
@@ -357,7 +248,7 @@ pub(super) struct PackedStreamSpec {
 pub(super) struct PackedDenseStream {
     pub(super) resident_layers: usize,
     pub(super) max_bytes: usize,
-    pub(super) host_slab: AlignedHostBuf,
+    pub(super) host_slab: MmapMut,
     pub(super) layer_ranges: Vec<(usize, usize)>,
     pub(super) specs: Vec<PackedStreamSpec>,
 }
@@ -432,10 +323,9 @@ pub(super) struct DenseStream {
     pub(super) copy_queue_overlap: bool,
     pub(super) slots: Vec<StagingSlot>,
     pub(super) slot_bytes: usize,
-    pub(super) host_slab: AlignedHostBuf,
+    pub(super) host_slab: MmapMut,
     pub(super) layer_ranges: Vec<(usize, usize)>,
     pub(super) host_pinned: bool,
-    pub(super) pinned_host_bytes: usize,
     pub(super) htod_bytes: Cell<u64>,
     pub(super) htod_transfers: Cell<u64>,
     pub(super) per_layer_host_syncs: Cell<u64>,
@@ -454,12 +344,23 @@ pub(super) struct DenseStream {
     pub(super) active_layer_start: Cell<Option<Instant>>,
     pub(super) health: StreamHealth,
     pub(super) saved_valid: bool,
-    pub(super) op_depth: u32,
+    pub(super) in_operation: bool,
     #[cfg(test)]
     pub(super) fault: Cell<Option<StreamFault>>,
 }
 
 impl DenseStream {
+    /// Register only after all fallible load steps. GpuModel drains DMA before unregistering on drop.
+    pub(super) fn pin_slab(&mut self, gpu: &dyn Backend) {
+        if self.config.mode != WeightStreamMode::Async || self.host_slab.is_empty()
+            || !matches!(gpu.name(), "cuda" | "hip") { return; }
+        match gpu.pin_host_rw(&self.host_slab) {
+            Ok(true) => self.host_pinned = true,
+            Ok(false) => crate::say!("dense streaming: {} could not pin host slab, using the staging ring", gpu.name()),
+            Err(e) => crate::say!("dense streaming: {} host registration failed ({e:#}), using the staging ring", gpu.name()),
+        }
+    }
+
     pub(super) fn slot_for_stream_idx(&self, idx: usize) -> usize {
         idx % self.slots.len()
     }
@@ -469,7 +370,7 @@ impl DenseStream {
             .layer_ranges
             .get(idx)
             .with_context(|| format!("dense stream missing packed layer offset for index {idx}"))?;
-        let slab = self.host_slab.as_slice();
+        let slab = self.host_slab.as_ref();
         ensure!(
             end <= slab.len() && start <= end,
             "dense stream layer range [{start}..{end}) out of host slab bounds ({})",
@@ -480,7 +381,7 @@ impl DenseStream {
 
     pub(super) fn mark_all_slots_idle(&self) {
         for slot in &self.slots {
-            slot.mark_idle();
+            slot.state.set(SlotState::Idle);
         }
         self.last_slot.set(None);
         self.active_layer_start.set(None);
@@ -564,10 +465,10 @@ impl DenseStream {
             copy_queue_overlap: self.copy_queue_overlap,
             staging_slot_bytes: self.slot_bytes,
             staging_total_bytes: self.staging_total_bytes(),
-            packed_host_bytes: self.host_slab.payload_len(),
-            host_slab_bytes: self.host_slab.alloc_len(),
+            packed_host_bytes: self.layer_ranges.last().map_or(0, |&(_, end)| end),
+            host_slab_bytes: self.host_slab.len(),
             host_pinned: self.host_pinned,
-            pinned_host_bytes: self.pinned_host_bytes,
+            pinned_host_bytes: if self.host_pinned { self.host_slab.len() } else { 0 },
             htod_bytes: self.htod_bytes.get(),
             htod_transfers: self.htod_transfers.get(),
             per_layer_host_syncs: self.per_layer_host_syncs.get(),
@@ -959,6 +860,10 @@ pub(super) fn stream_layer_layout(
     Ok((specs, layer_bytes))
 }
 
+fn slab_bytes(payload: usize) -> anyhow::Result<usize> {
+    payload.checked_next_multiple_of(HOST_PAGE_ALIGN).context("dense stream aligned host slab overflow")
+}
+
 /// Pack streamed layer weights `resident_layers..n_layer` into one 4096-byte page-aligned contiguous
 /// host RAM slab with 256-byte aligned per-layer slices and tensors.
 pub(super) fn pack_dense_stream_layers(
@@ -967,43 +872,36 @@ pub(super) fn pack_dense_stream_layers(
     gpu_name: &str,
 ) -> anyhow::Result<PackedDenseStream> {
     validate_resident_layers(m, resident_layers)?;
-    let n_stream = m.cfg.n_layer - resident_layers;
-    let mut per_layer_specs = Vec::with_capacity(n_stream);
-    let mut layer_ranges = Vec::with_capacity(n_stream);
-    let mut max_bytes = 0usize;
+    let mut layer_ranges = Vec::with_capacity(m.cfg.n_layer - resident_layers);
+    let mut specs = Vec::new();
+    let mut max_bytes = 0;
     let mut total_bytes = 0usize;
     for il in resident_layers..m.cfg.n_layer {
         let (layout, layer_bytes) = stream_layer_layout(m, il, gpu_name)?;
         let start = total_bytes;
-        let end = start
-            .checked_add(layer_bytes)
-            .context("dense stream total host slab size overflow")?;
-        layer_ranges.push((start, end));
-        per_layer_specs.push((il, layout));
-        max_bytes = max_bytes.max(layer_bytes);
-        total_bytes = end;
-    }
-    let mut host_slab = AlignedHostBuf::alloc_zeroed(total_bytes)?;
-    let slab_mut = host_slab.as_mut_slice();
-    let mut specs = Vec::new();
-    let mut f32_scratch = Vec::<f32>::new();
-    for ((il, layout), &(start, end)) in per_layer_specs.into_iter().zip(&layer_ranges) {
-        let dst_layer = &mut slab_mut[start..end];
-        for spec in &layout {
-            let t = m.w.layer(il, spec.name)?;
-            let dst = &mut dst_layer[spec.compute.offset..spec.compute.offset + spec.compute.bytes];
-            if spec.source_ty != spec.compute.ty {
-                let n = t.rows * t.cols;
-                f32_scratch.resize(n, 0.0);
-                dequant_row(spec.source_ty, t.data, &mut f32_scratch[..n]);
-                for (out, &v) in dst.chunks_exact_mut(4).zip(&f32_scratch[..n]) {
-                    out.copy_from_slice(&v.to_le_bytes());
-                }
-            } else {
-                dst.copy_from_slice(t.data);
-            }
-        }
+        total_bytes = start.checked_add(layer_bytes).context("dense stream total host slab size overflow")?;
+        layer_ranges.push((start, total_bytes));
         specs.extend(layout);
+        max_bytes = max_bytes.max(layer_bytes);
+    }
+    // Like GGUF anonymous reads, use a stable, zero-filled mapping. Register only whole pages.
+    let mut host_slab = MmapMut::map_anon(slab_bytes(total_bytes)?)?;
+    ensure!(host_slab.is_empty() || (host_slab.as_ptr() as usize).is_multiple_of(HOST_PAGE_ALIGN),
+        "unaligned dense stream host mapping");
+    for spec in &specs {
+        let t = m.w.layer(spec.il, spec.name)?;
+        let (start, end) = layer_ranges[spec.il - resident_layers];
+        let dst = &mut host_slab[start..end][spec.compute.offset..][..spec.compute.bytes];
+        if spec.source_ty == spec.compute.ty {
+            dst.copy_from_slice(t.data);
+        } else {
+            // SAFETY: all bit patterns are valid f32, and we exclusively own the mapped bytes.
+            let (head, floats, tail) = unsafe { dst.align_to_mut::<f32>() };
+            ensure!(head.is_empty() && tail.is_empty(), "unaligned dense F32 tensor");
+            dequant_row(spec.source_ty, t.data, floats);
+            #[cfg(target_endian = "big")]
+            for f in floats { *f = f32::from_bits(f.to_bits().to_le()); }
+        }
     }
     Ok(PackedDenseStream {
         resident_layers,
@@ -1015,7 +913,7 @@ pub(super) fn pack_dense_stream_layers(
 }
 
 /// Allocate `config.buffers` reusable GPU staging buffers, verify alignment and non-overlap,
-/// establish independent per-slot device tensor views, and optionally pin the host slab for DMA.
+/// and establish independent per-slot device tensor views.
 pub(super) fn build_dense_stream(
     m: &Model<'_>,
     gpu: &dyn Backend,
@@ -1066,36 +964,6 @@ pub(super) fn build_dense_stream(
         map.insert((s.il, s.name), gt);
     }
 
-    // In async mode on CUDA/HIP, pin the 4096-byte page-aligned host slab in place so H2D runs as direct DMA
-    // without extra CPU memcpy through the 64 MiB ring. Always unpinned on Drop after draining queues.
-    let mut host_pinned = false;
-    let mut pinned_host_bytes = 0usize;
-    if config.mode == WeightStreamMode::Async
-        && packed.host_slab.alloc_len() > 0
-        && matches!(gpu.name(), "cuda" | "hip")
-    {
-        match gpu.pin_host_rw(packed.host_slab.as_slice()) {
-            Ok(true) => {
-                host_pinned = true;
-                pinned_host_bytes = packed.host_slab.alloc_len();
-            }
-            Ok(false) => {
-                crate::say!(
-                    "dense streaming: host slab ({:.1} MiB) was not page-locked by {}; async H2D will copy through the backend staging ring",
-                    packed.host_slab.alloc_len() as f64 / 1048576.0,
-                    gpu.name()
-                );
-            }
-            Err(e) => {
-                crate::say!(
-                    "dense streaming: pinning host slab ({:.1} MiB) on {} failed ({e:#}); async H2D will copy through the backend staging ring",
-                    packed.host_slab.alloc_len() as f64 / 1048576.0,
-                    gpu.name()
-                );
-            }
-        }
-    }
-
     let copy_queue_overlap =
         config.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap();
 
@@ -1109,8 +977,7 @@ pub(super) fn build_dense_stream(
             slot_bytes: packed.max_bytes,
             host_slab: packed.host_slab,
             layer_ranges: packed.layer_ranges,
-            host_pinned,
-            pinned_host_bytes,
+            host_pinned: false,
             htod_bytes: Cell::new(0),
             htod_transfers: Cell::new(0),
             per_layer_host_syncs: Cell::new(0),
@@ -1129,7 +996,7 @@ pub(super) fn build_dense_stream(
             active_layer_start: Cell::new(None),
             health: StreamHealth::Ready,
             saved_valid: false,
-            op_depth: 0,
+            in_operation: false,
             #[cfg(test)]
             fault: Cell::new(None),
         },
@@ -1205,13 +1072,7 @@ pub(crate) fn compute_budget(
     let staging = staging_slot
         .checked_mul(staging_buffers)
         .context("dense stream total staging VRAM overflow")?;
-    let host_slab_bytes = if packed_host == 0 {
-        0
-    } else {
-        packed_host
-            .checked_next_multiple_of(HOST_PAGE_ALIGN)
-            .context("dense stream aligned host slab overflow")?
-    };
+    let host_slab_bytes = slab_bytes(packed_host)?;
     let pinned_host_target = if config.mode == WeightStreamMode::Async
         && host_slab_bytes > 0
         && matches!(gpu_name, "cuda" | "hip")
@@ -2215,7 +2076,7 @@ mod tests {
         let packed = pack_dense_stream_layers(&m, 1, "vulkan").unwrap();
         assert_eq!(packed.layer_ranges.len(), 4);
         assert!(packed.max_bytes.is_multiple_of(STREAM_ALIGN));
-        let slab = packed.host_slab.as_slice();
+        let slab = packed.host_slab.as_ref();
         assert_eq!(slab.as_ptr() as usize % HOST_PAGE_ALIGN, 0, "host slab must be 4096-byte page aligned");
         assert_eq!(slab.len() % HOST_PAGE_ALIGN, 0, "host slab allocation must be page-sized");
         for &(start, end) in &packed.layer_ranges {
@@ -2571,7 +2432,7 @@ mod tests {
         gm.stage_stream_layer(0).unwrap();
         let reuse_err = gm.stage_stream_layer(2).unwrap_err().to_string();
         assert!(reuse_err.contains("premature reuse prevented"), "{reuse_err}");
-        // Layer 1 uses independent slot 1 -> succeeds while slot 0 is ReadyInUse!
+        // Layer 1 uses independent slot 1 -> succeeds while slot 0 is in use!
         gm.stage_stream_layer(1).unwrap();
         let reuse_err1 = gm.stage_stream_layer(3).unwrap_err().to_string();
         assert!(reuse_err1.contains("premature reuse prevented"), "{reuse_err1}");
@@ -2597,7 +2458,7 @@ mod tests {
         gm.stage_stream_layer(0).unwrap();
         let (slab_addr, slab_len) = {
             let stream = gm.stream.as_ref().unwrap();
-            (stream.host_slab.as_slice().as_ptr() as usize, stream.host_slab.as_slice().len())
+            (stream.host_slab.as_ptr() as usize, stream.host_slab.len())
         };
         assert!(mock.is_range_pinned(slab_addr, slab_len));
 
@@ -2650,6 +2511,11 @@ mod tests {
         panic!("failed full drain must abort before this line");
     }
 
+    // Process-wide RSS and peak RSS can change while unrelated tests run.
+    fn stable_stats(gm: &GpuModel<'_>) -> DenseStreamStats {
+        DenseStreamStats { measured_rss_bytes: None, measured_hwm_bytes: None, ..gm.stream_stats().unwrap() }
+    }
+
     #[test]
     fn async_event_ordering_staging_ownership_and_host_lifetime() {
         let dir = TempDir::new("async_order");
@@ -2659,7 +2525,7 @@ mod tests {
         let m = Model::load(&g).unwrap();
         let layer_sum: usize = (0..4).map(|il| stream_layer_layout(&m, il, "cuda").unwrap().1).sum();
 
-        // 1. Synchronous reference (1 buffer, prefetch 0): 2 per-layer host syncs, 0 GPU waits, unpinned slab.
+        // 1. Synchronous reference (1 buffer, prefetch 0): one sync per upload plus one before each reuse, 0 GPU waits, unpinned slab.
         {
             let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
             let mut gm = GpuModel::load_with_stream_config(
@@ -2681,7 +2547,7 @@ mod tests {
             let st = gm.stream_stats().unwrap();
             assert_eq!(st.htod_transfers, 4);
             assert_eq!(st.htod_bytes, layer_sum as u64);
-            assert_eq!(st.per_layer_host_syncs, 8);
+            assert_eq!(st.per_layer_host_syncs, 7);
             assert_eq!(st.ready_waits, 0);
             assert_eq!(st.consumed_waits, 0);
             assert_eq!(st.overlap_opportunities, 0);
@@ -2707,7 +2573,7 @@ mod tests {
             .unwrap();
             let (slab_addr, slab_len) = {
                 let ds = gm.stream.as_ref().unwrap();
-                let sl = ds.host_slab.as_slice();
+                let sl = ds.host_slab.as_ref();
                 (sl.as_ptr() as usize, sl.len())
             };
             let slot0_lo = gm.stream.as_ref().unwrap().slots[0].buf.addr();
@@ -2884,9 +2750,9 @@ mod tests {
             let fs = fault_evs.iter().rposition(|e| *e == MockEvent::SyncFreed).expect("fault must drain with sync_freed");
             assert!(fj < fs, "fault drain must run copy_join before sync_freed");
             // Slots must be idle after fault drain and retries locked out with 0 H2D!
-            let before = gm.stream_stats().unwrap();
+            let before = stable_stats(&gm);
             assert!(gm.step(2).is_err());
-            assert_eq!(gm.stream_stats().unwrap(), before);
+            assert_eq!(stable_stats(&gm), before);
             gm.reset().unwrap();
             gm.step(2).unwrap();
 
@@ -2964,11 +2830,11 @@ mod tests {
                 gm.stream.as_mut().unwrap().fault.set(Some(fault));
                 let err = gm.step(1).unwrap_err();
                 assert!(format!("{err:#}").contains("reset before continuing"), "{err:#}");
-                let before = gm.stream_stats().unwrap();
+                let before = stable_stats(&gm);
                 let err2 = gm.step(2).unwrap_err();
                 assert!(format!("{err2:#}").contains("reset the sequence"), "{err2:#}");
                 assert!(gm.restore_state().is_err());
-                assert_eq!(gm.stream_stats().unwrap(), before, "rejected operations must issue zero H2D transfers");
+                assert_eq!(stable_stats(&gm), before, "rejected operations must issue zero H2D transfers");
                 gm.reset().unwrap();
                 assert!(gm.restore_state().unwrap_err().to_string().contains("no valid dense stream checkpoint"));
             }
@@ -3139,11 +3005,11 @@ mod tests {
                         let expected_xfers = 5 * (4 - res) as u64;
                         assert_eq!(st.htod_transfers, expected_xfers);
                         if cfg.mode == WeightStreamMode::Sync {
-                            assert_eq!(st.per_layer_host_syncs, 2 * expected_xfers);
+                            assert_eq!(st.per_layer_host_syncs, 2 * expected_xfers - 4);
                             assert_eq!(st.slot_transfers, [expected_xfers, 0]);
                         } else {
                             assert_eq!(st.per_layer_host_syncs, 0);
-                            assert_eq!(st.ready_waits, expected_xfers);
+                            assert_eq!(st.ready_waits, if st.copy_queue_overlap { expected_xfers } else { 0 });
                             if cfg.buffers == 2 {
                                 assert_eq!(st.slot_transfers[0] + st.slot_transfers[1], expected_xfers);
                                 assert_eq!(st.slot_transfers[0], st.slot_transfers[1], "even/odd slots balanced for 2 or 4 streamed layers");
