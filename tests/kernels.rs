@@ -1851,6 +1851,41 @@ fn int8_gemm_dense_matches_reference() {
     }
 }
 
+/// STRATA_Q6K_REPACK=1 (HIP): the dense Q6_K int8 GEMM reads the repacked weights (`gemmi_q6_k_r`/`gemmis_q6_k_r`)
+/// and must give the same bits as `gemmi_q6_k`/`gemmis_q6_k` on the same weights and activations. 130 positions
+/// take the tiled kernel, 20 the small-batch one. Other backends have no repack and are skipped.
+#[test]
+fn q6k_repack_is_bit_identical() {
+    let _lock = common::gpu_lock();
+    let old = std::env::var_os("STRATA_Q6K_REPACK");
+    let mut ran = false;
+    for (bk, gpu) in common::backends_except(&["cuda", "vulkan"]) {
+        let ty = GgmlType::Q6K;
+        if !gpu.int8_gemm(ty) { eprintln!("{bk}: int8_gemm false, skipped"); continue; }
+        let (cols, rows) = (2560usize, 130usize);
+        let data = random_tensor(ty, rows, cols, 2560 + ty as u32 + 11);
+        let b = gpu.alloc(data.len()).unwrap();
+        gpu.htod(&data, &b, 0).unwrap();
+        let dt = GpuTensor::new(ty, rows, cols, b);
+        for m in [130usize, 20] {
+            let dxm = up(&*gpu, &xs(m * cols));
+            let mut y = vec![];
+            for repack in [false, true] {
+                if repack { unsafe { std::env::set_var("STRATA_Q6K_REPACK", "1") } } else { unsafe { std::env::remove_var("STRATA_Q6K_REPACK") } }
+                let dym = gpu.zeros::<f32>(m * rows).unwrap();
+                gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                y.push(down::<f32>(&*gpu, &dym));
+            }
+            assert!(y[0].iter().any(|v| *v != 0.0), "{bk} m {m}: GEMM produced zeros");
+            let bad = y[0].iter().zip(&y[1]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(bad, 0, "{bk} m {m}: {bad} of {} outputs differ with the repack", y[0].len());
+            ran = true;
+        }
+    }
+    unsafe { match old { Some(v) => std::env::set_var("STRATA_Q6K_REPACK", v), None => std::env::remove_var("STRATA_Q6K_REPACK") } }
+    if !ran { eprintln!("SKIP: no HIP backend with the int8 GEMM"); }
+}
+
 /// Per-type Vulkan pass/fail matrix over all `GgmlType` variants: dequant, GEMV/GEMV-N/GEMV-Q, MoE GEMV, dense
 /// and tiled GEMM, plus each type's largest shared-memory request. Synthetic raw blocks bypass `Backend::upload`, so
 /// native kernels run even for F16, which the loader converts. Vulkan only: run it with
