@@ -1,0 +1,343 @@
+// Mixture-of-Experts routing, mailbox handshake, and combine kernels.
+
+template <uint R>
+inline void topk_warp(
+    const device float* p,
+    uint b,
+    uint n,
+    uint k,
+    float extra_scale,
+    uint lane,
+    uint use_sigmoid,
+    thread int& id,
+    thread float& w
+) {
+    float ninf = as_type<float>(0xff800000u);
+    float v[R];
+    for (uint r = 0u; r < R; r++) {
+        uint i = lane + 32u * r;
+        v[r] = (i < n) ? p[b + i] : ninf;
+    }
+    if (use_sigmoid != 0u) {
+        for (uint r = 0u; r < R; r++) {
+            uint i = lane + 32u * r;
+            v[r] = (i < n) ? sigmoid(v[r]) : 0.0f;
+        }
+    } else {
+        float m = ninf;
+        for (uint r = 0u; r < R; r++) m = max(m, v[r]);
+        m = simd_max(m);
+        float s = 0.0f;
+        for (uint r = 0u; r < R; r++) {
+            uint i = lane + 32u * r;
+            if (i < n) {
+                v[r] = expf_(v[r] - m);
+                s += v[r];
+            } else {
+                v[r] = 0.0f;
+            }
+        }
+        s = simd_sum(s);
+        for (uint r = 0u; r < R; r++) v[r] = fdiv(v[r], s);
+    }
+
+    uint taken = 0u;
+    float sum = 0.0f;
+    float mine = 0.0f;
+    id = 0;
+    for (uint j = 0u; j < k; j++) {
+        uint bk = 0u;
+        uint bi = 0xffffffffu;
+        for (uint r = 0u; r < R; r++) {
+            uint i = lane + 32u * r;
+            uint key = as_type<uint>(v[r]) + 1u;
+            if (i < n && ((taken >> r) & 1u) == 0u && key > bk) {
+                bk = key;
+                bi = i;
+            }
+        }
+        uint mk = simd_max(bk);
+        uint cand = (bk == mk) ? bi : 0xffffffffu;
+        bi = simd_min(cand);
+        float bv = as_type<float>(mk - 1u);
+        if ((bi & 31u) == lane) taken |= (1u << (bi >> 5));
+        if (lane == j) {
+            id = int(bi);
+            mine = bv;
+        }
+        sum += bv;
+    }
+    float scale = fdiv(1.0f, max(sum, 6.103515625e-5f));
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+struct RouterTopkArgs {
+    uint64_t p_ptr;
+    uint64_t ids_ptr;
+    uint64_t wts_ptr;
+    uint n;
+    uint k;
+    float extra_scale;
+    uint use_sigmoid;
+};
+
+template <uint R>
+inline void router_topk_impl(
+    constant RouterTopkArgs& a,
+    uint t,
+    uint lane
+) {
+    const device float* p = (const device float*)a.p_ptr;
+    device int* ids = (device int*)a.ids_ptr;
+    device float* wts = (device float*)a.wts_ptr;
+    int id;
+    float w;
+    topk_warp<R>(p, t * a.n, a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
+    if (lane < a.k) {
+        ids[t * a.k + lane] = id;
+        wts[t * a.k + lane] = w;
+    }
+}
+
+kernel void router_topk_r8(
+    constant RouterTopkArgs& a [[buffer(0)]],
+    uint wgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    router_topk_impl<8u>(a, wgid, lane);
+}
+
+kernel void router_topk_r16(
+    constant RouterTopkArgs& a [[buffer(0)]],
+    uint wgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    router_topk_impl<16u>(a, wgid, lane);
+}
+
+struct MoeRouteArgs {
+    uint64_t p_ptr;
+    uint64_t table_ptr;
+    uint64_t ids_ptr;
+    uint64_t wts_ptr;
+    uint64_t slots_ptr;
+    uint64_t wh_ptr;
+    uint64_t h_ptr;
+    uint64_t mb_ptr;
+    uint64_t step_ptr;
+    uint n;
+    uint k;
+    float extra_scale;
+    uint nh;
+    uint h_off;
+    uint t_cnt;
+    uint use_sigmoid;
+};
+
+template <uint R>
+inline void moe_route_impl(
+    constant MoeRouteArgs& a,
+    threadgroup uint& tg_miss,
+    uint tid,
+    uint warp,
+    uint lane
+) {
+    const device float* p = (const device float*)a.p_ptr;
+    const device int* table = (const device int*)a.table_ptr;
+    device int* ids = (device int*)a.ids_ptr;
+    device float* wts = (device float*)a.wts_ptr;
+    device int* slots = (device int*)a.slots_ptr;
+    device float* wh = (device float*)a.wh_ptr;
+    const device float* h = (const device float*)a.h_ptr;
+    device atomic_uint* mb_a = (device atomic_uint*)a.mb_ptr;
+    const device int* step = (const device int*)a.step_ptr;
+
+    bool mbx = (a.mb_ptr != 0ul);
+    uint kt = a.k * a.t_cnt;
+    if (tid == 0u) tg_miss = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = warp; t < a.t_cnt; t += 8u) {
+        int id;
+        float w;
+        topk_warp<R>(p, t * a.n, a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
+        if (lane < a.k) {
+            uint o = t * a.k + lane;
+            int s = table[id];
+            ids[o] = id;
+            wts[o] = w;
+            slots[o] = s;
+            wh[o] = (s >= 0) ? w : 0.0f;
+            if (mbx) {
+                atomic_exchange_explicit(&mb_a[32u + o], uint(id), memory_order_relaxed);
+                atomic_exchange_explicit(&mb_a[32u + kt + o], as_type<uint>(w), memory_order_relaxed);
+                atomic_exchange_explicit(&mb_a[32u + 2u * kt + o], uint(s), memory_order_relaxed);
+                if (s < 0) tg_miss = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!mbx) return;
+
+    if (tg_miss != 0u) {
+        uint total_h = a.nh * a.t_cnt;
+        for (uint i = tid; i < total_h; i += 256u) {
+            atomic_exchange_explicit(&mb_a[a.h_off + i], as_type<uint>(h[i]), memory_order_relaxed);
+        }
+    }
+    if (tid == 0u) {
+        atomic_exchange_explicit(&mb_a[1], a.t_cnt, memory_order_relaxed);
+        atomic_exchange_explicit(&mb_a[8], 0u, memory_order_relaxed);
+    }
+}
+
+struct MoeRouteSignalArgs {
+    uint64_t slots_ptr;
+    uint64_t mb_ptr;
+    uint64_t step_ptr;
+    uint kt;
+    uint _pad;
+};
+
+kernel void moe_route_signal_op(
+    constant MoeRouteSignalArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid != 0u) return;
+    const device int* slots = (const device int*)a.slots_ptr;
+    const device int* step = (const device int*)a.step_ptr;
+    device atomic_uint* mb_a = (device atomic_uint*)a.mb_ptr;
+    bool miss = false;
+    for (uint i = 0u; i < a.kt; i++) {
+        if (slots[i] < 0) {
+            miss = true;
+            break;
+        }
+    }
+    uint flag_idx = miss ? 0u : 2u;
+    atomic_exchange_explicit(&mb_a[flag_idx], uint(step[1]), memory_order_relaxed);
+}
+
+kernel void moe_route_r8(
+    constant MoeRouteArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint tg_miss;
+    moe_route_impl<8u>(a, tg_miss, tid, warp, lane);
+}
+
+kernel void moe_route_r16(
+    constant MoeRouteArgs& a [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint tg_miss;
+    moe_route_impl<16u>(a, tg_miss, tid, warp, lane);
+}
+
+struct MoeCombineArgs {
+    uint64_t x_ptr;
+    uint64_t ye_ptr;
+    uint64_t w_ptr;
+    uint64_t sh_ptr;
+    uint64_t sg_ptr;
+    uint64_t mb_ptr;
+    uint64_t step_ptr;
+    uint64_t slots_ptr;
+    uint64_t err_ptr;
+    uint k;
+    uint y_off;
+    uint n;
+    uint nt;
+};
+
+kernel void moe_combine_op(
+    constant MoeCombineArgs& a [[buffer(0)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 wgid [[threadgroup_position_in_grid]]
+) {
+    uint i = gid.x;
+    uint tk = wgid.y;
+    uint k = a.k;
+    uint n = a.n;
+    if (i >= n) return;
+
+    device float* x = (device float*)a.x_ptr;
+    const device float* ye = (const device float*)a.ye_ptr;
+    const device float* w = (const device float*)a.w_ptr;
+    const device float* sh = (const device float*)a.sh_ptr;
+    const device float* sg = (const device float*)a.sg_ptr;
+
+    float y = 0.0f;
+    for (uint j = 0u; j < k; j++) {
+        float wj = w[tk * k + j];
+        if (wj != 0.0f) {
+            y = fma(wj, ye[(tk * k + j) * n + i], y);
+        }
+    }
+    if (a.mb_ptr != 0ul) {
+        const device int* slots = (const device int*)a.slots_ptr;
+        bool miss = false;
+        for (uint j = 0u; j < k; j++) {
+            if (slots[tk * k + j] < 0) {
+                miss = true;
+                break;
+            }
+        }
+        if (miss) {
+            const device uint* mb = (const device uint*)a.mb_ptr;
+            y += as_type<float>(mb[a.y_off + tk * n + i]);
+        }
+    }
+    if (a.sh_ptr != 0ul) {
+        y = (a.sg_ptr != 0ul)
+            ? fma(sigmoid(sg[tk]), sh[tk * n + i], y)
+            : (y + sh[tk * n + i]);
+    }
+    x[tk * n + i] += y;
+}
+
+struct MoeCombineSeqArgs {
+    uint64_t x_ptr;
+    uint64_t ye_ptr;
+    uint64_t wts_ptr;
+    uint64_t inv_ptr;
+    uint64_t sh_ptr;
+    uint64_t sg_ptr;
+    uint k;
+    uint n;
+    uint t;
+    uint _pad;
+};
+
+kernel void moe_combine_seq_op(
+    constant MoeCombineSeqArgs& a [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = a.t * a.n;
+    if (gid >= total) return;
+    uint tok = gid / a.n;
+    uint d = gid - tok * a.n;
+    device float* x = (device float*)a.x_ptr;
+    const device float* ye = (const device float*)a.ye_ptr;
+    const device float* wts = (const device float*)a.wts_ptr;
+    const device int* inv = (const device int*)a.inv_ptr;
+    const device float* sh = (const device float*)a.sh_ptr;
+    const device float* sg = (const device float*)a.sg_ptr;
+
+    float y = 0.0f;
+    for (uint j = 0u; j < a.k; j++) {
+        uint idx = uint(inv[tok * a.k + j]);
+        y = fma(wts[tok * a.k + j], ye[idx * a.n + d], y);
+    }
+    if (a.sh_ptr != 0ul) {
+        y = (a.sg_ptr != 0ul)
+            ? fma(sigmoid(sg[tok]), sh[gid], y)
+            : (y + sh[gid]);
+    }
+    x[gid] += y;
+}

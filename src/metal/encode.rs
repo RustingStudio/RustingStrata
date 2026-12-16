@@ -30,8 +30,15 @@ pub(crate) struct RecordedOp {
 }
 
 #[derive(Clone)]
+pub(crate) enum RecordedStep {
+    Dispatch(RecordedOp),
+    Kick,
+    WaitMailbox { mb_host: usize, step_host: usize },
+}
+
+#[derive(Clone)]
 pub(crate) struct RecordedGraph {
-    pub(crate) ops: Vec<RecordedOp>,
+    pub(crate) steps: Vec<RecordedStep>,
 }
 
 struct EncoderState {
@@ -45,7 +52,7 @@ struct EncoderState {
     in_batch: bool,
     batch_had_op: bool,
     batch_entry_barrier: bool,
-    recording: Option<Vec<RecordedOp>>,
+    recording: Option<Vec<RecordedStep>>,
     graphs: HashMap<u64, RecordedGraph>,
 }
 
@@ -227,14 +234,14 @@ impl CommandScheduler {
             std::mem::take(&mut st.needs_barrier)
         };
         if let Some(rec) = &mut st.recording {
-            rec.push(RecordedOp {
+            rec.push(RecordedStep::Dispatch(RecordedOp {
                 pipeline: pipe.clone(),
                 args: args.to_vec(),
                 grid,
                 threads,
                 dynamic_smem,
                 barrier_before,
-            });
+            }));
             if st.in_batch {
                 st.batch_had_op = true;
             } else {
@@ -319,27 +326,94 @@ impl CommandScheduler {
             st.batch_entry_barrier = false;
         }
         let res = f();
-        let ops = {
+        let steps = {
             let mut st = self.state.lock().unwrap();
             st.needs_barrier = false;
             st.batch_entry_barrier = false;
             st.recording.take().unwrap_or_default()
         };
         res?;
-        let g = RecordedGraph { ops };
+        let g = RecordedGraph { steps };
         self.replay_graph(&g)?;
         self.state.lock().unwrap().graphs.insert(key, g);
+        Ok(())
+    }
+
+    fn host_wait_mailbox(mb_host: usize, step_host: usize) {
+        let step_p = step_host as *const u32;
+        let mb_p = mb_host as *const u32;
+        let seq = unsafe { step_p.add(1).read_volatile() };
+        let mut spins = 0u32;
+        loop {
+            let skip = unsafe { mb_p.add(2).read_volatile() };
+            let done = unsafe { mb_p.add(16).read_volatile() };
+            if skip == seq || done == seq {
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 4096 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    }
+
+    pub(crate) fn wait_mailbox(&self, mb_host: usize, step_host: usize) -> anyhow::Result<()> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(rec) = st.recording.as_mut() {
+                rec.push(RecordedStep::WaitMailbox { mb_host, step_host });
+                return Ok(());
+            }
+        }
+        self.kick()?;
+        Self::host_wait_mailbox(mb_host, step_host);
         Ok(())
     }
 
     fn replay_graph(&self, g: &RecordedGraph) -> anyhow::Result<()> {
         let mut st = self.state.lock().unwrap();
         let entry_barrier = st.needs_barrier;
-        for (idx, op) in g.ops.iter().enumerate() {
-            let b = if idx == 0 { entry_barrier } else { op.barrier_before };
-            Self::encode_one(&self.queue.0, &self.residency, &self.chain_event.0, &self.fence.0, &mut st, &op.pipeline, &op.args, op.grid, op.threads, op.dynamic_smem, b)?;
+        let mut first_dispatch = true;
+        let mut had_dispatch = false;
+        for step in &g.steps {
+            match step {
+                RecordedStep::Dispatch(op) => {
+                    let b = if first_dispatch { entry_barrier } else { op.barrier_before };
+                    first_dispatch = false;
+                    had_dispatch = true;
+                    Self::encode_one(&self.queue.0, &self.residency, &self.chain_event.0, &self.fence.0, &mut st, &op.pipeline, &op.args, op.grid, op.threads, op.dynamic_smem, b)?;
+                }
+                RecordedStep::Kick => {
+                    Self::end_compute_encoder(None, &mut st);
+                    st.fence_pending = false;
+                    st.cb_sub_id = 0;
+                    if let Some(cb) = st.cb.take() {
+                        st.chain_seq += 1;
+                        st.chain_pending = true;
+                        cb.0.encodeSignalEvent_value(&self.chain_event.0, st.chain_seq);
+                        cb.0.commit();
+                    }
+                }
+                RecordedStep::WaitMailbox { mb_host, step_host } => {
+                    Self::end_compute_encoder(None, &mut st);
+                    st.fence_pending = false;
+                    st.cb_sub_id = 0;
+                    if let Some(cb) = st.cb.take() {
+                        st.chain_seq += 1;
+                        st.chain_pending = true;
+                        cb.0.encodeSignalEvent_value(&self.chain_event.0, st.chain_seq);
+                        cb.0.commit();
+                    }
+                    drop(st);
+                    Self::host_wait_mailbox(*mb_host, *step_host);
+                    st = self.state.lock().unwrap();
+                }
+            }
         }
-        if !g.ops.is_empty() {
+        if had_dispatch {
             st.needs_barrier = true;
         }
         Ok(())
@@ -444,6 +518,10 @@ impl CommandScheduler {
     pub(crate) fn kick(&self) -> anyhow::Result<()> {
         let (cb, chain_seq) = {
             let mut st = self.state.lock().unwrap();
+            if let Some(rec) = st.recording.as_mut() {
+                rec.push(RecordedStep::Kick);
+                return Ok(());
+            }
             Self::end_compute_encoder(None, &mut st);
             st.fence_pending = false;
             st.cb_sub_id = 0;
