@@ -562,7 +562,9 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() && cache.settle(q.m, &*q.gpu, keep)? {
+                    q.gpu.graph_clear()?;
+                }
             }
             p = q.next.as_deref_mut();
         }

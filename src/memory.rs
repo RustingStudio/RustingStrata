@@ -113,26 +113,38 @@ pub fn available_ram() -> Option<u64> {
             tag_fields: [u64; 11],
         }
         const HOST_VM_INFO64: i32 = 4;
+        const MACH_PORT_NULL: u32 = 0;
         unsafe extern "C" {
+            static mach_task_self_: u32;
             fn mach_host_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
             fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
             fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
         }
-        let host = unsafe { mach_host_self() };
+        struct MachHostPort(u32);
+        impl Drop for MachHostPort {
+            fn drop(&mut self) {
+                if self.0 != MACH_PORT_NULL {
+                    unsafe { mach_port_deallocate(mach_task_self_, self.0); }
+                }
+            }
+        }
+        let host = MachHostPort(unsafe { mach_host_self() });
+        if host.0 == MACH_PORT_NULL {
+            return None;
+        }
         let mut page_size = 0usize;
-        if unsafe { host_page_size(host, &mut page_size) } != 0 || page_size == 0 {
+        if unsafe { host_page_size(host.0, &mut page_size) } != 0 || page_size == 0 {
             return None;
         }
         let mut vm = VmStatistics64::default();
         let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
-        let ok = unsafe { host_statistics64(host, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
+        let ok = unsafe { host_statistics64(host.0, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
         if ok == 0 {
-            // Free + speculative + file-backed page cache (external) + purgeable pages reflect
-            // physical RAM available without displacing anonymous, wired, or compressed memory.
-            let pages = u64::from(vm.free_count)
-                .saturating_add(u64::from(vm.speculative_count))
-                .saturating_add(u64::from(vm.external_page_count))
-                .saturating_add(u64::from(vm.purgeable_count));
+            // Free (which already includes speculative pages on Darwin) plus file-backed page cache
+            // (external) reflects physical RAM available without displacing anonymous, wired, or
+            // compressed memory and without double-counting overlapping VM buckets.
+            let pages = u64::from(vm.free_count).saturating_add(u64::from(vm.external_page_count));
             let bytes = pages.saturating_mul(page_size as u64);
             return Some(total_ram().map_or(bytes, |t| bytes.min(t)));
         }

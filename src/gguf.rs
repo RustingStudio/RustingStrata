@@ -1374,9 +1374,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn expert_ranges_cover_the_expert_tensors() {
+        let ps = sys_page_size();
         let p = std::env::temp_dir().join(format!("strata-{}-experts.gguf", std::process::id()));
-        write_gguf(&p, &[("blk.0.ffn_gate.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096), ("blk.0.ffn_up_exps.weight", 4096),
-            ("per_layer_token_embd.weight", 8192), ("blk.1.ffn_down_exps.weight", 4096)]);
+        write_gguf(&p, &[
+            ("blk.0.ffn_gate.weight", ps),
+            ("blk.0.ffn_gate_exps.weight", ps),
+            ("blk.0.ffn_up_exps.weight", ps),
+            ("per_layer_token_embd.weight", 2 * ps),
+            ("blk.1.ffn_down_exps.weight", ps),
+        ]);
         let g = Gguf::open(&p).unwrap();
         let r = g.expert_ranges();
         assert_eq!(r.len(), 2, "{r:?}");
@@ -1384,9 +1390,12 @@ mod tests {
         let base = mmap.0.as_ptr() as usize;
         // The first two experts are adjacent: one page-aligned range starting at the first expert's data.
         let first = base + g.files[0].1 + g.tensors["blk.0.ffn_gate_exps.weight"].offset as usize;
-        assert_eq!(r[0], (0, first & !4095, (first + 8192 + 4095 & !4095) - (first & !4095)));
+        let mask = ps - 1;
+        let start = first & !mask;
+        let end = (first + 2 * ps + mask) & !mask;
+        assert_eq!(r[0], (0, start, end - start));
         assert!(r[1].1 > base, "second range is in the mapped file");
-        assert!(r.iter().all(|&(_, s, _)| s % 4096 == 0));
+        assert!(r.iter().all(|&(_, s, _)| s % ps == 0));
         let want: usize = r.iter().map(|x| x.2).sum();
         assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
         drop(g);

@@ -671,6 +671,15 @@ impl ExpertCache {
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
     pub fn layers_len(&self) -> usize { self.layers.len() }
 
+    fn residency_snapshot(&self) -> Vec<bool> {
+        (0..self.layers.len()).map(|il| self.layer_fully_resident(il)).collect()
+    }
+
+    fn residency_changed(&self, prev: &[bool]) -> bool {
+        prev.len() != self.layers.len()
+            || (0..self.layers.len()).any(|il| self.layer_fully_resident(il) != prev[il])
+    }
+
     /// Bytes the active experts of layer `il` read per token (`k` slots of the layer's pool): the layer's working
     /// set, logged at load and against `L2` in the prefetch decision.
     pub fn active_set_bytes(&self, il: usize, k: usize) -> usize {
@@ -708,8 +717,10 @@ impl ExpertCache {
     /// reply's hot set nor erases its counts (#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
     /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
     /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
-    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {
-        if self.mapped { self.prompt.fill(0.0); return Ok(()); }
+    /// Returns whether any layer's full-residency status changed (callers must clear captured graphs when `true`).
+    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<bool> {
+        if self.mapped { self.prompt.fill(0.0); return Ok(false); }
+        let mut changed = false;
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
@@ -721,11 +732,11 @@ impl ExpertCache {
             } else {
                 usize::MAX
             };
-            self.swap(m, gpu, max_swaps)?;
+            changed = self.swap(m, gpu, max_swaps)?;
             if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
-        Ok(())
+        Ok(changed)
     }
 
     /// `settle`'s blend: per layer, add the prompt's routing (capped at 25% of steady state when `protect`) to
@@ -774,15 +785,17 @@ impl ExpertCache {
     }
 
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
-    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
-        if self.mapped { return Ok(()); }
-        if self.profile.is_none() { return Ok(()); }
+    /// Returns whether any layer's full-residency status changed (callers must clear captured graphs when `true`).
+    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+        if self.mapped { return Ok(false); }
+        if self.profile.is_none() { return Ok(false); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
         self.swap(m, gpu, max_swaps)
     }
 
-    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+        let prev = self.residency_snapshot();
         let n = self.n_expert;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
@@ -805,7 +818,7 @@ impl ExpertCache {
             touched.dedup();
             for il in touched { self.sync_table(gpu, il)?; }
         }
-        Ok(())
+        Ok(self.residency_changed(&prev))
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {

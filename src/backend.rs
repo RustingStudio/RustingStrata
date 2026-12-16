@@ -228,9 +228,13 @@ pub trait DeviceTimer {
 /// Optional GPU<->CPU event synchronization for backends whose command buffers signal and wait
 /// asynchronously on per-layer MoE mailbox handoffs without spinning on the GPU.
 pub trait MoeSync: Send + Sync {
+    /// Compute the strictly monotonic 64-bit event value for generation `ev_gen` and 0-based active MoE layer `ord`.
+    fn make_ev_64(&self, ev_gen: u64, ord: u32) -> u64 {
+        (ev_gen << 16) | (u64::from(ord) + 1)
+    }
     /// Compute the strictly monotonic event value for token `seq` and 0-based active MoE layer `ord`.
     fn make_ev(&self, seq: u32, ord: u32) -> u64 {
-        (u64::from(seq) << 16) | (u64::from(ord) + 1)
+        self.make_ev_64(u64::from(seq), ord)
     }
     /// Wait until the GPU has signaled `val` (or `stop` becomes true, or the signaled value reaches `abort_val`).
     /// Returns `true` when `val` was reached without aborting or stopping.
@@ -456,8 +460,7 @@ pub trait Backend: Send {
     }
 
     fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        let usage = if t.rows == 1 { WeightUse::Other } else { WeightUse::Matrix };
-        self.upload_with_use(t, usage)
+        self.upload_with_use(t, WeightUse::Other)
     }
 
     fn upload_raw(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {

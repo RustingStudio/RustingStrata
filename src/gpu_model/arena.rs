@@ -70,11 +70,6 @@ impl WeightArena {
         gpu.htod(t.data, &view, 0)?;
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, view).with_scale(t.scale))
     }
-
-    pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        let usage = if t.rows == 1 { crate::backend::WeightUse::Other } else { crate::backend::WeightUse::Matrix };
-        self.upload_with_use(gpu, t, usage)
-    }
 }
 
 #[test]
