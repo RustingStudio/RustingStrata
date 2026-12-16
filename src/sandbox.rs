@@ -122,8 +122,13 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
             return bad("a hidden folder of home (settings, keys) cannot be a project folder");
         }
     }
-    // A home under /var (some systems) is checked above; the rest of the system folders are not for projects.
-    if cfg!(unix) && !home.as_ref().is_some_and(|h| c.starts_with(h)) {
+    // A home under /var (some systems) or the OS temp dir (macOS `/var/folders/.../T`) is allowed;
+    // the rest of the system folders are not for projects.
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).ok();
+    if cfg!(unix)
+        && !home.as_ref().is_some_and(|h| c.starts_with(h))
+        && !tmp.as_ref().is_some_and(|t| c.starts_with(t))
+    {
         for s in ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/root", "/opt", "/run", "/nix"] {
             let s = Path::new(s);
             if c.starts_with(s) || std::fs::canonicalize(s).is_ok_and(|s| c.starts_with(s)) { return bad("a system folder cannot be a project folder"); }
@@ -672,9 +677,15 @@ mod tests {
         std::fs::create_dir_all(none.join("x\\y/.git")).unwrap();
         assert!(git_mount(&none).unwrap_err().1.contains("cannot be mounted"));
         std::fs::remove_dir_all(none.join("x\\y")).unwrap();
-        { use std::os::unix::ffi::OsStrExt; std::fs::create_dir_all(none.join(std::ffi::OsStr::from_bytes(b"\xff")).join(".git")).unwrap(); }
-        assert!(git_mount(&none).unwrap_err().1.contains("cannot be mounted"));
-        { use std::os::unix::ffi::OsStrExt; std::fs::remove_dir_all(none.join(std::ffi::OsStr::from_bytes(b"\xff"))).unwrap(); }
+        // APFS on macOS rejects non-UTF-8 filenames at the VFS layer (EILSEQ); exercise when the filesystem allows them.
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = none.join(std::ffi::OsStr::from_bytes(b"\xff"));
+            if std::fs::create_dir_all(bad.join(".git")).is_ok() {
+                assert!(git_mount(&none).unwrap_err().1.contains("cannot be mounted"));
+                std::fs::remove_dir_all(&bad).unwrap();
+            }
+        }
         std::os::unix::fs::symlink("/etc", none.join("old/sub")).unwrap();
         std::fs::create_dir_all(none.join("deep")).unwrap();
         std::os::unix::fs::symlink("/etc", none.join("deep/.git")).unwrap();
