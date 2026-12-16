@@ -99,7 +99,7 @@ pub struct Gpu {
     mla_wmma: bool,
     idx_wmma: bool,
     /// `attn_prefill_gather_wmma` (gfx12 WMMA compiled in, only with `STRATA_QSA_GATHER_WMMA=1`: its output is not bit-identical to the fp32 gather): the QSA gather on the matrix cores
-    /// for f16 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
+    /// for f16 or q8 caches, hd 256, groups of up to 16; any other shape keeps `attn_prefill_gather`.
     gather_wmma: bool,
     /// `argmax_rows` partials.
     am: Buf,
@@ -1212,7 +1212,7 @@ fn wmma_arch(arch: &str) -> bool {
 
 impl Gpu {
     /// `attn_prefill_gather`, on the matrix cores when `wmma` and the shape is in `attn_prefill_gather_wmma`'s scope
-    /// (f16 K and V cache, hd 256, group of at most 16), else the scalar kernel.
+    /// (f16 or q8 K and V cache, hd 256, group of at most 16), else the scalar kernel.
     #[allow(clippy::too_many_arguments)]
     fn attn_prefill_gather_with(&self, wmma: bool, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                                 hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
@@ -1221,7 +1221,7 @@ impl Gpu {
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
         anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
-        if wmma && self.kv_k_mode == 0 && self.kv_v_mode == 0 {
+        if wmma && self.kv_k_mode <= 1 && self.kv_v_mode <= 1 {
             launch!(self, "attn_prefill_gather_wmma", cfg((t as u32, nkv as u32), 128, 0),
                     q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
             return Ok(());
@@ -2882,19 +2882,21 @@ mod tests {
         }
     }
 
-    /// `attn_prefill_gather_wmma` (f16 K, V and Q operands, f32 accumulation) against the same fp32 reference, every
-    /// group the gather takes (1, 2, 4, 8, 12, 16; under 16 the WMMA tile has padding rows), with and without the gate,
-    /// a first chunk and later ones (lists of 1 to 2052 cells, most no multiple of its 64-cell tile, and rows cut to 1,
-    /// 63, 64, 65 and 2048 cells), and a q scaled by 40 so the softmax is peaked and not near uniform. The f16 rounding
-    /// of q (2^-11 relative) and of the softmax weights (same) bounds the error: outputs are weighted means of
-    /// |v| <= 0.05, and 6e-6 is the largest error seen (7e-6 for the tile path, which rounds the same way). The gate of
-    /// 5e-5 is 8 times that and still far below what a wrong index or a missed tail cell gives (1e-3 and up).
-    /// On a quantized cache (`STRATA_KV_Q8=1`) the same calls must take the scalar kernel: the WMMA one reads f16 rows.
+    /// `attn_prefill_gather_wmma` (f16 or q8 K/V cache, f16 K, V and Q operands, f32 accumulation) against the same
+    /// fp32 reference, every group the gather takes (1, 2, 4, 8, 12, 16; under 16 the WMMA tile has padding rows),
+    /// with and without the gate, a first chunk and later ones (lists of 1 to 2052 cells, most no multiple of its
+    /// 64-cell tile, and rows cut to 1, 63, 64, 65 and 2048 cells), and a q scaled by 40 so the softmax is peaked and
+    /// not near uniform. The f16 rounding of q (2^-11 relative), of the softmax weights (same) and of the dequantized
+    /// q8 K/V values bounds the error: outputs are weighted means of |v| <= 0.05, and 6e-6 is the largest error seen
+    /// (7e-6 for the tile path, which rounds the same way). The gate of 5e-5 is 8 times that and still far below what
+    /// a wrong index or a missed tail cell gives (1e-3 and up). Run under `STRATA_KV_Q8=1` for the q8 cache.
     #[test]
     fn attn_prefill_gather_wmma_matches() {
         let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
         if !gpu.arch.starts_with("gfx12") { eprintln!("skipping: needs gfx12"); return }
-        if gpu.kv_k_mode != 0 && !crate::cuda::kv_q8() { eprintln!("skipping: the test lays out f16 and q8 caches only"); return }
+        if !(gpu.kv_k_mode == 0 && gpu.kv_v_mode == 0 || gpu.kv_k_mode == 1 && gpu.kv_v_mode == 1) {
+            eprintln!("skipping: the test lays out f16 and q8 caches only"); return;
+        }
         const CUT: &[usize] = &[1, 63, 64, 65, 2048];
         for (nh, nkv, step0, gated, qs, lens) in [(4, 4, 0, false, 1.0, &[][..]), (8, 4, 40, true, 1.0, &[]), (16, 4, 40, false, 1.0, &[]),
                                                   (32, 4, 0, true, 1.0, &[]), (24, 2, 0, false, 40.0, &[]), (48, 4, 40, true, 1.0, &[]),
@@ -3024,8 +3026,8 @@ mod tests {
         g.sync().unwrap();
         let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
         let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
-        // The WMMA kernel only runs on an f16 cache; elsewhere the call took the scalar kernel and its bound.
-        let took_wmma = wmma && gpu.kv_k_mode == 0 && gpu.kv_v_mode == 0;
+        // The WMMA kernel runs on f16 and q8 caches; the other modes took the scalar kernel and its bound.
+        let took_wmma = wmma && gpu.kv_k_mode <= 1 && gpu.kv_v_mode <= 1;
         eprintln!("wmma {took_wmma} qscale {qscale} lens {lens:?} G {} step {step0} gate {gated}: gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e}",
                   nh / nkv, wg, wt, rel(&gather, &tile));
         assert!(wg < if took_wmma { 5e-5 } else { 1e-4 }, "wmma {wmma} G {} step {step0} gate {gated}: gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})", nh / nkv);

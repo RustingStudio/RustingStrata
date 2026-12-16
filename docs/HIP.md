@@ -142,10 +142,11 @@ int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 
 QSA prompt attention past `STRATA_QSA_GATHER` positions (the gather of each query's selected cells) can run on the f16
 WMMA matrix cores on gfx12 with `STRATA_QSA_GATHER_WMMA=1` (off by default, the output is not bit-identical; `attn_prefill_gather_wmma`, after
 hipfire's gathered WMMA kernel): the query heads of a KV head are the rows of a 16-row tile, scores and P V are WMMA over 64-cell tiles, V goes through shared memory, and the
-softmax stays fp32. An f16 cache, head_dim 256 and up to 16 query heads a KV head take it; a quantized or turbo cache
-keeps the scalar fp32 gather. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 0`, three rounds against the fp32 gather: prefill
+softmax stays fp32. An f16 or q8 cache (a q8 K row is dequantized to f16 fragments in registers, a q8 V row while
+staged to shared memory), head_dim 256 and up to 16 query heads a KV head take it; a q4, q2 or turbo cache keeps
+the scalar fp32 gather. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 0`, three rounds against the fp32 gather: prefill
 +12.1 % at pp 16384 and +13.9 % at 32768; decode after the prompt -0.8 % at 16K (hit rate 0.3 points lower) and
-within noise at 32K. Without the variable the fp32 gather runs.
+within noise at 32K. Qwen3.8-Flash-Next UD-IQ4_XS with `--kv q8`, chunk 8192, three rounds: prefill +14.4 % at pp 32768 and +14.3 % at 65536, decode within noise. Without the variable the fp32 gather runs.
 
 The output is not bit-identical, so it was compared with `--fixed-experts` and both kernels from 1024 positions on.
 Mean KLD per scored token (the second half of each chunk, decoded after the first half was prefilled):
@@ -434,7 +435,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
-| `STRATA_QSA_GATHER_WMMA=1` | The QSA prefill gather runs the f16 WMMA kernel instead of the fp32 one (gfx12, f16 cache, head_dim 256). Prefill 12-14 % faster at 16-32K; output not bit-identical. |
+| `STRATA_QSA_GATHER_WMMA=1` | The QSA prefill gather runs the WMMA kernel instead of the fp32 one (gfx12, f16 or q8 cache, head_dim 256). Prefill 12-14 % faster at 16-32K; output not bit-identical. |
 | `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. Not with a turbo K/V cache. |
 | `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
