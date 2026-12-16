@@ -2982,6 +2982,22 @@ mod tests {
         }
     }
 
+    fn is_hip_device_unavailable(err: &anyhow::Error) -> bool {
+        if err.chain().any(|c| c.to_string() == "HIP init") {
+            return true;
+        }
+        let msg = format!("{err:#}").to_ascii_lowercase();
+        let no_device = msg.contains("no rocm-capable device")
+            || msg.contains("no hip-capable device")
+            || msg.contains("no hip device")
+            || msg.contains("hiperrornodevice")
+            || msg.contains("0 device(s) present");
+        no_device
+            && (msg.contains("hipinit:")
+                || msg.contains("hipgetdevicecount:")
+                || msg.contains("hip device 0:"))
+    }
+
     fn open_live_gpu(kind: &str) -> Option<Box<dyn Backend>> {
         static VK_LOCK: Mutex<()> = Mutex::new(());
         match kind {
@@ -2989,21 +3005,54 @@ mod tests {
                 let _g = VK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 match crate::backend::open(Some("vulkan"), 0) {
                     Ok(bk) => Some(bk),
-                    Err(e) if format!("{e}") == "Vulkan init" => None,
+                    Err(e) if e.chain().any(|c| c.to_string() == "Vulkan init") => {
+                        eprintln!("SKIP: vulkan: {e:#}");
+                        None
+                    }
                     Err(e) => panic!("vulkan init failed unexpectedly: {e:#}"),
                 }
             }
             "cuda" => match crate::backend::open(Some("cuda"), 0) {
                 Ok(bk) => Some(bk),
-                Err(e) if format!("{e}") == "CUDA init" => None,
+                Err(e) if e.chain().any(|c| c.to_string() == "CUDA init") => {
+                    eprintln!("SKIP: cuda: {e:#}");
+                    None
+                }
                 Err(e) => panic!("cuda init failed unexpectedly: {e:#}"),
             },
             "hip" => match crate::backend::open(Some("hip"), 0) {
                 Ok(bk) => Some(bk),
-                Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => None,
+                Err(e) if is_hip_device_unavailable(&e) => {
+                    eprintln!("SKIP: hip: {e:#}");
+                    None
+                }
                 Err(e) => panic!("hip init failed unexpectedly: {e:#}"),
             },
             _ => None,
+        }
+    }
+
+    #[test]
+    fn hip_unavailable_detection_skips_only_missing_devices() {
+        for skip_err in [
+            anyhow::anyhow!("no HIP runtime").context("HIP init"),
+            anyhow::anyhow!("no hiprtc").context("HIP init").context("hiprtc is required to compile the kernels"),
+            anyhow::anyhow!("hipInit: no ROCm-capable device is detected (check that `rocminfo` lists the card and that this user can open /dev/kfd)"),
+            anyhow::anyhow!("hipGetDeviceCount: hipErrorNoDevice"),
+            anyhow::anyhow!("HIP device 0: 0 device(s) present"),
+        ] {
+            assert!(is_hip_device_unavailable(&skip_err), "expected skip for {skip_err:#}");
+        }
+
+        for real_err in [
+            anyhow::anyhow!("hipInit: invalid argument"),
+            anyhow::anyhow!("hipInit: insufficient driver version"),
+            anyhow::anyhow!("hipSetDevice: invalid device ordinal"),
+            anyhow::anyhow!("H100 HIP backend needs wave32; gfx900 reports warp size 64"),
+            anyhow::anyhow!("hiprtcCompileProgram: kernel syntax error"),
+            anyhow::anyhow!("hipModuleLoadData: invalid image"),
+        ] {
+            assert!(!is_hip_device_unavailable(&real_err), "unexpected skip for {real_err:#}");
         }
     }
 
