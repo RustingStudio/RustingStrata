@@ -1358,9 +1358,14 @@ impl<'a> GpuModel<'a> {
             _ => chunk,
         };
         let (free0, total0) = gpu.mem_info()?;
-        let stream_budget = match stream_spec {
-            Some((res, cfg)) => {
-                let b = dense_stream::compute_budget(m, &*gpu, ctx, chunk, res, vram_margin, cfg)?;
+        let stream_plan = match stream_spec {
+            Some((res, cfg)) => Some((res, cfg, dense_stream::plan_dense_stream_layers(m, res, gpu.name())?)),
+            None => None,
+        };
+        let stream_budget = match &stream_plan {
+            Some((res, cfg, layout)) => {
+                let (res, cfg) = (*res, *cfg);
+                let b = dense_stream::compute_budget_for_layout(m, &*gpu, ctx, chunk, vram_margin, cfg, layout)?;
                 if let Some(cap) = host_cap {
                     let owned = b.total_host_bytes(m.ram_estimate(), gpu.name())?;
                     ensure!(u64::try_from(owned)? <= cap, "dense streaming needs at least {owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
@@ -1373,13 +1378,13 @@ impl<'a> GpuModel<'a> {
             }
             None => None,
         };
-        let (mut dense_stream, stream_tensors) = match stream_spec.filter(|&(res, _)| res < c.n_layer) {
-            Some((res, cfg)) => {
-                let (ds, map) = dense_stream::build_dense_stream(m, &*gpu, res, cfg)?;
+        let (mut dense_stream, stream_tensors) = match stream_plan {
+            Some((res, cfg, layout)) if res < c.n_layer => {
+                let (ds, map) = dense_stream::build_dense_stream(m, &*gpu, layout, cfg)?;
                 if cfg.mode == WeightStreamMode::Async { gpu.enable_stream_copy(); }
                 (Some(ds), map)
             }
-            None => (None, HashMap::new()),
+            _ => (None, HashMap::new()),
         };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {

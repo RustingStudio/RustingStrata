@@ -1117,7 +1117,30 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{Buf, check_devices, check_margin, device_order};
+
+    #[test]
+    fn buffer_views_share_the_root_owner_and_respect_parent_bounds() {
+        use std::sync::Arc;
+
+        let root = Buf::new(0x1000, 1024, ());
+        let child = root.view(256, 512).unwrap();
+        let grandchild = child.view(128, 256).unwrap();
+        assert_eq!((grandchild.addr(), grandchild.len()), (0x1180, 256));
+        assert!(Arc::ptr_eq(&root._owner, &child._owner));
+        assert!(Arc::ptr_eq(&root._owner, &grandchild._owner));
+        assert!(child.view(513, 0).is_err());
+        assert!(child.view(256, 257).is_err());
+        assert!(child.view(usize::MAX, 1).is_err());
+        assert!(Buf::new(u64::MAX, 2, ()).view(1, 1).is_err());
+
+        let owner = Arc::downgrade(&root._owner);
+        drop(root);
+        drop(child);
+        assert!(owner.upgrade().is_some());
+        drop(grandchild);
+        assert!(owner.upgrade().is_none());
+    }
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]

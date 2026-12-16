@@ -245,6 +245,15 @@ pub(super) struct PackedStreamSpec {
     pub(super) scale: f32,
 }
 
+/// A validated metadata-only description shared by budget checks and packing.
+pub(super) struct DenseStreamLayout {
+    resident_layers: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    layer_ranges: Vec<(usize, usize)>,
+    specs: Vec<PackedStreamSpec>,
+}
+
 pub(super) struct PackedDenseStream {
     pub(super) resident_layers: usize,
     pub(super) max_bytes: usize,
@@ -864,13 +873,12 @@ fn slab_bytes(payload: usize) -> anyhow::Result<usize> {
     payload.checked_next_multiple_of(HOST_PAGE_ALIGN).context("dense stream aligned host slab overflow")
 }
 
-/// Pack streamed layer weights `resident_layers..n_layer` into one 4096-byte page-aligned contiguous
-/// host RAM slab with 256-byte aligned per-layer slices and tensors.
-pub(super) fn pack_dense_stream_layers(
+/// Plan streamed layer offsets and sizes before allocating host or device weight storage.
+pub(super) fn plan_dense_stream_layers(
     m: &Model<'_>,
     resident_layers: usize,
     gpu_name: &str,
-) -> anyhow::Result<PackedDenseStream> {
+) -> anyhow::Result<DenseStreamLayout> {
     validate_resident_layers(m, resident_layers)?;
     let mut layer_ranges = Vec::with_capacity(m.cfg.n_layer - resident_layers);
     let mut specs = Vec::new();
@@ -884,6 +892,15 @@ pub(super) fn pack_dense_stream_layers(
         specs.extend(layout);
         max_bytes = max_bytes.max(layer_bytes);
     }
+    Ok(DenseStreamLayout { resident_layers, max_bytes, total_bytes, layer_ranges, specs })
+}
+
+/// Materialize the already validated layout after the pre-load budget check.
+fn pack_dense_stream_layout(
+    m: &Model<'_>,
+    layout: DenseStreamLayout,
+) -> anyhow::Result<PackedDenseStream> {
+    let DenseStreamLayout { resident_layers, max_bytes, total_bytes, layer_ranges, specs } = layout;
     // Like GGUF anonymous reads, use a stable, zero-filled mapping. Register only whole pages.
     let mut host_slab = MmapMut::map_anon(slab_bytes(total_bytes)?)?;
     ensure!(host_slab.is_empty() || (host_slab.as_ptr() as usize).is_multiple_of(HOST_PAGE_ALIGN),
@@ -912,16 +929,25 @@ pub(super) fn pack_dense_stream_layers(
     })
 }
 
+#[cfg(test)]
+fn pack_dense_stream_layers(
+    m: &Model<'_>,
+    resident_layers: usize,
+    gpu_name: &str,
+) -> anyhow::Result<PackedDenseStream> {
+    pack_dense_stream_layout(m, plan_dense_stream_layers(m, resident_layers, gpu_name)?)
+}
+
 /// Allocate `config.buffers` reusable GPU staging buffers, verify alignment and non-overlap,
 /// and establish independent per-slot device tensor views.
 pub(super) fn build_dense_stream(
     m: &Model<'_>,
     gpu: &dyn Backend,
-    resident_layers: usize,
+    layout: DenseStreamLayout,
     config: WeightStreamConfig,
 ) -> anyhow::Result<(DenseStream, HashMap<(usize, &'static str), GpuTensor>)> {
     let capability = validate_backend_capability(gpu, config)?;
-    let packed = pack_dense_stream_layers(m, resident_layers, gpu.name())?;
+    let packed = pack_dense_stream_layout(m, layout)?;
     let mut slots = Vec::with_capacity(config.buffers);
     if packed.max_bytes > 0 {
         for slot_idx in 0..config.buffers {
@@ -1049,21 +1075,26 @@ pub(crate) fn compute_budget(
     margin: usize,
     config: WeightStreamConfig,
 ) -> anyhow::Result<DenseStreamBudget> {
-    validate_resident_layers(m, resident_layers)?;
+    let layout = plan_dense_stream_layers(m, resident_layers, gpu.name())?;
+    compute_budget_for_layout(m, gpu, ctx, chunk, margin, config, &layout)
+}
+
+pub(super) fn compute_budget_for_layout(
+    m: &Model<'_>,
+    gpu: &dyn Backend,
+    ctx: usize,
+    chunk: usize,
+    margin: usize,
+    config: WeightStreamConfig,
+    layout: &DenseStreamLayout,
+) -> anyhow::Result<DenseStreamBudget> {
     config.validate()?;
     let c = &m.cfg;
     let gpu_name = gpu.name();
-
+    let resident_layers = layout.resident_layers;
     let resident_weights = resident_weight_bytes(m, resident_layers, gpu_name)?;
-    let mut staging_slot = 0usize;
-    let mut packed_host = 0usize;
-    for il in resident_layers..c.n_layer {
-        let (_, layer_bytes) = stream_layer_layout(m, il, gpu_name)?;
-        packed_host = packed_host
-            .checked_add(layer_bytes)
-            .context("dense streamed host RAM budget overflow")?;
-        staging_slot = staging_slot.max(layer_bytes);
-    }
+    let staging_slot = layout.max_bytes;
+    let packed_host = layout.total_bytes;
     let staging_buffers = if resident_layers < c.n_layer {
         config.buffers
     } else {
@@ -2119,7 +2150,16 @@ mod tests {
 
         // Verify independent tensor views across two disjoint staging slots.
         let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let (ds, map) = build_dense_stream(&m, &MockHandle(mock.clone()), 1, WeightStreamConfig::async_double()).unwrap();
+        let layout = plan_dense_stream_layers(&m, 1, "cuda").unwrap();
+        let cfg = WeightStreamConfig::async_double();
+        let budget = compute_budget_for_layout(&m, &MockHandle(mock.clone()), 64, 16, 0, cfg, &layout).unwrap();
+        let (ds, map) = build_dense_stream(&m, &MockHandle(mock.clone()), layout, cfg).unwrap();
+        assert_eq!(budget.staging, ds.staging_total_bytes());
+        assert_eq!(budget.staging_slot, ds.slot_bytes);
+        assert_eq!(budget.host_slab_bytes, ds.host_slab.len());
+        assert_eq!(budget.packed_host, ds.layer_ranges.last().unwrap().1);
+        assert_eq!(ds.host_slab.as_ref(), packed.host_slab.as_ref());
+        assert_eq!(ds.layer_ranges, packed.layer_ranges);
         assert_eq!(ds.slots.len(), 2);
         let s0_lo = ds.slots[0].buf.addr();
         let s0_hi = s0_lo + ds.slots[0].buf.len() as u64;
