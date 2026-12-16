@@ -3721,10 +3721,175 @@ fn synthetic_dequant_and_gemv_core_types() {
         unsafe { std::env::set_var("STRATA_METAL_XQ", "0") };
         let metal_b = rusting_strata::backend::open(Some("metal"), 0).unwrap();
         assert_eq!(metal_b.gemv_input(GgmlType::Q4K), rusting_strata::backend::GemvInput::F32);
-        run_suite("metal-mode-b", &*metal_b);
+        run_suite("metal-f32x", &*metal_b);
         match prev {
             Some(v) => unsafe { std::env::set_var("STRATA_METAL_XQ", v) },
             None => unsafe { std::env::remove_var("STRATA_METAL_XQ") },
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_type_matrix() {
+    use rusting_strata::backend::GemvInput;
+    let _lock = common::gpu_lock();
+    let types = all_types();
+    assert_eq!(types.len(), 31, "expected 31 GPU-supported GgmlType variants");
+
+    let run_matrix = |label: &str, gpu: &dyn Backend| {
+        let (rows, ne, cols, nt) = (40usize, 4usize, 256usize, 3usize);
+        let mut failures = 0usize;
+        for &ty in &types {
+            let data = random_tensor(ty, ne * rows, cols, cols as u32 + ty as u32);
+            let all = Tensor { ty, cols, rows: ne * rows, data: &data, scale: 1.0 };
+            let t = Tensor { rows, data: &data[..ty.row_bytes(cols as u64) * rows], ..all };
+            let raw = |t: &Tensor| {
+                let b = gpu.alloc(t.data.len()).unwrap();
+                gpu.htod(t.data, &b, 0).unwrap();
+                GpuTensor::new(t.ty, t.rows, t.cols, b)
+            };
+            let (dt, dall) = (raw(&t), raw(&all));
+            let use_q8 = gpu.gemv_input(ty) == GemvInput::Q8_32;
+
+            // 1. dequant
+            let dq = gpu.zeros::<f32>(rows * cols).unwrap();
+            gpu.dequant(&dt, rows, dq.addr()).unwrap();
+            let got_dq = down::<f32>(gpu, &dq);
+            let mut want_dq = vec![0f32; rows * cols];
+            for (r, out) in want_dq.chunks_exact_mut(cols).enumerate() { t.row(r, out); }
+            let scale = want_dq.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+            let dq_diff = got_dq.iter().zip(&want_dq).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            if dq_diff > 1e-5 * scale {
+                eprintln!("FAIL {label} {} dequant max diff {dq_diff} vs scale {scale}", ty.name());
+                failures += 1;
+            }
+
+            // 2. gemv / gemvn / gemvq
+            let x = xs(nt * cols + 5)[5..].to_vec();
+            let dx = up(gpu, &x);
+            let want_def: Vec<Vec<f32>> = x.chunks(cols).map(|xt| {
+                let mut y = vec![0f32; rows];
+                let x_ref = if use_q8 { as_seen(ty, xt) } else { xt.to_vec() };
+                t.matvec(&x_ref, &mut y);
+                y
+            }).collect();
+            let want_xq: Vec<Vec<f32>> = x.chunks(cols).map(|xt| {
+                let mut y = vec![0f32; rows];
+                t.matvec(&as_seen(ty, xt), &mut y);
+                y
+            }).collect();
+
+            let dy = gpu.zeros::<f32>(nt * rows).unwrap();
+            gpu.gemv(&dt, dx.addr(), dy.addr()).unwrap();
+            let e_gemv = rel_l2(&down::<f32>(gpu, &dy)[..rows], &want_def[0]);
+            if e_gemv > 1e-4 {
+                eprintln!("FAIL {label} {} gemv rel err {e_gemv:.2e}", ty.name());
+                failures += 1;
+            }
+
+            gpu.gemvn(&dt, dx.addr(), cols, dy.addr(), rows, nt).unwrap();
+            let got_n = down::<f32>(gpu, &dy);
+            for k in 0..nt {
+                let e = rel_l2(&got_n[k * rows..(k + 1) * rows], &want_def[k]);
+                if e > 1e-4 {
+                    eprintln!("FAIL {label} {} gemvn tok {k} rel err {e:.2e}", ty.name());
+                    failures += 1;
+                }
+            }
+
+            let xq = gpu.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+            let dz = gpu.zeros::<f32>(nt * rows).unwrap();
+            gpu.quant_xq(dx.addr(), cols, cols, nt, xq.addr()).unwrap();
+            gpu.gemvq(&dt, dx.addr(), cols, xq.addr(), dz.addr(), rows, nt).unwrap();
+            let got_q = down::<f32>(gpu, &dz);
+            for k in 0..nt {
+                let e = rel_l2(&got_q[k * rows..(k + 1) * rows], &want_xq[k]);
+                if e > 1e-4 {
+                    eprintln!("FAIL {label} {} gemvq tok {k} rel err {e:.2e}", ty.name());
+                    failures += 1;
+                }
+            }
+
+            // 3. moe_gemv (including skipped -1 slot)
+            let ids = [0i32, -1, ne as i32 - 1];
+            let di = up(gpu, &ids);
+            let dm = gpu.zeros::<f32>(3 * rows).unwrap();
+            gpu.moe_gemv(ty, rows, cols, dall.ptr, dall.bytes() / ne, di.addr(), 3, dx.addr(), cols, 1, dm.addr(), None, 0).unwrap();
+            let got_m = down::<f32>(gpu, &dm);
+            for (k, &eid) in ids.iter().enumerate() {
+                let g = &got_m[k * rows..(k + 1) * rows];
+                if eid < 0 {
+                    if g.iter().any(|&v| v != 0.0) {
+                        eprintln!("FAIL {label} {} moe_gemv wrote skipped slot {k}", ty.name());
+                        failures += 1;
+                    }
+                    continue;
+                }
+                let mut w = vec![0f32; rows];
+                let x_ref = if use_q8 { as_seen(ty, &x[k * cols..(k + 1) * cols]) } else { x[k * cols..(k + 1) * cols].to_vec() };
+                all.expert(eid as usize, ne).matvec(&x_ref, &mut w);
+                let e = rel_l2(g, &w);
+                if e > 1e-4 {
+                    eprintln!("FAIL {label} {} moe_gemv expert {eid} rel err {e:.2e}", ty.name());
+                    failures += 1;
+                }
+            }
+
+            // 4. gemm_dense (m = 130) & tiled gemm (3 tiles, mt = 170)
+            let m = 130usize;
+            let xm = xs(m * cols);
+            let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
+            gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+            let mut wr = vec![0f32; cols];
+            let mut want_gm = vec![0f32; m * rows];
+            for r in 0..rows {
+                t.row(r, &mut wr);
+                for (i, xv) in xm.chunks(cols).enumerate() {
+                    want_gm[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16r(*a) * f16r(*b)).sum();
+                }
+            }
+            let e_gd = rel_l2(&down::<f32>(gpu, &dym), &want_gm);
+            if e_gd > 1e-3 {
+                eprintln!("FAIL {label} {} gemm_dense rel err {e_gd:.2e}", ty.name());
+                failures += 1;
+            }
+
+            let (n_x, mt) = (50usize, 170usize);
+            let xr = xs(n_x * cols);
+            let xrow: Vec<i32> = (0..mt).map(|i| ((i * 7) % n_x) as i32).collect();
+            let tiles: Vec<u64> = [(0u64, 128u64), (128, 16), (144, 26)].iter().flat_map(|&(m0, c)| [dt.ptr, m0 | (c << 32)]).collect();
+            let (dtl, dxr, drow) = (up(gpu, &tiles), up(gpu, &xr), up(gpu, &xrow));
+            let dyt = gpu.zeros::<f32>(mt * rows).unwrap();
+            gpu.gemm(ty, rows, cols, dtl.addr(), 3, dxr.addr(), cols, n_x, drow.addr(), dyt.addr(), rows, 0).unwrap();
+            let mut want_gt = vec![0f32; mt * rows];
+            for r in 0..rows {
+                t.row(r, &mut wr);
+                for (i, &xri) in xrow.iter().enumerate() {
+                    let xv = &xr[xri as usize * cols..][..cols];
+                    want_gt[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16r(*a) * f16r(*b)).sum();
+                }
+            }
+            let e_gt = rel_l2(&down::<f32>(gpu, &dyt), &want_gt);
+            if e_gt > 1e-3 {
+                eprintln!("FAIL {label} {} gemm rel err {e_gt:.2e}", ty.name());
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 0, "{label}: {failures} type matrix failures across 31 formats");
+    };
+
+    let prev = std::env::var_os("STRATA_METAL_XQ");
+    unsafe { std::env::set_var("STRATA_METAL_XQ", "1") };
+    let metal_xq = rusting_strata::backend::open(Some("metal"), 0).unwrap();
+    run_matrix("metal-xq", &*metal_xq);
+
+    unsafe { std::env::set_var("STRATA_METAL_XQ", "0") };
+    let metal_f32 = rusting_strata::backend::open(Some("metal"), 0).unwrap();
+    run_matrix("metal-f32x", &*metal_f32);
+
+    match prev {
+        Some(v) => unsafe { std::env::set_var("STRATA_METAL_XQ", v) },
+        None => unsafe { std::env::remove_var("STRATA_METAL_XQ") },
     }
 }

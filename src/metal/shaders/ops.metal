@@ -80,6 +80,7 @@ struct RmsNormArgs {
     uint64_t v_ptr;
     uint64_t kc_ptr;
     uint64_t vc_ptr;
+    uint64_t kvt_ptr;
     uint32_t x_stride;
     uint32_t out_stride;
     uint32_t n;
@@ -181,7 +182,11 @@ kernel void rms_norm_rope_kv(
     float sc = 1.0f / sqrt(block_sum(s, tid, sm) / float(a.n) + a.eps);
 
     uint h = a.n_rot / 2u;
-    float pos = float(((const device int*)a.step_ptr)[0] + int(r / a.per));
+    bool rows_mode = (a.kvt_ptr != 0ul);
+    uint tok = r / a.per;
+    float pos = float(rows_mode
+        ? ((const device int*)a.step_ptr)[2u * tok]
+        : (((const device int*)a.step_ptr)[0] + int(tok)));
     for (uint i = tid; i < h; i += 256u) {
         float sn, cs;
         float av = (x[i] * sc) * w[i];
@@ -194,15 +199,55 @@ kernel void rms_norm_rope_kv(
         o[i] = (x[i] * sc) * w[i];
     }
 
-    if (a.kc_ptr != 0ul) {
+    if (a.kc_ptr != 0ul || (rows_mode && a.v_ptr != 0ul)) {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        uint e0 = (uint(((const device int*)a.step_ptr)[0]) * a.per + r) * a.n;
-        device uint16_t* kc = (device uint16_t*)a.kc_ptr;
-        device uint16_t* vc = (device uint16_t*)a.vc_ptr;
+        const device uint64_t* kvt = (const device uint64_t*)a.kvt_ptr;
+        uint e0 = rows_mode
+            ? (uint(((const device int*)a.step_ptr)[2u * tok]) * a.per + (r % a.per)) * a.n
+            : (uint(((const device int*)a.step_ptr)[0]) * a.per + r) * a.n;
+        device uint16_t* kc = (device uint16_t*)(rows_mode ? kvt[2u * tok] : a.kc_ptr);
+        device uint16_t* vc = (device uint16_t*)(rows_mode ? kvt[2u * tok + 1u] : a.vc_ptr);
         const device float* vp = (const device float*)a.v_ptr + uint64_t(r) * uint64_t(a.n);
-        for (uint i = tid; i < a.n; i += 256u) {
-            kv_put(kc, e0 + i, a.n, o[i], FC_K_MODE);
-            kv_put(vc, e0 + i, a.n, vp[i], FC_V_MODE);
+
+        threadgroup float tqk[512];
+        threadgroup float tqv[512];
+        threadgroup float tq_red[8];
+        bool tq_k = (FC_K_MODE >= 4u);
+        bool tq_v = (FC_V_MODE >= 4u);
+        if (tq_k || tq_v) {
+            for (uint i = tid; i < a.n; i += 256u) {
+                tqk[i] = o[i];
+                tqv[i] = vp[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint g = tid >> 5u;
+            uint lane = tid & 31u;
+            if (g < a.n / 128u) {
+                uint base = g * 128u + 4u * lane;
+                if (tq_k) {
+                    float4 kv = float4(tqk[base], tqk[base + 1u], tqk[base + 2u], tqk[base + 3u]);
+                    kv = tq_wht4(kv, lane, false);
+                    tqk[base] = kv.x; tqk[base + 1u] = kv.y; tqk[base + 2u] = kv.z; tqk[base + 3u] = kv.w;
+                }
+                if (tq_v) {
+                    float4 vv = float4(tqv[base], tqv[base + 1u], tqv[base + 2u], tqv[base + 3u]);
+                    vv = tq_wht4(vv, lane, false);
+                    tqv[base] = vv.x; tqv[base + 1u] = vv.y; tqv[base + 2u] = vv.z; tqv[base + 3u] = vv.w;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint n_it = ((a.n + 255u) / 256u) * 256u;
+        uint slot = tid >> 7u;
+        for (uint i = tid; i < n_it; i += 256u) {
+            bool valid = (i < a.n);
+            float ko = valid ? (tq_k ? tqk[i] : o[i]) : 0.0f;
+            float vo = valid ? (tq_v ? tqv[i] : vp[i]) : 0.0f;
+            float sk = tq_k ? sqrt(tq_group_reduce(valid ? ko * ko : 0.0f, tid, slot, tq_red)) : 1.0f;
+            float sv = tq_v ? sqrt(tq_group_reduce(valid ? vo * vo : 0.0f, tid, slot, tq_red)) : 1.0f;
+            uint ei = e0 + min(i, a.n - 1u);
+            kv_put_ex(kc, ei, a.n, ko, sk, valid, FC_K_MODE, tid, slot, tq_red);
+            kv_put_ex(vc, ei, a.n, vo, sv, valid, FC_V_MODE, tid, slot, tq_red);
         }
     }
 }
@@ -278,12 +323,47 @@ struct KvStoreArgs {
 
 kernel void kv_store(
     constant KvStoreArgs& a [[buffer(0)]],
-    uint i [[thread_position_in_grid]])
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    if (i >= a.total) return;
-    uint e = uint(((const device int*)a.step_ptr)[0]) * a.n + i;
-    kv_put((device uint16_t*)a.kc_ptr, e, a.hd, ((const device float*)a.k_ptr)[i], FC_K_MODE);
-    kv_put((device uint16_t*)a.vc_ptr, e, a.hd, ((const device float*)a.v_ptr)[i], FC_V_MODE);
+    uint i = tgid * 256u + tid;
+    bool valid = (i < a.total);
+    uint e = uint(((const device int*)a.step_ptr)[0]) * a.n + (valid ? i : (a.total - 1u));
+    float kv = valid ? ((const device float*)a.k_ptr)[i] : 0.0f;
+    float vv = valid ? ((const device float*)a.v_ptr)[i] : 0.0f;
+
+    threadgroup float kq[256];
+    threadgroup float vq[256];
+    threadgroup float tq_red[8];
+    bool tq_k = (FC_K_MODE >= 4u);
+    bool tq_v = (FC_V_MODE >= 4u);
+    if (tq_k || tq_v) {
+        kq[tid] = kv;
+        vq[tid] = vv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((tid & 127u) < 32u) {
+            uint lane = tid & 31u;
+            uint base = (tid >> 7u) * 128u + 4u * lane;
+            if (tq_k) {
+                float4 ka = float4(kq[base], kq[base + 1u], kq[base + 2u], kq[base + 3u]);
+                ka = tq_wht4(ka, lane, false);
+                kq[base] = ka.x; kq[base + 1u] = ka.y; kq[base + 2u] = ka.z; kq[base + 3u] = ka.w;
+            }
+            if (tq_v) {
+                float4 va = float4(vq[base], vq[base + 1u], vq[base + 2u], vq[base + 3u]);
+                va = tq_wht4(va, lane, false);
+                vq[base] = va.x; vq[base + 1u] = va.y; vq[base + 2u] = va.z; vq[base + 3u] = va.w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint slot = tid >> 7u;
+    float krot = valid ? (tq_k ? kq[tid] : kv) : 0.0f;
+    float vrot = valid ? (tq_v ? vq[tid] : vv) : 0.0f;
+    float sk = tq_k ? sqrt(tq_group_reduce(krot * krot, tid, slot, tq_red)) : 1.0f;
+    float sv = tq_v ? sqrt(tq_group_reduce(vrot * vrot, tid, slot, tq_red)) : 1.0f;
+    kv_put_ex((device uint16_t*)a.kc_ptr, e, a.hd, krot, sk, valid, FC_K_MODE, tid, slot, tq_red);
+    kv_put_ex((device uint16_t*)a.vc_ptr, e, a.hd, vrot, sv, valid, FC_V_MODE, tid, slot, tq_red);
 }
 
 struct VecPairArgs {

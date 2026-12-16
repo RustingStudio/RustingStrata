@@ -41,6 +41,7 @@ pub struct Metal {
     margin: AtomicUsize,
     err_buf: Buf,
     err_ptr: usize,
+    iq_tab: Buf,
     stalled: AtomicBool,
     kv_k_mode: u32,
     kv_v_mode: u32,
@@ -69,6 +70,9 @@ impl Metal {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         let (err_buf, err_raw) = residency.alloc_raw_retained(16)?;
         unsafe { std::ptr::write_bytes(err_raw, 0, 16); }
+        let (tab_bytes, _) = crate::vulkan::iq_tables();
+        let (iq_tab, tab_raw) = residency.alloc_raw_retained(tab_bytes.len())?;
+        unsafe { std::ptr::copy_nonoverlapping(tab_bytes.as_ptr(), tab_raw, tab_bytes.len()); }
         crate::say!(
             "metal device 0: {} (unified memory, recommendedWorkingSet {} MiB, maxBuffer {} MiB, maxThreadgroupMem {} B)",
             name,
@@ -86,6 +90,7 @@ impl Metal {
             margin: AtomicUsize::new(0),
             err_buf,
             err_ptr: err_raw as usize,
+            iq_tab,
             stalled: AtomicBool::new(false),
             kv_k_mode,
             kv_v_mode,
@@ -183,11 +188,34 @@ impl Metal {
             GgmlType::F32 => Ok(0),
             GgmlType::F16 => Ok(1),
             GgmlType::Q4_0 => Ok(2),
+            GgmlType::Q4_1 => Ok(3),
+            GgmlType::Q5_0 => Ok(6),
+            GgmlType::Q5_1 => Ok(7),
             GgmlType::Q8_0 => Ok(8),
+            GgmlType::Q2K => Ok(10),
+            GgmlType::Q3K => Ok(11),
             GgmlType::Q4K => Ok(12),
             GgmlType::Q5K => Ok(13),
             GgmlType::Q6K => Ok(14),
+            GgmlType::IQ2XXS => Ok(16),
+            GgmlType::IQ2XS => Ok(17),
+            GgmlType::IQ3XXS => Ok(18),
+            GgmlType::IQ1S => Ok(19),
+            GgmlType::IQ4NL => Ok(20),
+            GgmlType::IQ3S => Ok(21),
+            GgmlType::IQ2S => Ok(22),
+            GgmlType::IQ4XS => Ok(23),
+            GgmlType::IQ1M => Ok(29),
             GgmlType::BF16 => Ok(30),
+            GgmlType::TQ1_0 => Ok(34),
+            GgmlType::TQ2_0 => Ok(35),
+            GgmlType::NVFP4 => Ok(40),
+            GgmlType::Q2_0 => Ok(42),
+            GgmlType::F8E4M3 => Ok(43),
+            GgmlType::PTQ1_0 => Ok(143),
+            GgmlType::TQ2T => Ok(144),
+            GgmlType::TQK6 => Ok(145),
+            GgmlType::TQK7 => Ok(146),
             _ => anyhow::bail!("metal: {} kernel is not yet implemented", ty.name()),
         }
     }
@@ -229,6 +257,7 @@ impl Metal {
             y_ptr: u64,
             w2_ptr: u64,
             y2_ptr: u64,
+            tab_ptr: u64,
             x_stride: u32,
             y_stride: u32,
             y2_stride: u32,
@@ -270,6 +299,7 @@ impl Metal {
                     y_ptr: ya_off,
                     w2_ptr,
                     y2_ptr: yb_off,
+                    tab_ptr: self.iq_tab.addr(),
                     x_stride: cols as u32,
                     y_stride: ya_stride as u32,
                     y2_stride: yb_stride as u32,
@@ -307,6 +337,7 @@ impl Metal {
                     y_ptr: ya_off,
                     w2_ptr,
                     y2_ptr: yb_off,
+                    tab_ptr: self.iq_tab.addr(),
                     x_stride: x_stride as u32,
                     y_stride: ya_stride as u32,
                     y2_stride: yb_stride as u32,
@@ -362,6 +393,7 @@ impl Metal {
             v_ptr: u64,
             kc_ptr: u64,
             vc_ptr: u64,
+            kvt_ptr: u64,
             x_stride: u32,
             out_stride: u32,
             n: u32,
@@ -381,6 +413,7 @@ impl Metal {
             v_ptr: 0,
             kc_ptr: 0,
             vc_ptr: 0,
+            kvt_ptr: 0,
             x_stride: x_stride as u32,
             out_stride: out_stride as u32,
             n: n as u32,
@@ -391,6 +424,75 @@ impl Metal {
             ts_lo: 0.0,
         };
         self.dispatch_builtin("ops", "rms_norm_q", &[], struct_bytes(&args), [rows, 1, 1], [256, 1, 1], 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_rms_norm_rope_kv(
+        &self,
+        x: u64,
+        x_stride: usize,
+        w: u64,
+        out: u64,
+        n: usize,
+        rows: usize,
+        eps: f32,
+        per: usize,
+        n_rot: usize,
+        step: u64,
+        base: f32,
+        v: u64,
+        kc: u64,
+        vc: u64,
+        kvt: u64,
+    ) -> anyhow::Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let has_kv = kc != 0 || (kvt != 0 && v != 0);
+        if has_kv {
+            let qkv = self.kv_k_mode > 0 || self.kv_v_mode > 0;
+            let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
+            ensure!(!qkv || n % 32 == 0, "metal: quantized KV cache requires head_dim % 32 == 0 (got {n})");
+            ensure!(!turbo || n % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {n})");
+        }
+        let ts = (f64::from(base)).powf(-2.0 / n_rot as f64);
+        let (ts_hi, ts_lo) = split_f64(ts);
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RmsNormArgs {
+            x_ptr: u64, w_ptr: u64, o_ptr: u64, q_ptr: u64, res_ptr: u64, step_ptr: u64,
+            v_ptr: u64, kc_ptr: u64, vc_ptr: u64, kvt_ptr: u64, x_stride: u32, out_stride: u32, n: u32,
+            per: u32, n_rot: u32, eps: f32, ts_hi: f32, ts_lo: f32,
+        }
+        let args = RmsNormArgs {
+            x_ptr: x,
+            w_ptr: w,
+            o_ptr: out,
+            q_ptr: 0,
+            res_ptr: 0,
+            step_ptr: step,
+            v_ptr: v,
+            kc_ptr: kc,
+            vc_ptr: vc,
+            kvt_ptr: kvt,
+            x_stride: x_stride as u32,
+            out_stride: n as u32,
+            n: n as u32,
+            per: per as u32,
+            n_rot: n_rot as u32,
+            eps,
+            ts_hi,
+            ts_lo,
+        };
+        self.dispatch_builtin(
+            "ops",
+            "rms_norm_rope_kv",
+            &[MetalConst::U32(1, self.kv_k_mode), MetalConst::U32(2, self.kv_v_mode)],
+            struct_bytes(&args),
+            [rows, 1, 1],
+            [256, 1, 1],
+            0,
+        )
     }
 
     fn dispatch_quant_xq_ex(
@@ -446,17 +548,21 @@ impl Metal {
         sst: usize,
         sink: u64,
         win: usize,
+        kvt: u64,
+        splits: usize,
     ) -> anyhow::Result<()> {
         if nt == 0 {
             return Ok(());
         }
         ensure!(matches!(hd, 64 | 128 | 256 | 512), "metal: attn_decode hd={hd} unsupported");
+        let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
+        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
         let per = hd / 32;
         let g = [4usize, 2, 1]
             .into_iter()
             .find(|&g| (nh / nkv) % g == 0 && g * per <= 16)
             .unwrap_or(1);
-        let pz = nh * ATT_SPLITS * (hd + 2);
+        let pz = nh * splits * (hd + 2);
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -484,7 +590,7 @@ impl Metal {
             part_ptr: part,
             step_ptr: step,
             sel_ptr: sel,
-            kvt_ptr: 0,
+            kvt_ptr: kvt,
             sst: sst as u32,
             nh: nh as u32,
             nkv: nkv as u32,
@@ -494,12 +600,13 @@ impl Metal {
             nt: nt as u32,
             win: win as i32,
         };
+        let dec_lib = if self.kv_k_mode >= 4 { "attn" } else { "attn_dec" };
 
         self.batch(&mut || {
             if gq_min != 0 {
                 let smem = 8 * hd * 4;
                 self.dispatch_builtin(
-                    "attn_dec",
+                    dec_lib,
                     "attn_decode_op",
                     &[
                         MetalConst::U32(0, per as u32),
@@ -517,7 +624,7 @@ impl Metal {
             if gq_min != i32::MAX {
                 let smem = 8 * hd * 4;
                 self.dispatch_builtin(
-                    "attn_dec",
+                    dec_lib,
                     "attn_decode_op",
                     &[
                         MetalConst::U32(0, per as u32),
@@ -527,7 +634,7 @@ impl Metal {
                         MetalConst::U32(4, self.kv_v_mode),
                     ],
                     struct_bytes(&dargs),
-                    [(nh / g) * nt, ATT_SPLITS, 1],
+                    [(nh / g) * nt, splits, 1],
                     [256, 1, 1],
                     smem,
                 )?;
@@ -557,11 +664,19 @@ impl Metal {
             xq_ptr: xq,
             sink_ptr: sink,
             hd: hd as u32,
-            ns: ATT_SPLITS as u32,
+            ns: splits as u32,
             ns1: ATT_SPLITS_1 as u32,
             gq_min,
         };
-        self.dispatch_builtin("attn", "attn_merge_op", &[], struct_bytes(&margs), [nh, 1, nt], [256, 1, 1], 0)
+        self.dispatch_builtin(
+            "attn",
+            "attn_merge_op",
+            &[MetalConst::U32(4, self.kv_v_mode)],
+            struct_bytes(&margs),
+            [nh, 1, nt],
+            [256, 1, 1],
+            0,
+        )
     }
 
     pub fn clear_pipeline_cache(&self) {
@@ -877,6 +992,7 @@ impl Backend for Metal {
             x_ptr: u64,
             xrow_ptr: u64,
             y_ptr: u64,
+            tab_ptr: u64,
             rows: u32,
             cols: u32,
             n_m: u32,
@@ -891,6 +1007,7 @@ impl Backend for Metal {
             x_ptr: x,
             xrow_ptr: xrow,
             y_ptr: y,
+            tab_ptr: self.iq_tab.addr(),
             rows: rows as u32,
             cols: cols as u32,
             n_m: 0,
@@ -925,6 +1042,7 @@ impl Backend for Metal {
                 x_ptr: u64,
                 xrow_ptr: u64,
                 y_ptr: u64,
+                tab_ptr: u64,
                 rows: u32,
                 cols: u32,
                 n_m: u32,
@@ -939,6 +1057,7 @@ impl Backend for Metal {
                 x_ptr: x,
                 xrow_ptr: 0,
                 y_ptr: y,
+                tab_ptr: self.iq_tab.addr(),
                 rows: w.rows as u32,
                 cols: w.cols as u32,
                 n_m: n as u32,
@@ -1021,6 +1140,7 @@ impl Backend for Metal {
             xd_ptr: u64,
             y_ptr: u64,
             y2_off: i64,
+            tab_ptr: u64,
             x_stride: u32,
             rows: u32,
             cols: u32,
@@ -1055,6 +1175,7 @@ impl Backend for Metal {
                 xd_ptr: 0,
                 y_ptr: y,
                 y2_off,
+                tab_ptr: self.iq_tab.addr(),
                 x_stride: x_stride as u32,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -1080,6 +1201,7 @@ impl Backend for Metal {
                 xd_ptr: xq_buf + (nt_x * cols) as u64,
                 y_ptr: y,
                 y2_off,
+                tab_ptr: self.iq_tab.addr(),
                 x_stride: cols as u32,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -1105,6 +1227,7 @@ impl Backend for Metal {
                 xd_ptr: 0,
                 y_ptr: y,
                 y2_off,
+                tab_ptr: self.iq_tab.addr(),
                 x_stride: x_stride as u32,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -1132,8 +1255,8 @@ impl Backend for Metal {
         ensure!(w.cols % align_req == 0, "metal: dequant {} cols {} must be a multiple of {align_req}", w.ty.name(), w.cols);
         #[repr(C)]
         #[derive(Clone, Copy)]
-        struct DequantArgs { w_ptr: u64, o_ptr: u64, cols: u32, sc: f32 }
-        let args = DequantArgs { w_ptr: w.ptr, o_ptr: out, cols: w.cols as u32, sc: w.scale };
+        struct DequantArgs { w_ptr: u64, o_ptr: u64, tab_ptr: u64, cols: u32, sc: f32 }
+        let args = DequantArgs { w_ptr: w.ptr, o_ptr: out, tab_ptr: self.iq_tab.addr(), cols: w.cols as u32, sc: w.scale };
         self.dispatch_builtin("deq", "dequant_rows", &[MetalConst::U32(0, ty_id)], struct_bytes(&args), [rows, 1, 1], [256, 1, 1], 0)
     }
 
@@ -1198,50 +1321,24 @@ impl Backend for Metal {
     }
 
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
-        self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
+        self.dispatch_rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0, 0)
     }
 
     fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
-        if rows == 0 {
-            return Ok(());
-        }
-        let ts = (f64::from(base)).powf(-2.0 / n_rot as f64);
-        let (ts_hi, ts_lo) = split_f64(ts);
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RmsNormArgs {
-            x_ptr: u64, w_ptr: u64, o_ptr: u64, q_ptr: u64, res_ptr: u64, step_ptr: u64,
-            v_ptr: u64, kc_ptr: u64, vc_ptr: u64, x_stride: u32, out_stride: u32, n: u32,
-            per: u32, n_rot: u32, eps: f32, ts_hi: f32, ts_lo: f32,
-        }
-        let args = RmsNormArgs {
-            x_ptr: x,
-            w_ptr: w,
-            o_ptr: out,
-            q_ptr: 0,
-            res_ptr: 0,
-            step_ptr: step,
-            v_ptr: v,
-            kc_ptr: kc,
-            vc_ptr: vc,
-            x_stride: x_stride as u32,
-            out_stride: n as u32,
-            n: n as u32,
-            per: per as u32,
-            n_rot: n_rot as u32,
-            eps,
-            ts_hi,
-            ts_lo,
-        };
-        self.dispatch_builtin(
-            "ops",
-            "rms_norm_rope_kv",
-            &[MetalConst::U32(1, self.kv_k_mode), MetalConst::U32(2, self.kv_v_mode)],
-            struct_bytes(&args),
-            [rows, 1, 1],
-            [256, 1, 1],
-            0,
-        )
+        self.dispatch_rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, v, kc, vc, 0)
+    }
+
+    fn kv_rows(&self) -> bool {
+        true
+    }
+
+    fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize, hd: usize, eps: f32, n_rot: usize, step: u64, base: f32, v: u64, kvt: u64, nt: usize) -> anyhow::Result<()> {
+        self.dispatch_rms_norm_rope_kv(q, q_stride, qw, qo, hd, nt * nh, eps, nh, n_rot, step, base, 0, 0, 0, kvt)?;
+        self.dispatch_rms_norm_rope_kv(k, hd, kw, ko, hd, nt * nkv, eps, nkv, n_rot, step, base, v, 0, 0, kvt)
+    }
+
+    fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
+        self.dispatch_attn_decode_full(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
@@ -1588,6 +1685,8 @@ impl Backend for Metal {
         if t == 0 || nh == 0 {
             return Ok(());
         }
+        let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
+        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
         let func_opt = match hd {
             64 => Some("attn_prefill_hd64"),
             128 => Some("attn_prefill_hd128"),
@@ -1656,7 +1755,7 @@ impl Backend for Metal {
             let oi = out + (i * q_stride * 4) as u64;
             self.dispatch_attn_decode_full(
                 qi, kc, vc, qgi, oi, part_buf, step_buf + (i * 8) as u64,
-                nh, nkv, hd, scale, att_gqa_min(), 1, 0, 0, 0, sink, win,
+                nh, nkv, hd, scale, att_gqa_min(), 1, 0, 0, 0, sink, win, 0, ATT_SPLITS,
             )?;
         }
         Ok(())
@@ -1730,6 +1829,10 @@ impl Backend for Metal {
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         let total = n * t;
         if total == 0 { return Ok(()); }
+        let qkv = self.kv_k_mode > 0 || self.kv_v_mode > 0;
+        let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
+        ensure!(!qkv || (hd % 32 == 0 && n % hd == 0), "metal: quantized KV requires hd % 32 == 0 and n % hd == 0 (got n={n}, hd={hd})");
+        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct KvStoreArgs { k_ptr: u64, v_ptr: u64, kc_ptr: u64, vc_ptr: u64, step_ptr: u64, n: u32, total: u32, hd: u32 }
@@ -1746,12 +1849,12 @@ impl Backend for Metal {
     }
 
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.dispatch_attn_decode_full(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win)
+        self.dispatch_attn_decode_full(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS)
     }
 
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let q_out = if self.force_xq { xq } else { 0 };
-        self.dispatch_attn_decode_full(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, q_out, sel, sst, sink, win)?;
+        self.dispatch_attn_decode_full(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, q_out, sel, sst, sink, win, 0, ATT_SPLITS)?;
         Ok(q_out)
     }
 

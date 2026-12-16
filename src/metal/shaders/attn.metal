@@ -93,9 +93,30 @@ inline void attn_decode_impl(
     const device float* q = (const device float*)a.q_ptr + qo + uint64_t(h0) * HD;
 
     float q_reg[G * PER];
-    for (uint i = 0u; i < G; ++i) {
-        const device float* qi = q + uint64_t(i) * HD + lane * PER;
-        for (uint d = 0u; d < PER; ++d) q_reg[i * PER + d] = qi[d];
+    if (FC_K_MODE >= 4u && HD >= 128u) {
+        for (uint i = tid; i < G * HD; i += 256u) sq[i] = q[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr uint NG = (HD >= 128u) ? (HD / 128u) : 1u;
+        for (uint i = 0u; i < G; ++i) {
+            for (uint gg = 0u; gg < NG; ++gg) {
+                if (w == (i * NG + gg) % 8u) {
+                    uint base = i * HD + gg * 128u + 4u * lane;
+                    float4 qv = float4(sq[base], sq[base + 1u], sq[base + 2u], sq[base + 3u]);
+                    qv = tq_wht4(qv, lane, false);
+                    sq[base] = qv.x; sq[base + 1u] = qv.y; sq[base + 2u] = qv.z; sq[base + 3u] = qv.w;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0u; i < G; ++i) {
+            for (uint d = 0u; d < PER; ++d) q_reg[i * PER + d] = sq[i * HD + lane * PER + d];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (uint i = 0u; i < G; ++i) {
+            const device float* qi = q + uint64_t(i) * HD + lane * PER;
+            for (uint d = 0u; d < PER; ++d) q_reg[i * PER + d] = qi[d];
+        }
     }
 
     float acc[G * PER];
@@ -304,21 +325,55 @@ kernel void attn_merge_op(
 
     uint nt = grid_dim.z;
     uint n_total = nh * hd;
-    for (uint d = tid; d < hd; d += 256u) {
-        float o = 0.0f;
-        for (uint s = 0u; s < ns; ++s) o = fma(part[pp + s * (hd + 2u) + d], ws[s], o);
-        float ro = o / L;
-        float gate = (a.qg_ptr != 0ul) ? sigmoid(qg[(uint64_t(z) * uint64_t(nh) + h) * 2ul * hd + hd + d]) : 1.0f;
-        float v = ro * gate;
-        uint64_t out_i = (uint64_t(z) * uint64_t(nh) + h) * hd + d;
-        out[out_i] = v;
-        if (a.xq_ptr != 0ul) {
-            float mx = warp_max_val(abs(v));
-            float id = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
-            ((device int8_t*)a.xq_ptr)[out_i] = int8_t(int(rint(v * id)));
-            if ((lane & 31u) == 0u) {
-                device float* xd = (device float*)((device uint8_t*)a.xq_ptr + uint64_t(nt) * uint64_t(n_total));
-                xd[out_i >> 5] = mx / 127.0f;
+    if (FC_V_MODE >= 4u) {
+        threadgroup float ro_s[512];
+        for (uint d = tid; d < hd; d += 256u) {
+            float o = 0.0f;
+            for (uint s = 0u; s < ns; ++s) o = fma(part[pp + s * (hd + 2u) + d], ws[s], o);
+            ro_s[d] = o / L;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0u; g < hd / 128u; ++g) {
+            if (tid < 32u) {
+                uint base = g * 128u + 4u * tid;
+                float4 vv = float4(ro_s[base], ro_s[base + 1u], ro_s[base + 2u], ro_s[base + 3u]);
+                vv = tq_wht4(vv, tid, true);
+                ro_s[base] = vv.x; ro_s[base + 1u] = vv.y; ro_s[base + 2u] = vv.z; ro_s[base + 3u] = vv.w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = tid; d < hd; d += 256u) {
+            float gate = (a.qg_ptr != 0ul) ? sigmoid(qg[(uint64_t(z) * uint64_t(nh) + h) * 2ul * hd + hd + d]) : 1.0f;
+            float v = ro_s[d] * gate;
+            uint64_t out_i = (uint64_t(z) * uint64_t(nh) + h) * hd + d;
+            out[out_i] = v;
+            if (a.xq_ptr != 0ul) {
+                float mx = warp_max_val(abs(v));
+                float id = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                ((device int8_t*)a.xq_ptr)[out_i] = int8_t(int(rint(v * id)));
+                if ((lane & 31u) == 0u) {
+                    device float* xd = (device float*)((device uint8_t*)a.xq_ptr + uint64_t(nt) * uint64_t(n_total));
+                    xd[out_i >> 5] = mx / 127.0f;
+                }
+            }
+        }
+    } else {
+        for (uint d = tid; d < hd; d += 256u) {
+            float o = 0.0f;
+            for (uint s = 0u; s < ns; ++s) o = fma(part[pp + s * (hd + 2u) + d], ws[s], o);
+            float ro = o / L;
+            float gate = (a.qg_ptr != 0ul) ? sigmoid(qg[(uint64_t(z) * uint64_t(nh) + h) * 2ul * hd + hd + d]) : 1.0f;
+            float v = ro * gate;
+            uint64_t out_i = (uint64_t(z) * uint64_t(nh) + h) * hd + d;
+            out[out_i] = v;
+            if (a.xq_ptr != 0ul) {
+                float mx = warp_max_val(abs(v));
+                float id = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+                ((device int8_t*)a.xq_ptr)[out_i] = int8_t(int(rint(v * id)));
+                if ((lane & 31u) == 0u) {
+                    device float* xd = (device float*)((device uint8_t*)a.xq_ptr + uint64_t(nt) * uint64_t(n_total));
+                    xd[out_i >> 5] = mx / 127.0f;
+                }
             }
         }
     }
@@ -392,14 +447,37 @@ inline void attn_prefill_impl(
 
     float ninf = as_type<float>(0xff800000u);
 
-    // Load Q[q0..q0+cur_q, h, 0..HD] into Qs[16 * HD]
-    for (uint i = tid; i < BQ * HD; i += 128u) {
-        uint r = i / HD;
-        uint d = i - r * HD;
-        if (r < cur_q) {
-            Qs[i] = half(Q[(uint64_t(q0 + r) * uint64_t(a.nh) + h) * HD + d]);
-        } else {
-            Qs[i] = half(0.0h);
+    // Load Q[q0..q0+cur_q, h, 0..HD] into Qs[16 * HD] (with WHT forward rotation when FC_K_MODE >= 4)
+    if (FC_K_MODE >= 4u && HD >= 128u) {
+        constexpr uint NG = (HD >= 128u) ? (HD / 128u) : 1u;
+        for (uint idx = w; idx < BQ * NG; idx += 4u) {
+            uint r = idx / NG;
+            uint gg = idx - r * NG;
+            uint d0 = gg * 128u + 4u * lane;
+            uint dst = r * HD + d0;
+            if (r < cur_q) {
+                const device float4* qp = (const device float4*)(Q + (uint64_t(q0 + r) * uint64_t(a.nh) + h) * HD + d0);
+                float4 qv = tq_wht4(qp[0], lane, false);
+                Qs[dst + 0u] = half(qv.x);
+                Qs[dst + 1u] = half(qv.y);
+                Qs[dst + 2u] = half(qv.z);
+                Qs[dst + 3u] = half(qv.w);
+            } else {
+                Qs[dst + 0u] = half(0.0h);
+                Qs[dst + 1u] = half(0.0h);
+                Qs[dst + 2u] = half(0.0h);
+                Qs[dst + 3u] = half(0.0h);
+            }
+        }
+    } else {
+        for (uint i = tid; i < BQ * HD; i += 128u) {
+            uint r = i / HD;
+            uint d = i - r * HD;
+            if (r < cur_q) {
+                Qs[i] = half(Q[(uint64_t(q0 + r) * uint64_t(a.nh) + h) * HD + d]);
+            } else {
+                Qs[i] = half(0.0h);
+            }
         }
     }
     if (tid < BQ) {
@@ -550,32 +628,81 @@ inline void attn_prefill_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Epilogue: sink, normalize by l_s[r], optional Q-gate sigmoid, store to OUT
+    // Epilogue: sink, normalize by l_s[r], optional TurboQuant V inverse-WHT, optional Q-gate sigmoid, store to OUT
     float sk = (a.sink_ptr != 0ul) ? SINK[h] : ninf;
-    for (uint mi = 0u; mi < 2u; mi++) {
-        for (uint ni = 0u; ni < N_DT; ni++) {
-            uint d_col = w * D_SG + ni * 8u;
-            for (uint st = 0u; st < 2u; st++) {
-                uint e = lane + st * 32u;
-                uint r = mi * 8u + (e >> 3);
-                uint d = d_col + (e & 7u);
-                if (r < cur_q) {
-                    uint qr = q0 + r;
-                    float mr = m_s[r];
-                    float lr = l_s[r];
-                    float o_val = o_reg[(mi * N_DT + ni) * 2u + st];
-                    if (a.sink_ptr != 0ul) {
-                        float mn = max(mr, sk);
-                        float cs = expf_(mr - mn);
-                        lr = fma(lr, cs, expf_(sk - mn));
-                        o_val *= cs;
+    if (FC_V_MODE >= 4u && HD >= 128u) {
+        for (uint mi = 0u; mi < 2u; mi++) {
+            for (uint ni = 0u; ni < N_DT; ni++) {
+                uint d_col = w * D_SG + ni * 8u;
+                for (uint st = 0u; st < 2u; st++) {
+                    uint e = lane + st * 32u;
+                    uint r = mi * 8u + (e >> 3);
+                    uint d = d_col + (e & 7u);
+                    if (r < cur_q) {
+                        float mr = m_s[r];
+                        float lr = l_s[r];
+                        float o_val = o_reg[(mi * N_DT + ni) * 2u + st];
+                        if (a.sink_ptr != 0ul) {
+                            float mn = max(mr, sk);
+                            float cs = expf_(mr - mn);
+                            lr = fma(lr, cs, expf_(sk - mn));
+                            o_val *= cs;
+                        }
+                        float ro = (lr > 0.0f) ? (o_val / lr) : 0.0f;
+                        Qs[r * HD + d] = half(ro);
                     }
-                    float ro = (lr > 0.0f) ? (o_val / lr) : 0.0f;
-                    if (a.qg_ptr != 0ul) {
-                        float gval = QG[(uint64_t(qr) * uint64_t(a.nh) + h) * 2ul * HD + HD + d];
-                        ro *= sigmoid(gval);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr uint NG = (HD >= 128u) ? (HD / 128u) : 1u;
+        for (uint idx = w; idx < cur_q * NG; idx += 4u) {
+            uint r = idx / NG;
+            uint gg = idx - r * NG;
+            uint d0 = gg * 128u + 4u * lane;
+            uint src = r * HD + d0;
+            float4 ov = float4(float(Qs[src + 0u]), float(Qs[src + 1u]), float(Qs[src + 2u]), float(Qs[src + 3u]));
+            ov = tq_wht4(ov, lane, true);
+            uint qr = q0 + r;
+            uint64_t out_base = (uint64_t(qr) * uint64_t(a.nh) + h) * HD + d0;
+            if (a.qg_ptr != 0ul) {
+                uint64_t qg_base = (uint64_t(qr) * uint64_t(a.nh) + h) * 2ul * HD + HD + d0;
+                ov.x *= sigmoid(QG[qg_base + 0u]);
+                ov.y *= sigmoid(QG[qg_base + 1u]);
+                ov.z *= sigmoid(QG[qg_base + 2u]);
+                ov.w *= sigmoid(QG[qg_base + 3u]);
+            }
+            OUT[out_base + 0u] = ov.x;
+            OUT[out_base + 1u] = ov.y;
+            OUT[out_base + 2u] = ov.z;
+            OUT[out_base + 3u] = ov.w;
+        }
+    } else {
+        for (uint mi = 0u; mi < 2u; mi++) {
+            for (uint ni = 0u; ni < N_DT; ni++) {
+                uint d_col = w * D_SG + ni * 8u;
+                for (uint st = 0u; st < 2u; st++) {
+                    uint e = lane + st * 32u;
+                    uint r = mi * 8u + (e >> 3);
+                    uint d = d_col + (e & 7u);
+                    if (r < cur_q) {
+                        uint qr = q0 + r;
+                        float mr = m_s[r];
+                        float lr = l_s[r];
+                        float o_val = o_reg[(mi * N_DT + ni) * 2u + st];
+                        if (a.sink_ptr != 0ul) {
+                            float mn = max(mr, sk);
+                            float cs = expf_(mr - mn);
+                            lr = fma(lr, cs, expf_(sk - mn));
+                            o_val *= cs;
+                        }
+                        float ro = (lr > 0.0f) ? (o_val / lr) : 0.0f;
+                        if (a.qg_ptr != 0ul) {
+                            float gval = QG[(uint64_t(qr) * uint64_t(a.nh) + h) * 2ul * HD + HD + d];
+                            ro *= sigmoid(gval);
+                        }
+                        OUT[(uint64_t(qr) * uint64_t(a.nh) + h) * HD + d] = ro;
                     }
-                    OUT[(uint64_t(qr) * uint64_t(a.nh) + h) * HD + d] = ro;
                 }
             }
         }
