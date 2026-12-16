@@ -88,10 +88,16 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
 mod arena;
+mod dense_stream;
 mod host_share;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
+
+pub use dense_stream::{DenseStreamBudget, DenseStreamStats, WeightStreamConfig, WeightStreamMode};
+use dense_stream::{DenseStream, SlotState, StreamHealth};
+#[cfg(test)]
+use dense_stream::StreamFault;
 
 use host_share::{HOST_BLOCKS, HostShare};
 
@@ -961,6 +967,67 @@ pub struct GpuModel<'a> {
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
+    /// Dense layer streaming state when `--resident-layers N < n_layer`.
+    stream: Option<DenseStream>,
+}
+
+impl Drop for GpuModel<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            // Drain all outstanding async copy and compute queues before unpinning or dropping
+            // packed host buffers and device staging allocations. sync_freed drains every queue
+            // even if copy_join fails; neither the slab nor backend may be dropped if it fails.
+            let join = self.gpu.copy_join();
+            if self.gpu.sync_freed().is_err() {
+                // Keep the failure path free of formatting/panicking I/O: unwinding Drop would
+                // release the buffers whose DMA completion we cannot prove.
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"dense streaming: final GPU drain failed; terminating before DMA buffers can be released\n",
+                );
+                std::process::abort();
+            }
+            if let Err(e) = join {
+                eprintln!("dense streaming: copy_join failed ({e:#}); all GPU queues were drained by sync_freed");
+            }
+            stream.mark_all_slots_idle();
+            if stream.host_pinned {
+                self.gpu.unpin_host(stream.host_slab.as_slice());
+                stream.host_pinned = false;
+            }
+        }
+    }
+}
+
+pub(super) fn dense_hadamard_extra_width(c: &crate::config::ModelConfig) -> anyhow::Result<usize> {
+    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner]
+        .into_iter()
+        .filter(|&w| w != 0 && w != c.n_embd)
+        .collect();
+    anyhow::ensure!(
+        wide.iter().all(|&w| w == wide[0]),
+        "a rotated (prism.hadamard) dense file runs on the GPU with at most one attention and ssm_out width besides n_embd"
+    );
+    Ok(wide.first().copied().unwrap_or(c.n_embd))
+}
+
+pub(super) fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str, usize)> {
+    let nv = c.ssm_dt_rank;
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    let kv = c.n_head_kv * c.head_dim;
+    let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
+    let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
+    let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
+    let att_dim = (c.n_head * c.head_dim).max(df_q);
+    vec![
+        ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
+        ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
+        ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
+        ("ge", ff), ("ue", ff), ("ye", ke * c.n_embd), ("shg", c.n_ff_shexp), ("shu", c.n_ff_shexp),
+        ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
+        ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
+        ("oq", c.ssm_d_inner * 9 / 32),
+    ]
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -1127,6 +1194,34 @@ impl<'a> GpuModel<'a> {
         Ok(acc)
     }
 
+    /// Estimate VRAM and owned host RAM for a single-GPU dense load with explicit `WeightStreamConfig`.
+    pub fn stream_budget(m: &Model<'_>, gpu: &dyn Backend, ctx: usize, chunk: usize, resident_layers: usize, vram_margin: usize, config: WeightStreamConfig) -> anyhow::Result<DenseStreamBudget> {
+        dense_stream::compute_budget(m, gpu, ctx, chunk, resident_layers, vram_margin, config)
+    }
+
+    /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
+    pub fn stream_stats(&self) -> Option<DenseStreamStats> {
+        self.stream.as_ref().map(|s| s.stats(self.m.cfg.n_layer))
+    }
+
+    /// Single-device load with explicit resident dense layer count `resident_layers` (`0..=n_layer`) using sync streaming.
+    /// When `resident_layers == n_layer`, validates the dense budget and keeps default resident execution.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_with_resident_layers(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, resident_layers: usize, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_with_stream_config(m, gpu, ctx, chunk, vram_margin, k, resident_layers, WeightStreamConfig::sync(), host_cap)
+    }
+
+    /// Single-device load with explicit resident dense layer count `resident_layers` and `WeightStreamConfig`.
+    /// Rejects invalid combinations and unsupported async backend capabilities without silent fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_stream_config(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, resident_layers: usize, stream_config: WeightStreamConfig, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+        dense_stream::validate_resident_layers(m, resident_layers)?;
+        stream_config.validate()?;
+        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
+        Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1, None, snap, Some((resident_layers, stream_config)), host_cap)
+    }
+
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
         Self::load_part_snap(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, std::env::var_os("STRATA_SPEC_SNAP").is_some())
     }
@@ -1134,6 +1229,12 @@ impl<'a> GpuModel<'a> {
     /// `load_part` with the verify snapshots of n-gram drafts on or off (`snap`) instead of `STRATA_SPEC_SNAP`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_part_snap(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, snap, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_part_with_stream(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, snap: bool, stream_spec: Option<(usize, WeightStreamConfig)>, host_cap: Option<u64>) -> anyhow::Result<GpuModel<'a>> {
+        let stream_resident = stream_spec.map(|(res, _)| res);
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         if m.cfg.arch == "minicpm5_moe" {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
@@ -1150,6 +1251,18 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        if let Some((res, cfg)) = stream_spec {
+            dense_stream::validate_streaming_config(m, range.clone(), ns, k, snap, res)?;
+            let cap = dense_stream::validate_backend_capability(&*gpu, cfg)?;
+            if cfg.mode == WeightStreamMode::Async && !cap.has_copy_queue_overlap() && res < c.n_layer {
+                crate::say!(
+                    "dense streaming: async mode on {} ({}) uses single-queue GPU-ordered submission ({}); no dedicated hardware transfer queue on this device (per-layer CPU sync avoided, device copy/compute share one queue)",
+                    gpu.name(),
+                    gpu.device(),
+                    cap.as_str()
+                );
+            }
+        }
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
@@ -1171,8 +1284,37 @@ impl<'a> GpuModel<'a> {
             }
             _ => chunk,
         };
+        let (free0, total0) = gpu.mem_info()?;
+        let stream_budget = match stream_spec {
+            Some((res, cfg)) => {
+                let b = dense_stream::compute_budget(m, &*gpu, ctx, chunk, res, vram_margin, cfg)?;
+                if let Some(cap) = host_cap {
+                    let owned = b.total_host_bytes(m.ram_estimate(), gpu.name())?;
+                    ensure!(u64::try_from(owned)? <= cap, "dense streaming needs at least {owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
+                }
+                if res < c.n_layer {
+                    b.log(m.ram_estimate(), gpu.name(), free0, total0);
+                }
+                dense_stream::check_vram_budget(free0, total0, b.required_vram()?, ctx, chunk.min(ctx), res, c.n_layer, "pre-load")?;
+                Some(b)
+            }
+            None => None,
+        };
+        let (dense_stream, stream_tensors) = match stream_spec.filter(|&(res, _)| res < c.n_layer) {
+            Some((res, cfg)) => {
+                let (ds, map) = dense_stream::build_dense_stream(m, &*gpu, res, cfg)?;
+                (Some(ds), map)
+            }
+            None => (None, HashMap::new()),
+        };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
+            if let Some(gt) = stream_tensors.get(&(il, s)) {
+                return Ok(gt.clone());
+            }
+            if stream_resident.filter(|&res| res < c.n_layer).is_some_and(|res| il >= res) {
+                anyhow::bail!("dense layer streaming: unexpected tensor blk.{il}.{s} not in stream layout");
+            }
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
             if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{s}")) {
                 if let Some(cached) = lt_cache.borrow().get(&(p, s.to_string())) {
@@ -1207,7 +1349,6 @@ impl<'a> GpuModel<'a> {
         };
         let hcn = c.hc_n.max(1);
         if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
-        let (free0, _) = gpu.mem_info()?;
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kv = c.n_head_kv * c.head_dim;
@@ -1574,19 +1715,7 @@ impl<'a> GpuModel<'a> {
         } else { None };
 
         let ke = c.n_expert_used.max(1);
-        let df_ff = c.dflash.as_ref().map_or(0, |d| d.n_ff);
-        let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
-        let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
-        let att_dim = (c.n_head * c.head_dim).max(df_q);
-        let mut sizes = vec![
-            ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
-            ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
-            ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
-            ("ge", ff), ("ue", ff), ("ye", ke * c.n_embd), ("shg", c.n_ff_shexp), ("shu", c.n_ff_shexp),
-            ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
-            ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
-            ("oq", c.ssm_d_inner * 9 / 32),
-        ];
+        let mut sizes = decode_sizes(c, ke);
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
@@ -1618,10 +1747,7 @@ impl<'a> GpuModel<'a> {
                     // A dense file rotates the inputs of its mixer and FFN matrices; the attention and ssm_out inputs go
                     // through "hr" at their own width: n_embd (signs 0) or one other width for both (signs 2; Ternary
                     // Bonsai 2.5 27B: 6144 against an n_embd of 5120).
-                    let wide: Vec<usize> = [c.n_head * c.head_dim, c.ssm_d_inner].into_iter().filter(|&w| w != 0 && w != c.n_embd).collect();
-                    anyhow::ensure!(wide.iter().all(|&w| w == wide[0]),
-                        "a rotated (prism.hadamard) dense file runs on the GPU with at most one attention and ssm_out width besides n_embd");
-                    let w = wide.first().copied().unwrap_or(c.n_embd);
+                    let w = dense_hadamard_extra_width(c)?;
                     sizes.push(("hr", w.max(c.n_embd)));
                     Some([up(c.n_embd)?, up(c.n_ff)?, up(w)?])
                 } else {
@@ -1834,7 +1960,11 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
-        let (free1, _) = gpu.mem_info()?;
+        let (free1, total1) = gpu.mem_info()?;
+        if let Some(b) = &stream_budget {
+            let res = stream_resident.unwrap_or(c.n_layer);
+            dense_stream::check_vram_budget(free1, total1, b.post_load_reserve()?, ctx, chunk.min(ctx), res, c.n_layer, "loaded")?;
+        }
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
         // floor does: a cap at 512 MB here let a run start below the margin it was asked to keep free.
@@ -1962,14 +2092,288 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), stream: dense_stream })
+    }
+
+    pub(super) fn graph_allowed(&self) -> bool { !self.lora_host && self.stream.is_none() }
+
+    pub(super) fn check_stream_ready(&self) -> anyhow::Result<()> {
+        match self.stream.as_ref().map(|s| s.health) {
+            Some(StreamHealth::ResetRequired) => {
+                bail!("streamed dense sequence state is invalid; reset the sequence before continuing")
+            }
+            Some(StreamHealth::ReloadRequired) => {
+                bail!("streamed dense GPU recovery failed or the context is unusable; reload the model or restart the process")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn invalidate_stream(&mut self, health: StreamHealth) {
+        let Some(stream) = self.stream.as_mut() else { return };
+        if stream.health != StreamHealth::ReloadRequired {
+            stream.health = health;
+        }
+        stream.saved_valid = false;
+        stream.op_depth = 0;
+        self.saved_pos = 0;
+        self.saved_ids.clear();
+        self.sys = None;
+        self.parked.clear();
+        self.reply_base.clear();
+        self.reply_mark = 0;
+        self.reply_kept = false;
+    }
+
+    /// Execute a GPU operation on a streamed dense model within a synchronized health boundary.
+    pub(super) fn stream_operation<T>(&mut self, work: impl FnOnce(&mut Self) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        self.check_stream_ready()?;
+        let Some(depth) = self.stream.as_ref().map(|s| s.op_depth) else {
+            return work(self);
+        };
+        if depth > 0 {
+            if let Some(s) = self.stream.as_mut() {
+                s.op_depth = depth.checked_add(1).context("stream operation depth overflow")?;
+            }
+            let r = work(self);
+            if let Some(s) = self.stream.as_mut() {
+                s.op_depth = depth;
+            }
+            return r;
+        }
+        if let Some(s) = self.stream.as_mut() {
+            s.op_depth = 1;
+        }
+        let op_start = std::time::Instant::now();
+        let mut dev_timer = self.gpu.device_timer().ok().flatten();
+        let result = work(self).and_then(|value| {
+            self.check_stream_ready()?;
+            self.gpu.copy_join()?;
+            if let Some(t) = dev_timer.as_mut() {
+                let _ = t.stop();
+            }
+            let sync_start = std::time::Instant::now();
+            self.gpu.sync()?;
+            let sync_ns = sync_start.elapsed().as_nanos() as u64;
+            let device_ns = dev_timer
+                .as_ref()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_nanos() as u64);
+            if let Some(s) = self.stream.as_ref() {
+                s.record_sync_wait(sync_ns);
+                s.record_op_timing(op_start.elapsed().as_nanos() as u64, device_ns);
+                s.mark_all_slots_idle();
+            }
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::FinalSync)?;
+            Ok(value)
+        });
+        if let Some(s) = self.stream.as_mut() {
+            s.op_depth = 0;
+        }
+        result.map_err(|error| {
+            // Drain all outstanding async transfers and compute work before returning an error so no
+            // in-flight DMA can touch staging slots or host buffers after failure. Always run sync_freed
+            // even if copy_join itself returns an error.
+            let join_err = self.gpu.copy_join().err();
+            let sync_err = self.gpu.sync_freed().err();
+            let drain_err = join_err.or(sync_err);
+            if let Some(s) = self.stream.as_ref() {
+                s.mark_all_slots_idle();
+            }
+            if dense_stream::driver_context_lost(&error)
+                || drain_err.is_some()
+                || self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ReloadRequired)
+            {
+                self.invalidate_stream(StreamHealth::ReloadRequired);
+                error.context("unrecoverable streamed dense GPU error; reload the model or restart the process")
+            } else {
+                self.invalidate_stream(StreamHealth::ResetRequired);
+                error.context("streamed dense sequence invalidated; reset before continuing")
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn inject_stream_fault(&self, point: StreamFault) -> anyhow::Result<()> {
+        if let Some(stream) = &self.stream && stream.fault.get() == Some(point) {
+            stream.fault.set(None);
+            bail!("injected dense stream failure: {point:?}");
+        }
+        Ok(())
+    }
+
+    /// Transfer streamed layer `il`'s packed weights into its assigned reusable staging slot.
+    /// - `sync`: waits for GPU idle, synchronously copies into slot 0, and syncs before compute.
+    /// - `async` (1 or 2 slots): enforces slot consumed-before-overwrite and upload-ready-before-compute
+    ///   using GPU-side event/semaphore waits without per-layer global CPU-GPU sync.
+    pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        let Some(ds) = &self.stream else { return Ok(()) };
+        if il < ds.resident_layers { return Ok(()); }
+        ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
+        ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
+        let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
+        let slot_idx = ds.slot_for_stream_idx(idx);
+        let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
+        ensure!(
+            slot.state.get() == SlotState::Consumed,
+            "dense stream staging slot {slot_idx} is still in use by layer {:?} (premature reuse prevented before layer {il})",
+            slot.layer.get()
+        );
+        let bytes = ds.layer_slice(idx)?;
+        ensure!(bytes.len() <= slot.buf.len(), "dense stream layer {il} ({} B) exceeds staging slot {slot_idx} ({} B)", bytes.len(), slot.buf.len());
+
+        match ds.config.mode {
+            WeightStreamMode::Sync => {
+                // Synchronous reference baseline: CPU waits for GPU before overwrite and after upload.
+                let t0 = std::time::Instant::now();
+                self.gpu.sync()?;
+                let sync0_ns = t0.elapsed().as_nanos() as u64;
+                let t1 = std::time::Instant::now();
+                self.gpu.htod(bytes, &slot.buf, 0)?;
+                let htod_ns = t1.elapsed().as_nanos() as u64;
+                let t2 = std::time::Instant::now();
+                self.gpu.sync()?;
+                let sync1_ns = t2.elapsed().as_nanos() as u64;
+                slot.state.set(SlotState::ReadyInUse);
+                slot.layer.set(Some(il));
+                ds.last_slot.set(Some(slot_idx));
+                ds.record_transfer(slot_idx, bytes.len(), htod_ns, sync0_ns + sync1_ns, 2, 0, 0, false, false)?;
+            }
+            WeightStreamMode::Async => {
+                let other_in_use = ds.slots.iter().enumerate().any(|(i, s)| i != slot_idx && s.state.get() == SlotState::ReadyInUse);
+                let other_consumed_pending = ds.slots.iter().enumerate().any(|(i, s)| i != slot_idx && s.consumed_mark.get().is_some());
+                let ping_pong_switch = ds.slots.len() > 1 && ds.last_slot.get().is_some_and(|prev| prev != slot_idx);
+                let overlap_opportunity = ds.copy_queue_overlap && (other_in_use || (ping_pong_switch && other_consumed_pending));
+
+                let mut consumed_waits = 0u64;
+                let mut wait_ns = 0u64;
+                let xfer_ns = if ds.slots.len() == 1 {
+                    let t_x = std::time::Instant::now();
+                    if slot.needs_consumed_wait.take() {
+                        consumed_waits = 1;
+                        self.gpu.copy_beside(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
+                    } else {
+                        self.gpu.copy_independent(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
+                    }
+                    t_x.elapsed().as_nanos() as u64
+                } else {
+                    if let Some(mark) = slot.consumed_mark.take() {
+                        let t_w = std::time::Instant::now();
+                        self.gpu.copy_waits(mark)?;
+                        wait_ns = wait_ns.saturating_add(t_w.elapsed().as_nanos() as u64);
+                        consumed_waits = 1;
+                    }
+                    let t_x = std::time::Instant::now();
+                    self.gpu.copy_independent(&mut || self.gpu.htod(bytes, &slot.buf, 0))?;
+                    t_x.elapsed().as_nanos() as u64
+                };
+
+                #[cfg(test)]
+                self.inject_stream_fault(StreamFault::BeforeCopyJoin(il))?;
+
+                let t_ready = std::time::Instant::now();
+                self.gpu.copy_join()?;
+                wait_ns = wait_ns.saturating_add(t_ready.elapsed().as_nanos() as u64);
+
+                slot.state.set(SlotState::ReadyInUse);
+                slot.layer.set(Some(il));
+                ds.last_slot.set(Some(slot_idx));
+                ds.record_transfer(
+                    slot_idx,
+                    bytes.len(),
+                    xfer_ns,
+                    wait_ns,
+                    0,
+                    consumed_waits,
+                    1,
+                    overlap_opportunity,
+                    ping_pong_switch,
+                )?;
+            }
+        }
+        ds.active_layer_start.set(Some(std::time::Instant::now()));
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::AfterUpload(il))?;
+        Ok(())
+    }
+
+    /// Mark streamed layer `il`'s staging slot as consumed on the compute queue after all of layer `il`'s
+    /// kernels have been enqueued, recording the GPU-side consumed dependency for safe future reuse.
+    pub(super) fn finish_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        let Some(ds) = &self.stream else { return Ok(()) };
+        if il < ds.resident_layers { return Ok(()); }
+        let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
+        let slot_idx = ds.slot_for_stream_idx(idx);
+        let slot = ds.slots.get(slot_idx).with_context(|| format!("missing dense stream staging slot {slot_idx}"))?;
+        ensure!(
+            slot.state.get() == SlotState::ReadyInUse && slot.layer.get() == Some(il),
+            "dense stream finish_stream_layer({il}) called while slot {slot_idx} was {:?} (layer {:?})",
+            slot.state.get(),
+            slot.layer.get()
+        );
+        if let Some(start) = ds.active_layer_start.take() {
+            ds.layer_compute_dispatch_ns
+                .set(ds.layer_compute_dispatch_ns.get().saturating_add(start.elapsed().as_nanos() as u64));
+        }
+        if ds.config.mode == WeightStreamMode::Async {
+            if ds.slots.len() == 1 {
+                slot.needs_consumed_wait.set(true);
+            } else {
+                let mark = self.gpu.main_mark()?;
+                slot.consumed_mark.set(Some(mark));
+            }
+        }
+        slot.state.set(SlotState::Consumed);
+        Ok(())
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        if self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ReloadRequired) {
+            bail!("streamed dense GPU recovery failed or the context is unusable; reload the model or restart the process");
+        }
+        if self.stream.is_some() {
+            let join_err = self.gpu.copy_join().err();
+            let sync_err = self.gpu.sync_freed().err();
+            if let Some(e) = join_err.or(sync_err) {
+                self.invalidate_stream(StreamHealth::ReloadRequired);
+                return Err(e.context("dense stream reset sync failed; reload the model or restart the process"));
+            }
+            if let Some(s) = self.stream.as_ref() {
+                s.mark_all_slots_idle();
+            }
+        }
+        let r = self.reset_inner().and_then(|()| {
+            if self.stream.is_some() {
+                self.gpu.copy_join()?;
+                self.gpu.sync_freed()?;
+                #[cfg(test)]
+                self.inject_stream_fault(StreamFault::ResetSync)?;
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => {
+                if let Some(stream) = &mut self.stream {
+                    stream.health = StreamHealth::Ready;
+                    stream.saved_valid = false;
+                    stream.mark_all_slots_idle();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.invalidate_stream(StreamHealth::ReloadRequired);
+                Err(e.context("dense stream reset failed; reload the model or restart the process"))
+            }
+        }
+    }
+
+    fn reset_inner(&mut self) -> anyhow::Result<()> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
         self.saved_ids.clear();
         self.reply_base.clear();
@@ -2100,6 +2504,7 @@ impl<'a> GpuModel<'a> {
     /// The system prefix must be within `keep` and end before the first image, otherwise it is ignored.
     pub fn prefill_image_cached_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        ensure!(self.stream.is_none(), "image prefill is not supported with dense layer streaming");
         ensure!(self.rpc.is_empty(), "images do not work with --rpc");
         let r = self.prefill_image_body(p, embs, hashes, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
@@ -2485,6 +2890,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        ensure!(self.stream.is_none(), "step_rows is not supported with dense layer streaming");
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2543,7 +2949,7 @@ impl<'a> GpuModel<'a> {
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
         let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
-        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if self.graph_allowed() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -2808,6 +3214,7 @@ impl<'a> GpuModel<'a> {
     /// Temporarily shrink GPU 0's expert cache so at least `need` bytes of VRAM are free while `f` runs (e.g.
     /// vision encoding when `--vram-margin 0` left GPU 0 full), then grow the cache back to its previous budget.
     pub fn with_vram_room<T>(&mut self, need: usize, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        ensure!(self.stream.is_none(), "with_vram_room is not supported with dense layer streaming");
         let Some(cache) = self.cache.as_mut().filter(|_| need > 0) else { return f(); };
         self.gpu.sync_freed()?;
         let free = self.gpu.mem_info()?.0;
@@ -2916,7 +3323,12 @@ impl<'a> GpuModel<'a> {
 
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        self.stream_operation(|model| model.step_inner(token))
+    }
+
+    pub(super) fn step_inner(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         self.kv_room(1)?;
         self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
@@ -2929,6 +3341,8 @@ impl<'a> GpuModel<'a> {
         self.pass(1)?;
         let t2 = prof.then(std::time::Instant::now);
         let t = self.tail();
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?;
         if t.finish(1, gq_min(self.pos, 1), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?; }
         let t3 = prof.then(std::time::Instant::now);
@@ -2949,16 +3363,23 @@ impl<'a> GpuModel<'a> {
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.verify_inner(tokens))
+    }
+
+    fn verify_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
         let nvoc = self.m.cfg.n_vocab;
-        let logits = self.verify_flat(tokens)?;
+        let logits = self.verify_flat_inner(tokens)?;
         Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
     }
 
     /// Flat version of `verify`: single contiguous `tokens.len() * n_vocab` buffer with zero per-row copy.
-    fn verify_flat(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    fn verify_flat_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let nvoc = self.m.cfg.n_vocab;
         self.verify_run(tokens)?;
         let t = self.tail();
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?;
         if t.finish(tokens.len(), gq_min(self.pos, tokens.len()), None)? { logits = t.gpu.get::<f32>(&t.logits, 0, tokens.len() * nvoc)?; }
         self.after_forward(tokens.len())?;
@@ -2969,11 +3390,18 @@ impl<'a> GpuModel<'a> {
     /// 1) GPU `topk_rows` (1 KB D2H instead of 4-6 MB D2H) when `smp.can_use_topk(32)`;
     /// 2) Zero-clone `verify_flat` + in-place `pick_mut`/`accept_mut` fallback otherwise.
     fn verify_spec_sampled(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.verify_spec_sampled_inner(toks, smp))
+    }
+
+    fn verify_spec_sampled_inner(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
         let (m, nvoc) = (toks.len() - 1, self.m.cfg.n_vocab);
         const K_GPU: usize = 32;
         if smp.can_use_topk(K_GPU) && std::env::var_os("STRATA_NO_GPU_TOPK").is_none() {
             self.verify_run(toks)?;
             let t = self.tail();
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::ReadLogits)?;
             let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
             if t.finish(toks.len(), gq_min(self.pos, toks.len()), None)? {
                 tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
@@ -3009,7 +3437,7 @@ impl<'a> GpuModel<'a> {
                 match smp.accept_mut(row, toks[n + 1] as usize)? { None => n += 1, Some(x) => return Ok((n, x as u32)) }
             }
         }
-        let mut l = self.verify_flat(toks)?;
+        let mut l = self.verify_flat_inner(toks)?;
         let mut n = 0;
         loop {
             let row = &mut l[n * nvoc..(n + 1) * nvoc];
@@ -3025,6 +3453,11 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.verify_greedy_inner(tokens, keep))
+    }
+
+    fn verify_greedy_inner(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
         // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -3044,6 +3477,8 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         let g = &t.gpu;
         g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
+        #[cfg(test)]
+        self.inject_stream_fault(StreamFault::ReadLogits)?;
         let mut am: Vec<u32> = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         if t.finish(nt, gq_min(self.pos, nt), None)? {
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
@@ -3078,6 +3513,15 @@ impl<'a> GpuModel<'a> {
 
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| {
+            model.save_state_inner()?;
+            if let Some(stream) = &mut model.stream { stream.saved_valid = true; }
+            Ok(())
+        })
+    }
+
+    pub(super) fn save_state_inner(&mut self) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
@@ -3113,6 +3557,11 @@ impl<'a> GpuModel<'a> {
     /// goes back to before them (`rollback`, as a rejected draft does), or to the state `mark_reply` saved there;
     /// else the whole reply is kept.
     pub fn keep_reply(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.keep_reply_inner(fed, row, drop))
+    }
+
+    fn keep_reply_inner(&mut self, fed: &[u32], row: usize, drop: usize) -> anyhow::Result<()> {
         let n = self.reply_base.len() + fed.len();
         if self.reply_base.is_empty() || fed.is_empty() || self.pos != n || self.windowed(self.cur) {
             crate::detail!("reply cache: not kept (prompt {}, fed {}, pos {})", self.reply_base.len(), fed.len(), self.pos);
@@ -3164,6 +3613,11 @@ impl<'a> GpuModel<'a> {
     /// `row` the hidden row of the last): save the state here, as `keep_reply` would. A reply that ends in this
     /// whitespace keeps the state before it even when the last `spec_step` did not verify all of it.
     pub fn mark_reply(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.mark_reply_inner(fed, row))
+    }
+
+    fn mark_reply_inner(&mut self, fed: usize, row: usize) -> anyhow::Result<()> {
         if self.reply_base.is_empty() || fed == 0 || self.pos != self.reply_base.len() + fed || self.windowed(self.cur)
             || (self.ngram.is_some() && self.tail().mtp.is_none()) || self.has_dflash() || self.has_ext_draft() { return Ok(()); }
         self.save_reply_state(row)?;
@@ -3213,7 +3667,13 @@ impl<'a> GpuModel<'a> {
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        self.stream_operation(|model| model.stash_inner(ids))
+    }
+
+    pub(super) fn stash_inner(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
+        if let Some(stream) = &mut self.stream { stream.saved_valid = true; }
         // ponytail: a worker's state has no host copy, so `--rpc` keeps no stash; the saved state is the prompt's.
         if !self.rpc.is_empty() {
             (self.saved_ids, self.saved_owner, self.sys) = (ids.to_vec(), self.owner, None);
@@ -3257,6 +3717,7 @@ impl<'a> GpuModel<'a> {
 
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
+        self.check_stream_ready()?;
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
         if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
@@ -3367,6 +3828,7 @@ impl<'a> GpuModel<'a> {
 
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
         self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
@@ -3417,6 +3879,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(self.stream.is_none(), "prompt cache is not supported with dense layer streaming");
         ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
         ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
         ensure!(!path.is_dir(), "{}: is a directory", path.display());
@@ -3548,6 +4011,7 @@ impl<'a> GpuModel<'a> {
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
     /// the file size.
     pub fn save_slot(&mut self, s: usize, path: &std::path::Path) -> anyhow::Result<(usize, u64)> {
+        ensure!(self.stream.is_none(), "save_slot is not supported with dense layer streaming");
         ensure!(self.rpc.is_empty(), "saving a slot does not work with --rpc");
         ensure!(s < self.slots().max(1), "no slot {s}");
         self.use_slot(s);
@@ -3562,6 +4026,7 @@ impl<'a> GpuModel<'a> {
     /// Make the state in `path` (`save_slot`) slot `s`'s saved state, owned by `owner`: the next prompt that
     /// continues it starts from there. Returns its tokens.
     pub fn restore_slot(&mut self, s: usize, path: &std::path::Path, owner: u64) -> anyhow::Result<usize> {
+        ensure!(self.stream.is_none(), "restore_slot is not supported with dense layer streaming");
         ensure!(self.rpc.is_empty(), "restoring a slot does not work with --rpc");
         ensure!(s < self.slots().max(1), "no slot {s}");
         let mut states = self.read_states(path)?.into_iter();
@@ -3615,11 +4080,25 @@ impl<'a> GpuModel<'a> {
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        let res = self.restore_state();
+        if res.is_ok() && let Some(stream) = &mut self.stream {
+            stream.saved_valid = true;
+        }
+        res
     }
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
     pub fn unstash(&mut self) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() { ensure!(self.sys.is_some(), "unstash without stash"); }
+        self.stream_operation(|model| {
+            model.unstash_inner()?;
+            if let Some(stream) = &mut model.stream { stream.saved_valid = true; }
+            Ok(())
+        })
+    }
+
+    fn unstash_inner(&mut self) -> anyhow::Result<()> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
@@ -3628,7 +4107,7 @@ impl<'a> GpuModel<'a> {
             p = q.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        self.restore_state_inner()
     }
 
     /// Whether the model has recurrent layers, on this part or not: every part, and an `rpc-worker`, then takes
@@ -3640,6 +4119,7 @@ impl<'a> GpuModel<'a> {
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
     /// recurrent states come from the snapshots it wrote, KV entries past them are dropped by rewinding `pos`.
     pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        ensure!(self.stream.is_none(), "speculative rollback is not supported with dense layer streaming");
         // The PLE n-gram context goes back to the kept tokens. Its ring and the QSA ring are indexed by position
         // with more rows than a verify writes, so the rows a later token reads are still the kept ones.
         if self.ple_ring.is_some() {
@@ -3702,7 +4182,7 @@ impl<'a> GpuModel<'a> {
                 }
                 Ok(())
             };
-            if !self.lora_host {
+            if self.graph_allowed() {
                 let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
                 g.graph(key, &mut do_rollback)?;
             } else {
@@ -3723,6 +4203,7 @@ impl<'a> GpuModel<'a> {
     /// Keep the first `keep` tokens (`1 <= keep < toks.len()`) of a `verify` that started at `start`.
     /// Pure-attention models only rewind `pos`; DeltaNet models restore up to `SNAP_MAX` snapshots and replay any remainder.
     pub fn rollback_tokens(&mut self, start: usize, keep: usize, toks: &[u32]) -> anyhow::Result<()> {
+        ensure!(self.stream.is_none(), "speculative rollback is not supported with dense layer streaming");
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = keep;
         }
@@ -3744,6 +4225,15 @@ impl<'a> GpuModel<'a> {
 
     /// Return to the state of the last `save_state`.
     pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
+        ensure!(
+            !self.stream.as_ref().is_some_and(|stream| !stream.saved_valid),
+            "no valid dense stream checkpoint; save state after a successful forward"
+        );
+        self.stream_operation(Self::restore_state_inner)
+    }
+
+    pub(super) fn restore_state_inner(&mut self) -> anyhow::Result<()> {
         let g = &self.gpu;
         let mut it = self.saved.iter();
         for l in &self.layers {
@@ -3793,8 +4283,9 @@ impl<'a> GpuModel<'a> {
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        if self.graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48 | (self.qsa_par(nt) as u64) << 52, &mut || self.forward(nt, gq, None))
@@ -3804,6 +4295,7 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -3835,7 +4327,11 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
+            self.stage_stream_layer(il)?;
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            self.finish_stream_layer(il)?;
+            #[cfg(test)]
+            self.inject_stream_fault(StreamFault::BetweenLayers(il))?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -4010,7 +4506,7 @@ impl<'a> GpuModel<'a> {
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(start_pos + t) as i32, 0]).collect();
         self.gpu.put(&steps, &df.ctx_step, 0)?;
         let key = 0xDFC0_0000_0000_0000u64 | nt as u64 | ((self.cur as u64) << 16);
-        if !self.lora_host {
+        if self.graph_allowed() {
             self.gpu.graph(key, &mut || self.dflash_commit_forward(nt))?;
         } else {
             self.dflash_commit_forward(nt)?;
@@ -4301,7 +4797,7 @@ impl<'a> GpuModel<'a> {
                 | (u64::from(greedy)) << 10
                 | (u64::from(use_short)) << 11
                 | ((tail.cur as u64) << 16);
-            if !tail.lora_host {
+            if tail.graph_allowed() {
                 tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
             } else {
                 tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -4333,7 +4829,7 @@ impl<'a> GpuModel<'a> {
                         }
                     }
                     tail.gpu.put(&x_host, &df.x, 0)?;
-                    if !tail.lora_host {
+                    if tail.graph_allowed() {
                         tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
                     } else {
                         tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -4936,7 +5432,7 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        if self.graph_allowed() { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -5233,6 +5729,8 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.deltanet_strided(y_dst, s[self.cur].addr(), b_dst, g_dst, dt_bias.ptr, a.ptr, p("o"), nk, nv, c.k_interleave, dk, dv, scale, nt, channels, ss, ns, g.delta_snap_stride())?;
                     }
+                    #[cfg(test)]
+                    self.inject_stream_fault(StreamFault::AfterRecurrent(il))?;
                     if vg && c.ssm_d_inner % 64 == 0 {
                         g.norm_gate(p("o"), norm.ptr, p("z"), dv, nt * nv, eps)?;
                         g.gemm_dense(out, nt, p("o"), c.ssm_d_inner, p("mix"), ne, 0)?;
