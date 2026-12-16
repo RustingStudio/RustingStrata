@@ -194,6 +194,9 @@ struct Engine {
     /// accumulator) for parity runs; attention gets much slower.
     #[arg(long)]
     llama_numerics: bool,
+    /// Enable verbose developer output.
+    #[arg(long)]
+    verbose: bool,
     /// Place experts in layer order and never move them, ignoring and keeping the routing profile, so parity runs
     /// repeat exactly.
     #[arg(long)]
@@ -256,10 +259,10 @@ struct Engine {
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
     /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
@@ -308,9 +311,9 @@ struct Engine {
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
-    let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    let valid = |x: &str| matches!(x, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
     if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
-    else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+    else { Err(format!("unsupported --kv {s} (f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
 }
 
 fn parse_weight_stream_arg(s: &str) -> Result<WeightStreamMode, String> {
@@ -390,7 +393,7 @@ fn dense_stream_bench_json(
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
-    let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
@@ -436,10 +439,10 @@ fn stream_cache_ram_with_cap(requested_mib: usize, cap: u64, minimum_owned: u64)
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
     /// K cache type, as `--k` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
     /// V cache type, as `--v` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// The GGUF with the n-gram table, or the shard that is in another folder, as `--ple` of the other commands.
     #[arg(long)]
@@ -979,6 +982,9 @@ impl Engine {
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
+        // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
+        // and compiling its kernels just to look for a calibration file.
+        if arch == "deepseek41" && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };
@@ -1042,7 +1048,7 @@ impl Engine {
         if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
-            e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
+            e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q5, q4, q2 or turbo4")?.into();
             (e.k, e.v) = (None, None);
         }
         if !v["status_interval"].is_null() {
@@ -2901,10 +2907,28 @@ fn cli_command() -> clap::Command {
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
 
+fn verbose_requested(m: &clap::ArgMatches) -> bool {
+    m.try_get_one::<bool>("verbose").ok().flatten() == Some(&true)
+        || m.subcommand().is_some_and(|(_, sub)| verbose_requested(sub))
+}
+
+#[test]
+fn verbose_is_known_before_loading_a_model() {
+    for args in [vec!["serve", "--verbose"], vec!["generate", "--model", "unused.gguf", "--prompt", "test", "--verbose"]] {
+        let m = cli_command().try_get_matches_from(std::iter::once("rustingstrata").chain(args)).unwrap();
+        assert!(verbose_requested(&m));
+    }
+    assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
+}
+
 fn start() -> anyhow::Result<()> {
     let (args, router) = expand_router(std::env::args_os().collect())?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
     let m = cli_command().get_matches_from(expand_preset(args)?);
+    // Own decoders bypass Engine::runner. Enable diagnostics before the loader and worker threads start.
+    if verbose_requested(&m) {
+        unsafe { std::env::set_var("STRATA_VERBOSE", "1") };
+    }
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -4001,14 +4025,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
                         Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
                             && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let st = st.lock().unwrap();
-                            if st.loading || st.slot_list.is_empty() {
-                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
-                            }
-                            let mut slots = st.slot_list.clone();
-                            // One slot at `--parallel 1`: busy while a reply runs.
-                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
-                            return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
+                            let (status, body) = {
+                                let st = st.lock().unwrap();
+                                serve::inline_slots_reply(&st, who.as_ref())
+                            };
+                            return reply(body, status);
                         }
                         _ => {}
                     }
@@ -6836,7 +6857,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 a => return bad(&mut w, format!("action must be save, restore or erase, not {a:?}")),
             };
             let res = match &mut l.r {
-                Runner::Gpu(g) => slot_action(g, id, &action, file, who.id),
+                Runner::Gpu(g) => {
+                    let r = slot_action(g, id, &action, file, who.id);
+                    publish_slots(g, &mut s.stats.lock().unwrap());
+                    r
+                }
                 Runner::Slot(c) => {
                     let (back, rx) = std::sync::mpsc::channel();
                     c.tx.send(Job::Slot { slot: id, action, file, owner: who.id, back }).map_err(|_| anyhow::anyhow!("model gone"))

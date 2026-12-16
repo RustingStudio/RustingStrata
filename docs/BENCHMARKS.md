@@ -1,7 +1,7 @@
 # Benchmarks
 
 Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
-older runs are in the [benchmark history](README.md#benchmark-history).
+older runs are in the [benchmark history](README.md#benchmark-history). See [how to compare engines](COMPARING.md) for a reproducible setup.
 
 Rules for every entry:
 

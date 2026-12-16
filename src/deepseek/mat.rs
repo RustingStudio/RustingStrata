@@ -88,6 +88,7 @@ pub(crate) mod dev {
         /// Local patch: stacked expert tensor base address -> GPU that holds all of its experts; bytes promised per GPU.
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
+        deepseek: bool,
         /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
@@ -172,6 +173,151 @@ pub(crate) mod dev {
         let frac = |d: usize| promised[d] as f64 / budgets[d].max(1) as f64;
         (0..promised.len()).min_by(|&a, &b| frac(a).total_cmp(&frac(b)))
     }
+    // Give each card its share of the routed layers using the space left after the dense
+    // weights. Match local shared experts first, then assign only the overflow elsewhere.
+    fn expert_cards(local: &[Option<usize>], free: &[usize]) -> Vec<usize> {
+        let total: u128 = free.iter().map(|&b| b as u128).sum();
+        if total == 0 { return vec![]; }
+        let mut used = vec![0; free.len()];
+        let mut quota = vec![0; free.len()];
+        let (mut sum, mut assigned) = (0u128, 0);
+        for (i, &bytes) in free.iter().enumerate() {
+            sum += bytes as u128 * local.len() as u128;
+            let end = ((sum + total / 2) / total) as usize;
+            quota[i] = end - assigned;
+            assigned = end;
+        }
+        let mut cards = local.to_vec();
+        for card in &mut cards {
+            if let Some(d) = *card {
+                if used[d] < quota[d] { used[d] += 1; } else { *card = None; }
+            }
+        }
+        let mut spare = quota.iter().zip(used).enumerate()
+            .flat_map(|(d, (q, u))| std::iter::repeat_n(d, q - u));
+        cards.into_iter().map(|d| d.unwrap_or_else(|| spare.next().unwrap())).collect()
+    }
+
+    #[test]
+    fn deepseek_experts_follow_shared_weights_within_cache_shares() {
+        let local = [Some(0), Some(0), Some(1), Some(1)];
+        assert_eq!(expert_cards(&local, &[8, 8]), [0, 0, 1, 1]);
+        assert_eq!(expert_cards(&local, &[4, 12]), [0, 1, 1, 1]);
+        assert_eq!(expert_cards(&local, &[0, 8]), [1; 4]);
+        assert_eq!(expert_cards(&[None, Some(1), Some(0)], &[4, 4, 4]), [2, 1, 0]);
+        assert!(expert_cards(&local, &[0, 0]).is_empty());
+    }
+
+    // Staged weights have no device until the copy. Upload them beside the resident
+    // matrices so one staged expert does not break the fused batch on secondary GPUs.
+    fn batch_card(flexible: bool, ids: impl Iterator<Item = Option<u32>>) -> Option<usize> {
+        let mut card = None;
+        for id in ids {
+            let id = id?;
+            if flexible && id == STAGED { continue; }
+            let d = if id == STAGED { 0 } else { gpu_of(id) };
+            if card.is_some_and(|c| c != d) { return None; }
+            card = Some(d);
+        }
+        Some(card.unwrap_or(0))
+    }
+
+    #[test]
+    fn deepseek_staging_follows_the_resident_gpu() {
+        let secondary = Some(1 << SHIFT);
+        let stage = Some(STAGED);
+        assert_eq!(batch_card(false, [stage, secondary].into_iter()), None);
+        assert_eq!(batch_card(true, [stage, secondary, stage].into_iter()), Some(1));
+        assert_eq!(batch_card(true, [stage, stage].into_iter()), Some(0));
+        assert_eq!(batch_card(true, [secondary, Some(0)].into_iter()), None);
+        assert_eq!(batch_card(true, [secondary, None].into_iter()), None);
+    }
+
+    // Build an LRU heap only on the first eviction of a shape in a large batch.
+    // The device lock keeps slot indices stable. Hits and replacements change the
+    // timestamp, so a stale entry cannot evict a matrix this batch will read.
+    #[derive(Default)]
+    struct Victims {
+        heaps: std::collections::HashMap<(u32, usize, usize), std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>>,
+    }
+    impl Victims {
+        fn oldest(&mut self, shape: (u32, usize, usize), slots: &[(u32, usize, u64, f32)],
+                  cutoff: u64, matches: impl Fn(u32, usize) -> bool) -> Option<usize> {
+            use std::cmp::Reverse;
+            let heap = self.heaps.entry(shape).or_insert_with(|| {
+                let entries: Vec<_> = slots.iter().enumerate().filter_map(|(i, &(id, key, age, _))| {
+                    matches(id, key).then_some(Reverse((age, i)))
+                }).collect();
+                entries.into()
+            });
+            while let Some(&Reverse((age, i))) = heap.peek() {
+                if age > cutoff { break; }
+                if slots[i].2 == age { return Some(i); }
+                heap.pop();
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn deepseek_large_prefill_preserves_live_slots_and_lru_order() {
+        let mut slots: Vec<_> = (0..512).map(|i| (i, i as usize, (i * 13 % 512) as u64, 1.0)).collect();
+        let mut index = Victims::default();
+        for now in 513u64..1100 {
+            let cutoff = (now - 96).min(512);
+            let shape = (now % 2) as u32;
+            let matches = |id: u32, key: usize| id % 2 == shape && key % 7 != 0;
+            let expected = slots.iter().enumerate().filter(|(_, s)| s.2 <= cutoff && matches(s.0, s.1))
+                .min_by_key(|(_, s)| s.2).map(|(i, _)| i);
+            let got = index.oldest((shape, 64, 128), &slots, cutoff, matches);
+            assert_eq!(got, expected);
+            if let Some(i) = got { slots[i].2 = now; }
+            slots[now as usize % 512].2 = now;
+        }
+    }
+
+    /// One lock for the whole layer. The indices are consumed after all lookups finish,
+    /// so the usual 96-lookup eviction delay alone cannot protect a large prefill batch.
+    pub(in crate::deepseek) fn routed<'a>(tensors: [Mat<'a>; 3], ne: usize, ids: impl Iterator<Item = usize>, share: f32)
+        -> (Vec<(usize, [Mat<'a>; 3], bool)>, usize)
+    {
+        let mut dev = get().map(|d| d.lock().unwrap());
+        let mut victims = (ids.size_hint().0 >= 8).then(Victims::default);
+        let before = dev.as_ref().map_or(0, |d| d.now);
+        let group = (tensors[0].data.as_ptr() as usize, tensors.iter().map(|m| m.data.len()).sum());
+        let mut lookup = |m: &mut Mat, evict| {
+            if let Some(d) = dev.as_mut() {
+                d.group = Some(group);
+                m.gpu = d.expert_before(m.data, m.ty, m.rows, m.cols, m.scale, evict, before, victims.as_mut());
+            }
+        };
+        let mut misses = 0;
+        let mut batch: Vec<_> = ids.map(|e| {
+            let mut mats = tensors.map(|t| t.expert_host(e, ne));
+            for m in &mut mats { lookup(m, share == 0.0); }
+            let miss = mats.iter().any(|m| m.gpu.is_none());
+            misses += usize::from(miss);
+            (e, mats, miss)
+        }).collect();
+        let mut left = (share * misses as f32).round() as usize;
+        for (_, mats, cpu) in &mut batch {
+            if !*cpu { continue; }
+            if left > 0 {
+                left -= 1;
+                for m in mats { m.gpu = None; }
+            } else {
+                *cpu = false;
+                for m in mats {
+                    if m.gpu.is_none() {
+                        lookup(m, true);
+                        m.gpu.get_or_insert(STAGED);
+                    }
+                }
+            }
+        }
+        (batch, misses)
+    }
+
     /// The coldest slot `(position, gpu, uses)` on `gpu` (any GPU when None): the victim `Dev::admit` overwrites.
     fn coldest(slots: impl Iterator<Item = (usize, usize, f32)>, gpu: Option<usize>) -> Option<(usize, usize, f32)> {
         slots.filter(|s| gpu.is_none_or(|g| s.1 == g)).min_by(|a, b| a.2.total_cmp(&b.2))
@@ -399,7 +545,7 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -534,6 +680,17 @@ pub(crate) mod dev {
         /// `evict` false: a miss with no free room returns None, so the caller can run that expert on the CPU.
         /// Whether the expert that starts at `data` has a VRAM slot (no lookup is counted).
         pub fn resident(&self, data: &[u8]) -> bool { self.ex.contains_key(&(data.as_ptr() as usize)) }
+        pub(super) fn plan_deepseek(&mut self, groups: &[(usize, usize, Option<usize>)]) {
+            if self.parts.len() < 2 || !self.aff.is_empty() || std::env::var_os("STRATA_DS_NO_AFFINITY").is_some() { return; }
+            let free: Vec<_> = self.parts.iter().map(|p| p.budget.saturating_sub(p.bytes)).collect();
+            let local: Vec<_> = groups.iter().map(|g| g.2).collect();
+            self.aff_bytes = vec![0; free.len()];
+            for (&(base, len, _), d) in groups.iter().zip(expert_cards(&local, &free)) {
+                self.aff.insert(base, d);
+                self.aff_bytes[d] += len;
+            }
+        }
+
         /// The GPU that holds the experts of the stacked tensor at `base` (`len` bytes): picked on first sight as the
         /// GPU with the smallest share of its expert budget already promised. None with one GPU or
         /// STRATA_DS_NO_AFFINITY set (the old per-expert choice).
@@ -553,6 +710,9 @@ pub(crate) mod dev {
             self.expert(data, ty, rows, cols, scale, evict)
         }
         pub fn expert(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool) -> Option<u32> {
+            self.expert_before(data, ty, rows, cols, scale, evict, u64::MAX, None)
+        }
+        fn expert_before(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, evict: bool, before: u64, victims: Option<&mut Victims>) -> Option<u32> {
             let group = self.group.take();
             self.reclaim();
             let k = data.as_ptr() as usize;
@@ -587,10 +747,18 @@ pub(crate) mod dev {
             }
             if !evict || self.parts.iter().all(|p| p.budget == 0) || data.len() > STAGE || std::env::var_os("STRATA_DS_NOEVICT").is_some() { return None; }
             let lfu = std::env::var_os("STRATA_DS_LFU").is_some();
-            let victim = self.exs.iter().enumerate()
-                .filter(|(_, e)| e.2 + 96 <= now && !self.pinned.contains(&e.1) && { let t = self.tensor(e.0); t.ty == ty && t.rows == rows && t.cols == cols })
-                .min_by(|(_, a), (_, b)| if lfu { a.3.total_cmp(&b.3).then(a.2.cmp(&b.2)) } else { a.2.cmp(&b.2) })
-                .map(|(p, _)| p);
+            let Some(cutoff) = now.checked_sub(96).map(|n| n.min(before)) else { return Some(STAGED) };
+            let matches = |id, key| {
+                let t = self.tensor(id);
+                t.ty == ty && t.rows == rows && t.cols == cols && !self.pinned.contains(&key)
+            };
+            let victim = if let Some(index) = victims.filter(|_| !lfu) {
+                index.oldest((ty as u32, rows, cols), &self.exs, cutoff, matches)
+            } else {
+                self.exs.iter().enumerate().filter(|(_, e)| e.2 <= cutoff && matches(e.0, e.1))
+                    .min_by(|(_, a), (_, b)| if lfu { a.3.total_cmp(&b.3).then(a.2.cmp(&b.2)) } else { a.2.cmp(&b.2) })
+                    .map(|(p, _)| p)
+            };
             let Some(p) = victim else { return Some(STAGED) };
             if lfu && self.exs[p].3 > 4.0 { return Some(STAGED); }
             let (i, old, _, _) = self.exs[p];
@@ -808,9 +976,9 @@ pub(crate) mod dev {
         /// in one round trip: GEMVs of the gates and ups, the clamp on the device, GEMVs of the downs, each weight read
         /// once for all the tokens. The down outputs [expert][token][rows].
         pub fn swiglu_experts(&self, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
-            let d = self.part_of(gs.first()?)?;
+            gs.first()?;
             if lim <= 0.0 || !(1..=4).contains(&nt) || gs.len() != us.len() || gs.len() != downs.len() { return None; }
-            if gs.iter().chain(us).chain(downs).any(|m| self.part_of(m) != Some(d)) { return None; }
+            let d = batch_card(self.deepseek, gs.iter().chain(us).chain(downs).map(|m| m.gpu))?;
             let (p, ne, nf, nl) = (&self.parts[d], gs.len(), downs[0].cols, downs[0].rows);
             if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
             p.be.put(x, &p.x, 0).ok()?;
@@ -956,8 +1124,8 @@ pub(crate) mod dev {
         /// is on another GPU or the chunk does not fit.
         pub fn swiglu_chunk(&self, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
-            let d = self.part_of(gates.first()?)?;
-            if gates.iter().chain(ups).chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            gates.first()?;
+            let d = batch_card(self.deepseek, gates.iter().chain(ups).chain(downs).map(|m| if m.scale == 1.0 { m.gpu } else { None }))?;
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
             let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
             // GEMM tiles [weights, first pair | pairs << 32] of the gates, the ups, the downs.
@@ -1639,6 +1807,10 @@ pub fn budget_left() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().budge
 pub fn pin_host(data: &[u8]) -> bool {
     dev::get().is_some_and(|d| d.lock().unwrap().parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false)))
 }
+pub(super) fn plan_deepseek(groups: &[(usize, usize, Option<usize>)]) {
+    if let Some(d) = dev::get() { d.lock().unwrap().plan_deepseek(groups); }
+}
+
 /// (backend, resident expert slots, bytes of all uploaded weights) when the GPU path is open.
 pub fn dev_info() -> Option<(&'static str, usize, usize)> {
     dev::get().map(|d| d.lock().unwrap().info())

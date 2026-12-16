@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn attn_prefill_non_turbo_fits_48kb() {
         for kernel in ["attn_prefill_64", "attn_prefill_128", "attn_prefill_256"] {
-            for mode in 0..=3u32 {
+            for mode in [0u32, 1, 2, 3, 7] {
                 let bytes = shared_bytes_split(kernel, &[], mode, mode).unwrap();
                 assert!(bytes <= 49152, "{kernel} with kv_mode={mode} needs {bytes} bytes (> 49152)");
             }

@@ -3,8 +3,8 @@
 // attention and only the attention output is inverse-rotated.
 const uint K_MODE = KV_MODE;
 const uint V_MODE = VKV_MODE;
-const bool TQ_K = KV_MODE >= 4u;
-const bool TQ_V = VKV_MODE >= 4u;
+const bool TQ_K = KV_MODE >= 4u && KV_MODE < 7u;
+const bool TQ_V = VKV_MODE >= 4u && VKV_MODE < 7u;
 const uint TQ_KBITS = KV_MODE == 5u ? 3u : (KV_MODE == 6u ? 2u : 4u);
 const uint TQ_VBITS = VKV_MODE == 5u ? 3u : (VKV_MODE == 6u ? 2u : 4u);
 
