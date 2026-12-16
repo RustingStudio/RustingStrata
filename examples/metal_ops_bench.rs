@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use rusting_strata::backend::{att_gqa_min, Backend, Buf, GpuTensor, ATT_SPLITS};
+    use rusting_strata::backend::{att_gqa_min, Backend, Buf, GpuTensor, WeightUse, ATT_SPLITS};
     use rusting_strata::metal::Metal;
     use rusting_strata::quant::GgmlType;
     use rusting_strata::weights::Tensor;
@@ -198,7 +198,7 @@ kernel void stream_read_u4(
                     let mut ring_y: Vec<Buf> = Vec::with_capacity(ring_slots);
                     for _ in 0..ring_slots {
                         let t = Tensor { ty, rows, cols, data: &w_bytes, scale: 1.0 };
-                        ring_w.push((&m as &dyn Backend).upload(&t)?);
+                        ring_w.push((&m as &dyn Backend).upload_with_use(&t, WeightUse::Matrix)?);
                         ring_y.push(m.alloc(rows * 4)?);
                     }
                     m.sync()?;
