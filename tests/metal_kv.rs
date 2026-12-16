@@ -119,7 +119,8 @@ fn metal_all_7_kv_formats_and_split_kv() {
             let e_ref = rel_l2(&dec, &f16_ref[&(nh, nkv, hd)]);
             eprintln!("metal {mode:6} ({nh},{nkv},{hd}): prefill vs decode {e_pd:.2e}, vs f16 {e_ref:.2e}");
             assert!(e_pd < 5e-4, "metal {mode} prefill vs decode ({nh},{nkv},{hd}): {e_pd:.2e}");
-            assert!(e_ref < 0.9, "metal {mode} vs f16 decode ({nh},{nkv},{hd}): {e_ref:.2e}");
+            let max_turbo_err = match mode { "turbo4" => 0.10, "turbo3" => 0.20, _ => 0.35 };
+            assert!(e_ref < max_turbo_err, "metal {mode} vs f16 decode ({nh},{nkv},{hd}): {e_ref:.2e}");
         }
         // Reject hd == 64 for TurboQuant.
         let g: &dyn Backend = &m;
