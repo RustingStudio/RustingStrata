@@ -22,10 +22,14 @@ pub(crate) const GEMM_MSL: &str = concat!(
 pub(crate) const OPS_MSL: &str = concat!(
     include_str!("shaders/common.metal"),
     "\n",
+    include_str!("shaders/kv.metal"),
+    "\n",
     include_str!("shaders/ops.metal")
 );
 pub(crate) const ATTN_MSL: &str = concat!(
     include_str!("shaders/common.metal"),
+    "\n",
+    include_str!("shaders/kv.metal"),
     "\n",
     include_str!("shaders/attn.metal")
 );

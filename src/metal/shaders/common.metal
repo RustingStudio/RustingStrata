@@ -138,7 +138,6 @@ inline void rope_cs(float pos, float2 ts, uint i, thread float& sn, thread float
     cs = (q == 0) ? c.x : (q == 1) ? -s.x : (q == 2) ? -c.x : s.x;
 }
 
-// KV cache store/load (mode 0 = f16, mode 1 = q8)
 inline float warp_max_val(float v) {
     v = max(v, simd_shuffle_xor(v, 16u));
     v = max(v, simd_shuffle_xor(v, 8u));
@@ -146,29 +145,4 @@ inline float warp_max_val(float v) {
     v = max(v, simd_shuffle_xor(v, 2u));
     v = max(v, simd_shuffle_xor(v, 1u));
     return v;
-}
-
-inline void kv_put(device uint16_t* c, uint e, uint hd, float x, uint mode) {
-    if (mode == 0u) {
-        c[e] = f2h(x);
-        return;
-    }
-    // Mode 1 (Q8): warp-32 block, round half away from zero
-    float d = warp_max_val(abs(x)) / 127.0f;
-    float y = (d == 0.0f) ? 0.0f : (x / d);
-    float q = trunc(y);
-    if (abs(y - q) >= 0.5f) q += (y >= 0.0f ? 1.0f : -1.0f);
-    uint w = e % hd;
-    uint r = (e / hd) * (hd + hd / 16u);
-    ((device uint8_t*)c)[r + w] = uint8_t(int(q) & 255);
-    if ((w & 31u) == 0u) c[(r + hd) / 2u + (w >> 5)] = f2h(d);
-}
-
-inline float ldkv(const device uint16_t* c, uint off, uint hd, uint mode) {
-    if (mode == 0u) return h2f(c[off]);
-    uint w = off % hd;
-    uint r = (off / hd) * (hd + hd / 16u);
-    float d = h2f(c[(r + hd) / 2u + (w >> 5)]);
-    int8_t q = ((const device int8_t*)c)[r + w];
-    return float(half(float(q) * d));
 }

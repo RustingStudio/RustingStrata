@@ -6,6 +6,7 @@ struct GemmArgs {
     uint64_t x_ptr;
     uint64_t xrow_ptr;    // optional row indirection (0 = identity)
     uint64_t y_ptr;
+    uint64_t tab_ptr;
     uint32_t rows;
     uint32_t cols;
     uint32_t n_m;         // total rows in dense mode
@@ -21,6 +22,7 @@ inline void deq16_half(
     uint k0,
     uint half_blk,
     uint ty,
+    uint64_t tab,
     thread half out[16]
 ) {
     if (ty == 0u) {
@@ -103,7 +105,7 @@ inline void deq16_half(
             }
             out[i] = half(fma(d, float(q), -m));
         }
-    } else {
+    } else if (ty == 14u) {
         // Q6_K (210 B / 256 elems)
         const device uint8_t* sb = w_row + uint64_t(k0 >> 8) * 210ul;
         uint sub = (k0 >> 5) & 7u;
@@ -119,6 +121,19 @@ inline void deq16_half(
         for (uint i = 0u; i < 16u; i++) {
             int q = int(((uint(ql[i]) >> ns) & 0xFu) | (((uint(qh[i]) >> hs) & 3u) << 4)) - 32;
             out[i] = half(ds * float(q));
+        }
+    } else {
+        // Generic fallback via deq8 for all remaining 23 GPU-supported quant formats.
+        uint k_elem = k0 + half_blk * 16u;
+        uint sb_idx = k_elem >> 8;
+        uint sub0 = (k_elem & 255u) >> 3;
+        const device uint8_t* sb = w_row + uint64_t(sb_idx) * uint64_t(sbb_for_ty(ty));
+        float v0[8], v1[8];
+        deq8(sb, sub0, ty, tab, v0);
+        deq8(sb, sub0 + 1u, ty, tab, v1);
+        for (uint i = 0u; i < 8u; i++) {
+            out[i]      = half(v0[i]);
+            out[8u + i] = half(v1[i]);
         }
     }
 }
@@ -208,7 +223,7 @@ kernel void gemm_op(
         threadgroup half* w_dst = Ws + row_local * STRIDE + half_blk * 16u;
         if (row_local < cur_n) {
             half tmp[16];
-            deq16_half(W + uint64_t(n0_tile + row_local) * rb, k0, half_blk, FC_TY, tmp);
+            deq16_half(W + uint64_t(n0_tile + row_local) * rb, k0, half_blk, FC_TY, a.tab_ptr, tmp);
             for (uint i = 0u; i < 16u; i++) w_dst[i] = tmp[i];
         } else {
             for (uint i = 0u; i < 16u; i++) w_dst[i] = half(0.0h);
