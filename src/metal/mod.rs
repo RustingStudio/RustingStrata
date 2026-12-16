@@ -18,9 +18,6 @@ use encode::{CommandScheduler, MetalMoeSync};
 use pipeline::{CompiledPipeline, MetalConst, PipelineManager};
 use residency::{ResidencyManager, SendSync};
 
-/// Conservative unified-memory reserve so macOS and Metal driver/caches are not squeezed into swap/jetsam.
-const DEFAULT_UMA_RESERVE: usize = 6usize << 30;
-
 #[derive(Default)]
 struct Scratch {
     xq: Option<Buf>,
@@ -35,8 +32,8 @@ pub struct Metal {
     device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
     name: String,
     residency: Arc<ResidencyManager>,
-    pipelines: PipelineManager,
-    scheduler: CommandScheduler,
+    pipelines: Arc<PipelineManager>,
+    scheduler: Arc<CommandScheduler>,
     scratch: Mutex<Scratch>,
     margin: AtomicUsize,
     err_buf: Buf,
@@ -66,8 +63,8 @@ impl Metal {
         );
         let name = device.name().to_string();
         let residency = ResidencyManager::new(device.clone())?;
-        let pipelines = PipelineManager::new(device.clone());
-        let scheduler = CommandScheduler::new(&device, residency.clone())?;
+        let pipelines = Arc::new(PipelineManager::new(device.clone()));
+        let scheduler = Arc::new(CommandScheduler::new(&device, residency.clone())?);
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         let (err_buf, err_raw) = residency.alloc_raw_retained(16)?;
         unsafe { std::ptr::write_bytes(err_raw, 0, 16); }
@@ -810,10 +807,14 @@ impl Metal {
 impl Drop for Metal {
     fn drop(&mut self) {
         let _ = self.scheduler.sync();
-        self.residency.drain_all();
-        let _ = self.pipelines.flush_archive();
-        if *encode::KPROF {
-            encode::kprof_dump();
+        if Arc::strong_count(&self.scheduler) == 1 {
+            self.residency.drain_all();
+            let _ = self.pipelines.flush_archive();
+            if *encode::KPROF {
+                encode::kprof_dump();
+            }
+        } else {
+            self.residency.reclaim_completed();
         }
     }
 }
@@ -825,6 +826,31 @@ impl Backend for Metal {
 
     fn device(&self) -> String {
         self.name.clone()
+    }
+
+    fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
+        let (err_buf, err_raw) = self.residency.alloc_raw_retained(16)?;
+        unsafe { std::ptr::write_bytes(err_raw, 0, 16); }
+        let (tab_bytes, _) = crate::vulkan::iq_tables();
+        let (iq_tab, tab_raw) = self.residency.alloc_raw_retained(tab_bytes.len())?;
+        unsafe { std::ptr::copy_nonoverlapping(tab_bytes.as_ptr(), tab_raw, tab_bytes.len()); }
+        Ok(Box::new(Self {
+            device: self.device.clone(),
+            name: self.name.clone(),
+            residency: self.residency.clone(),
+            pipelines: self.pipelines.clone(),
+            scheduler: self.scheduler.clone(),
+            scratch: Mutex::new(Scratch::default()),
+            margin: AtomicUsize::new(self.margin.load(Ordering::Relaxed)),
+            err_buf,
+            err_ptr: err_raw as usize,
+            iq_tab,
+            moe_syncs: Mutex::new(Vec::new()),
+            stalled: AtomicBool::new(false),
+            kv_k_mode: self.kv_k_mode,
+            kv_v_mode: self.kv_v_mode,
+            force_xq: self.force_xq,
+        }))
     }
 
     fn gemv_input(&self, ty: GgmlType) -> GemvInput {
@@ -940,8 +966,10 @@ impl Backend for Metal {
         let reserve = std::env::var("STRATA_METAL_RESERVE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(DEFAULT_UMA_RESERVE, |mb| mb << 20);
-        // Conservative UMA budget avoiding double-counting GPU working set and system free pages.
+            .map_or(0, |mb| mb << 20);
+        // `recommendedMaxWorkingSetSize` already excludes macOS's OS reserve and `available_ram`
+        // excludes active/wired/compressed memory; `GpuModel` applies `--vram-margin` and scratch
+        // headroom on top, matching Vulkan UMA iGPU budgeting without subtracting an extra fixed reserve.
         let free = h_gpu.min(h_sys).saturating_sub(reserve);
         let total = crate::memory::total_ram().map_or(total_gpu, |r| (r as usize).min(total_gpu));
         Ok((free.min(total), total))
