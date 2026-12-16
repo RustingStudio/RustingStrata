@@ -19,6 +19,12 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// `STRATA_STAGE_EARLY=N` (N > 0): prefill copies the next layer's predicted missed experts on a copy queue of their
+/// own beside the layer's mixer (`copy_beside`). Unset, HIP keeps the copies on the kernels' stream and prefill stages
+/// nothing early, as before; `gpu_model::prefill` reads the same variable for the window size.
+static STAGE_EARLY: LazyLock<bool> = LazyLock::new(|| std::env::var("STRATA_STAGE_EARLY").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0));
+/// `copy_mark` events: more than the staging sections of one layer (`STRATA_STAGE_EARLY` up to 1024 experts).
+const COPY_MARKS: usize = 64;
 /// `STRATA_HIP_SYNC`: one sync per launch (see `Gpu::launch`).
 static SYNC_EACH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_SYNC").is_some());
 /// `STRATA_NO_GRAPH` / `STRATA_HIP_GRAPH=0`: run the forward every time instead of capturing it.
@@ -75,6 +81,17 @@ pub struct Gpu {
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
     beside_lag: Mutex<Option<usize>>,
+    /// The queue of `copy_beside` (`STRATA_STAGE_EARLY`), the flag that routes `htod` to it inside one, and the event
+    /// `copy_join` waits on: its own, not a ring mark, because the mixer's marks between the two could wrap the ring
+    /// and re-record the slot at an earlier point than the copies.
+    copyq: ffi::Stream,
+    copying: std::sync::atomic::AtomicBool,
+    copy_ev: Event,
+    copy_pending: std::sync::atomic::AtomicBool,
+    /// `copy_mark`'s events, a ring of their own: only `copyq` records them, one per staged group of a layer, and
+    /// each wait is queued before the next layer's copies record again.
+    copy_marks: Vec<Event>,
+    next_copy_mark: std::sync::atomic::AtomicUsize,
     /// The loaded kernels: `fns` point into it.
     module: ffi::Module,
     fns: HashMap<String, ffi::Func>,
@@ -547,6 +564,10 @@ impl Gpu {
         hip.check(unsafe { (hip.stream_create)(&mut stream, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate")?;
         let mut side: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
+        let mut copyq: ffi::Stream = std::ptr::null_mut();
+        hip.check(unsafe { (hip.stream_create)(&mut copyq, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(copy)")?;
+        let copy_ev = Event::new(&hip)?;
+        let copy_marks = (0..COPY_MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let marks = (0..MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let mut module: ffi::Module = std::ptr::null_mut();
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
@@ -596,7 +617,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
     }
@@ -642,6 +663,14 @@ impl Gpu {
     }
 
     fn wait(&self) -> anyhow::Result<()> {
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_sync)(self.copyq) }, "hipStreamSynchronize(copy)")?;
+        self.wait_compute()
+    }
+
+    /// `wait` without the `copy_beside` queue: its copies only fill the prefill staging, which the host never reads,
+    /// so a read-back (the router's expert ids) need not wait for the next layer's early copies.
+    fn wait_compute(&self) -> anyhow::Result<()> {
         self.use_dev();
         self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
@@ -1025,6 +1054,7 @@ impl Drop for Gpu {
         self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         unsafe {
             (self.hip.module_unload)(self.module);
+            (self.hip.stream_destroy)(self.copyq);
             (self.hip.stream_destroy)(self.side);
             (self.hip.stream_destroy)(self.stream);
         }
@@ -1321,7 +1351,8 @@ impl Backend for Gpu {
 
     /// `htod_on` the kernels' stream, or the copy queue inside `beside`: a copy inside it runs beside the kernels.
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = if self.copying.load(Relaxed) { self.copyq } else if self.beside.load(Relaxed) { self.side } else { self.stream };
         self.htod_on(st, src, dst, off)
     }
 
@@ -1356,7 +1387,7 @@ impl Backend for Gpu {
 
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
-        self.wait()?;
+        self.wait_compute()?;
         let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
                                            ffi::MEMCPY_D2H) };
         self.hip.check(r, "hipMemcpyAsync(dtoh)")
@@ -1421,6 +1452,49 @@ impl Backend for Gpu {
         // Only the previous beside's copies: waiting on this one would put the kernels behind them.
         if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
         r
+    }
+
+    fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
+
+    /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
+    /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !*STAGE_EARLY { return f() }
+        let start = self.mark(self.stream)?;
+        self.wait_mark(self.copyq, start)?;
+        self.copy_independent(f)
+    }
+
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !*STAGE_EARLY { return f() }
+        self.use_dev();
+        let prev = self.copying.swap(true, Relaxed);
+        let r = f();
+        self.copying.store(prev, Relaxed);
+        self.copy_ev.record(self.copyq)?;
+        self.copy_pending.store(true, Relaxed);
+        r
+    }
+
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if !self.copy_pending.swap(false, std::sync::atomic::Ordering::Relaxed) { return Ok(()) }
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_ev.ev, 0) }, "hipStreamWaitEvent(copy)")
+    }
+
+    fn copy_mark(&self) -> anyhow::Result<usize> {
+        if !*STAGE_EARLY { return Ok(0) }
+        self.use_dev();
+        let i = self.next_copy_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % COPY_MARKS;
+        self.copy_marks[i].record(self.copyq)?;
+        Ok(i)
+    }
+
+    fn copy_wait(&self, m: usize) -> anyhow::Result<()> {
+        if !*STAGE_EARLY { return self.copy_join() }
+        self.use_dev();
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_marks[m % COPY_MARKS].ev, 0) }, "hipStreamWaitEvent(copy mark)")
     }
 
     /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
