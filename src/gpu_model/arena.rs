@@ -28,8 +28,8 @@ fn offset_in(chunk: usize, used: usize, len: usize) -> Option<usize> {
 /// `STRATA_WEIGHT_ARENA=0` restores one allocation per tensor.
 pub(crate) struct WeightArena {
     on: bool,
-    /// Chunks with the bytes used of each; a tensor takes the first with room. A view keeps its chunk alive: `Buf::new`
-    /// holds the owner (`chunk.clone()`) in an `Arc`, so the chunks may drop with this struct after the load.
+    /// Chunks with the bytes used of each; a tensor takes the first with room. A `Buf::view`
+    /// shares the chunk owner, so the chunks may drop with this struct after the load.
     chunks: RefCell<Vec<(Buf, usize)>>,
 }
 
@@ -63,7 +63,7 @@ impl WeightArena {
         };
         let (chunk, used) = &mut chunks[i];
         // The slice keeps the chunk alive: it is freed once this view and every other one drops.
-        let view = Buf::new(chunk.addr() + off as u64, t.data.len(), chunk.clone());
+        let view = chunk.view(off, t.data.len())?;
         *used = off + len;
         gpu.htod(t.data, &view, 0)?;
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, view).with_scale(t.scale))

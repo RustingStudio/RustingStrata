@@ -649,6 +649,16 @@ impl Gpu {
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
     }
 
+    fn on_side(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
+        }
+        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let _off = Off(&self.beside, prev);
+        f()
+    }
+
     /// Record the point `stream` has reached in the next mark event, and return the slot it went to.
     ///
     /// The 64 events are a ring, so a mark held across 64 later marks refers to a later point by the time it is
@@ -1419,15 +1429,8 @@ impl Backend for Gpu {
     /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
     /// waited on at the next `beside`, one mark later, and a wait on a wrapped slot over-synchronises, which is safe.
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let start = self.mark(self.stream)?;
-        self.wait_mark(self.side, start)?;
-        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
-        impl Drop for Off<'_> {
-            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
-        }
-        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let _off = Off(&self.beside, prev);
-        let r = f();
+        self.side_waits(self.main_mark()?)?;
+        let r = self.on_side(f);
         let m = self.mark(self.side)?;
         // Only the previous beside's copies: waiting on this one would put the kernels behind them.
         if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
@@ -1448,19 +1451,12 @@ impl Backend for Gpu {
     }
 
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let start = self.mark(self.stream)?;
-        self.wait_mark(self.side, start)?;
+        self.side_waits(self.main_mark()?)?;
         self.copy_independent(f)
     }
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
-        impl Drop for Off<'_> {
-            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
-        }
-        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let _off = Off(&self.beside, prev);
-        let r = f();
+        let r = self.on_side(f);
         let m = self.mark(self.side)?;
         *self.copy_mark.lock().unwrap() = Some(m);
         r
