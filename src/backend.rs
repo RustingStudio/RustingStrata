@@ -85,16 +85,34 @@ pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend
         Some("cuda") => Ok(Box::new(crate::cuda::Gpu::new(device)?)),
         Some("vulkan") => Ok(Box::new(crate::vulkan::Vk::new(device)?)),
         Some("hip") => Ok(Box::new(crate::hip::Gpu::new(device)?)),
-        Some(k) => anyhow::bail!("unknown backend {k:?} (cuda, vulkan or hip)"),
-        None => match crate::cuda::Gpu::new(device) {
-            Ok(g) => Ok(Box::new(g)),
-            Err(c) if format!("{c}") == "CUDA init" => {
-                let v = crate::vulkan::Vk::new(device).map_err(|v| anyhow::anyhow!("no GPU backend loads: CUDA: {c:#}; Vulkan: {v:#}"))?;
-                crate::say!("CUDA unavailable ({c:#}), using Vulkan");
-                Ok(Box::new(v))
+        Some("metal") => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(crate::metal::Metal::new(device)?))
             }
-            Err(c) => Err(c),
-        },
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = device;
+                anyhow::bail!("metal backend is only supported on macOS")
+            }
+        }
+        Some(k) => anyhow::bail!("unknown backend {k:?} (cuda, vulkan, hip or metal)"),
+        None => {
+            #[cfg(target_os = "macos")]
+            {
+                return Ok(Box::new(crate::metal::Metal::new(device)?));
+            }
+            #[cfg(not(target_os = "macos"))]
+            match crate::cuda::Gpu::new(device) {
+                Ok(g) => Ok(Box::new(g)),
+                Err(c) if format!("{c}") == "CUDA init" => {
+                    let v = crate::vulkan::Vk::new(device).map_err(|v| anyhow::anyhow!("no GPU backend loads: CUDA: {c:#}; Vulkan: {v:#}"))?;
+                    crate::say!("CUDA unavailable ({c:#}), using Vulkan");
+                    Ok(Box::new(v))
+                }
+                Err(c) => Err(c),
+            }
+        }
     }
 }
 
@@ -144,6 +162,24 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
         g.rope_interleaved(xa, stride, len * per, per, n_rot, pos + 32 * k as u64, base, sections, inc)?;
     }
     Ok(())
+}
+
+/// Activation representation consumed by a backend's integer-quantized GEMV path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemvInput {
+    F32,
+    Q8_32,
+}
+
+/// Intended role of an uploaded tensor, used by backends to decide native storage precision (e.g. native F16 matrices on Metal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightUse {
+    Matrix,
+    Embedding,
+    Norm,
+    Bias,
+    Expert,
+    Other,
 }
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
@@ -225,8 +261,16 @@ impl HostSignal {
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
 pub trait Backend: Send {
-    /// "cuda", "vulkan" or "hip".
+    /// "cuda", "vulkan", "hip" or "metal".
     fn name(&self) -> &'static str;
+    /// Activation representation expected by `gemvq`/`moe_gemv` when `xq == 0` for weight type `ty`.
+    fn gemv_input(&self, ty: GgmlType) -> GemvInput {
+        if ty.float_x() { GemvInput::F32 } else { GemvInput::Q8_32 }
+    }
+    /// Target device storage type for a tensor of type `ty` and semantic role `usage`.
+    fn weight_storage_type(&self, ty: GgmlType, _usage: WeightUse) -> GgmlType {
+        upload_type(ty)
+    }
     /// The GPU's name as the driver reports it.
     fn device(&self) -> String;
     /// Create a lightweight handle sharing the same underlying GPU device/context for an auxiliary draft model.
@@ -374,8 +418,8 @@ pub trait Backend: Send {
     /// shared-memory limit have nothing to check.
     fn preflight(&self, _types: &[GgmlType], _verbose: bool) -> anyhow::Result<()> { Ok(()) }
 
-    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        let gt = match upload_type(t.ty) {
+    fn upload_with_use(&self, t: &Tensor, usage: WeightUse) -> anyhow::Result<GpuTensor> {
+        let gt = match self.weight_storage_type(t.ty, usage) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
                 let f = f16_to_f32(t.data, t.rows * t.cols);
                 let b = self.alloc(4 * f.len())?;
@@ -391,6 +435,11 @@ pub trait Backend: Send {
             }
         };
         Ok(gt.with_scale(t.scale))
+    }
+
+    fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
+        let usage = if t.rows == 1 { WeightUse::Other } else { WeightUse::Matrix };
+        self.upload_with_use(t, usage)
     }
 
     fn upload_raw(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {

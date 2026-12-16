@@ -9,7 +9,7 @@
 //! Enabled on the HIP backend only; Vulkan and CUDA keep `Backend::upload`. `STRATA_WEIGHT_ARENA=0` restores one
 //! allocation per tensor on HIP too.
 
-use crate::backend::{upload_type, Backend, Buf, GpuTensor};
+use crate::backend::{Backend, Buf, GpuTensor};
 use crate::weights::Tensor;
 use std::cell::RefCell;
 
@@ -46,10 +46,12 @@ impl WeightArena {
         Some((chunks.len(), chunks.iter().map(|(_, used)| used).sum()))
     }
 
-    /// `Backend::upload`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type the
-    /// backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload`.
-    pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
-        if !self.on || upload_type(t.ty) != t.ty || t.data.len() >= CHUNK / 2 { return gpu.upload(t); }
+    /// `Backend::upload_with_use`, except that a tensor that fits goes in a slice of the current chunk on HIP. A type
+    /// the backend converts (F16 to F32) and a tensor of at least half a chunk fall back to `Backend::upload_with_use`.
+    pub(crate) fn upload_with_use(&self, gpu: &dyn Backend, t: &Tensor, usage: crate::backend::WeightUse) -> anyhow::Result<GpuTensor> {
+        if !self.on || gpu.weight_storage_type(t.ty, usage) != t.ty || t.data.len() >= CHUNK / 2 {
+            return gpu.upload_with_use(t, usage);
+        }
         let len = t.data.len().next_multiple_of(CHUNK_ALIGN);
         let mut chunks = self.chunks.borrow_mut();
         // First fit over every chunk: filling only the last one left 346 of 2240 MB in chunk tails on Qwen4, whose
@@ -67,6 +69,11 @@ impl WeightArena {
         *used = off + len;
         gpu.htod(t.data, &view, 0)?;
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, view).with_scale(t.scale))
+    }
+
+    pub(crate) fn upload(&self, gpu: &dyn Backend, t: &Tensor) -> anyhow::Result<GpuTensor> {
+        let usage = if t.rows == 1 { crate::backend::WeightUse::Other } else { crate::backend::WeightUse::Matrix };
+        self.upload_with_use(gpu, t, usage)
     }
 }
 

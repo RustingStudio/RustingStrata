@@ -33,10 +33,28 @@ pub fn total_ram() -> Option<u64> {
             return Some(m.total);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut memsize = 0u64;
+        let mut len = size_of::<u64>();
+        let ok = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut memsize).cast(), &mut len, std::ptr::null_mut(), 0) };
+        if ok == 0 && memsize > 0 {
+            return Some(memsize);
+        }
+    }
     None
 }
 
-/// RAM that programs can still take (Linux MemAvailable or Windows ullAvailPhys), or `None`.
+/// RAM that programs can still take (Linux MemAvailable, Windows ullAvailPhys, or macOS free + inactive VM pages), or `None`.
 pub fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -60,6 +78,61 @@ pub fn available_ram() -> Option<u64> {
         let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
         if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.avail > 0 {
             return Some(m.avail);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct VmStatistics64 {
+            free_count: u32,
+            active_count: u32,
+            inactive_count: u32,
+            wire_count: u32,
+            zero_fill_count: u64,
+            reactivations: u64,
+            pageins: u64,
+            pageouts: u64,
+            faults: u64,
+            cow_faults: u64,
+            lookups: u64,
+            hits: u64,
+            purges: u64,
+            purgeable_count: u32,
+            speculative_count: u32,
+            decompressions: u64,
+            compressions: u64,
+            swapins: u64,
+            swapouts: u64,
+            compressor_page_count: u32,
+            throttled_count: u32,
+            external_page_count: u32,
+            internal_page_count: u32,
+            total_uncompressed_pages_in_compressor: u64,
+            swapped_count: u64,
+            tag_fields: [u64; 11],
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+            fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+        }
+        let host = unsafe { mach_host_self() };
+        let mut page_size = 0usize;
+        if unsafe { host_page_size(host, &mut page_size) } != 0 || page_size == 0 {
+            return None;
+        }
+        let mut vm = VmStatistics64::default();
+        let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
+        let ok = unsafe { host_statistics64(host, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
+        if ok == 0 {
+            // Free + inactive + purgeable pages reflect memory available without forcing swap/compression.
+            let pages = u64::from(vm.free_count)
+                .saturating_add(u64::from(vm.inactive_count))
+                .saturating_add(u64::from(vm.purgeable_count));
+            let bytes = pages.saturating_mul(page_size as u64);
+            return Some(total_ram().map_or(bytes, |t| bytes.min(t)));
         }
     }
     #[allow(unreachable_code)]
@@ -110,5 +183,14 @@ mod tests {
         if let Some(t) = total_ram() {
             assert_eq!(ram_cap(1 << 30, 0), Some(t.saturating_sub(1 << 30)));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ram_queries_succeed() {
+        let total = total_ram().expect("total_ram on macOS");
+        let avail = available_ram().expect("available_ram on macOS");
+        assert!(total > (1 << 30), "unexpected total_ram: {total}");
+        assert!(avail > 0 && avail <= total, "unexpected available_ram: {avail} vs {total}");
     }
 }

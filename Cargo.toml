@@ -44,6 +44,18 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 indexmap = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSURL", "NSArray", "NSData", "NSRange", "NSObject"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "block2", "dispatch2", "objc2-core-foundation",
+    "MTLAllocation", "MTLBinaryArchive", "MTLBlitCommandEncoder", "MTLBuffer",
+    "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLCounters", "MTLDataType",
+    "MTLDevice", "MTLEvent", "MTLFence", "MTLFunctionConstantValues", "MTLGPUAddress",
+    "MTLLibrary", "MTLPipeline", "MTLResidencySet", "MTLResource", "MTLTypes",
+] }
+
 [profile.release]
 opt-level = 3
 debug = 1

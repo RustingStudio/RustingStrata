@@ -3557,3 +3557,174 @@ fn mxfp4_scale_exponents_match_cpu() {
         }
     }
 }
+
+fn make_synth_tensor(ty: GgmlType, rows: usize, cols: usize) -> Vec<u8> {
+    let blk_elems = ty.block_elems();
+    let blk_bytes = ty.block_bytes();
+    assert_eq!(cols % blk_elems, 0);
+    let nblk = cols / blk_elems;
+    let mut out = vec![0u8; rows * nblk * blk_bytes];
+    let f16_bytes = |v: f32| -> [u8; 2] { half::f16::from_f32(v).to_le_bytes() };
+    for r in 0..rows {
+        for b in 0..nblk {
+            let off = (r * nblk + b) * blk_bytes;
+            let dst = &mut out[off..off + blk_bytes];
+            match ty {
+                GgmlType::F32 => {
+                    let v = (((r * 13 + b * 7) % 19) as f32 - 9.0) * 0.05;
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+                GgmlType::F16 => {
+                    let v = (((r * 13 + b * 7) % 19) as f32 - 9.0) * 0.05;
+                    dst.copy_from_slice(&f16_bytes(v));
+                }
+                GgmlType::BF16 => {
+                    let v = (((r * 13 + b * 7) % 19) as f32 - 9.0) * 0.05;
+                    let bits = (v.to_bits() >> 16) as u16;
+                    dst.copy_from_slice(&bits.to_le_bytes());
+                }
+                GgmlType::Q4_0 => {
+                    dst[0..2].copy_from_slice(&f16_bytes(0.05 + ((r + b) % 5) as f32 * 0.01));
+                    for i in 0..16 {
+                        dst[2 + i] = (((r * 3 + b * 5 + i) % 15) as u8) | ((((r * 7 + b + i) % 15) as u8) << 4);
+                    }
+                }
+                GgmlType::Q8_0 => {
+                    dst[0..2].copy_from_slice(&f16_bytes(0.02 + ((r + b) % 5) as f32 * 0.005));
+                    for i in 0..32 {
+                        let v = ((r * 11 + b * 17 + i * 5) % 80) as i32 - 40;
+                        dst[2 + i] = v as i8 as u8;
+                    }
+                }
+                GgmlType::Q4K => {
+                    dst[0..2].copy_from_slice(&f16_bytes(0.04 + ((r + b) % 4) as f32 * 0.01));
+                    dst[2..4].copy_from_slice(&f16_bytes(0.03 + ((r + b) % 3) as f32 * 0.01));
+                    for i in 0..12 { dst[4 + i] = (((r * 5 + b * 3 + i * 11) % 57) + 3) as u8; }
+                    for i in 0..128 { dst[16 + i] = ((r * 13 + b * 7 + i * 3) & 0xFF) as u8; }
+                }
+                GgmlType::Q5K => {
+                    dst[0..2].copy_from_slice(&f16_bytes(0.04 + ((r + b) % 4) as f32 * 0.01));
+                    dst[2..4].copy_from_slice(&f16_bytes(0.02 + ((r + b) % 3) as f32 * 0.01));
+                    for i in 0..12 { dst[4 + i] = (((r * 7 + b * 5 + i * 9) % 55) + 4) as u8; }
+                    for i in 0..32 { dst[16 + i] = ((r * 17 + b * 11 + i) & 0xFF) as u8; }
+                    for i in 0..128 { dst[48 + i] = ((r * 19 + b * 3 + i * 5) & 0xFF) as u8; }
+                }
+                GgmlType::Q6K => {
+                    for i in 0..128 { dst[i] = ((r * 11 + b * 7 + i * 5) & 0xFF) as u8; }
+                    for i in 0..64 { dst[128 + i] = ((r * 3 + b * 13 + i * 9) & 0xFF) as u8; }
+                    for i in 0..16 {
+                        let s = ((r + b + i * 3) % 41) as i32 - 20;
+                        dst[192 + i] = s as i8 as u8;
+                    }
+                    dst[208..210].copy_from_slice(&f16_bytes(0.03 + ((r + b) % 4) as f32 * 0.005));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn synthetic_dequant_and_gemv_core_types() {
+    use rusting_strata::backend::GemvInput;
+    let types_and_cols = [
+        (GgmlType::F32, 320usize),
+        (GgmlType::F32, 512usize),
+        (GgmlType::F16, 320usize),
+        (GgmlType::F16, 512usize),
+        (GgmlType::BF16, 320usize),
+        (GgmlType::BF16, 512usize),
+        (GgmlType::Q4_0, 320usize),
+        (GgmlType::Q4_0, 512usize),
+        (GgmlType::Q8_0, 320usize),
+        (GgmlType::Q8_0, 512usize),
+        (GgmlType::Q4K, 512usize),
+        (GgmlType::Q5K, 512usize),
+        (GgmlType::Q6K, 512usize),
+    ];
+    let run_suite = |bk: &str, gpu: &dyn Backend| {
+        let rows = 36usize;
+        for &(ty, cols) in &types_and_cols {
+            let data = make_synth_tensor(ty, rows, cols);
+            let t = Tensor { ty, rows, cols, data: &data, scale: 0.75 };
+            let dt = gpu.upload(&t).unwrap();
+
+            // 1. dequant
+            let dq_rows = 4;
+            let dq = gpu.zeros::<f32>(dq_rows * cols).unwrap();
+            gpu.dequant(&dt, dq_rows, dq.addr()).unwrap();
+            let got_dq = down::<f32>(gpu, &dq);
+            let mut want_dq = vec![0f32; dq_rows * cols];
+            for (r, out) in want_dq.chunks_exact_mut(cols).enumerate() { t.row(r, out); }
+            let scale = want_dq.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = got_dq.iter().zip(&want_dq).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff <= 1e-4 * scale.max(1e-6), "{bk} {} dequant diff {diff} vs scale {scale}", ty.name());
+
+            // 2. gemv / gemvn (nt=1..=6) / gemvq (xq=0 & explicit xq!=0) / gemvq2 (equal & unequal)
+            let x_all: Vec<f32> = (0..6).flat_map(|i| xs(cols + i).into_iter().skip(i)).collect();
+            let dx = up(gpu, &x_all);
+            let zx = up(gpu, &vec![0f32; x_all.len()]);
+            let use_q8 = gpu.gemv_input(ty) == GemvInput::Q8_32;
+
+            let mut want_all = vec![0f32; 6 * rows];
+            let mut want_q8_all = vec![0f32; 6 * rows];
+            for i in 0..6 {
+                let xi = &x_all[i * cols..(i + 1) * cols];
+                let x_q8 = as_seen(GgmlType::Q4K, xi);
+                t.matvec(if use_q8 { &x_q8 } else { xi }, &mut want_all[i * rows..(i + 1) * rows]);
+                t.matvec(if ty.float_x() { xi } else { &x_q8 }, &mut want_q8_all[i * rows..(i + 1) * rows]);
+            }
+
+            let dy = gpu.zeros::<f32>(rows).unwrap();
+            gpu.gemv(&dt, dx.addr(), dy.addr()).unwrap();
+            let got1 = down::<f32>(gpu, &dy);
+            let e1 = rel_l2(&got1, &want_all[..rows]);
+            assert!(e1 <= 1e-4, "{bk} {} cols={cols} gemv rel_l2 {e1}", ty.name());
+
+            for nt in 1..=6 {
+                let dyn_out = gpu.zeros::<f32>(nt * rows).unwrap();
+                gpu.gemvn(&dt, dx.addr(), cols, dyn_out.addr(), rows, nt).unwrap();
+                let gotn = down::<f32>(gpu, &dyn_out);
+                let en = rel_l2(&gotn, &want_all[..nt * rows]);
+                assert!(en <= 1e-4, "{bk} {} cols={cols} gemvn nt={nt} rel_l2 {en}", ty.name());
+
+                // Explicit xq != 0 with zeroed F32 input: quantized types must still read xq!
+                let xq = gpu.zeros::<u8>(nt * cols * 9 / 8).unwrap();
+                gpu.quant_xq(dx.addr(), cols, cols, nt, xq.addr()).unwrap();
+                let xin = if ty.float_x() { dx.addr() } else { zx.addr() };
+                let dyq = gpu.zeros::<f32>(nt * rows).unwrap();
+                gpu.gemvq(&dt, xin, cols, xq.addr(), dyq.addr(), rows, nt).unwrap();
+                let eq = rel_l2(&down::<f32>(gpu, &dyq), &want_q8_all[..nt * rows]);
+                assert!(eq <= 1e-4, "{bk} {} cols={cols} explicit xq nt={nt} rel_l2 {eq}", ty.name());
+
+                // gemvq2: equal and unequal rows
+                let r2 = rows.div_ceil(2);
+                let dh = gpu.upload(&Tensor { rows: r2, data: &data[..data.len() / rows * r2], ..t }).unwrap();
+                let (da, db) = (gpu.zeros::<f32>(nt * r2).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap());
+                gpu.gemvq2(&dh, &dt, xin, cols, xq.addr(), da.addr(), db.addr(), nt).unwrap();
+                let short_want: Vec<f32> = want_q8_all[..nt * rows].chunks(rows).flat_map(|r| r[..r2].to_vec()).collect();
+                let ea = rel_l2(&down::<f32>(gpu, &da), &short_want);
+                let eb = rel_l2(&down::<f32>(gpu, &db), &want_q8_all[..nt * rows]);
+                assert!(ea <= 1e-4 && eb <= 1e-4, "{bk} {} gemvq2 nt={nt}: ea={ea}, eb={eb}", ty.name());
+            }
+        }
+    };
+
+    for (bk, gpu) in common::backends() {
+        run_suite(bk, &*gpu);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prev = std::env::var_os("STRATA_METAL_XQ");
+        unsafe { std::env::set_var("STRATA_METAL_XQ", "0") };
+        let metal_b = rusting_strata::backend::open(Some("metal"), 0).unwrap();
+        assert_eq!(metal_b.gemv_input(GgmlType::Q4K), rusting_strata::backend::GemvInput::F32);
+        run_suite("metal-mode-b", &*metal_b);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("STRATA_METAL_XQ", v) },
+            None => unsafe { std::env::remove_var("STRATA_METAL_XQ") },
+        }
+    }
+}

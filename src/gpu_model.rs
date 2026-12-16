@@ -3915,10 +3915,11 @@ impl<'a> GpuModel<'a> {
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
         let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
+        let out_use_xq = g.gemv_input(out_w.ty) == crate::backend::GemvInput::Q8_32;
         let out_gemm = vg && self.output_hc.is_none() && out_w.cols % 64 == 0 && dense.is_none();
         match (&self.output_norm, &self.output_hc) {
             (Some(on), _) => {
-                let hq = if out_gemm || dense.is_some() { 0 } else { p("hq") };
+                let hq = if out_gemm || dense.is_some() || !out_use_xq { 0 } else { p("hq") };
                 g.rms_norm_q(x, ne, on.ptr, p("h"), ne, ne, nt, eps, hq, res)?;
                 if let Some((s, r)) = dense {
                     g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
@@ -3943,7 +3944,7 @@ impl<'a> GpuModel<'a> {
         if out_gemm {
             g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
         } else {
-            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, if out_use_xq { p("hq") } else { 0 }, self.logits.addr(), c.n_vocab, nt)
         }
     }
 
@@ -5180,13 +5181,22 @@ impl<'a> GpuModel<'a> {
             g.hadamard(p(src), 0, s[if n == ne { 0 } else { 2 }].addr(), perm, p("hr"), n, r.block, nt)?;
             Ok("hr")
         };
-        // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
+        // Inputs from "h" are quantized once ("hq", after each norm) when the matrix expects Q8_32.
         let mv = |w: &GpuTensor, x: &str, xs: usize, y: &str, ys: usize|
-            if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
-        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt);
-        // The SwiGLU for a down GEMV of type `ty` (float weights read g itself). Returns the xq for the GEMV.
+            if x == "h" {
+                let xq = if g.gemv_input(w.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
+                g.gemvq(w, p(hx), xs, xq, p(y), ys, nt)
+            } else {
+                self.mv(w, p(x), xs, p(y), ys, nt)
+            };
+        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| {
+            let xq = if g.gemv_input(a.ty) == crate::backend::GemvInput::Q8_32
+                || g.gemv_input(b.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
+            g.gemvq2(a, b, p(hx), ne, xq, p(ya), p(yb), nt)
+        };
+        // The SwiGLU for a down GEMV of type `ty` (float weights / F32-input GEMV read g itself). Returns the xq for the GEMV.
         let sw = |ty: GgmlType, ga: &str, ua: &str, n: usize, rows: usize, q: &str| -> anyhow::Result<u64> {
-            if ty.float_x() { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
+            if g.gemv_input(ty) == crate::backend::GemvInput::F32 { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
             g.swiglu_q(p(ga), p(ua), n, rows, p(q))
         };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
@@ -5203,6 +5213,23 @@ impl<'a> GpuModel<'a> {
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
         if !resume {
             let ha = self.hc_at();
+            let attn_need_hq = match &l.mixer {
+                Mixer::Attn { q, k, v, qsa, .. } => {
+                    g.gemv_input(q.ty) == crate::backend::GemvInput::Q8_32
+                        || g.gemv_input(k.ty) == crate::backend::GemvInput::Q8_32
+                        || g.gemv_input(v.ty) == crate::backend::GemvInput::Q8_32
+                        || qsa.as_ref().is_some_and(|a| {
+                            g.gemv_input(a.qp.ty) == crate::backend::GemvInput::Q8_32
+                                || g.gemv_input(a.kp.ty) == crate::backend::GemvInput::Q8_32
+                        })
+                }
+                Mixer::Delta { qkv, gate, beta, alpha, .. } => {
+                    g.gemv_input(qkv.ty) == crate::backend::GemvInput::Q8_32
+                        || g.gemv_input(gate.ty) == crate::backend::GemvInput::Q8_32
+                        || g.gemv_input(beta.ty) == crate::backend::GemvInput::Q8_32
+                        || g.gemv_input(alpha.ty) == crate::backend::GemvInput::Q8_32
+                }
+            };
             // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
             // something else reads the stacks first.
             let pend = self.hc_pend.take();
@@ -5224,10 +5251,10 @@ impl<'a> GpuModel<'a> {
                 self.mv(&mhc_a.weight, p("xn"), d, mhc_a.buf.addr() + 128, mhc_a.out_dim, nt)?;
                 let code_a = 0x100 | s | (mhc_a.out_dim << 16);
                 g.hc_mix(p("mr"), mhc_a.buf.addr(), p("h"), ne, code_a, nt)?;
-                g.rms_norm_q(p("h"), ne, l.attn_norm.as_ref().unwrap().ptr, p("h"), ne, ne, nt, eps, if mixer_gemm { 0 } else { p("hq") }, 0)?;
+                g.rms_norm_q(p("h"), ne, l.attn_norm.as_ref().unwrap().ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || !attn_need_hq { 0 } else { p("hq") }, 0)?;
             } else {
                 match (&l.attn_norm, &l.hc) {
-                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
+                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() || !attn_need_hq { 0 } else { p("hq") }, res)?,
                     (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
                     _ => unreachable!(),
                 }
@@ -5453,6 +5480,8 @@ impl<'a> GpuModel<'a> {
             let post_hq = match &l.ffn {
                 _ if dense.is_some() => 0,
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
+                Ffn::Dense { gate, up, .. } if g.gemv_input(gate.ty) != crate::backend::GemvInput::Q8_32
+                    && g.gemv_input(up.ty) != crate::backend::GemvInput::Q8_32 => 0,
                 _ => p("hq"),
             };
             if let Some((_, mhc_a, mhc_f)) = &l.mhc {
@@ -6475,6 +6504,74 @@ mod tests {
             }
             gm.reset().unwrap();
         });
+    }
+
+    /// End-to-end verification: Dense Qwen3 GGUF forward (`step` + `prefill`) on GPU matches CPU `Model` logits
+    /// (including both `STRATA_METAL_XQ=1` and `STRATA_METAL_XQ=0` paths on macOS).
+    #[test]
+    fn dense_qwen3_gpu_matches_cpu() {
+        let dir = std::env::temp_dir().join(format!("strata_dense_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_dense.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+
+        let rel_err = |a: &[f32], b: &[f32]| -> f32 {
+            let num: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+            let den: f32 = b.iter().map(|y| y * y).sum();
+            (num / den.max(1e-30)).sqrt()
+        };
+
+        let mut cpu_st = crate::model::State::new(&m.cfg);
+        let decode_tokens = [1u32, 3, 5, 2, 7];
+        let mut cpu_decode_logits = Vec::new();
+        for &tok in &decode_tokens {
+            cpu_decode_logits.push(m.step(&mut cpu_st, tok));
+        }
+
+        let prompt: Vec<u32> = (0..36u32).map(|i| (i * 3 + 1) % 8).collect();
+        let mut cpu_pf_st = crate::model::State::new(&m.cfg);
+        let mut cpu_pf_last = vec![];
+        for &tok in &prompt {
+            cpu_pf_last = m.step(&mut cpu_pf_st, tok);
+        }
+
+        #[cfg(target_os = "macos")]
+        let modes: &[Option<bool>] = &[Some(true), Some(false)];
+        #[cfg(not(target_os = "macos"))]
+        let modes: &[Option<bool>] = &[None];
+
+        for &mode in modes {
+            let bk_res: anyhow::Result<Box<dyn crate::backend::Backend>> = match mode {
+                #[cfg(target_os = "macos")]
+                Some(force_xq) => crate::metal::Metal::new_with_xq(0, force_xq).map(|m| Box::new(m) as _),
+                _ => crate::backend::open(None, 0),
+            };
+            if let Ok(bk) = bk_res {
+                let mut gm = GpuModel::load(&m, bk, 64, 16, 0, 0).unwrap();
+                gm.short = 0; // force prefill path as well
+                let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+                // GPU stores F16 KV while CPU `Model` stores F32 KV (~2.8e-4 F16 rounding floor).
+                for (i, &tok) in decode_tokens.iter().enumerate() {
+                    let got = gm.step(tok).unwrap();
+                    let err = rel_err(&got, &cpu_decode_logits[i]);
+                    eprintln!("dense_qwen3_gpu_matches_cpu decode step {i} (mode={mode:?}): rel_l2={err:.3e}");
+                    assert!(err <= 1e-3, "decode step {i} (mode={mode:?}): rel_l2 {err}");
+                    assert_eq!(argmax(&got), argmax(&cpu_decode_logits[i]), "decode step {i} (mode={mode:?}) argmax mismatch");
+                }
+                gm.reset().unwrap();
+                let got_pf = gm.prefill(&prompt).unwrap();
+                let err_pf = rel_err(&got_pf, &cpu_pf_last);
+                eprintln!("dense_qwen3_gpu_matches_cpu prefill 36 tokens (mode={mode:?}): rel_l2={err_pf:.3e}");
+                assert!(err_pf <= 1e-3, "prefill 36 tokens (mode={mode:?}): rel_l2 {err_pf}");
+                assert_eq!(argmax(&got_pf), argmax(&cpu_pf_last), "prefill 36 tokens (mode={mode:?}) argmax mismatch");
+            } else {
+                eprintln!("SKIP: no GPU backend");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
