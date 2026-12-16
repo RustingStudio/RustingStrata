@@ -194,6 +194,9 @@ struct Engine {
     /// accumulator) for parity runs; attention gets much slower.
     #[arg(long)]
     llama_numerics: bool,
+    /// Enable verbose developer output.
+    #[arg(long)]
+    verbose: bool,
     /// Place experts in layer order and never move them, ignoring and keeping the routing profile, so parity runs
     /// repeat exactly.
     #[arg(long)]
@@ -2660,10 +2663,28 @@ fn cli_command() -> clap::Command {
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
 
+fn verbose_requested(m: &clap::ArgMatches) -> bool {
+    m.try_get_one::<bool>("verbose").ok().flatten() == Some(&true)
+        || m.subcommand().is_some_and(|(_, sub)| verbose_requested(sub))
+}
+
+#[test]
+fn verbose_is_known_before_loading_a_model() {
+    for args in [vec!["serve", "--verbose"], vec!["generate", "--model", "unused.gguf", "--prompt", "test", "--verbose"]] {
+        let m = cli_command().try_get_matches_from(std::iter::once("rustingstrata").chain(args)).unwrap();
+        assert!(verbose_requested(&m));
+    }
+    assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
+}
+
 fn start() -> anyhow::Result<()> {
     let (args, router) = expand_router(std::env::args_os().collect())?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
     let m = cli_command().get_matches_from(expand_preset(args)?);
+    // Own decoders bypass Engine::runner. Enable diagnostics before the loader and worker threads start.
+    if verbose_requested(&m) {
+        unsafe { std::env::set_var("STRATA_VERBOSE", "1") };
+    }
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
