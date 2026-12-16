@@ -915,7 +915,6 @@ impl Engine {
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
-        if self.verbose { unsafe { std::env::set_var("STRATA_VERBOSE", "1") } }
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
@@ -2664,10 +2663,28 @@ fn cli_command() -> clap::Command {
         .help("Read flags from FILE (`name = value` lines, see docs/USAGE.md); flags given here win")))
 }
 
+fn verbose_requested(m: &clap::ArgMatches) -> bool {
+    m.try_get_one::<bool>("verbose").ok().flatten() == Some(&true)
+        || m.subcommand().is_some_and(|(_, sub)| verbose_requested(sub))
+}
+
+#[test]
+fn verbose_is_known_before_loading_a_model() {
+    for args in [vec!["serve", "--verbose"], vec!["generate", "--model", "unused.gguf", "--prompt", "test", "--verbose"]] {
+        let m = cli_command().try_get_matches_from(std::iter::once("rustingstrata").chain(args)).unwrap();
+        assert!(verbose_requested(&m));
+    }
+    assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
+}
+
 fn start() -> anyhow::Result<()> {
     let (args, router) = expand_router(std::env::args_os().collect())?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
     let m = cli_command().get_matches_from(expand_preset(args)?);
+    // Own decoders bypass Engine::runner. Enable diagnostics before the loader and worker threads start.
+    if verbose_requested(&m) {
+        unsafe { std::env::set_var("STRATA_VERBOSE", "1") };
+    }
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
