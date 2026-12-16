@@ -3257,8 +3257,11 @@ mod tests {
                 let (gsel, gm, gs, gather_out, masked_out) = (g.alloc(4 * sel.len()).unwrap(), g.alloc(4 * mask.len()).unwrap(), g.alloc(4).unwrap(), g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
                 g.put(&q, &gq, 0).unwrap(); g.put(&qg, &gqg, 0).unwrap();
                 g.put(&kv_k, &gk, 0).unwrap(); g.put(&kv_v, &gv, 0).unwrap();
-                g.put(&sel, &gsel, 0).unwrap(); g.put(&mask, &gm, 0).unwrap(); g.put(&[0i32], &gs, 0).unwrap();
-                g.kv_store(gk.addr(), gv.addr(), ck.addr(), cv.addr(), n, total, gs.addr(), HD).unwrap();
+                g.put(&sel, &gsel, 0).unwrap(); g.put(&mask, &gm, 0).unwrap(); g.put(&[step0 as i32], &gs, 0).unwrap();
+                // kv_store's step is the first row to store; kv_k/kv_v already hold every row 0..rows-1 so start at 0.
+                // gather/masked use step0 as the context start (pos0) for the causal boundary — a different step.
+                let gz = g.alloc(4).unwrap(); g.put(&[0i32], &gz, 0).unwrap();
+                g.kv_store(gk.addr(), gv.addr(), ck.addr(), cv.addr(), n, rows, gz.addr(), HD).unwrap();
                 g.attn_prefill_gather(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), gather_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gsel.addr(), sst).unwrap();
                 g.attn_prefill_m(gq.addr(), ck.addr(), cv.addr(), gqg.addr(), masked_out.addr(), gs.addr(), T, NH, NKV, HD, scale, gm.addr(), mw, 0, 0).unwrap();
                 g.sync().unwrap();
