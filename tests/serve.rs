@@ -205,6 +205,55 @@ fn parses_tool_calls() {
 }
 
 #[test]
+fn tool_call_numbers_keep_precision() {
+    // The prompt still uses llama.cpp's six significant digits.
+    assert_eq!(serde_json::from_str::<Json>(r#"{"lat":37.7749295}"#).unwrap().dump(), r#"{"lat": 37.7749}"#);
+    let tools: Vec<Json> = serde_json::from_str(r#"[{"function":{"name":"locate","parameters":{"properties":
+        {"lat":{"type":"number"},"data":{"type":"array"},"code":{"type":"string"}}}}}]"#).unwrap();
+    let data = r#"[-122.4194155, {"scale":1.23456789e-8}, 3, 18446744073709551615]"#;
+    let args = format!(r#"{{"lat":37.7749295,"data":{data},"code":"123"}}"#);
+    let json = |a: &str| format!(r#"<tool_call>{{"name":"locate","arguments":{a}}}</tool_call>"#);
+    let xml = format!("<tool_call>\n<function=locate>\n<parameter=lat>\n37.7749295\n</parameter>\n\
+        <parameter=data>\n{data}\n</parameter>\n<parameter=code>\n123\n</parameter>\n</function>\n</tool_call>");
+    let js = Template::Json { reasoning: true, hybrid: false };
+    for (tpl, text) in [(js, json(&args)), (js, json(&serde_json::to_string(&args).unwrap())),
+                        (Template::Xml, xml.clone()), (Template::Qwen4 { effort: None }, xml)] {
+        let (_, calls) = tpl.parse_calls(&text, &tools).unwrap();
+        let a: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(a["lat"].as_f64(), Some(37.7749295), "{tpl:?}");
+        assert_eq!(a["data"][0].as_f64(), Some(-122.4194155));
+        assert_eq!(a["data"][1]["scale"].as_f64(), Some(1.23456789e-8));
+        assert_eq!(a["data"][2].as_f64(), Some(3.0));
+        assert_eq!(a["data"][3].as_u64(), Some(u64::MAX));
+        assert_eq!(a["code"], "123");
+
+        assert_eq!(tpl.partial_calls(&text, &tools), calls);
+        // Only XML streams arguments before the call closes.
+        if matches!(tpl, Template::Json { .. }) { continue; }
+        let mut sent = String::new();
+        for (p, _) in text.char_indices() {
+            for (name, part) in tpl.partial_calls(&text[..p], &tools) {
+                assert_eq!(name, calls[0].0);
+                assert!(part.starts_with(&sent) && calls[0].1.starts_with(&part), "at {p}: {part}");
+                sent = part;
+            }
+        }
+        assert!(sent.contains("code"));
+    }
+}
+
+#[test]
+fn tool_call_numbers_in_named_parameters() {
+    let mini = r#"<function name="f"><param name="x">37.7749295</param></function>"#;
+    let ds = r#"<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="x" string="false">37.7749295</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    for (tpl, text) in [(Template::MiniCpm5, mini), (Template::Ds, ds)] {
+        let (_, calls) = tpl.parse_calls(text, &[]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["x"].as_f64(), Some(37.7749295), "{tpl:?}");
+    }
+}
+
+#[test]
 fn parses_tool_calls_think_and_unclosed_tags() {
     // 1. Literal </think> (or </think:opensource>) inside a tool argument must not hide calls.
     let ds = "<think>plan</think>ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
