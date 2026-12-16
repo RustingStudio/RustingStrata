@@ -5570,9 +5570,10 @@ impl<'a> GpuModel<'a> {
                     let slots = self.slots.addr();
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
-                    // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
-                    // kernels skip every mailbox store and the combine never waits (R2).
-                    let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                    // Fully resident layer (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
+                    // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
+                    // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
+                    let fast = cache.layer_fully_resident(il) && g.moe_mailbox_optional();
                     let explicit_handoff = !fast && g.moe_explicit_handoff();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
@@ -5640,12 +5641,19 @@ impl<'a> GpuModel<'a> {
                     // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
                     let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
+                    let mut gu_fused = false;
                     g.batch(&mut || {
                         let mg_hq = if g.gemv_input(mg.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
                         let mu_hq = if g.gemv_input(mu.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
-                            let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
-                            g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), mg_hq)?;
+                            if hs.is_none() && rot.is_none() && mg_hq == 0 && g.gemv_input(md.ty) == crate::backend::GemvInput::F32
+                                && g.moe_gate_up_swiglu(mg.ty, mg.rows, mg.cols, wg, wu, sg, slots, kt, hx, ne, k, p("ge"))?
+                            {
+                                gu_fused = true;
+                            } else {
+                                let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
+                                g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), mg_hq)?;
+                            }
                         } else {
                             g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, mg_hq)?;
                             g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, mu_hq)?;
@@ -5655,12 +5663,12 @@ impl<'a> GpuModel<'a> {
                         if let Some((hid, _, hl)) = hs {
                             g.moe_gemv_blocks(mg.ty, mg.rows, mg.cols, hl.gate, hl.stride_gu, hid, kt, hx, ne, k, p("ge"), Some((hl.up_off, p("ue") as i64 - p("ge") as i64)), p("hq"), HOST_BLOCKS)?;
                         }
-                        if !sh_gemm && !sw2 {
+                        if !sh_gemm && (!sw2 || gu_fused) {
                             if let Some(s) = shared { sq = sw(s.down.ty, "shg", "shu", c.n_ff_shexp, nt, "shq")?; }
                         }
                         Ok(())
                     })?;
-                    if sw2 {
+                    if sw2 && !gu_fused {
                         if g.swiglu_q2((p("ge"), p("ue"), c.n_ff_exp, kt, p("ffq")), (p("shg"), p("shu"), c.n_ff_shexp, nt, p("shq")))? {
                             (dq, sq) = (p("ffq"), p("shq"));
                         } else {
@@ -5671,10 +5679,10 @@ impl<'a> GpuModel<'a> {
                     if sh_gemm {
                         let s = shared.as_ref().unwrap();
                         g.gemm_dense(&s.down, nt, p("shg"), c.n_ff_shexp, p("shy"), ne, 0)?;
-                        dq = swd()?;
+                        if !gu_fused { dq = swd()?; }
                     } else {
                         g.batch(&mut || {
-                            if !sw2 { dq = swd()?; }
+                            if !sw2 && !gu_fused { dq = swd()?; }
                             if let Some(s) = shared { g.gemvq(&s.down, p("shg"), c.n_ff_shexp, sq, p("shy"), ne, nt)?; }
                             Ok(())
                         })?;
@@ -5751,7 +5759,20 @@ impl<'a> GpuModel<'a> {
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
-        match self.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 }
+        if fast {
+            return 0;
+        }
+        let Some(w) = self.worker.as_mut() else { return 0; };
+        if let Some(cache) = self.cache.as_ref().filter(|_| self.gpu.moe_mailbox_optional()) {
+            let active: Vec<usize> = (self.first..self.first + self.layers.len())
+                .filter(|&il| cache.layer(il).is_some() && !cache.layer_fully_resident(il))
+                .collect();
+            if active.is_empty() {
+                return 0;
+            }
+            return w.begin_layers(active);
+        }
+        w.begin()
     }
 
     /// Bytes of routed-expert weights one decode token reads from this part (0: no expert cache).
@@ -5887,7 +5908,10 @@ impl<'a> GpuModel<'a> {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
-                if fast { self.hits += k * nt; continue; }
+                if fast || (cache.layer_fully_resident(il) && self.gpu.moe_mailbox_optional()) {
+                    self.hits += k * nt;
+                    continue;
+                }
                 let r = w.routing(il);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
                 let (hits, misses) = tally(&r);
@@ -5899,7 +5923,13 @@ impl<'a> GpuModel<'a> {
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
+                let prev_res: Vec<bool> = (self.first..self.first + self.layers.len())
+                    .map(|il| cache.layer_fully_resident(il))
+                    .collect();
                 cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+                if (self.first..self.first + self.layers.len()).zip(&prev_res).any(|(il, &was)| cache.layer_fully_resident(il) != was) {
+                    self.gpu.graph_clear()?;
+                }
             }
         }
         Ok(())

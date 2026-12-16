@@ -127,9 +127,11 @@ pub fn available_ram() -> Option<u64> {
         let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
         let ok = unsafe { host_statistics64(host, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
         if ok == 0 {
-            // Free + inactive + purgeable pages reflect memory available without forcing swap/compression.
+            // Free + speculative + file-backed page cache (external) + purgeable pages reflect
+            // physical RAM available without displacing anonymous, wired, or compressed memory.
             let pages = u64::from(vm.free_count)
-                .saturating_add(u64::from(vm.inactive_count))
+                .saturating_add(u64::from(vm.speculative_count))
+                .saturating_add(u64::from(vm.external_page_count))
                 .saturating_add(u64::from(vm.purgeable_count));
             let bytes = pages.saturating_mul(page_size as u64);
             return Some(total_ram().map_or(bytes, |t| bytes.min(t)));

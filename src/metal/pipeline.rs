@@ -13,7 +13,7 @@ use objc2_metal::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -44,6 +44,7 @@ pub struct CompiledPipeline {
     pub(crate) pso: SendSync<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub(crate) max_threads: usize,
     pub(crate) static_smem: usize,
+    pub(crate) label: Arc<str>,
 }
 
 impl CompiledPipeline {
@@ -312,10 +313,28 @@ impl PipelineManager {
             }
         }
 
+        let label: Arc<str> = if constants.is_empty() {
+            Arc::from(func_name)
+        } else {
+            let mut s = String::from(func_name);
+            s.push('(');
+            for (i, c) in constants.iter().enumerate() {
+                if i > 0 { s.push(','); }
+                match c {
+                    MetalConst::U32(_, v) => s.push_str(&v.to_string()),
+                    MetalConst::I32(_, v) => s.push_str(&v.to_string()),
+                    MetalConst::Bool(_, v) => s.push_str(if *v { "1" } else { "0" }),
+                    MetalConst::F32Bits(_, v) => s.push_str(&format!("{:#x}", v)),
+                }
+            }
+            s.push(')');
+            Arc::from(s)
+        };
         let compiled = CompiledPipeline {
             pso: SendSync(pso),
             max_threads: pso_max_threads,
             static_smem,
+            label,
         };
         st.pipelines.insert(key, compiled.clone());
         Ok((compiled, false))

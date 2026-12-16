@@ -661,6 +661,11 @@ impl ExpertCache {
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
 
+    /// Whether every routed expert of MoE layer `il` is resident on the GPU.
+    pub fn layer_fully_resident(&self, il: usize) -> bool {
+        self.mapped || self.layers.get(il).and_then(|l| l.as_ref()).is_some_and(|lx| lx.table.iter().all(|&s| s >= 0))
+    }
+
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
     pub fn layers_len(&self) -> usize { self.layers.len() }
 

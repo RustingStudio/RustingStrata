@@ -1,6 +1,6 @@
 //! Native Apple Silicon Metal backend (`macOS 15.0+`, `MTLResidencySet`, runtime MSL compilation).
 
-use crate::backend::{att_gqa_min, Backend, Buf, GemvInput, GpuTensor, WeightUse, ATT_SPLITS, ATT_SPLITS_1};
+use crate::backend::{att_gqa_min, Backend, Buf, GemvInput, GpuTensor, MoeSync, WeightUse, ATT_SPLITS, ATT_SPLITS_1};
 use crate::quant::GgmlType;
 use anyhow::ensure;
 use objc2::rc::Retained;
@@ -14,7 +14,7 @@ pub mod pipeline;
 pub mod residency;
 pub mod shaders;
 
-use encode::CommandScheduler;
+use encode::{CommandScheduler, MetalMoeSync};
 use pipeline::{CompiledPipeline, MetalConst, PipelineManager};
 use residency::{ResidencyManager, SendSync};
 
@@ -42,6 +42,7 @@ pub struct Metal {
     err_buf: Buf,
     err_ptr: usize,
     iq_tab: Buf,
+    moe_syncs: Mutex<Vec<Arc<MetalMoeSync>>>,
     stalled: AtomicBool,
     kv_k_mode: u32,
     kv_v_mode: u32,
@@ -50,7 +51,7 @@ pub struct Metal {
 
 impl Metal {
     pub fn new(device_index: usize) -> anyhow::Result<Self> {
-        let force_xq = std::env::var("STRATA_METAL_XQ").ok().as_deref() != Some("0");
+        let force_xq = std::env::var("STRATA_METAL_XQ").ok().as_deref() == Some("1");
         Self::new_with_xq(device_index, force_xq)
     }
 
@@ -91,11 +92,18 @@ impl Metal {
             err_buf,
             err_ptr: err_raw as usize,
             iq_tab,
+            moe_syncs: Mutex::new(Vec::new()),
             stalled: AtomicBool::new(false),
             kv_k_mode,
             kv_v_mode,
             force_xq,
         })
+    }
+
+    fn find_moe_sync(&self, mb: u64) -> Option<Arc<MetalMoeSync>> {
+        let mut syncs = self.moe_syncs.lock().unwrap();
+        syncs.retain(|s| !s.is_detached());
+        syncs.iter().find(|s| s.contains(mb)).cloned()
     }
 
     /// Expose device metadata for diagnostics and benchmarks.
@@ -233,14 +241,15 @@ impl Metal {
         yb: u64,
         yb_stride: usize,
         nt: usize,
+        silu_sc: f32,
     ) -> anyhow::Result<()> {
         if nt == 0 {
             return Ok(());
         }
         if let Some(bm) = b {
             if a.ty != bm.ty || a.cols != bm.cols {
-                self.dispatch_gemvq_pair(a, None, x, x_stride, xq, ya, ya_stride, 0, 0, nt)?;
-                return self.dispatch_gemvq_pair(bm, None, x, x_stride, xq, yb, yb_stride, 0, 0, nt);
+                self.dispatch_gemvq_pair(a, None, x, x_stride, xq, ya, ya_stride, 0, 0, nt, silu_sc)?;
+                return self.dispatch_gemvq_pair(bm, None, x, x_stride, xq, yb, yb_stride, 0, 0, nt, 0.0);
             }
         }
         let ty_id = Self::quant_ty_id(a.ty)?;
@@ -266,6 +275,8 @@ impl Metal {
             cols: u32,
             sc1: f32,
             sc2: f32,
+            silu_sc: f32,
+            _pad: u32,
         }
 
         let rows2 = b.map_or(0usize, |m| m.rows);
@@ -308,6 +319,8 @@ impl Metal {
                     cols: cols as u32,
                     sc1: a.scale,
                     sc2,
+                    silu_sc,
+                    _pad: 0,
                 };
                 self.dispatch_builtin(
                     "gemv",
@@ -319,16 +332,19 @@ impl Metal {
                     0,
                 )?;
             } else {
-                let rows_per_sg: usize = if cur_nt > 1 {
-                    1
-                } else if tot_rows >= 4096 {
-                    4
-                } else if tot_rows >= 128 {
-                    2
-                } else {
-                    1
-                };
-                let func = if is_float { "gemv_f" } else { "gemv_q_f32" };
+                let use_split_k = cur_nt == 1
+                    && tot_rows <= 512
+                    && cols >= 2048
+                    && matches!(
+                        a.ty,
+                        GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                            | GgmlType::F32
+                            | GgmlType::F16
+                            | GgmlType::BF16
+                    );
                 let x_off = x + (t0 * x_stride * 4) as u64;
                 let args = GemvArgs {
                     w_ptr: a.ptr,
@@ -346,20 +362,44 @@ impl Metal {
                     cols: cols as u32,
                     sc1: a.scale,
                     sc2,
+                    silu_sc,
+                    _pad: 0,
                 };
-                self.dispatch_builtin(
-                    "gemv",
-                    func,
-                    &[
-                        MetalConst::U32(0, ty_id),
-                        MetalConst::U32(1, cur_nt as u32),
-                        MetalConst::U32(2, rows_per_sg as u32),
-                    ],
-                    struct_bytes(&args),
-                    [tot_rows.div_ceil(4 * rows_per_sg), 1, 1],
-                    [128, 1, 1],
-                    0,
-                )?;
+                if use_split_k {
+                    self.dispatch_builtin(
+                        "gemv",
+                        "gemv_q_f32_sk",
+                        &[MetalConst::U32(0, ty_id)],
+                        struct_bytes(&args),
+                        [tot_rows, 1, 1],
+                        [128, 1, 1],
+                        0,
+                    )?;
+                } else {
+                    let rows_per_sg: usize = if cur_nt > 1 {
+                        1
+                    } else if tot_rows >= 4096 {
+                        4
+                    } else if tot_rows >= 128 {
+                        2
+                    } else {
+                        1
+                    };
+                    let func = if is_float { "gemv_f" } else { "gemv_q_f32" };
+                    self.dispatch_builtin(
+                        "gemv",
+                        func,
+                        &[
+                            MetalConst::U32(0, ty_id),
+                            MetalConst::U32(1, cur_nt as u32),
+                            MetalConst::U32(2, rows_per_sg as u32),
+                        ],
+                        struct_bytes(&args),
+                        [tot_rows.div_ceil(4 * rows_per_sg), 1, 1],
+                        [128, 1, 1],
+                        0,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -765,6 +805,9 @@ impl Drop for Metal {
         let _ = self.scheduler.sync();
         self.residency.drain_all();
         let _ = self.pipelines.flush_archive();
+        if *encode::KPROF {
+            encode::kprof_dump();
+        }
     }
 }
 
@@ -931,6 +974,14 @@ impl Backend for Metal {
         Ok((buf, ptr.cast()))
     }
 
+    fn moe_sync_for(&self, mb_addr: u64, bytes: usize) -> Option<Arc<dyn MoeSync>> {
+        let sync = Arc::new(MetalMoeSync::new(&self.device.0, mb_addr, bytes).ok()?);
+        let mut syncs = self.moe_syncs.lock().unwrap();
+        syncs.retain(|s| !s.is_detached());
+        syncs.push(sync.clone());
+        Some(sync)
+    }
+
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.scheduler.batch(f)
     }
@@ -975,6 +1026,87 @@ impl Backend for Metal {
 
     fn kv_words_v(&self, n: usize, hd: usize) -> usize {
         crate::cuda::kv_mode_words(self.kv_v_mode, n, hd)
+    }
+
+    fn gemm_grouped(
+        &self,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        tiles_dev: u64,
+        tiles_host: &[u64],
+        x: u64,
+        x_stride: usize,
+        _n_x: usize,
+        xrow: u64,
+        y: u64,
+        y_stride: usize,
+        act: i32,
+    ) -> anyhow::Result<()> {
+        let n_tiles = tiles_host.len() / 2;
+        if rows == 0 || n_tiles == 0 {
+            return Ok(());
+        }
+        let max_cnt = tiles_host.chunks_exact(2).map(|c| (c[1] >> 32) as usize).max().unwrap_or(0);
+        if max_cnt == 0 {
+            return Ok(());
+        }
+        let ty_id = Self::quant_ty_id(ty)?;
+        let align_req = ty.block_elems().max(32);
+        ensure!(cols % align_req == 0, "metal: gemm {} cols {cols} must be a multiple of {align_req}", ty.name());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct GemmArgs {
+            w_ptr: u64,
+            tiles_ptr: u64,
+            x_ptr: u64,
+            xrow_ptr: u64,
+            y_ptr: u64,
+            tab_ptr: u64,
+            rows: u32,
+            cols: u32,
+            n_m: u32,
+            x_stride: u32,
+            y_stride: u32,
+            act: u32,
+            scale: f32,
+        }
+        let args = GemmArgs {
+            w_ptr: 0,
+            tiles_ptr: tiles_dev,
+            x_ptr: x,
+            xrow_ptr: xrow,
+            y_ptr: y,
+            tab_ptr: self.iq_tab.addr(),
+            rows: rows as u32,
+            cols: cols as u32,
+            n_m: 0,
+            x_stride: x_stride as u32,
+            y_stride: y_stride as u32,
+            act: (act & 3) as u32,
+            scale: 1.0,
+        };
+        if max_cnt <= 16 {
+            self.dispatch_builtin(
+                "gemm",
+                "gemm_op_m16",
+                &[MetalConst::U32(0, ty_id)],
+                struct_bytes(&args),
+                [rows.div_ceil(64), n_tiles, 1],
+                [128, 1, 1],
+                0,
+            )
+        } else {
+            self.dispatch_builtin(
+                "gemm",
+                "gemm_op_m32",
+                &[MetalConst::U32(0, ty_id)],
+                struct_bytes(&args),
+                [rows.div_ceil(64), n_tiles, max_cnt.div_ceil(32)],
+                [128, 1, 1],
+                0,
+            )
+        }
     }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -1066,12 +1198,23 @@ impl Backend for Metal {
                 act: (act & 3) as u32,
                 scale: w.scale,
             };
+            if w.rows.div_ceil(64) * n.div_ceil(64) < 64 {
+                return self.dispatch_builtin(
+                    "gemm",
+                    "gemm_op_32",
+                    &[MetalConst::U32(0, ty_id)],
+                    struct_bytes(&args),
+                    [n.div_ceil(32), w.rows.div_ceil(32), 1],
+                    [128, 1, 1],
+                    0,
+                );
+            }
             return self.dispatch_builtin(
                 "gemm",
                 "gemm_op",
                 &[MetalConst::U32(0, ty_id)],
                 struct_bytes(&args),
-                [w.rows.div_ceil(64), n.div_ceil(64), 1],
+                [n.div_ceil(64), w.rows.div_ceil(64), 1],
                 [128, 1, 1],
                 0,
             );
@@ -1105,19 +1248,27 @@ impl Backend for Metal {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, w.cols, 0, y, w.rows, 0, 0, 1)
+        self.dispatch_gemvq_pair(w, None, x, w.cols, 0, y, w.rows, 0, 0, 1, 0.0)
     }
 
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, x_stride, 0, y, y_stride, 0, 0, nt)
+        self.dispatch_gemvq_pair(w, None, x, x_stride, 0, y, y_stride, 0, 0, nt, 0.0)
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, x_stride, xq, y, y_stride, 0, 0, nt)
+        self.dispatch_gemvq_pair(w, None, x, x_stride, xq, y, y_stride, 0, 0, nt, 0.0)
     }
 
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(a, Some(b), x, x_stride, xq, ya, a.rows, yb, b.rows, nt)
+        self.dispatch_gemvq_pair(a, Some(b), x, x_stride, xq, ya, a.rows, yb, b.rows, nt, 0.0)
+    }
+
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        if sc == 0.0 || a.ty != b.ty || a.cols != b.cols {
+            return Ok(false);
+        }
+        self.dispatch_gemvq_pair(a, Some(b), x, a.cols, xq, ya, a.rows, yb, b.rows, nt, sc)?;
+        Ok(true)
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -1272,6 +1423,35 @@ impl Backend for Metal {
         self.dispatch_rms_norm_full(x, x_stride, w, out, out_stride, n, rows, eps, xq, res)
     }
 
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        if n == 0 || hc == 0 || nt == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RmsNormStreamsArgs {
+            x_ptr: u64,
+            w_ptr: u64,
+            o_ptr: u64,
+            q_ptr: u64,
+            n: u32,
+            hc: u32,
+            nt: u32,
+            eps: f32,
+        }
+        let args = RmsNormStreamsArgs {
+            x_ptr: x,
+            w_ptr: w,
+            o_ptr: out,
+            q_ptr: xq,
+            n: n as u32,
+            hc: hc as u32,
+            nt: nt as u32,
+            eps,
+        };
+        self.dispatch_builtin("hc_ple", "rms_norm_streams_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
+    }
+
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
         if rows == 0 {
             return Ok(());
@@ -1400,11 +1580,12 @@ impl Backend for Metal {
         if t == 0 || nv == 0 || dv == 0 {
             return Ok(());
         }
-        let (func_name, rows_per_tg) = match dk {
-            32 => ("deltanet_dk32", 32usize),
-            64 => ("deltanet_dk64", 32usize),
-            128 => ("deltanet_dk128", 32usize),
-            256 => ("deltanet_dk256", 16usize),
+        let (func_name, rows_per_tg, threads) = match dk {
+            32 => ("deltanet_dk32", 32usize, 256usize),
+            64 => ("deltanet_dk64", 32usize, 256usize),
+            128 if t == 1 => ("deltanet_dk128_w4", 16usize, 128usize),
+            128 => ("deltanet_dk128", 32usize, 256usize),
+            256 => ("deltanet_dk256", 16usize, 256usize),
             _ => anyhow::bail!("metal: deltanet unsupported dk={dk}"),
         };
         #[repr(C)]
@@ -1457,7 +1638,7 @@ impl Backend for Metal {
             &[],
             struct_bytes(&args),
             [nv, dv.div_ceil(rows_per_tg), 1],
-            [256, 1, 1],
+            [threads, 1, 1],
             0,
         )
     }
@@ -1493,7 +1674,7 @@ impl Backend for Metal {
             "conv_seq_op",
             &[],
             struct_bytes(&sargs),
-            [(t * ch).div_ceil(256), 1, 1],
+            [ch.div_ceil(256), t, 1],
             [256, 1, 1],
             0,
         )?;
@@ -1560,6 +1741,82 @@ impl Backend for Metal {
         struct HcWriteArgs { r_ptr: u64, out_ptr: u64, inj_ptr: u64, n: u32, hc: u32, clear: u32, _pad: u32 }
         let args = HcWriteArgs { r_ptr: r, out_ptr: out, inj_ptr: inj, n: n as u32, hc: hc as u32, clear: u32::from(clear), _pad: 0 };
         self.dispatch_builtin("hc_ple", "hc_write_op", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
+    }
+
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+        if self.force_xq || nt != 1 || hc != 4 || up.ty != GgmlType::Q8_0 || up.cols != 256 || up.rows != hc * n || n == 0 {
+            return Ok(false);
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcUpMixQ8Args {
+            w_ptr: u64,
+            lo_ptr: u64,
+            xn_ptr: u64,
+            out_ptr: u64,
+            n: u32,
+            hc: u32,
+            rank: u32,
+            scale: f32,
+        }
+        let args = HcUpMixQ8Args {
+            w_ptr: up.ptr,
+            lo_ptr: lo,
+            xn_ptr: xn,
+            out_ptr: out,
+            n: n as u32,
+            hc: hc as u32,
+            rank: up.cols as u32,
+            scale: up.scale,
+        };
+        self.dispatch_builtin("hc_ple", "hc_up_mix_q8_r256_op", &[], struct_bytes(&args), [n.div_ceil(8), 1, 1], [128, 1, 1], 0)?;
+        if xq != 0 {
+            self.quant_xq(out, n, n, nt, xq)?;
+        }
+        Ok(true)
+    }
+
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
+        if n == 0 || nt == 0 {
+            return Ok(());
+        }
+        if (hc & 0x100) != 0 || hc == 0 || (clear && hc > 1 && cnt == 0) {
+            self.hc_write(r, out, inj, n, hc, nt, clear)?;
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcWriteNormArgs {
+            r_ptr: u64,
+            out_ptr: u64,
+            inj_ptr: u64,
+            w_ptr: u64,
+            xn_ptr: u64,
+            q_ptr: u64,
+            cnt_ptr: u64,
+            n: u32,
+            hc: u32,
+            nt: u32,
+            clear: u32,
+            eps: f32,
+            _pad: f32,
+        }
+        let args = HcWriteNormArgs {
+            r_ptr: r,
+            out_ptr: out,
+            inj_ptr: inj,
+            w_ptr: w,
+            xn_ptr: xn,
+            q_ptr: xq,
+            cnt_ptr: cnt,
+            n: n as u32,
+            hc: hc as u32,
+            nt: nt as u32,
+            clear: u32::from(clear),
+            eps,
+            _pad: 0.0,
+        };
+        self.dispatch_builtin("hc_ple", "hc_write_norm_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
     }
 
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
@@ -1893,6 +2150,8 @@ impl Backend for Metal {
         }
         ensure!(n <= 512 && k <= 32, "metal: moe_route n={n}, k={k} exceeds (512, 32)");
         let func = if n <= 256 { "moe_route_r8" } else { "moe_route_r16" };
+        let sync_opt = if mb != 0 { self.find_moe_sync(mb) } else { None };
+        let use_ev = sync_opt.is_some();
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct MoeRouteArgs {
@@ -1912,6 +2171,7 @@ impl Backend for Metal {
             h_off: u32,
             t_cnt: u32,
             use_sigmoid: u32,
+            write_flag: u32,
         }
         let args = MoeRouteArgs {
             p_ptr: p,
@@ -1930,9 +2190,13 @@ impl Backend for Metal {
             h_off: h_off as u32,
             t_cnt: t as u32,
             use_sigmoid: u32::from(sigmoid),
+            write_flag: u32::from(use_ev),
         };
         self.dispatch_builtin("moe", func, &[], struct_bytes(&args), [1, 1, 1], [256, 1, 1], 0)?;
-        if mb != 0 {
+        if let Some(sync) = sync_opt {
+            let (_, step_off, step_base) = self.residency.active_find_ref(step, 8)?;
+            self.scheduler.moe_signal(sync, step_base + step_off)?;
+        } else if mb != 0 {
             self.scheduler.kick()?;
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -1961,9 +2225,13 @@ impl Backend for Metal {
             return Ok(());
         }
         if mb != 0 {
-            let (_, mb_off, mb_base) = self.residency.active_find_ref(mb, 68)?;
             let (_, step_off, step_base) = self.residency.active_find_ref(step, 8)?;
-            self.scheduler.wait_mailbox(mb_base + mb_off, step_base + step_off)?;
+            if let Some(sync) = self.find_moe_sync(mb) {
+                self.scheduler.moe_wait(sync, step_base + step_off)?;
+            } else {
+                let (_, mb_off, mb_base) = self.residency.active_find_ref(mb, 68)?;
+                self.scheduler.wait_mailbox(mb_base + mb_off, step_base + step_off)?;
+            }
         }
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -1998,6 +2266,146 @@ impl Backend for Metal {
             nt: t as u32,
         };
         self.dispatch_builtin("moe", "moe_combine_op", &[], struct_bytes(&args), [n.div_ceil(256), t, 1], [256, 1, 1], 0)
+    }
+
+    fn moe_gate_up_swiglu(
+        &self,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        wg: u64,
+        wu: u64,
+        stride: usize,
+        ids: u64,
+        n_slots: usize,
+        x: u64,
+        x_stride: usize,
+        xg: usize,
+        ge: u64,
+    ) -> anyhow::Result<bool> {
+        if self.force_xq
+            || rows == 0
+            || n_slots == 0
+            || !matches!(ty, GgmlType::Q6K)
+            || cols % ty.block_elems().max(32) != 0
+        {
+            return Ok(false);
+        }
+        let ty_id = Self::quant_ty_id(ty)?;
+        let rows_per_sg: u32 = if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeGateUpSwigluArgs {
+            wg_ptr: u64,
+            wu_ptr: u64,
+            w_stride: u64,
+            ids_ptr: u64,
+            x_ptr: u64,
+            ge_ptr: u64,
+            x_stride: u32,
+            rows: u32,
+            cols: u32,
+            xg: u32,
+        }
+        let args = MoeGateUpSwigluArgs {
+            wg_ptr: wg,
+            wu_ptr: wu,
+            w_stride: stride as u64,
+            ids_ptr: ids,
+            x_ptr: x,
+            ge_ptr: ge,
+            x_stride: x_stride as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+            xg: xg as u32,
+        };
+        let simds_per_tg = 2usize;
+        let tg_rows = simds_per_tg * rows_per_sg as usize;
+        self.dispatch_builtin(
+            "gemv",
+            "moe_gate_up_swiglu_f32",
+            &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
+            struct_bytes(&args),
+            [rows.div_ceil(tg_rows), n_slots, 1],
+            [simds_per_tg * 32, 1, 1],
+            0,
+        )?;
+        Ok(true)
+    }
+
+    fn moe_down_combine(
+        &self,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        w: u64,
+        stride: usize,
+        slots: u64,
+        k: usize,
+        h: u64,
+        ye: u64,
+        xq: u64,
+        x: u64,
+        wh: u64,
+        sh: u64,
+        sg: u64,
+        mb: u64,
+        y_off: usize,
+        step: u64,
+        t: usize,
+    ) -> anyhow::Result<()> {
+        if rows == 0 || t == 0 {
+            return Ok(());
+        }
+        if mb == 0 && t == 1 && !self.force_xq && xq == 0
+            && matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0)
+            && cols % ty.block_elems().max(32) == 0
+        {
+            let ty_id = Self::quant_ty_id(ty)?;
+            let rows_per_sg: u32 = if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct MoeDownCombineArgs {
+                w_ptr: u64,
+                w_stride: u64,
+                slots_ptr: u64,
+                h_ptr: u64,
+                wh_ptr: u64,
+                x_ptr: u64,
+                sh_ptr: u64,
+                sg_ptr: u64,
+                rows: u32,
+                cols: u32,
+                k: u32,
+                _pad: u32,
+            }
+            let args = MoeDownCombineArgs {
+                w_ptr: w,
+                w_stride: stride as u64,
+                slots_ptr: slots,
+                h_ptr: h,
+                wh_ptr: wh,
+                x_ptr: x,
+                sh_ptr: sh,
+                sg_ptr: sg,
+                rows: rows as u32,
+                cols: cols as u32,
+                k: k as u32,
+                _pad: 0,
+            };
+            let tg_rows = 4 * rows_per_sg as usize;
+            return self.dispatch_builtin(
+                "gemv",
+                "moe_down_combine_f32",
+                &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
+                struct_bytes(&args),
+                [rows.div_ceil(tg_rows), 1, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        self.moe_gemv(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq)?;
+        self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t)
     }
 }
 
