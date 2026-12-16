@@ -2759,7 +2759,7 @@ mod tests {
         let map = unsafe { memmap2::Mmap::map(&f) }.unwrap();
         let base = map.as_ptr() as usize;
         let done = AtomicBool::new(false);
-        let bad = std::thread::scope(|s| {
+        let (remapped, bad) = std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut bad = 0usize;
                 while !done.load(std::sync::atomic::Ordering::Acquire) {
@@ -2770,11 +2770,13 @@ mod tests {
                 bad
             });
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert!(super::remap_anon(base + PAGE, len));
+            let remapped = super::remap_anon(base + PAGE, len);
             std::thread::sleep(std::time::Duration::from_millis(20));
+            // Stop the reader before any assert: a failed remap must fail the test, not leave the reader spinning.
             done.store(true, std::sync::atomic::Ordering::Release);
-            reader.join().unwrap()
+            (remapped, reader.join().unwrap())
         });
+        assert!(remapped, "remap_anon failed");
         assert_eq!(bad, 0, "a reader saw other bytes while the pages were swapped");
         assert!(map.iter().all(|&b| b == 0xa5));
         drop(map);

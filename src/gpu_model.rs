@@ -1921,13 +1921,18 @@ impl<'a> GpuModel<'a> {
                     Some(pin) => {
                         let mb = pages.iter().map(|p| p.1.len()).sum::<usize>() >> 20;
                         crate::say!("expert pages: registering {mb} MB with the device in the background; staging copies go through the ring until then (STRATA_REGISTER_EXPERTS=load: at load)");
-                        // The pages are the mapped model file, which outlives this part; `ExpertRegistration` stops
-                        // and joins the thread before the backend goes.
+                        // The thread holds the model's mapping (`Gguf::mapping`), so the pages stay mapped for as long
+                        // as it reads them, even if the model and this part are dropped or forgotten meanwhile.
+                        // `ExpertRegistration` stops and joins it before the backend goes.
+                        let mapping = m.w.g.mapping();
                         let pages: Vec<(usize, usize, usize)> = pages.iter().map(|&(il, d)| (il, d.as_ptr() as usize, d.len())).collect();
                         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let halt = stop.clone();
                         let thread = std::thread::Builder::new().name("strata-register".into()).spawn(move || {
+                            let _mapping = mapping;
                             crate::weights::unpin_this_thread();
+                            // SAFETY: each range lies in the model's mapped shards, which `_mapping` keeps mapped
+                            // until this closure returns.
                             let pages = pages.iter().map(|&(il, p, n)| (il, unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
                             register_expert_pages(pages, &*pin, &halt, " in the background");
                         })?;

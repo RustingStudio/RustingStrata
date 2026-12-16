@@ -110,13 +110,19 @@ impl Drop for PlePreload {
 /// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
 struct Map(Bytes, PathBuf, bool);
 
-/// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`).
-enum Bytes { File(Mmap), Anon(memmap2::MmapMut) }
+/// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`). Shared, so a `Mapping` can keep
+/// them mapped past the `Gguf` (a thread that reads them in the background).
+#[derive(Clone)]
+enum Bytes { File(std::sync::Arc<Mmap>), Anon(std::sync::Arc<memmap2::MmapMut>) }
 
 impl std::ops::Deref for Bytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] { match self { Bytes::File(m) => m, Bytes::Anon(m) => m } }
 }
+
+/// Every shard of a model's bytes kept mapped while it lives, even when the `Gguf` is gone (`Gguf::mapping`).
+#[derive(Clone)]
+pub struct Mapping(#[allow(dead_code)] Vec<Bytes>);
 
 impl Drop for Map {
     fn drop(&mut self) { if self.2 { crate::weights::unmapped(self.0.len()); } }
@@ -399,6 +405,10 @@ impl Gguf {
     }
 
 
+    /// A handle that keeps every shard's bytes mapped while it lives: a thread that reads the model's pages after the
+    /// caller returns holds one, so dropping the model (or forgetting its owner) cannot unmap them under it.
+    pub fn mapping(&self) -> Mapping { Mapping(self.files.iter().map(|(m, _)| m.0.clone()).collect()) }
+
     /// (address, length) of the files held in anonymous memory (`arena`): memory a backend may pin for its kernels.
     pub fn anon_spans(&self) -> Vec<(usize, usize)> {
         self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()
@@ -427,7 +437,7 @@ impl Gguf {
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
-        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);
+        let mut mmap = Map(Bytes::File(std::sync::Arc::new(mmap)), path.to_path_buf(), false);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
@@ -486,7 +496,7 @@ impl Gguf {
         #[cfg(target_os = "linux")]
         if read { crate::weights::warn_compressed_fs(path); }
         if use_arena {
-            mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
+            mmap.0 = Bytes::Anon(std::sync::Arc::new(read_anon(&f, mmap.0.len(), path)?));
         }
         Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
     }
