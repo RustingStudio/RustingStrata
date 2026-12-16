@@ -2108,13 +2108,19 @@ impl Backend for Metal {
         }
         let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
         ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
-        let func_opt = match hd {
-            64 => Some("attn_prefill_hd64"),
-            128 => Some("attn_prefill_hd128"),
-            256 => Some("attn_prefill_hd256"),
+        let gqa = nh / nkv.max(1);
+        let spec_opt = match hd {
+            64 => Some(("attn_prefill_hd64", 1usize)),
+            128 if gqa.is_multiple_of(8) => Some(("attn_prefill_hd128_g8", 8usize)),
+            128 if gqa.is_multiple_of(4) => Some(("attn_prefill_hd128_g4", 4usize)),
+            128 => Some(("attn_prefill_hd128", 1usize)),
+            256 if gqa.is_multiple_of(8) => Some(("attn_prefill_hd256_g8", 8usize)),
+            256 if gqa.is_multiple_of(4) => Some(("attn_prefill_hd256_g4", 4usize)),
+            256 => Some(("attn_prefill_hd256", 1usize)),
             _ => None,
         };
-        if let Some(func) = func_opt {
+        if let Some((func, qh)) = spec_opt {
+            let qt = 32 / qh;
             #[repr(C)]
             #[derive(Clone, Copy)]
             struct AttnPrefillArgs {
@@ -2154,8 +2160,8 @@ impl Backend for Metal {
                 func,
                 &[MetalConst::U32(3, self.kv_k_mode), MetalConst::U32(4, self.kv_v_mode)],
                 struct_bytes(&args),
-                [t.div_ceil(16), nh, 1],
-                [128, 1, 1],
+                [t.div_ceil(qt), nh / qh, 1],
+                [256, 1, 1],
                 0,
             );
         }
