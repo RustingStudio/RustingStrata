@@ -110,7 +110,7 @@ fn q8_kv_attention_matches_f16() {
     set_kv_mode(None);
 }
 
-fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
+fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: (usize, usize)) {
     let _gpu = common::gpu_lock();
     let open_vk = |mode: Option<&str>| {
         set_kv_mode(mode);
@@ -140,7 +140,7 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
     if pairs.is_empty() { eprintln!("SKIP: no Vulkan or CUDA backend"); return; }
     let (pos0, t) = (5, 100);
     for (gq, gf, label) in &pairs {
-        assert_eq!((gq.kv_words(64, 64), gf.kv_words(64, 64)), (want_words_64, 64), "{label}: {kv} kv_words");
+        assert_eq!((gq.kv_words(64, 64), gq.kv_words_v(64, 64)), want_words_64, "{label}: {kv} kv_words");
         for (nh, nkv, hd) in [(4, 2, 64), (4, 2, 128), (16, 2, 256), (8, 8, 128)] {
             let n = (pos0 + t) * nkv * hd;
             let (k, v) = (xs(n), xs(n + 5)[5..].iter().map(|x| 3.0 * x).collect::<Vec<_>>());
@@ -148,9 +148,9 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
             let qg = xs(t * nh * 2 * hd);
             let scale = 1.0 / (hd as f32).sqrt();
             let run = |g: &dyn Backend| {
-                let cache = g.kv_words(n, hd);
+                let (k_words, v_words) = (g.kv_words(n, hd), g.kv_words_v(n, hd));
                 let (dk, dv) = (up(g, &k), up(g, &v));
-                let (kc, vc) = (g.zeros::<u16>(cache).unwrap(), g.zeros::<u16>(cache).unwrap());
+                let (kc, vc) = (g.zeros::<u16>(k_words).unwrap(), g.zeros::<u16>(v_words).unwrap());
                 let zero = up(g, &[0i32]);
                 g.kv_store(dk.addr(), dv.addr(), kc.addr(), vc.addr(), nkv * hd, pos0 + t, zero.addr(), hd).unwrap();
                 let (dq, dg) = (up(g, &q), up(g, &qg));
@@ -194,11 +194,11 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
 /// decode/prefill stay within q4_0 quantization error against f16, prefill matches decode, and batched decode is
 /// bit-identical to single-token decode.
 #[test]
-fn q4_kv_attention_matches_f16() { assert_quant_kv("q4", 0.08, 18); }
+fn q4_kv_attention_matches_f16() { assert_quant_kv("q4", 0.08, (18, 18)); }
 
 /// `--kv q2`: 2-bit affine KV cache (`kv_words(64) == 12`, 5.33x smaller than f16 for 512K-1M ctx).
 #[test]
-fn q2_kv_attention_matches_f16() { assert_quant_kv("q2", 0.35, 12); }
+fn q2_kv_attention_matches_f16() { assert_quant_kv("q2", 0.35, (12, 12)); }
 
 /// `--kv q5`: Q5_0 KV cache on Vulkan and CUDA: a 32-value block of one f16 scale and 5-bit codes
 /// (`kv_words(64) == 22`), decode/prefill stay within the q5 quantization error against f16, prefill matches decode,
@@ -206,7 +206,13 @@ fn q2_kv_attention_matches_f16() { assert_quant_kv("q2", 0.35, 12); }
 /// twice as fine (Vulkan measures 1.6-2.2e-2 vs f16, q4 3.7-4.8e-2), so the true error sits well under it
 /// (tighten once measured on CUDA hardware).
 #[test]
-fn q5_kv_attention_matches_f16() { assert_quant_kv("q5", 0.08, 22); }
+fn q5_kv_attention_matches_f16() { assert_quant_kv("q5", 0.08, (22, 22)); }
+
+#[test]
+fn mixed_q5_kv_attention_matches_f16() {
+    assert_quant_kv("q5-q8", 0.08, (22, 34));
+    assert_quant_kv("q8-q5", 0.08, (34, 22));
+}
 
 /// `serve --parallel` with `--kv q8`: the three slots each get a q8_0-sized KV cache, and one batched decode forward
 /// over all of them gives the same logits, bit for bit, as decoding each slot alone. The per-slot `kc`/`vc` are
