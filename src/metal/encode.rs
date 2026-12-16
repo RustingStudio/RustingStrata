@@ -15,7 +15,7 @@ use objc2_metal::{
 };
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// Per-`CpuWorker` async GPU<->CPU `MTLSharedEvent` synchronization pair for partial-resident MoE.
@@ -25,6 +25,8 @@ pub(crate) struct MetalMoeSync {
     pub(crate) mb_start: u64,
     pub(crate) mb_end: u64,
     detached: AtomicBool,
+    last_seq: AtomicU32,
+    next_ord: AtomicU32,
 }
 
 impl MetalMoeSync {
@@ -43,7 +45,26 @@ impl MetalMoeSync {
             mb_start: mb_addr,
             mb_end: mb_addr.saturating_add(bytes as u64),
             detached: AtomicBool::new(false),
+            last_seq: AtomicU32::new(0),
+            next_ord: AtomicU32::new(0),
         })
+    }
+
+    pub(crate) fn next_signal_ev(&self, seq: u32) -> u64 {
+        let prev = self.last_seq.load(Ordering::Relaxed);
+        let ord = if seq != prev {
+            self.last_seq.store(seq, Ordering::Relaxed);
+            self.next_ord.store(1, Ordering::Relaxed);
+            0
+        } else {
+            self.next_ord.fetch_add(1, Ordering::Relaxed)
+        };
+        self.make_ev(seq, ord)
+    }
+
+    pub(crate) fn cur_wait_ev(&self, seq: u32) -> u64 {
+        let ord = self.next_ord.load(Ordering::Relaxed).saturating_sub(1);
+        self.make_ev(seq, ord)
     }
 
     pub(crate) fn is_detached(&self) -> bool {
@@ -149,8 +170,6 @@ struct EncoderState {
     in_batch: bool,
     batch_had_op: bool,
     batch_entry_barrier: bool,
-    moe_last_seq: u32,
-    moe_next_ord: u32,
     recording: Option<Vec<RecordedStep>>,
     graphs: HashMap<u64, RecordedGraph>,
 }
@@ -202,8 +221,6 @@ impl CommandScheduler {
                 in_batch: false,
                 batch_had_op: false,
                 batch_entry_barrier: false,
-                moe_last_seq: 0,
-                moe_next_ord: 0,
                 recording: None,
                 graphs: HashMap::new(),
             }),
@@ -517,13 +534,7 @@ impl CommandScheduler {
 
     fn exec_moe_signal(&self, st: &mut EncoderState, sync: &MetalMoeSync, step_host: usize) {
         let seq = unsafe { (step_host as *const u32).add(1).read_volatile() };
-        if seq != st.moe_last_seq {
-            st.moe_last_seq = seq;
-            st.moe_next_ord = 0;
-        }
-        let ord = st.moe_next_ord;
-        st.moe_next_ord += 1;
-        let ev_val = sync.make_ev(seq, ord);
+        let ev_val = sync.next_signal_ev(seq);
         Self::end_compute_encoder(None, st);
         st.fence_pending = false;
         st.cb_sub_id = 0;
@@ -539,8 +550,7 @@ impl CommandScheduler {
 
     fn exec_moe_wait(&self, st: &mut EncoderState, sync: &MetalMoeSync, step_host: usize) -> anyhow::Result<()> {
         let seq = unsafe { (step_host as *const u32).add(1).read_volatile() };
-        let ord = st.moe_next_ord.saturating_sub(1);
-        let ev_val = sync.make_ev(seq, ord);
+        let ev_val = sync.cur_wait_ev(seq);
         Self::end_compute_encoder(None, st);
         st.fence_pending = false;
         st.cb_sub_id = 0;

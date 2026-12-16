@@ -929,6 +929,10 @@ pub struct GpuModel<'a> {
     /// Routed-expert LoRA factors on the device per layer (`lora_rows`) and their scratch; empty with `lora_host`.
     lora_down: HashMap<usize, Vec<LoraDown>>,
     lora_tmp: Option<Buf>,
+    /// Runtime LoRA factors targeting `output.weight` (applied via `lora_rows` to keep `output.weight` quantized).
+    output_lora: Vec<LoraDown>,
+    output_lora_zero: Option<Buf>,
+    output_lora_tmp: Option<Buf>,
     /// An adapter on the old path: routed-expert deltas added on the host (`apply_lora_gpu_down`), no graphs, no
     /// chunked prefill.
     lora_host: bool,
@@ -1392,7 +1396,51 @@ impl<'a> GpuModel<'a> {
         let ple_ring = if c.n_embd_ple > 0 {
             Some((0..ns).map(|_| Ok((gpu.zeros::<f32>(16 * hcn * c.n_embd)?, gpu.zeros::<f32>(16 * hcn * c.n_embd)?))).collect::<anyhow::Result<Vec<_>>>()?)
         } else { None };
-        let output = if last { Some(up("output.weight").or_else(|_| up("token_embd.weight"))?) } else { None };
+        let mut output_lora: Vec<LoraDown> = Vec::new();
+        let output = if last {
+            let mut out_adapters = Vec::new();
+            if let Ok(base) = m.w.get("output.weight") {
+                for l in &m.loras {
+                    if let Some(e) = l.entries.get("output.weight")
+                        && e.n_expert == 1 && base.cols == e.in_dim && base.rows == e.out_dim
+                    {
+                        let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
+                        out_adapters.push((mult, e));
+                    }
+                }
+            }
+            if !out_adapters.is_empty() && gpu.has_lora_rows() && c.hadamard.is_none() {
+                let up_f32 = |v: &[Vec<f32>]| -> anyhow::Result<Buf> {
+                    let f = v.concat();
+                    let b = gpu.zeros::<f32>(f.len())?;
+                    gpu.put(&f, &b, 0)?;
+                    Ok(b)
+                };
+                for (mult, e) in out_adapters {
+                    output_lora.push(LoraDown { mult, rank: e.rank, nexp: 1, a: up_f32(&e.a)?, b: up_f32(&e.b)? });
+                }
+                crate::say!("lora: output.weight ({} adapter(s)) applied at runtime on GPU", output_lora.len());
+                Some(up("output.weight")?)
+            } else if !out_adapters.is_empty() {
+                use rayon::prelude::*;
+                let base = m.w.get("output.weight")?;
+                let mut w = base.to_f32();
+                for (mult, e) in out_adapters {
+                    let (a, b, rank, in_dim) = (&e.a[0], &e.b[0], e.rank, e.in_dim);
+                    w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
+                        for r in 0..rank {
+                            let c = mult * b[o * rank + r];
+                            for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                        }
+                    });
+                }
+                let bytes: Vec<u8> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let t = crate::weights::Tensor { ty: GgmlType::F32, cols: base.cols, rows: base.rows, data: &bytes, scale: 1.0 };
+                Some(gpu.upload(&t)?)
+            } else {
+                Some(up("output.weight").or_else(|_| up("token_embd.weight"))?)
+            }
+        } else { None };
         let dflash = if k > 0 && last && ns == 1 {
             if let Some(dc) = c.dflash.clone() {
                 dflash_check(m, &dc, gpu.name())?;
@@ -1468,7 +1516,7 @@ impl<'a> GpuModel<'a> {
                 } else { None };
                 // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
                 // logits: with a markov head the shortlist stays off.
-                let short = if markov.is_some() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
+                let short = if markov.is_some() || !output_lora.is_empty() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 let selector = if dc.selector_rank > 0 {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
@@ -1607,7 +1655,7 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(false),
                 })
             } else {
-                let short = build_shortlist(m, &*gpu, output.as_ref())?;
+                let short = if !output_lora.is_empty() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
                 let has_short = short.is_some();
                 Some(MtpHead {
                     layer: load_layer(il, LayerKind::Attn)?,
@@ -1867,6 +1915,15 @@ impl<'a> GpuModel<'a> {
             }
             _ => None,
         };
+        let (output_lora_zero, output_lora_tmp) = if !output_lora.is_empty() {
+            let max_rows = TMAX
+                .max(bt.as_ref().map_or(0, |b| b.cap))
+                .max(dflash.as_ref().map_or(0, |d| d.cfg.block_size));
+            let max_rank = output_lora.iter().map(|d| d.rank).max().unwrap_or(0);
+            (Some(gpu.zeros::<i32>(max_rows)?), Some(gpu.zeros::<f32>(max_rows * max_rank)?))
+        } else {
+            (None, None)
+        };
         let mut ext_draft = if k > 0 && last && ns == 1 && m.draft_model.is_some() {
             let dm = m.draft_model.as_deref().unwrap();
             let d_gpu = gpu.share()?;
@@ -2025,7 +2082,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3941,11 +3998,27 @@ impl<'a> GpuModel<'a> {
             }
             g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, df.cfg.eps)?;
         }
+        let h_in = p(if dense.is_some() { "hr" } else { "h" });
         if out_gemm {
-            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
+            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)?;
         } else {
-            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, if out_use_xq { p("hq") } else { 0 }, self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, h_in, ne, if out_use_xq { p("hq") } else { 0 }, self.logits.addr(), c.n_vocab, nt)?;
         }
+        self.add_output_lora(h_in, nt, self.logits.addr())
+    }
+
+    /// Add runtime `output.weight` LoRA deltas (`mult * B (A h)`) onto `logits` (`nt` rows of `n_vocab`).
+    fn add_output_lora(&self, h: u64, nt: usize, logits: u64) -> anyhow::Result<()> {
+        if self.output_lora.is_empty() || nt == 0 {
+            return Ok(());
+        }
+        let c = &self.m.cfg;
+        let z = self.output_lora_zero.as_ref().unwrap().addr();
+        let tmp = self.output_lora_tmp.as_ref().unwrap().addr();
+        for d in &self.output_lora {
+            self.gpu.lora_rows(d.a.addr(), d.b.addr(), d.rank, c.n_embd, c.n_vocab, 1, h, 0, nt, z, z, 0, d.mult, tmp, 1, logits)?;
+        }
+        Ok(())
     }
 
     fn hc_at(&self) -> HcAt {
@@ -4277,11 +4350,13 @@ impl<'a> GpuModel<'a> {
             }
         } else if out_gemm {
             g.gemm_dense(out_w, n_draft, df.h.addr(), ne, self.logits.addr(), c.n_vocab, 0)?;
+            self.add_output_lora(df.h.addr(), n_draft, self.logits.addr())?;
             if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         } else {
             g.gemvq(out_w, df.h.addr(), ne, hq, self.logits.addr(), c.n_vocab, n_draft)?;
+            self.add_output_lora(df.h.addr(), n_draft, self.logits.addr())?;
             if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
@@ -4992,7 +5067,7 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
-        let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
+        let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|cache| cache.layer_fully_resident(c.n_layer)) && self.gpu.moe_mailbox_optional());
         let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let g = &self.gpu;
@@ -5133,10 +5208,12 @@ impl<'a> GpuModel<'a> {
             if short_on {
                 let sl = h.short.as_ref().unwrap();
                 match &h.hc_head {
-                    // hc_read leaves the head input in hp and its quantization in hq, as the full-vocabulary path reads them.
+                    // hc_read leaves the head input in hp and (when Q8_32 input is active) its quantization in hq.
                     Some(hr) => {
+                        let out_w = self.output.as_ref().unwrap();
+                        let hq = if g.gemv_input(out_w.ty) == crate::backend::GemvInput::Q8_32 { self.bufs["hq"].addr() } else { 0 };
                         self.hc_read(hr, last, 1, &self.hc_at(), None)?;
-                        g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
+                        g.gemv_rows_n(out_w, hp, ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
@@ -5148,8 +5225,10 @@ impl<'a> GpuModel<'a> {
             } else {
                 match &h.hc_head {
                     Some(hr) => {
+                        let out_w = self.output.as_ref().unwrap();
+                        let hq = if g.gemv_input(out_w.ty) == crate::backend::GemvInput::Q8_32 { self.bufs["hq"].addr() } else { 0 };
                         self.hc_read(hr, last, 1, &self.hc_at(), None)?;
-                        g.gemvq(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), self.logits.addr(), c.n_vocab, 1)?;
+                        g.gemvq(out_w, hp, ne, hq, self.logits.addr(), c.n_vocab, 1)?;
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
@@ -5157,6 +5236,7 @@ impl<'a> GpuModel<'a> {
                         g.gemv(self.output.as_ref().unwrap(), hp, self.logits.addr())?;
                     }
                 }
+                self.add_output_lora(hp, 1, self.logits.addr())?;
                 g.argmax_rows(self.logits.addr(), c.n_vocab, 1, self.amax.addr())?;
             }
         }
@@ -5923,11 +6003,12 @@ impl<'a> GpuModel<'a> {
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                let prev_res: Vec<bool> = (self.first..self.first + self.layers.len())
+                let end = self.first + self.layers.len() + usize::from(self.mtp.is_some());
+                let prev_res: Vec<bool> = (self.first..end)
                     .map(|il| cache.layer_fully_resident(il))
                     .collect();
                 cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
-                if (self.first..self.first + self.layers.len()).zip(&prev_res).any(|(il, &was)| cache.layer_fully_resident(il) != was) {
+                if (self.first..end).zip(&prev_res).any(|(il, &was)| cache.layer_fully_resident(il) != was) {
                     self.gpu.graph_clear()?;
                 }
             }

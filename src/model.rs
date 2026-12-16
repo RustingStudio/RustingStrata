@@ -601,8 +601,22 @@ impl<'a> Model<'a> {
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
+        // to the quantized product instead; `output.weight` also stays unbaked to avoid multi-GB F32 vocab copies.
+        if !self.fast_matvec {
+            self.w.bake_lora(&self.loras)?;
+            for lora in &self.loras {
+                let Some(e) = lora.entries.get("output.weight") else { continue };
+                let Ok(base) = self.w.get("output.weight") else { crate::say!("lora: target output.weight not found, skipping"); continue };
+                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
+                    crate::say!("lora: target output.weight is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
+                    continue;
+                }
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
+                self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
+                    .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
+            }
+            return Ok(());
+        }
         for lora in &self.loras {
             for (name, e) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }

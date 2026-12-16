@@ -249,7 +249,9 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
 /// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
 /// or `STRATA_EXPERT_MB` asks for the pools with an explicit slot budget.
 pub(crate) fn map_wanted(m: &Model) -> bool {
-    if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || !m.loras.is_empty() { return false; }
+    let lora_blocks_map = !m.loras.is_empty()
+        && m.loras.iter().any(|l| l.entries.is_empty() || l.entries.keys().any(|n| n.contains("_exps.")));
+    if !std::env::var_os("STRATA_MAP_EXPERTS").is_some_and(|v| v != "0") || lora_blocks_map { return false; }
     if std::env::var_os("STRATA_EXPERT_MB").is_some() {
         crate::say!("expert pages: STRATA_EXPERT_MB sets an explicit slot budget, so the experts go to the pools (STRATA_MAP_EXPERTS ignored)");
         return false;

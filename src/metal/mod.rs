@@ -242,14 +242,17 @@ impl Metal {
         yb_stride: usize,
         nt: usize,
         silu_sc: f32,
+        ids: u64,
+        n_rows: Option<usize>,
     ) -> anyhow::Result<()> {
-        if nt == 0 {
+        let rows_a = n_rows.unwrap_or(a.rows);
+        if nt == 0 || (rows_a == 0 && b.is_none()) {
             return Ok(());
         }
         if let Some(bm) = b {
             if a.ty != bm.ty || a.cols != bm.cols {
-                self.dispatch_gemvq_pair(a, None, x, x_stride, xq, ya, ya_stride, 0, 0, nt, silu_sc)?;
-                return self.dispatch_gemvq_pair(bm, None, x, x_stride, xq, yb, yb_stride, 0, 0, nt, 0.0);
+                self.dispatch_gemvq_pair(a, None, x, x_stride, xq, ya, ya_stride, 0, 0, nt, silu_sc, ids, n_rows)?;
+                return self.dispatch_gemvq_pair(bm, None, x, x_stride, xq, yb, yb_stride, 0, 0, nt, 0.0, 0, None);
             }
         }
         let ty_id = Self::quant_ty_id(a.ty)?;
@@ -267,6 +270,7 @@ impl Metal {
             w2_ptr: u64,
             y2_ptr: u64,
             tab_ptr: u64,
+            ids_ptr: u64,
             x_stride: u32,
             y_stride: u32,
             y2_stride: u32,
@@ -280,7 +284,7 @@ impl Metal {
         }
 
         let rows2 = b.map_or(0usize, |m| m.rows);
-        let tot_rows = a.rows + rows2;
+        let tot_rows = rows_a + rows2;
         let w2_ptr = b.map_or(0u64, |m| m.ptr);
         let sc2 = b.map_or(1.0f32, |m| m.scale);
 
@@ -311,10 +315,11 @@ impl Metal {
                     w2_ptr,
                     y2_ptr: yb_off,
                     tab_ptr: self.iq_tab.addr(),
+                    ids_ptr: ids,
                     x_stride: cols as u32,
                     y_stride: ya_stride as u32,
                     y2_stride: yb_stride as u32,
-                    rows: a.rows as u32,
+                    rows: rows_a as u32,
                     rows2: rows2 as u32,
                     cols: cols as u32,
                     sc1: a.scale,
@@ -332,7 +337,8 @@ impl Metal {
                     0,
                 )?;
             } else {
-                let use_split_k = cur_nt == 1
+                let use_split_k = ids == 0
+                    && cur_nt == 1
                     && tot_rows <= 512
                     && cols >= 2048
                     && matches!(
@@ -354,10 +360,11 @@ impl Metal {
                     w2_ptr,
                     y2_ptr: yb_off,
                     tab_ptr: self.iq_tab.addr(),
+                    ids_ptr: ids,
                     x_stride: x_stride as u32,
                     y_stride: ya_stride as u32,
                     y2_stride: yb_stride as u32,
-                    rows: a.rows as u32,
+                    rows: rows_a as u32,
                     rows2: rows2 as u32,
                     cols: cols as u32,
                     sc1: a.scale,
@@ -377,7 +384,7 @@ impl Metal {
                     )?;
                 } else {
                     let rows_per_sg: usize = if cur_nt > 1 {
-                        1
+                        if a.ty == GgmlType::Q8_0 && tot_rows >= 256 { 2 } else { 1 }
                     } else if tot_rows >= 4096 {
                         4
                     } else if tot_rows >= 128 {
@@ -1016,6 +1023,93 @@ impl Backend for Metal {
         true
     }
 
+    fn has_lora_rows(&self) -> bool {
+        true
+    }
+
+    fn lora_rows(
+        &self,
+        a: u64,
+        b: u64,
+        rank: usize,
+        n: usize,
+        ne: usize,
+        nexp: usize,
+        x: u64,
+        xq: u64,
+        rows: usize,
+        ids: u64,
+        gate: u64,
+        wts: u64,
+        mult: f32,
+        tmp: u64,
+        group: usize,
+        y: u64,
+    ) -> anyhow::Result<()> {
+        if rows == 0 || rank == 0 || ne == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LoraAArgs {
+            a_ptr: u64,
+            x_ptr: u64,
+            xq_ptr: u64,
+            ids_ptr: u64,
+            gate_ptr: u64,
+            tmp_ptr: u64,
+            rank: u32,
+            n: u32,
+            nexp: u32,
+            rows: u32,
+        }
+        let a_args = LoraAArgs {
+            a_ptr: a,
+            x_ptr: x,
+            xq_ptr: xq,
+            ids_ptr: ids,
+            gate_ptr: gate,
+            tmp_ptr: tmp,
+            rank: rank as u32,
+            n: n as u32,
+            nexp: nexp as u32,
+            rows: rows as u32,
+        };
+        self.dispatch_builtin("ops", "lora_a_op", &[], struct_bytes(&a_args), [rows, rank, 1], [128, 1, 1], 0)?;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LoraBArgs {
+            b_ptr: u64,
+            ids_ptr: u64,
+            gate_ptr: u64,
+            wts_ptr: u64,
+            tmp_ptr: u64,
+            y_ptr: u64,
+            rank: u32,
+            ne: u32,
+            nexp: u32,
+            group: u32,
+            mult: f32,
+            _pad: u32,
+        }
+        let b_args = LoraBArgs {
+            b_ptr: b,
+            ids_ptr: ids,
+            gate_ptr: gate,
+            wts_ptr: wts,
+            tmp_ptr: tmp,
+            y_ptr: y,
+            rank: rank as u32,
+            ne: ne as u32,
+            nexp: nexp as u32,
+            group: group as u32,
+            mult,
+            _pad: 0,
+        };
+        self.dispatch_builtin("ops", "lora_b_op", &[], struct_bytes(&b_args), [rows / group, ne.div_ceil(256), 1], [256, 1, 1], 0)
+    }
+
     fn stalled(&self) -> bool {
         self.stalled.swap(false, Ordering::AcqRel)
     }
@@ -1248,27 +1342,39 @@ impl Backend for Metal {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, w.cols, 0, y, w.rows, 0, 0, 1, 0.0)
+        self.dispatch_gemvq_pair(w, None, x, w.cols, 0, y, w.rows, 0, 0, 1, 0.0, 0, None)
     }
 
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, x_stride, 0, y, y_stride, 0, 0, nt, 0.0)
+        self.dispatch_gemvq_pair(w, None, x, x_stride, 0, y, y_stride, 0, 0, nt, 0.0, 0, None)
     }
 
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(w, None, x, x_stride, xq, y, y_stride, 0, 0, nt, 0.0)
+        self.dispatch_gemvq_pair(w, None, x, x_stride, xq, y, y_stride, 0, 0, nt, 0.0, 0, None)
     }
 
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
-        self.dispatch_gemvq_pair(a, Some(b), x, x_stride, xq, ya, a.rows, yb, b.rows, nt, 0.0)
+        self.dispatch_gemvq_pair(a, Some(b), x, x_stride, xq, ya, a.rows, yb, b.rows, nt, 0.0, 0, None)
     }
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         if sc == 0.0 || a.ty != b.ty || a.cols != b.cols {
             return Ok(false);
         }
-        self.dispatch_gemvq_pair(a, Some(b), x, a.cols, xq, ya, a.rows, yb, b.rows, nt, sc)?;
+        self.dispatch_gemvq_pair(a, Some(b), x, a.cols, xq, ya, a.rows, yb, b.rows, nt, sc, 0, None)?;
         Ok(true)
+    }
+
+    fn supports_gemv_rows(&self) -> bool {
+        true
+    }
+
+    fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
+    }
+
+    fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
+        self.dispatch_gemvq_pair(w, None, x, x_stride, xq, y, n_rows, 0, 0, nt, 0.0, ids, Some(n_rows))
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
