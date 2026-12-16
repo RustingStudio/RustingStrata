@@ -1,9 +1,11 @@
 //! Runtime MSL compilation (`MTLDevice::newLibraryWithSource`), Function Constants specialization,
 //! PSO validation, and `MTLBinaryArchive` disk persistence.
 
-use crate::metal::residency::SendSync;
+use crate::metal::residency::{
+    MetalBinaryArchive, MetalComputePipelineState, MetalDevice, MetalLibrary,
+};
 use anyhow::{Context, ensure};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::{
@@ -13,8 +15,8 @@ use objc2_metal::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const SHADER_ABI_VERSION: u32 = 1;
@@ -41,9 +43,12 @@ struct PipelineKey {
 
 #[derive(Clone)]
 pub struct CompiledPipeline {
-    pub(crate) pso: SendSync<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    pub(crate) pso: MetalComputePipelineState,
     pub(crate) max_threads: usize,
+    pub(crate) max_threads_per_tg_dim: [usize; 3],
+    pub(crate) simd_multiple: bool,
     pub(crate) static_smem: usize,
+    pub(crate) max_tg_mem: usize,
     pub(crate) label: Arc<str>,
 }
 
@@ -55,19 +60,66 @@ impl CompiledPipeline {
     pub fn static_smem(&self) -> usize {
         self.static_smem
     }
+
+    /// Centralized launch validation shared by `dispatch_builtin`, `dispatch_bytes`, and `dispatch_compiled`.
+    pub(crate) fn validate_launch(&self, threads: [usize; 3], dynamic_smem: usize) -> anyhow::Result<()> {
+        let tg_threads = threads[0]
+            .checked_mul(threads[1])
+            .and_then(|v| v.checked_mul(threads[2]))
+            .ok_or_else(|| anyhow::anyhow!("metal: '{}' threadgroup size overflow: {threads:?}", self.label))?;
+        for (dim, (&t, &limit)) in threads.iter().zip(self.max_threads_per_tg_dim.iter()).enumerate() {
+            ensure!(
+                t <= limit,
+                "metal: '{}' threadgroup dim {dim} size {t} exceeds device limit {limit}",
+                self.label
+            );
+        }
+        ensure!(
+            tg_threads <= self.max_threads,
+            "metal: '{}' threadgroup threads {tg_threads} exceeds maxTotalThreadsPerThreadgroup {}",
+            self.label,
+            self.max_threads
+        );
+        if self.simd_multiple && tg_threads > 0 {
+            ensure!(
+                tg_threads % 32 == 0,
+                "metal: '{}' requires threadgroup size multiple of 32 (got {tg_threads})",
+                self.label
+            );
+        }
+        let aligned_dyn = if dynamic_smem == 0 {
+            0
+        } else {
+            dynamic_smem
+                .checked_next_multiple_of(16)
+                .ok_or_else(|| anyhow::anyhow!("metal: '{}' dynamic threadgroup memory overflow ({dynamic_smem} B)", self.label))?
+        };
+        let total_smem = self
+            .static_smem
+            .checked_add(aligned_dyn)
+            .ok_or_else(|| anyhow::anyhow!("metal: '{}' total threadgroup memory overflow", self.label))?;
+        ensure!(
+            total_smem <= self.max_tg_mem,
+            "metal: '{}' threadgroup memory {total_smem} B (static {} + aligned dyn {aligned_dyn}) exceeds limit {} B",
+            self.label,
+            self.static_smem,
+            self.max_tg_mem
+        );
+        Ok(())
+    }
 }
 
 /// Manages compiled Metal shader libraries, specialized PSOs, and persistent `MTLBinaryArchive` caching.
 pub(crate) struct PipelineManager {
-    device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
+    device: MetalDevice,
     archive_path: PathBuf,
     state: Mutex<PipelineState>,
 }
 
 struct PipelineState {
-    libraries: HashMap<&'static str, (u64, SendSync<Retained<ProtocolObject<dyn MTLLibrary>>>)>,
+    libraries: HashMap<&'static str, (u64, MetalLibrary)>,
     pipelines: HashMap<PipelineKey, CompiledPipeline>,
-    archive: Option<SendSync<Retained<ProtocolObject<dyn MTLBinaryArchive>>>>,
+    archive: Option<MetalBinaryArchive>,
     archive_dirty: bool,
 }
 
@@ -115,19 +167,21 @@ fn open_or_create_archive(
     path: &PathBuf,
 ) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
     let _io_guard = ARCHIVE_IO_LOCK.lock().unwrap();
-    let desc = MTLBinaryArchiveDescriptor::new();
-    if path.exists() {
-        let p_str = NSString::from_str(&path.to_string_lossy());
-        let url = NSURL::fileURLWithPath(&p_str);
-        desc.setUrl(Some(&url));
-        if let Ok(arch) = device.newBinaryArchiveWithDescriptor_error(&desc) {
-            return Some(arch);
+    autoreleasepool(|_| {
+        let desc = MTLBinaryArchiveDescriptor::new();
+        if path.exists() {
+            let p_str = NSString::from_str(&path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&p_str);
+            desc.setUrl(Some(&url));
+            if let Ok(arch) = device.newBinaryArchiveWithDescriptor_error(&desc) {
+                return Some(arch);
+            }
+            // Corrupt or incompatible binary archive: remove and recreate cleanly.
+            let _ = std::fs::remove_file(path);
+            desc.setUrl(None);
         }
-        // Corrupt or incompatible binary archive: remove and recreate cleanly.
-        let _ = std::fs::remove_file(path);
-        desc.setUrl(None);
-    }
-    device.newBinaryArchiveWithDescriptor_error(&desc).ok()
+        device.newBinaryArchiveWithDescriptor_error(&desc).ok()
+    })
 }
 
 impl PipelineManager {
@@ -144,9 +198,9 @@ impl PipelineManager {
         let dir = cache_dir();
         let _ = std::fs::create_dir_all(&dir);
         let archive_path = dir.join(format!("archive_{key_hash:016x}.metallib"));
-        let archive = open_or_create_archive(&device, &archive_path).map(SendSync);
+        let archive = open_or_create_archive(&device, &archive_path).map(MetalBinaryArchive);
         Self {
-            device: SendSync(device),
+            device: MetalDevice(device),
             archive_path,
             state: Mutex::new(PipelineState {
                 libraries: HashMap::new(),
@@ -178,19 +232,20 @@ impl PipelineManager {
             }
         }
         let t0 = std::time::Instant::now();
-        let opts = MTLCompileOptions::new();
-        opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
-        #[allow(deprecated)]
-        opts.setFastMathEnabled(fast_math);
-        let ns_src = NSString::from_str(source);
-        let lib = self
-            .device
-            .0
-            .newLibraryWithSource_options_error(&ns_src, Some(&opts))
-            .map_err(|e| anyhow::anyhow!("metal: MSL compilation failed for library '{lib_name}': {e:?}"))?;
+        let lib = autoreleasepool(|_| {
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+            #[allow(deprecated)]
+            opts.setFastMathEnabled(fast_math);
+            let ns_src = NSString::from_str(source);
+            self.device
+                .0
+                .newLibraryWithSource_options_error(&ns_src, Some(&opts))
+                .map_err(|e| anyhow::anyhow!("metal: MSL compilation failed for library '{lib_name}': {e:?}"))
+        })?;
         let elapsed = t0.elapsed();
         let mut st = self.state.lock().unwrap();
-        st.libraries.insert(lib_name, (src_hash, SendSync(lib)));
+        st.libraries.insert(lib_name, (src_hash, MetalLibrary(lib)));
         // Invalidate any stale pipelines belonging to a recompiled library with a different source hash.
         st.pipelines.retain(|k, _| k.lib_name != lib_name);
         Ok(elapsed)
@@ -212,13 +267,23 @@ impl PipelineManager {
             constants: constants.to_vec(),
             max_tg_threads,
         };
+        let aligned_dyn = if dynamic_smem == 0 {
+            0
+        } else {
+            dynamic_smem
+                .checked_next_multiple_of(16)
+                .ok_or_else(|| anyhow::anyhow!("metal: pipeline {lib_name}::{func_name} dynamic smem overflow ({dynamic_smem} B)"))?
+        };
         let mut st = self.state.lock().unwrap();
         if let Some(p) = st.pipelines.get(&key) {
-            let limit = self.device.0.maxThreadgroupMemoryLength() as usize;
-            let total_smem = p.static_smem + dynamic_smem;
+            let total_smem = p
+                .static_smem
+                .checked_add(aligned_dyn)
+                .ok_or_else(|| anyhow::anyhow!("metal: pipeline {lib_name}::{func_name} total smem overflow"))?;
             ensure!(
-                total_smem <= limit,
-                "metal: pipeline {lib_name}::{func_name} needs {total_smem} B threadgroup memory (limit {limit} B)"
+                total_smem <= p.max_tg_mem,
+                "metal: pipeline {lib_name}::{func_name} needs {total_smem} B threadgroup memory (limit {} B)",
+                p.max_tg_mem
             );
             return Ok((p.clone(), true));
         }
@@ -231,61 +296,71 @@ impl PipelineManager {
              .0
             .clone();
 
-        let ns_fn = NSString::from_str(func_name);
-        let func = if constants.is_empty() {
-            lib.newFunctionWithName(&ns_fn)
-                .with_context(|| format!("metal: function '{func_name}' not found in '{lib_name}'"))?
-        } else {
-            let fcv = MTLFunctionConstantValues::new();
-            for c in constants {
-                unsafe {
-                    match *c {
-                        MetalConst::U32(idx, v) => fcv.setConstantValue_type_atIndex(
-                            std::ptr::NonNull::from(&v).cast(),
-                            MTLDataType::UInt,
-                            idx as usize,
-                        ),
-                        MetalConst::I32(idx, v) => fcv.setConstantValue_type_atIndex(
-                            std::ptr::NonNull::from(&v).cast(),
-                            MTLDataType::Int,
-                            idx as usize,
-                        ),
-                        MetalConst::Bool(idx, v) => fcv.setConstantValue_type_atIndex(
-                            std::ptr::NonNull::from(&v).cast(),
-                            MTLDataType::Bool,
-                            idx as usize,
-                        ),
-                        MetalConst::F32Bits(idx, bits) => {
-                            let f = f32::from_bits(bits);
-                            fcv.setConstantValue_type_atIndex(
-                                std::ptr::NonNull::from(&f).cast(),
-                                MTLDataType::Float,
+        let simd_multiple = max_tg_threads > 0 && max_tg_threads % 32 == 0;
+        let (pso, archive_added) = autoreleasepool(|_| {
+            let ns_fn = NSString::from_str(func_name);
+            let func = if constants.is_empty() {
+                lib.newFunctionWithName(&ns_fn)
+                    .with_context(|| format!("metal: function '{func_name}' not found in '{lib_name}'"))?
+            } else {
+                let fcv = MTLFunctionConstantValues::new();
+                for c in constants {
+                    unsafe {
+                        match *c {
+                            MetalConst::U32(idx, v) => fcv.setConstantValue_type_atIndex(
+                                std::ptr::NonNull::from(&v).cast(),
+                                MTLDataType::UInt,
                                 idx as usize,
-                            );
+                            ),
+                            MetalConst::I32(idx, v) => fcv.setConstantValue_type_atIndex(
+                                std::ptr::NonNull::from(&v).cast(),
+                                MTLDataType::Int,
+                                idx as usize,
+                            ),
+                            MetalConst::Bool(idx, v) => fcv.setConstantValue_type_atIndex(
+                                std::ptr::NonNull::from(&v).cast(),
+                                MTLDataType::Bool,
+                                idx as usize,
+                            ),
+                            MetalConst::F32Bits(idx, bits) => {
+                                let f = f32::from_bits(bits);
+                                fcv.setConstantValue_type_atIndex(
+                                    std::ptr::NonNull::from(&f).cast(),
+                                    MTLDataType::Float,
+                                    idx as usize,
+                                );
+                            }
                         }
                     }
                 }
+                lib.newFunctionWithName_constantValues_error(&ns_fn, &fcv)
+                    .map_err(|e| anyhow::anyhow!("metal: function specialization '{lib_name}::{func_name}' failed: {e:?}"))?
+            };
+
+            let desc = MTLComputePipelineDescriptor::new();
+            desc.setComputeFunction(Some(&func));
+            if max_tg_threads > 0 {
+                desc.setMaxTotalThreadsPerThreadgroup(max_tg_threads);
+                unsafe { desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(simd_multiple) };
             }
-            lib.newFunctionWithName_constantValues_error(&ns_fn, &fcv)
-                .map_err(|e| anyhow::anyhow!("metal: function specialization '{lib_name}::{func_name}' failed: {e:?}"))?
-        };
+            if let Some(arch) = &st.archive {
+                let arr = NSArray::from_slice(&[&*arch.0]);
+                desc.setBinaryArchives(Some(&arr));
+            }
 
-        let desc = MTLComputePipelineDescriptor::new();
-        desc.setComputeFunction(Some(&func));
-        if max_tg_threads > 0 {
-            desc.setMaxTotalThreadsPerThreadgroup(max_tg_threads);
-            unsafe { desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(max_tg_threads % 32 == 0) };
-        }
-        if let Some(arch) = &st.archive {
-            let arr = NSArray::from_slice(&[&*arch.0]);
-            desc.setBinaryArchives(Some(&arr));
-        }
+            let pso = self
+                .device
+                .0
+                .newComputePipelineStateWithDescriptor_options_reflection_error(&desc, MTLPipelineOption::None, None)
+                .map_err(|e| anyhow::anyhow!("metal: PSO creation failed for '{lib_name}::{func_name}': {e:?}"))?;
 
-        let pso = self
-            .device
-            .0
-            .newComputePipelineStateWithDescriptor_options_reflection_error(&desc, MTLPipelineOption::None, None)
-            .map_err(|e| anyhow::anyhow!("metal: PSO creation failed for '{lib_name}::{func_name}': {e:?}"))?;
+            let archive_added = st
+                .archive
+                .as_ref()
+                .is_some_and(|arch| arch.0.addComputePipelineFunctionsWithDescriptor_error(&desc).is_ok());
+
+            Ok::<_, anyhow::Error>((pso, archive_added))
+        })?;
 
         let simd_w = pso.threadExecutionWidth();
         ensure!(
@@ -301,16 +376,18 @@ impl PipelineManager {
         }
         let static_smem = pso.staticThreadgroupMemoryLength();
         let dev_smem_limit = self.device.0.maxThreadgroupMemoryLength() as usize;
-        let total_smem = static_smem + dynamic_smem;
+        let total_smem = static_smem
+            .checked_add(aligned_dyn)
+            .ok_or_else(|| anyhow::anyhow!("metal: '{lib_name}::{func_name}' total threadgroup memory overflow"))?;
         ensure!(
             total_smem <= dev_smem_limit,
-            "metal: '{lib_name}::{func_name}' threadgroup memory {total_smem} B (static {static_smem} + dyn {dynamic_smem}) exceeds {dev_smem_limit} B"
+            "metal: '{lib_name}::{func_name}' threadgroup memory {total_smem} B (static {static_smem} + aligned dyn {aligned_dyn}) exceeds {dev_smem_limit} B"
         );
+        let max_dim = self.device.0.maxThreadsPerThreadgroup();
+        let max_threads_per_tg_dim = [max_dim.width, max_dim.height, max_dim.depth];
 
-        if let Some(arch) = &st.archive {
-            if arch.0.addComputePipelineFunctionsWithDescriptor_error(&desc).is_ok() {
-                st.archive_dirty = true;
-            }
+        if archive_added {
+            st.archive_dirty = true;
         }
 
         let label: Arc<str> = if constants.is_empty() {
@@ -331,9 +408,12 @@ impl PipelineManager {
             Arc::from(s)
         };
         let compiled = CompiledPipeline {
-            pso: SendSync(pso),
+            pso: MetalComputePipelineState(pso),
             max_threads: pso_max_threads,
+            max_threads_per_tg_dim,
+            simd_multiple,
             static_smem,
+            max_tg_mem: dev_smem_limit,
             label,
         };
         st.pipelines.insert(key, compiled.clone());
@@ -364,11 +444,16 @@ impl PipelineManager {
         let tmp = self
             .archive_path
             .with_extension(format!("metallib.{}.{}.tmp", std::process::id(), seq));
-        let tmp_str = NSString::from_str(&tmp.to_string_lossy());
-        let tmp_url = NSURL::fileURLWithPath(&tmp_str);
-        if let Err(e) = arch.0.serializeToURL_error(&tmp_url) {
+        let ser_res = autoreleasepool(|_| {
+            let tmp_str = NSString::from_str(&tmp.to_string_lossy());
+            let tmp_url = NSURL::fileURLWithPath(&tmp_str);
+            arch.0
+                .serializeToURL_error(&tmp_url)
+                .map_err(|e| anyhow::anyhow!("metal: failed to serialize binary archive: {e:?}"))
+        });
+        if let Err(e) = ser_res {
             let _ = std::fs::remove_file(&tmp);
-            anyhow::bail!("metal: failed to serialize binary archive: {e:?}");
+            return Err(e);
         }
         if let Err(e) = std::fs::rename(&tmp, &self.archive_path) {
             let _ = std::fs::remove_file(&tmp);
