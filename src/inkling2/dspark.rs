@@ -476,13 +476,13 @@ impl DsparkDrafter {
                     let dm = crate::deepseek::mat::dev::get()?;
                     let d = dm.lock().ok()?;
                     let be = &*d.parts[0].be;
-                    let w2_gpu = be.upload(&crate::weights::Tensor {
+                    let w2_gpu = be.upload_with_use(&crate::weights::Tensor {
                         ty: w2.ty,
                         rows: w2.rows,
                         cols: w2.cols,
                         data: w2.data,
                         scale: w2.scale,
-                    }).ok()?;
+                    }, crate::backend::WeightUse::Matrix).ok()?;
                     let bias_buf = be.alloc(bias.len() * 4).ok()?;
                     be.put(bias, &bias_buf, 0).ok()?;
                     Some(MarkovW2Gpu { w2: w2_gpu, bias: bias_buf })

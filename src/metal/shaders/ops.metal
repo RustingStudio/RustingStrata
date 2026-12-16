@@ -579,9 +579,14 @@ kernel void argmax_rows_op(
             bi = part[pi + 1ul];
         }
     } else {
-        for (uint i = tgid.x * 256u + tid; i < a.n; i += 256u * PARTS) {
-            uint vk = f32_total_key(x[i]);
-            if (bi == n || vk > bk) { bk = vk; bi = int(i); }
+        uint i = tgid.x * 256u + tid;
+        if (i < a.n) {
+            bk = f32_total_key(x[i]);
+            bi = int(i);
+            for (i += 256u * PARTS; i < a.n; i += 256u * PARTS) {
+                uint vk = f32_total_key(x[i]);
+                if (vk > bk) { bk = vk; bi = int(i); }
+            }
         }
     }
 

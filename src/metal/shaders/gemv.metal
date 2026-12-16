@@ -894,12 +894,35 @@ kernel void gemv_q_f32(
         }
         uint q_off0 = 2u + hb * 16u;
         uint q_off1 = 10u + hb * 16u;
-        if (FC_NT == 1u) {
+        if (FC_NT == 1u && x_aligned16) {
+            for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
+                uint bi = b0 + blk_off;
+                if (bi < nblk) {
+                    const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
+                    float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
+                    for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                        if (row_ok[rr]) {
+                            const device uint8_t* blk = w_rows[rr];
+                            w_rows[rr] = blk + 16ul * 34ul;
+                            float d = float(*((const device half*)blk));
+                            uint2 q0 = ld8_a2(blk + q_off0);
+                            uint2 q1 = ld8_a2(blk + q_off1);
+                            acc[rr] += d * (
+                                dot(float4(as_type<char4>(q0.x)), xv0) +
+                                dot(float4(as_type<char4>(q0.y)), xv1) +
+                                dot(float4(as_type<char4>(q1.x)), xv2) +
+                                dot(float4(as_type<char4>(q1.y)), xv3)
+                            );
+                        }
+                    }
+                }
+            }
+        } else if (FC_NT == 1u) {
             for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
                 uint bi = b0 + blk_off;
                 if (bi < nblk) {
                     float4 xv0, xv1, xv2, xv3;
-                    ld_f4x4(x + bi * 32u + hb * 16u, x_aligned16, xv0, xv1, xv2, xv3);
+                    ld_f4x4(x + bi * 32u + hb * 16u, false, xv0, xv1, xv2, xv3);
                     for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
                         if (row_ok[rr]) {
                             const device uint8_t* blk = w_rows[rr];
