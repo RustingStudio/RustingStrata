@@ -8,6 +8,23 @@ typedef unsigned long long u64;
 
 #define TURBO(MODE) ((MODE) >= 4 && (MODE) < 7)
 
+// Pascal (sm_60 to sm_62): no tensor cores, no `__nanosleep`, and 48 KB of shared memory a block. 1 in `#if` and
+// in code alike (the `defined` form only works in a `#if`).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#define STRATA_PASCAL 1
+#else
+#define STRATA_PASCAL 0
+#endif
+// The mailbox waits sleep on the clock there; Volta and later have the instruction.
+#if STRATA_PASCAL
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
+    long long t0 = clock64(), d = ns + ns / 2;  // cycles; Pascal clocks at 1.5 GHz or less, so the wait is at least ns
+    while (clock64() - t0 < d) {}
+}
+#else
+__device__ __forceinline__ void strata_nanosleep(unsigned int ns) { __nanosleep(ns); }
+#endif
+
 #if STRATA_HIP
 // AMD: the ISA converts f16 in one instruction, the compiler emits it for these.
 __device__ __forceinline__ float h2f(u16 h) { return (float)*(const _Float16*)&h; }
@@ -1611,11 +1628,11 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
-#if __CUDA_ARCH__ < 800 && !STRATA_HIP
+#if __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800 && !STRATA_HIP
 // D[8,8] += A[8,4] * B[4,8] with the four independent computations of mma.m8n8k4 (Volta, SASS HMMA.884) selected
 // by g & 3. PTX ISA 8.5 §9.7.13.4.1: lane l = 4*g + t owns A row t + 4*(g >= 4) at k 0..3 and D elements by the
 // column/row formulas implemented in gemm_q's sm_70 path. mma.m16n8k16 is sm_80+, so this helper only exists for
-// the pre-Volta/Volta build: the guard keeps the sm_80+ preprocessed source byte-identical.
+// the Volta build: the guard keeps the sm_80+ preprocessed source byte-identical and omits mma on sm_61.
 __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -1624,7 +1641,7 @@ __device__ __forceinline__ void mma884(float* d, u32 a0, u32 a1, u32 b0, u32 b1)
 }
 #endif
 __device__ __forceinline__ u32 h2pack(float a, float b) { return (u32)f2h(a) | ((u32)f2h(b) << 16); }
-#if !STRATA_HIP
+#if !STRATA_HIP && !STRATA_PASCAL
 __device__ __forceinline__ u32 fma_f16x2(u32 a, u32 b, u32 c) {
     u32 r;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -4357,7 +4374,7 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7627,7 +7644,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
-                __nanosleep(100);
+                strata_nanosleep(100);
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
@@ -7908,12 +7925,20 @@ extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride, 
 #define FA_BK_DEFAULT FA_BK
 // Turing's 64 KB shared memory cannot hold the HD = 256 tile at 32 keys either: 16 fit (the kernel keeps the same
 // 64 queries a block and four warps). The HIP build has the same 64 KB a workgroup, and its score staging tile comes
-// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile.
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
+// on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile. Pascal's 48 KB shared memory fits HD = 256 at
+// 32 queries (two warps, 64 threads) and 16 keys (35,328 B dynamic, 128 B static; +2,048 B for TurboQuant V_MODE >= 4).
+// --llama-numerics (LLAMA_Q8) uses attn_prefill_llama (128 threads, >48 KB at HD = 256) and keeps the 64/128 geometry.
+#if STRATA_PASCAL && !STRATA_HIP && !LLAMA_Q8
+#define FA_BQ_FOR(HD) ((HD) == 256 ? 32 : FA_BQ)
+#define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
+#elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
+#define FA_BQ_FOR(HD) FA_BQ
 #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
 #else
+#define FA_BQ_FOR(HD) FA_BQ
 #define FA_BK_FOR(HD) FA_BK_DEFAULT
 #endif
+#define FA_THREADS_FOR(HD) ((FA_BQ_FOR(HD) / 16) * 32)
 #ifndef FA_BK
 #define FA_BK 32
 #endif
@@ -7928,13 +7953,16 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win, int ts) {
     constexpr int PQ = HD + 8;
+    constexpr int FA_BQL = FA_BQ_FOR(HD);
     constexpr int FA_BKL = FA_BK_FOR(HD);
+    constexpr int FA_WARPS = FA_BQL / 16;
+    constexpr int FA_THREADS = FA_WARPS * 32;
 #if TURBO(V_MODE)
     // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
-    __shared__ float tro[2][4][128];
+    __shared__ float tro[2][FA_WARPS][128];
 #endif
     extern __shared__ __align__(16) u16 fa_sm[];
-    u16 *qs = fa_sm, *ks = qs + FA_BQ * PQ, *vs = ks + FA_BKL * PQ;
+    u16 *qs = fa_sm, *ks = qs + FA_BQL * PQ, *vs = ks + FA_BKL * PQ;
 #if __CUDA_ARCH__ < 800 && GEMM_TC
     // Volta only: warp-private P tile for the PV A fragments (see the staging in the PV step below). Appended after
     // `vs` so the qs/ks/vs offsets above do not move; FA_BQ * (FA_BKL + 8) halves = 5120 B.
@@ -7946,13 +7974,13 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // sit after `vs` so the qs/ks/vs offsets do not move; `hip::Gpu::attn_prefill_m` adds the f32 tile to the block's
     // dynamic shared memory (FA_BQ * (FA_BKL + 8) floats: 10 KiB at 32 keys, 6 KiB at 16).
     u16* ps = vs + FA_BKL * PQ;
-    float* st = (float*)(ps + FA_BQ * (FA_BKL + 8));
+    float* st = (float*)(ps + FA_BQL * (FA_BKL + 8));
 #endif
     // The last query tiles see the most keys: start them first so the short ones fill the tail.
-    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQ, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
+    int pos0 = step[0], q0 = (gridDim.x - 1 - blockIdx.x) * FA_BQL, h = blockIdx.y, kvh = h / (nh / nkv), kvd = nkv * HD;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     int lr = (lane & 7) + ((lane >> 3) & 1) * 8, lc = (lane >> 4) * 8;  // ldmatrix row / column offsets of this lane
-    for (int i = tid; i < FA_BQ * HD / 4; i += 128) {
+    for (int i = tid; i < FA_BQL * HD / 4; i += FA_THREADS) {
         int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
         float4 v = q0 + r < T ? *(const float4*)(q + (size_t)(q0 + r) * nh * HD + h * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
 #if TURBO(K_MODE)
@@ -7960,7 +7988,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #endif
         *(uint2*)(qs + r * PQ + c) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
     }
-    int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
+    int last = pos0 + min(q0 + FA_BQL, T) - 1;  // last key any query of the tile sees
     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
     float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
 #if TURBO(V_MODE)
@@ -7973,7 +8001,8 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     float (&o2)[2][HD / 32][8] = reinterpret_cast<float (&)[2][HD / 32][8]>(o);
     float mT[2][2] = {{-INFINITY, -INFINITY}, {-INFINITY, -INFINITY}}, lT[2][2] = {};
 #endif
-    constexpr int N = FA_BKL * HD / 8 / 128;
+    static_assert((FA_BKL * HD) % (8 * FA_THREADS) == 0, "K/V tile must divide evenly across block threads");
+    constexpr int N = FA_BKL * HD / 8 / FA_THREADS;
 #if K_MODE == 0 && V_MODE == 0
     // f16: copy the V tile while the scores use K, and the next K tile while the sums use V (one block per SM,
     // so nothing else hides the loads); cp.async on sm_80+, a blocking copy at the same program point on sm_70.
@@ -7981,7 +8010,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     auto ld = [&](int k0, u16* dst, const u16* src) {
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             cp_async16(dst + r * PQ + c, src + (size_t)min(k0 + r, last) * kvd + kvh * HD + c, k0 + r <= last);
         }
         cp_async_commit();
@@ -8038,13 +8067,13 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         uint4 kv[N], vv[N];
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             size_t off = (size_t)min(k0 + r, last) * kvd + kvh * HD + c;
             ldkv<K_MODE, 8, TQ_KBITS>(kc, off, HD, (unsigned*)&kv[n]); ldkv<V_MODE, 8, TQ_VBITS>(vc, off, HD, (unsigned*)&vv[n]);
         }
 #pragma unroll
         for (int n = 0; n < N; n++) {
-            int i = tid + n * 128, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            int i = tid + n * FA_THREADS, r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             uint4 z = make_uint4(0, 0, 0, 0);
             *(uint4*)(ks + r * PQ + c) = k0 + r <= last ? kv[n] : z;
             *(uint4*)(vs + r * PQ + c) = k0 + r <= last ? vv[n] : z;
@@ -8131,7 +8160,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                 ld_s32(pb + 4 * ks4), ld_s32(pb + 4 * ks4 + 2));
                     }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && !STRATA_PASCAL
         if (!skip) {
             const u16* qr0 = qs + (warp * 16 + g) * PQ;
             const u16* qr1 = qs + (warp * 16 + g + 8) * PQ;
@@ -8341,7 +8370,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                     }
                 }
         }
-#elif MMA_FMA && !STRATA_HIP
+#elif MMA_FMA && !STRATA_HIP && !STRATA_PASCAL
         if (!skip) {
             u32 p0[FA_BKL], p1[FA_BKL];
 #pragma unroll
@@ -8658,7 +8687,7 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 }
 #define DEF_FA(HD) \
-    extern "C" __global__ void __launch_bounds__(128) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
+    extern "C" __global__ void __launch_bounds__(FA_THREADS_FOR(HD)) attn_prefill_##HD(const float* q, const u16* kc, const u16* vc, \
             const float* qg, float* out, const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw, \
             const float* sink, int win, int ts) { \
         if (LLAMA_Q8) attn_prefill_llama<HD>(q, kc, vc, qg, out, step, T, nh, nkv, scale, qm, mw, sink, win);         \
@@ -9098,7 +9127,7 @@ extern "C" __global__ void ha_post(const float* q, const int* step, float* mq, i
 extern "C" __global__ void ha_wait(const unsigned int* mb, const unsigned int* seq) {
     unsigned int s = seq[0], spins = 0;
     while (((volatile const unsigned int*)mb)[16] != s) {
-        __nanosleep(64);
+        strata_nanosleep(64);
         if (++spins == (1u << 28)) __trap();  // tens of seconds: the CPU worker is gone
     }
     __threadfence_system();
