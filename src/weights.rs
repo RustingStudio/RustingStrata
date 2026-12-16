@@ -403,6 +403,7 @@ impl<'a> Weights<'a> {
         let mut todo = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
+                // `output.weight` is deferred to `GpuModel::load_part` (GPU runtime `lora_rows`, or RAM-checked F32 fallback).
                 if name.ends_with("ffn_down_exps.weight") || name == "output.weight" { continue; }
                 if entry.n_expert != 1 {
                     crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
@@ -421,7 +422,10 @@ impl<'a> Weights<'a> {
         let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
         names.sort();
         names.dedup();
-        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
+        let need: u64 = names.iter().fold(0u64, |acc, n| {
+            let b = self.get(n).map_or(0, |t| (t.rows as u64).saturating_mul(t.cols as u64).saturating_mul(4));
+            acc.saturating_add(b)
+        });
         if let Some(avail) = crate::memory::available_ram() {
             anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
                 applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
