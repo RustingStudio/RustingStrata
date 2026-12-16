@@ -103,8 +103,17 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: hip (filtered)");
     }
+    #[cfg(target_os = "macos")]
+    if wanted("metal") {
+        match rusting_strata::metal::Metal::new(0) {
+            Ok(g) => v.push(("metal", Box::new(g))),
+            Err(e) => panic!("{e:#}"),
+        }
+    } else {
+        eprintln!("SKIP: metal (filtered)");
+    }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
+        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip" | "metal")) {
             eprintln!("SKIP: {name} (filtered)");
         }
     }

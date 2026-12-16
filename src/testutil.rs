@@ -133,8 +133,8 @@ pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
         add_t(&format!("blk.{l}.ffn_gate_inp.weight"), &[n, n_expert as u64], 0.01);
         add_t(&format!("blk.{l}.ffn_gate_exps.weight"), &[n, n, n_expert as u64], 0.01);
         add_t(&format!("blk.{l}.ffn_up_exps.weight"), &[n, n, n_expert as u64], 0.01);
-        // A dense tensor between the experts splits their mapped pages into three ranges, as a real file's do.
-        add_t(&format!("blk.{l}.ffn_norm_dense.weight"), &[n, n], 0.01);
+        // A dense tensor larger than one 16 KiB OS page splits their mapped pages into separate ranges, as a real file's do.
+        add_t(&format!("blk.{l}.ffn_norm_dense.weight"), &[n, n * 2], 0.01);
         add_t(&format!("blk.{l}.ffn_down_exps.weight"), &[n, n, n_expert as u64], 0.01);
     }
     let n_tensors = 3 + 11 * layers as u64;
