@@ -149,6 +149,26 @@ inline void attn_decode_impl(
                         kf[4u * d + 3u] = float(hv.w);
                     }
                 }
+            } else if (FC_K_MODE == 1u) {
+                uint64_t row_idx = uint64_t(cell_pos) * uint64_t(a.nkv) + g;
+                uint64_t row_off = row_idx * uint64_t(HD + HD / 16u);
+                const device uint8_t* rp = (const device uint8_t*)kc + row_off;
+                float d_sc = float(((const device half*)(rp + HD))[(lane * PER) >> 5u]);
+                const device int8_t* qp = (const device int8_t*)(rp + lane * PER);
+                if (PER == 2u) {
+                    char2 qv = *((const device char2*)qp);
+                    kf[0] = float(qv.x) * d_sc;
+                    kf[1] = float(qv.y) * d_sc;
+                } else {
+                    const device char4* q4 = (const device char4*)qp;
+                    for (uint d = 0u; d < PER / 4u; ++d) {
+                        char4 qv = q4[d];
+                        kf[4u * d] = float(qv.x) * d_sc;
+                        kf[4u * d + 1u] = float(qv.y) * d_sc;
+                        kf[4u * d + 2u] = float(qv.z) * d_sc;
+                        kf[4u * d + 3u] = float(qv.w) * d_sc;
+                    }
+                }
             } else {
                 for (uint d = 0u; d < PER; ++d) kf[d] = ldkv(kc, uint(elem_off + d), HD, FC_K_MODE);
             }
@@ -213,6 +233,26 @@ inline void attn_decode_impl(
                         vf[4u * d + 1u] = float(hv.y);
                         vf[4u * d + 2u] = float(hv.z);
                         vf[4u * d + 3u] = float(hv.w);
+                    }
+                }
+            } else if (FC_V_MODE == 1u) {
+                uint64_t row_idx = uint64_t(cell_pos) * uint64_t(a.nkv) + g;
+                uint64_t row_off = row_idx * uint64_t(HD + HD / 16u);
+                const device uint8_t* rp = (const device uint8_t*)vc + row_off;
+                float d_sc = float(((const device half*)(rp + HD))[(lane * PER) >> 5u]);
+                const device int8_t* qp = (const device int8_t*)(rp + lane * PER);
+                if (PER == 2u) {
+                    char2 qv = *((const device char2*)qp);
+                    vf[0] = float(qv.x) * d_sc;
+                    vf[1] = float(qv.y) * d_sc;
+                } else {
+                    const device char4* q4 = (const device char4*)qp;
+                    for (uint d = 0u; d < PER / 4u; ++d) {
+                        char4 qv = q4[d];
+                        vf[4u * d] = float(qv.x) * d_sc;
+                        vf[4u * d + 1u] = float(qv.y) * d_sc;
+                        vf[4u * d + 2u] = float(qv.z) * d_sc;
+                        vf[4u * d + 3u] = float(qv.w) * d_sc;
                     }
                 }
             } else {
@@ -404,6 +444,45 @@ inline bool qsa_bit_check(const device uint* qm, uint mw, uint row, uint key) {
 }
 
 template <uint HD>
+inline void load_kv_tile(
+    threadgroup half* KVs,
+    const device uint16_t* base_ptr,
+    uint mode,
+    uint k0,
+    uint k_end,
+    uint nkv,
+    uint g,
+    uint tid
+) {
+    constexpr uint PER_LD = HD / 16u;
+    uint kr = tid >> 4u;
+    uint d0 = (tid & 15u) * PER_LD;
+    uint kp = k0 + kr;
+    threadgroup half4* dst4 = (threadgroup half4*)(KVs + kr * HD + d0);
+    if (kp >= k_end) {
+        for (uint j = 0u; j < PER_LD / 4u; ++j) dst4[j] = half4(0.0h);
+        return;
+    }
+    if (mode == 0u) {
+        uint64_t off = (uint64_t(kp) * uint64_t(nkv) + g) * HD + d0;
+        const device half4* src4 = (const device half4*)(base_ptr + off);
+        for (uint j = 0u; j < PER_LD / 4u; ++j) dst4[j] = src4[j];
+    } else if (mode == 1u) {
+        uint64_t row_idx = uint64_t(kp) * uint64_t(nkv) + g;
+        uint64_t row_off = row_idx * uint64_t(HD + HD / 16u);
+        const device uint8_t* rp = (const device uint8_t*)base_ptr + row_off;
+        half d_h = ((const device half*)(rp + HD))[d0 >> 5u];
+        const device char4* q4 = (const device char4*)(rp + d0);
+        for (uint j = 0u; j < PER_LD / 4u; ++j) dst4[j] = half4(q4[j]) * d_h;
+    } else {
+        uint64_t off = (uint64_t(kp) * uint64_t(nkv) + g) * HD + d0;
+        for (uint j = 0u; j < PER_LD; ++j) {
+            KVs[kr * HD + d0 + j] = half(ldkv(base_ptr, uint(off + j), HD, mode));
+        }
+    }
+}
+
+template <uint HD, uint QH>
 inline void attn_prefill_impl(
     constant AttnPrefillArgs& a,
     threadgroup half* Qs,
@@ -413,24 +492,28 @@ inline void attn_prefill_impl(
     threadgroup float* m_s,
     threadgroup float* l_s,
     threadgroup float* sc_s,
-    threadgroup uint& any_vis,
+    threadgroup uint* any_vis,
+    threadgroup uint* skip_pv_blk,
+    threadgroup uint* rescale_blk,
+    threadgroup uint* tok_vis,
     uint2 tgid,
     uint tid,
     uint w,
     uint lane
 ) {
-    constexpr uint BQ = 16u;
+    constexpr uint BQ = 32u;
+    constexpr uint QT = BQ / QH;         // query tokens per TG: 32 (QH=1), 8 (QH=4), 4 (QH=8)
     constexpr uint BK = 16u;
     constexpr uint D_SG = HD / 4u;       // 16, 32, or 64
     constexpr uint N_DT = D_SG / 8u;     // 2, 4, or 8 tiles of 8x8 along D per simdgroup
 
-    uint q0 = tgid.x * BQ;
+    uint q0 = tgid.x * QT;
     if (q0 >= a.t) return;
-    uint cur_q = min(BQ, a.t - q0);
-    uint h = tgid.y;
-    uint g = h / (a.nh / a.nkv);
+    uint cur_qt = min(QT, a.t - q0);
+    uint h0 = tgid.y * QH;
+    uint g = h0 / (a.nh / a.nkv);
     int pos0 = ((const device int*)a.step_ptr)[0];
-    uint k_end = uint(pos0) + q0 + cur_q; // exclusive upper bound of keys attended by this Q tile
+    uint k_end = uint(pos0) + q0 + cur_qt; // exclusive upper bound of keys attended by this Q tile
     uint k_start = 0u;
     if (a.win > 0u) {
         int lo_i = pos0 + int(q0) + 1 - int(a.win);
@@ -447,36 +530,37 @@ inline void attn_prefill_impl(
 
     float ninf = as_type<float>(0xff800000u);
 
-    // Load Q[q0..q0+cur_q, h, 0..HD] into Qs[16 * HD] (with WHT forward rotation when FC_K_MODE >= 4)
+    // Load Q[q0..q0+cur_qt, h0..h0+QH, 0..HD] into Qs[32 * HD] (with WHT forward rotation when FC_K_MODE >= 4)
     if (FC_K_MODE >= 4u && HD >= 128u) {
         constexpr uint NG = (HD >= 128u) ? (HD / 128u) : 1u;
-        for (uint idx = w; idx < BQ * NG; idx += 4u) {
+        for (uint idx = w; idx < BQ * NG; idx += 8u) {
             uint r = idx / NG;
             uint gg = idx - r * NG;
+            uint qt = r / QH;
+            uint qh = r - qt * QH;
             uint d0 = gg * 128u + 4u * lane;
             uint dst = r * HD + d0;
-            if (r < cur_q) {
-                const device float4* qp = (const device float4*)(Q + (uint64_t(q0 + r) * uint64_t(a.nh) + h) * HD + d0);
+            if (qt < cur_qt) {
+                const device float4* qp = (const device float4*)(Q + (uint64_t(q0 + qt) * uint64_t(a.nh) + (h0 + qh)) * HD + d0);
                 float4 qv = tq_wht4(qp[0], lane, false);
-                Qs[dst + 0u] = half(qv.x);
-                Qs[dst + 1u] = half(qv.y);
-                Qs[dst + 2u] = half(qv.z);
-                Qs[dst + 3u] = half(qv.w);
+                ((threadgroup half4*)(Qs + dst))[0] = half4(qv);
             } else {
-                Qs[dst + 0u] = half(0.0h);
-                Qs[dst + 1u] = half(0.0h);
-                Qs[dst + 2u] = half(0.0h);
-                Qs[dst + 3u] = half(0.0h);
+                ((threadgroup half4*)(Qs + dst))[0] = half4(0.0h);
             }
         }
     } else {
-        for (uint i = tid; i < BQ * HD; i += 128u) {
-            uint r = i / HD;
-            uint d = i - r * HD;
-            if (r < cur_q) {
-                Qs[i] = half(Q[(uint64_t(q0 + r) * uint64_t(a.nh) + h) * HD + d]);
+        constexpr uint HD4 = HD / 4u;
+        threadgroup half4* Qs4 = (threadgroup half4*)Qs;
+        for (uint v = tid; v < BQ * HD4; v += 256u) {
+            uint r = v / HD4;
+            uint d4 = v - r * HD4;
+            uint qt = r / QH;
+            uint qh = r - qt * QH;
+            if (qt < cur_qt) {
+                const device float4* qp = (const device float4*)(Q + (uint64_t(q0 + qt) * uint64_t(a.nh) + (h0 + qh)) * HD);
+                Qs4[v] = half4(qp[d4]);
             } else {
-                Qs[i] = half(0.0h);
+                Qs4[v] = half4(0.0h);
             }
         }
     }
@@ -485,163 +569,210 @@ inline void attn_prefill_impl(
         l_s[tid] = 0.0f;
         sc_s[tid] = 1.0f;
     }
+    if (tid < 4u) {
+        tok_vis[tid] = 1u;
+    }
 
-    // Per-lane FP32 output accumulator for this simdgroup's 16 x D_SG block:
-    // Each 8x8 tile has 64 elems -> 2 elems per lane (e = lane, lane + 32).
-    // Across 2 vertical tiles (mi = 0, 1) and N_DT horizontal tiles (ni = 0..N_DT-1):
-    // 2 * N_DT * 2 = 4 * N_DT floats/lane (8 for HD=64, 16 for HD=128, 32 for HD=256).
-    float o_reg[4u * N_DT];
-    for (uint i = 0u; i < 4u * N_DT; i++) o_reg[i] = 0.0f;
+    // Persistent FP32 simdgroup_matrix accumulators: 8 simdgroups arranged as 2 Q-halves x 4 D-quarters.
+    uint wg_m = w >> 2u;
+    uint wg_n = w & 3u;
+    simdgroup_matrix<float, 8, 8> o_acc[2u * N_DT];
+    for (uint i = 0u; i < 2u * N_DT; ++i) {
+        o_acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    uint qsa_iter = 0u;
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
-        // QSA tile skip: if qm != 0, check if any query row in this tile attends any block in [k0, k0+16).
+        // QSA tile skip with 128-key word fast-skip and 16-key nibble check (1 barrier per skipped region).
         if (a.qm_ptr != 0ul) {
-            if (tid == 0u) any_vis = 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < cur_q) {
-                uint qr = q0 + tid;
-                uint row_max_k = uint(pos0) + qr;
-                uint hit = 0u;
-                for (uint b = 0u; b < 4u; b++) {
-                    uint kp = k0 + b * 4u;
-                    if (kp <= row_max_k && qsa_bit_check(QM, a.mw, qr, kp)) {
-                        hit = 1u;
-                        break;
+            uint par = (qsa_iter++) & 1u;
+            if (tid < 32u) {
+                uint word = 0u;
+                uint nib = 0u;
+                if (tid < cur_qt) {
+                    uint qr = q0 + tid;
+                    uint row_max_k = uint(pos0) + qr;
+                    if (k0 <= row_max_k) {
+                        word = QM[uint64_t(qr) * uint64_t(a.mw) + uint64_t(k0 >> 7u)];
+                        if (word != 0u) {
+                            uint n = (word >> ((k0 >> 2u) & 28u)) & 0xFu;
+                            if (k0 + 12u > row_max_k) {
+                                uint max_b = (row_max_k - k0) >> 2u;
+                                n &= ((1u << (max_b + 1u)) - 1u);
+                            }
+                            nib = n;
+                        }
                     }
                 }
-                if (hit != 0u) any_vis = 1u;
+                if (QH == 8u && tid < 4u) {
+                    tok_vis[tid] = (nib != 0u) ? 1u : 0u;
+                }
+                uint any_w = simd_any(word != 0u) ? 1u : 0u;
+                uint any_n = simd_any(nib != 0u) ? 1u : 0u;
+                if (tid == 0u) {
+                    if ((k0 & 127u) == 0u && any_w == 0u) {
+                        any_vis[par] = 2u; // skip full 128-key super-tile
+                    } else {
+                        any_vis[par] = any_n;
+                    }
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (any_vis == 0u) continue;
+            uint av = any_vis[par];
+            if (av == 2u) {
+                k0 += 112u;
+                continue;
+            }
+            if (av == 0u) continue;
         }
 
-        // Load K tile [BK x HD] into KVs
-        for (uint i = tid; i < BK * HD; i += 128u) {
-            uint kr = i / HD;
-            uint d = i - kr * HD;
-            uint kp = k0 + kr;
-            if (kp < k_end) {
-                uint64_t off = (uint64_t(kp) * uint64_t(a.nkv) + g) * HD + d;
-                KVs[i] = (FC_K_MODE == 0u) ? as_type<half>(KC[off]) : half(ldkv(KC, uint(off), HD, FC_K_MODE));
-            } else {
-                KVs[i] = half(0.0h);
-            }
-        }
+        // Vectorized load K tile [16 x HD] into KVs
+        load_kv_tile<HD>(KVs, KC, FC_K_MODE, k0, k_end, a.nkv, g, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // S = Q * K^T (16 x 16): 4 simdgroups each compute one 8x8 quadrant (qi = w >> 1, ki = w & 1)
+        // S = Q * K^T (32 x 16): 8 simdgroups each compute one 8x8 tile (qi = (w>>1)*8, ki = (w&1)*8)
         {
-            uint qi = (w >> 1) * 8u;
-            uint ki = (w & 1u) * 8u;
-            simdgroup_matrix<float, 8, 8> s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (uint d0 = 0u; d0 < HD; d0 += 8u) {
-                simdgroup_matrix<half, 8, 8> qm_t, km_t;
-                simdgroup_load(qm_t, Qs + qi * HD + d0, HD, ulong2(0, 0), false);
-                simdgroup_load(km_t, KVs + ki * HD + d0, HD, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s_acc, qm_t, km_t, s_acc);
+            uint qb = w >> 1u;
+            if (QH != 8u || a.qm_ptr == 0ul || tok_vis[qb] != 0u) {
+                uint qi = qb * 8u;
+                uint ki = (w & 1u) * 8u;
+                simdgroup_matrix<float, 8, 8> s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                for (uint d0 = 0u; d0 < HD; d0 += 16u) {
+                    simdgroup_matrix<half, 8, 8> qm0, km0, qm1, km1;
+                    simdgroup_load(qm0, Qs + qi * HD + d0, HD, ulong2(0, 0), false);
+                    simdgroup_load(km0, KVs + ki * HD + d0, HD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s_acc, qm0, km0, s_acc);
+                    simdgroup_load(qm1, Qs + qi * HD + d0 + 8u, HD, ulong2(0, 0), false);
+                    simdgroup_load(km1, KVs + ki * HD + d0 + 8u, HD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s_acc, qm1, km1, s_acc);
+                }
+                simdgroup_store(s_acc, Ss + qi * BK + ki, BK);
             }
-            simdgroup_store(s_acc, Ss + qi * BK + ki, BK);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Online softmax on Ss[16 x 16] -> Ps[16 x 16] (half) and sc_s[16]
-        if (tid < cur_q) {
+        // Online softmax on Ss[32 x 16] -> Ps[32 x 16] (simdgroup 0) overlapped with V tile load (all threads)
+        if (tid < BQ) {
             uint r = tid;
-            uint qr = q0 + r;
-            int pos_r = pos0 + int(qr);
-            float row_s[BK];
-            float mx = ninf;
-            for (uint j = 0u; j < BK; j++) {
-                uint kp = k0 + j;
-                bool valid = (int(kp) <= pos_r)
-                    && (a.win == 0u || int(kp) + int(a.win) > pos_r)
-                    && (a.qm_ptr == 0ul || qsa_bit_check(QM, a.mw, qr, kp));
-                float v = valid ? (Ss[r * BK + j] * a.scale) : ninf;
-                row_s[j] = v;
-                mx = max(mx, v);
-            }
-            if (mx == ninf) {
+            uint qt = r / QH;
+            bool has_valid = false;
+            bool need_rescale = false;
+            if (qt < cur_qt && (QH != 8u || a.qm_ptr == 0ul || tok_vis[qt] != 0u)) {
+                uint qr = q0 + qt;
+                int pos_r = pos0 + int(qr);
+                uint qsa_nib = 0xFu;
+                if (a.qm_ptr != 0ul) {
+                    qsa_nib = (QM[uint64_t(qr) * uint64_t(a.mw) + uint64_t(k0 >> 7u)] >> ((k0 >> 2u) & 28u)) & 0xFu;
+                }
+                float row_s[BK];
+                float mx = ninf;
+                for (uint j = 0u; j < BK; j++) {
+                    uint kp = k0 + j;
+                    bool valid = (int(kp) <= pos_r)
+                        && (a.win == 0u || int(kp) + int(a.win) > pos_r)
+                        && (((qsa_nib >> (j >> 2u)) & 1u) != 0u);
+                    float v = valid ? (Ss[r * BK + j] * a.scale) : ninf;
+                    row_s[j] = v;
+                    mx = max(mx, v);
+                }
+                if (mx == ninf) {
+                    sc_s[r] = 1.0f;
+                    for (uint j = 0u; j < BK; j++) Ps[r * BK + j] = half(0.0h);
+                } else {
+                    has_valid = true;
+                    float m_old = m_s[r];
+                    float mn = max(m_old, mx);
+                    float alpha = expf_(m_old - mn);
+                    need_rescale = (alpha != 1.0f);
+                    float row_l = 0.0f;
+                    for (uint j = 0u; j < BK; j++) {
+                        float pv = expf_(row_s[j] - mn);
+                        row_l += pv;
+                        Ps[r * BK + j] = half(pv);
+                    }
+                    l_s[r] = fma(l_s[r], alpha, row_l);
+                    m_s[r] = mn;
+                    sc_s[r] = alpha;
+                }
+            } else {
                 sc_s[r] = 1.0f;
                 for (uint j = 0u; j < BK; j++) Ps[r * BK + j] = half(0.0h);
-            } else {
-                float m_old = m_s[r];
-                float mn = max(m_old, mx);
-                float alpha = expf_(m_old - mn);
-                float row_l = 0.0f;
-                for (uint j = 0u; j < BK; j++) {
-                    float pv = expf_(row_s[j] - mn);
-                    row_l += pv;
-                    Ps[r * BK + j] = half(pv);
-                }
-                l_s[r] = fma(l_s[r], alpha, row_l);
-                m_s[r] = mn;
-                sc_s[r] = alpha;
             }
-        } else if (tid < BQ) {
-            sc_s[tid] = 1.0f;
-            for (uint j = 0u; j < BK; j++) Ps[tid * BK + j] = half(0.0h);
-        }
-
-        // Load V tile [BK x HD] into KVs (safe: S already computed from K)
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < BK * HD; i += 128u) {
-            uint vr = i / HD;
-            uint d = i - vr * HD;
-            uint kp = k0 + vr;
-            if (kp < k_end) {
-                uint64_t off = (uint64_t(kp) * uint64_t(a.nkv) + g) * HD + d;
-                KVs[i] = (FC_V_MODE == 0u) ? as_type<half>(VC[off]) : half(ldkv(VC, uint(off), HD, FC_V_MODE));
-            } else {
-                KVs[i] = half(0.0h);
+            uint v_any = has_valid ? 1u : 0u;
+            v_any |= simd_shuffle_xor(v_any, 1u);
+            v_any |= simd_shuffle_xor(v_any, 2u);
+            v_any |= simd_shuffle_xor(v_any, 4u);
+            uint r_any = need_rescale ? 1u : 0u;
+            r_any |= simd_shuffle_xor(r_any, 1u);
+            r_any |= simd_shuffle_xor(r_any, 2u);
+            r_any |= simd_shuffle_xor(r_any, 4u);
+            if ((tid & 7u) == 0u) {
+                uint qb = tid >> 3u;
+                skip_pv_blk[qb] = (v_any == 0u) ? 1u : 0u;
+                rescale_blk[qb] = r_any;
             }
         }
+
+        // Load V tile [16 x HD] into KVs (KVs is dead after S = Q * K^T)
+        load_kv_tile<HD>(KVs, VC, FC_V_MODE, k0, k_end, a.nkv, g, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // PV = P * V: simdgroup w owns columns [w * D_SG .. (w+1) * D_SG) across all 16 Q rows.
-        // Reuse Ss (256 floats = 4 * 64) as per-simdgroup 8x8 float scratch!
+        // PV = P * V: persistent simdgroup_matrix accumulators with lazy rescale and per-block QSA skip.
+        // Ss (512 floats = 8 * 64) serves as per-simdgroup 8x8 scratch only when rescaling.
         threadgroup float* my_os = Ss + w * 64u;
-        for (uint mi = 0u; mi < 2u; mi++) {
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            uint qb = wg_m * 2u + mi;
+            if (skip_pv_blk[qb] != 0u) continue;
+            if (rescale_blk[qb] != 0u) {
+                for (uint ni = 0u; ni < N_DT; ++ni) {
+                    simdgroup_store(o_acc[mi * N_DT + ni], my_os, 8u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint st = 0u; st < 2u; ++st) {
+                        uint e = lane + st * 32u;
+                        my_os[e] *= sc_s[qb * 8u + (e >> 3u)];
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(o_acc[mi * N_DT + ni], my_os, 8u);
+                }
+            }
             simdgroup_matrix<half, 8, 8> p0, p1;
-            simdgroup_load(p0, Ps + (mi * 8u) * BK + 0u, BK, ulong2(0, 0), false);
-            simdgroup_load(p1, Ps + (mi * 8u) * BK + 8u, BK, ulong2(0, 0), false);
-            for (uint ni = 0u; ni < N_DT; ni++) {
-                uint d_col = w * D_SG + ni * 8u;
+            simdgroup_load(p0, Ps + (qb * 8u) * BK + 0u, BK, ulong2(0, 0), false);
+            simdgroup_load(p1, Ps + (qb * 8u) * BK + 8u, BK, ulong2(0, 0), false);
+            for (uint ni = 0u; ni < N_DT; ++ni) {
+                uint d_col = wg_n * D_SG + ni * 8u;
                 simdgroup_matrix<half, 8, 8> v0, v1;
                 simdgroup_load(v0, KVs + 0u * HD + d_col, HD, ulong2(0, 0), false);
                 simdgroup_load(v1, KVs + 8u * HD + d_col, HD, ulong2(0, 0), false);
-                simdgroup_matrix<float, 8, 8> pv = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                simdgroup_multiply_accumulate(pv, p0, v0, pv);
-                simdgroup_multiply_accumulate(pv, p1, v1, pv);
-                simdgroup_store(pv, my_os, 8u);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint st = 0u; st < 2u; st++) {
-                    uint e = lane + st * 32u;
-                    uint r = mi * 8u + (e >> 3);
-                    uint idx = (mi * N_DT + ni) * 2u + st;
-                    o_reg[idx] = fma(o_reg[idx], sc_s[r], my_os[e]);
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_multiply_accumulate(o_acc[mi * N_DT + ni], p0, v0, o_acc[mi * N_DT + ni]);
+                simdgroup_multiply_accumulate(o_acc[mi * N_DT + ni], p1, v1, o_acc[mi * N_DT + ni]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Epilogue: sink, normalize by l_s[r], optional TurboQuant V inverse-WHT, optional Q-gate sigmoid, store to OUT
-    float sk = (a.sink_ptr != 0ul) ? SINK[h] : ninf;
+    // Epilogue: flush persistent o_acc through my_os, apply sink / norm / optional TurboQuant WHT / Q-gate
+    threadgroup float* my_os = Ss + w * 64u;
     if (FC_V_MODE >= 4u && HD >= 128u) {
-        for (uint mi = 0u; mi < 2u; mi++) {
-            for (uint ni = 0u; ni < N_DT; ni++) {
-                uint d_col = w * D_SG + ni * 8u;
-                for (uint st = 0u; st < 2u; st++) {
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            uint qb = wg_m * 2u + mi;
+            for (uint ni = 0u; ni < N_DT; ++ni) {
+                simdgroup_store(o_acc[mi * N_DT + ni], my_os, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint d_col = wg_n * D_SG + ni * 8u;
+                for (uint st = 0u; st < 2u; ++st) {
                     uint e = lane + st * 32u;
-                    uint r = mi * 8u + (e >> 3);
+                    uint r = qb * 8u + (e >> 3u);
+                    uint qt = r / QH;
+                    uint qh = r - qt * QH;
                     uint d = d_col + (e & 7u);
-                    if (r < cur_q) {
+                    if (qt < cur_qt) {
+                        uint h = h0 + qh;
+                        float sk = (a.sink_ptr != 0ul) ? SINK[h] : ninf;
                         float mr = m_s[r];
                         float lr = l_s[r];
-                        float o_val = o_reg[(mi * N_DT + ni) * 2u + st];
+                        float o_val = my_os[e];
                         if (a.sink_ptr != 0ul) {
                             float mn = max(mr, sk);
                             float cs = expf_(mr - mn);
@@ -652,18 +783,22 @@ inline void attn_prefill_impl(
                         Qs[r * HD + d] = half(ro);
                     }
                 }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr uint NG = (HD >= 128u) ? (HD / 128u) : 1u;
-        for (uint idx = w; idx < cur_q * NG; idx += 4u) {
+        for (uint idx = w; idx < cur_qt * QH * NG; idx += 8u) {
             uint r = idx / NG;
             uint gg = idx - r * NG;
+            uint qt = r / QH;
+            uint qh = r - qt * QH;
             uint d0 = gg * 128u + 4u * lane;
             uint src = r * HD + d0;
             float4 ov = float4(float(Qs[src + 0u]), float(Qs[src + 1u]), float(Qs[src + 2u]), float(Qs[src + 3u]));
             ov = tq_wht4(ov, lane, true);
-            uint qr = q0 + r;
+            uint qr = q0 + qt;
+            uint h = h0 + qh;
             uint64_t out_base = (uint64_t(qr) * uint64_t(a.nh) + h) * HD + d0;
             if (a.qg_ptr != 0ul) {
                 uint64_t qg_base = (uint64_t(qr) * uint64_t(a.nh) + h) * 2ul * HD + HD + d0;
@@ -678,18 +813,25 @@ inline void attn_prefill_impl(
             OUT[out_base + 3u] = ov.w;
         }
     } else {
-        for (uint mi = 0u; mi < 2u; mi++) {
-            for (uint ni = 0u; ni < N_DT; ni++) {
-                uint d_col = w * D_SG + ni * 8u;
-                for (uint st = 0u; st < 2u; st++) {
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            uint qb = wg_m * 2u + mi;
+            for (uint ni = 0u; ni < N_DT; ++ni) {
+                simdgroup_store(o_acc[mi * N_DT + ni], my_os, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint d_col = wg_n * D_SG + ni * 8u;
+                for (uint st = 0u; st < 2u; ++st) {
                     uint e = lane + st * 32u;
-                    uint r = mi * 8u + (e >> 3);
+                    uint r = qb * 8u + (e >> 3u);
+                    uint qt = r / QH;
+                    uint qh = r - qt * QH;
                     uint d = d_col + (e & 7u);
-                    if (r < cur_q) {
-                        uint qr = q0 + r;
+                    if (qt < cur_qt) {
+                        uint qr = q0 + qt;
+                        uint h = h0 + qh;
+                        float sk = (a.sink_ptr != 0ul) ? SINK[h] : ninf;
                         float mr = m_s[r];
                         float lr = l_s[r];
-                        float o_val = o_reg[(mi * N_DT + ni) * 2u + st];
+                        float o_val = my_os[e];
                         if (a.sink_ptr != 0ul) {
                             float mn = max(mr, sk);
                             float cs = expf_(mr - mn);
@@ -704,6 +846,7 @@ inline void attn_prefill_impl(
                         OUT[(uint64_t(qr) * uint64_t(a.nh) + h) * HD + d] = ro;
                     }
                 }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -716,13 +859,13 @@ kernel void attn_prefill_hd64(
     uint w [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half Qs[16u * 64u];
+    threadgroup half Qs[32u * 64u];
     threadgroup half KVs[16u * 64u];
-    threadgroup float Ss[16u * 16u];
-    threadgroup half Ps[16u * 16u];
-    threadgroup float m_s[16], l_s[16], sc_s[16];
-    threadgroup uint any_vis;
-    attn_prefill_impl<64u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, tgid, tid, w, lane);
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<64u, 1u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
 }
 
 kernel void attn_prefill_hd128(
@@ -732,13 +875,45 @@ kernel void attn_prefill_hd128(
     uint w [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half Qs[16u * 128u];
+    threadgroup half Qs[32u * 128u];
     threadgroup half KVs[16u * 128u];
-    threadgroup float Ss[16u * 16u];
-    threadgroup half Ps[16u * 16u];
-    threadgroup float m_s[16], l_s[16], sc_s[16];
-    threadgroup uint any_vis;
-    attn_prefill_impl<128u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, tgid, tid, w, lane);
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<128u, 1u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
+}
+
+kernel void attn_prefill_hd128_g4(
+    constant AttnPrefillArgs& a [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint w [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half Qs[32u * 128u];
+    threadgroup half KVs[16u * 128u];
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<128u, 4u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
+}
+
+kernel void attn_prefill_hd128_g8(
+    constant AttnPrefillArgs& a [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint w [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half Qs[32u * 128u];
+    threadgroup half KVs[16u * 128u];
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<128u, 8u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
 }
 
 kernel void attn_prefill_hd256(
@@ -748,11 +923,43 @@ kernel void attn_prefill_hd256(
     uint w [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half Qs[16u * 256u];
+    threadgroup half Qs[32u * 256u];
     threadgroup half KVs[16u * 256u];
-    threadgroup float Ss[16u * 16u];
-    threadgroup half Ps[16u * 16u];
-    threadgroup float m_s[16], l_s[16], sc_s[16];
-    threadgroup uint any_vis;
-    attn_prefill_impl<256u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, tgid, tid, w, lane);
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<256u, 1u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
+}
+
+kernel void attn_prefill_hd256_g4(
+    constant AttnPrefillArgs& a [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint w [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half Qs[32u * 256u];
+    threadgroup half KVs[16u * 256u];
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<256u, 4u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
+}
+
+kernel void attn_prefill_hd256_g8(
+    constant AttnPrefillArgs& a [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint w [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half Qs[32u * 256u];
+    threadgroup half KVs[16u * 256u];
+    threadgroup float Ss[32u * 16u];
+    threadgroup half Ps[32u * 16u];
+    threadgroup float m_s[32], l_s[32], sc_s[32];
+    threadgroup uint any_vis[2], skip_pv_blk[4], rescale_blk[4], tok_vis[4];
+    attn_prefill_impl<256u, 8u>(a, Qs, KVs, Ss, Ps, m_s, l_s, sc_s, any_vis, skip_pv_blk, rescale_blk, tok_vis, tgid, tid, w, lane);
 }
