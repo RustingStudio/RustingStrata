@@ -714,6 +714,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_PLE_TILE=N` | Qwen3.8 Flash-Next prefill: runs the PLE block N rows at a time, so its temporaries take N rows of the prefill buffer instead of the whole chunk (about 34 % less buffer per token). With `--chunk dynamic` the saved VRAM becomes expert slots. The output is bit-identical. Default 0 (off); 1024 was the value measured. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). See [KV cache in host RAM](#kv-cache-in-host-ram). |
