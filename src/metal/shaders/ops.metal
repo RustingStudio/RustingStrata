@@ -638,3 +638,93 @@ kernel void zero_bytes_op(constant ZeroBytesArgs& a [[buffer(0)]], uint i [[thre
         ((device uint8_t*)a.dst_ptr)[idx] = 0u;
     }
 }
+
+struct LoraAArgs {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t xq_ptr;
+    uint64_t ids_ptr;
+    uint64_t gate_ptr;
+    uint64_t tmp_ptr;
+    uint32_t rank;
+    uint32_t n;
+    uint32_t nexp;
+    uint32_t rows;
+};
+
+kernel void lora_a_op(
+    constant LoraAArgs& p [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint row = tgid.x;
+    uint r = tgid.y;
+    int e = (p.nexp == 1u) ? 0 : ((const device int*)p.ids_ptr)[row];
+    int g = ((const device int*)p.gate_ptr)[row];
+    device float* tmp = (device float*)p.tmp_ptr;
+    if (g < 0 || e < 0 || uint(e) >= p.nexp) {
+        if (tid == 0u) tmp[uint64_t(row) * uint64_t(p.rank) + r] = 0.0f;
+        return;
+    }
+    const device float* ap = (const device float*)p.a_ptr + (uint64_t(e) * uint64_t(p.rank) + r) * uint64_t(p.n);
+    float s = 0.0f;
+    if (p.xq_ptr != 0ul) {
+        const device int8_t* q = (const device int8_t*)p.xq_ptr + uint64_t(row) * uint64_t(p.n);
+        const device float* sc = (const device float*)((const device uint8_t*)p.xq_ptr + uint64_t(p.rows) * uint64_t(p.n))
+            + uint64_t(row) * uint64_t(p.n >> 5);
+        for (uint i = tid; i < p.n; i += 128u) {
+            s += ap[i] * (float(q[i]) * sc[i >> 5]);
+        }
+    } else {
+        const device float* xp = (const device float*)p.x_ptr + uint64_t(row) * uint64_t(p.n);
+        for (uint i = tid; i < p.n; i += 128u) {
+            s += ap[i] * xp[i];
+        }
+    }
+    threadgroup float sm[4];
+    s = l2_block_sum_128(s, tid, sm);
+    if (tid == 0u) tmp[uint64_t(row) * uint64_t(p.rank) + r] = s;
+}
+
+struct LoraBArgs {
+    uint64_t b_ptr;
+    uint64_t ids_ptr;
+    uint64_t gate_ptr;
+    uint64_t wts_ptr;
+    uint64_t tmp_ptr;
+    uint64_t y_ptr;
+    uint32_t rank;
+    uint32_t ne;
+    uint32_t nexp;
+    uint32_t group;
+    float mult;
+    uint32_t _pad;
+};
+
+kernel void lora_b_op(
+    constant LoraBArgs& p [[buffer(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint d = tgid.x;
+    uint o = tgid.y * 256u + tid;
+    if (o >= p.ne) return;
+    const device int* ids = (const device int*)p.ids_ptr;
+    const device int* gate = (const device int*)p.gate_ptr;
+    const device float* wts = (const device float*)p.wts_ptr;
+    const device float* tmp = (const device float*)p.tmp_ptr;
+    float s = 0.0f;
+    for (uint j = 0u; j < p.group; ++j) {
+        uint row = d * p.group + j;
+        int e = (p.nexp == 1u) ? 0 : ids[row];
+        if (gate[row] < 0 || e < 0 || uint(e) >= p.nexp) continue;
+        const device float* bp = (const device float*)p.b_ptr + (uint64_t(e) * uint64_t(p.ne) + o) * uint64_t(p.rank);
+        const device float* tp = tmp + uint64_t(row) * uint64_t(p.rank);
+        float t = 0.0f;
+        for (uint r = 0u; r < p.rank; ++r) {
+            t += bp[r] * tp[r];
+        }
+        s += ((p.wts_ptr != 0ul) ? wts[row] : 1.0f) * t;
+    }
+    ((device float*)p.y_ptr)[uint64_t(d) * uint64_t(p.ne) + o] += p.mult * s;
+}

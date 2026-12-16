@@ -9,6 +9,7 @@ struct GemvArgs {
     uint64_t w2_ptr;
     uint64_t y2_ptr;
     uint64_t tab_ptr;
+    uint64_t ids_ptr;    // non-zero: indirect row indices (gemv_rows / gemv_rows_n)
     uint32_t x_stride;   // in f32 elements
     uint32_t y_stride;   // in f32 elements
     uint32_t y2_stride;  // in f32 elements
@@ -24,6 +25,10 @@ struct GemvArgs {
 inline float silu_exact(float x) {
     float e = (-x < -104.0f) ? 0.0f : precise::exp(-x);
     return precise::divide(x, 1.0f + e);
+}
+
+inline uint gemv_wrow(constant GemvArgs& a, uint lr, bool sec) {
+    return (!sec && a.ids_ptr != 0ul) ? uint(((const device int*)a.ids_ptr)[lr]) : lr;
 }
 
 inline void load_f_weight_8(const device uint8_t* p, uint ty, thread float4& w0, thread float4& w1) {
@@ -73,16 +78,18 @@ kernel void gemv_f(
         for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
             uint row = r0 + rr;
             if (row < tot_rows) {
-                uint lr = (row < a.rows) ? row : (row - a.rows);
-                const device uint8_t* base = (const device uint8_t*)((row < a.rows) ? a.w_ptr : a.w2_ptr);
+                bool sec = (row >= a.rows);
+                uint lr = sec ? (row - a.rows) : row;
+                uint wrow = gemv_wrow(a, lr, sec);
+                const device uint8_t* base = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr);
                 float4 w0, w1;
                 if (FC_TY == 0u || FC_TY == 1u || FC_TY == 30u) {
                     uint elem_bytes = (FC_TY == 0u) ? 4u : 2u;
-                    const device uint8_t* p = base + uint64_t(lr) * rb + uint64_t(col) * uint64_t(elem_bytes);
+                    const device uint8_t* p = base + uint64_t(wrow) * rb + uint64_t(col) * uint64_t(elem_bytes);
                     load_f_weight_8(p, FC_TY, w0, w1);
                 } else {
                     float v[8];
-                    const device uint8_t* blk = base + uint64_t(lr) * rb + uint64_t(s >> 5) * sbb;
+                    const device uint8_t* blk = base + uint64_t(wrow) * rb + uint64_t(s >> 5) * sbb;
                     deq8(blk, s & 31u, FC_TY, a.tab_ptr, v);
                     w0 = float4(v[0], v[1], v[2], v[3]);
                     w1 = float4(v[4], v[5], v[6], v[7]);
@@ -142,7 +149,8 @@ kernel void gemv_q_xq(
     device float* y = (device float*)(second ? a.y2_ptr : a.y_ptr);
     uint sbb = sbb_for_ty(FC_TY);
     uint64_t rb = uint64_t(rowb_for_ty(FC_TY, a.cols));
-    const device uint8_t* w = (const device uint8_t*)(second ? a.w2_ptr : a.w_ptr) + uint64_t(lr) * rb;
+    uint wrow = gemv_wrow(a, lr, second);
+    const device uint8_t* w = (const device uint8_t*)(second ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
 
     const device uint8_t* xq = (const device uint8_t*)a.x_ptr;
     const device float* xd = (const device float*)a.xd_ptr;
@@ -440,8 +448,9 @@ kernel void gemv_q_f32(
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
+                    uint wrow = gemv_wrow(a, lr, sec);
                     const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(lr) * rb + uint64_t(sb) * uint64_t(sbb);
+                        + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
                     float v = (FC_TY == 12u)
                         ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
                         : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
@@ -474,7 +483,8 @@ kernel void gemv_q_f32(
             if (row < tot_rows) {
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
-                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(lr) * rb;
+                uint wrow = gemv_wrow(a, lr, sec);
+                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
                 float v = (FC_TY == 12u)
                     ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
                     : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
@@ -509,8 +519,9 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(sb) * uint64_t(sbb);
+                                + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
                             acc[rr] += (FC_TY == 12u)
                                 ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
                                 : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
@@ -522,8 +533,9 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(sb) * uint64_t(sbb);
+                                + uint64_t(wrow) * rb + uint64_t(sb) * uint64_t(sbb);
                             uint4 hdr = *((const device uint4*)w);
                             uint4 qs  = *((const device uint4*)(w + (FC_TY == 12u ? 16u : 48u) + k * 16u));
                             uint4 qh  = (FC_TY == 13u) ? *((const device uint4*)(w + 16u + half_c * 16u)) : uint4(0u);
@@ -591,8 +603,9 @@ kernel void gemv_q_f32(
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
+                    uint wrow = gemv_wrow(a, lr, sec);
                     const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(lr) * rb + uint64_t(sb) * 210u;
+                        + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
                     float v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
                     v += simd_shuffle_xor(v, 8u);
                     v += simd_shuffle_xor(v, 4u);
@@ -623,7 +636,8 @@ kernel void gemv_q_f32(
             if (row < tot_rows) {
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
-                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(lr) * rb;
+                uint wrow = gemv_wrow(a, lr, sec);
+                const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr) + uint64_t(wrow) * rb;
                 float v = q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
                 v += simd_shuffle_xor(v, 4u);
                 v += simd_shuffle_xor(v, 2u);
@@ -656,8 +670,9 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* w = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(sb) * 210u;
+                                + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
                             acc[rr] += q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
                         }
                     }
@@ -667,8 +682,9 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* b = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(sb) * 210u;
+                                + uint64_t(wrow) * rb + uint64_t(sb) * 210u;
                             float d = float(*((const device half*)(b + 208u)));
                             const device int8_t* sc_ptr = (const device int8_t*)(b + 192u + 8u * n + 2u * qt);
                             float d0 = d * float(sc_ptr[0]), d1 = d * float(sc_ptr[1]);
@@ -698,12 +714,12 @@ kernel void gemv_q_f32(
                 }
             }
         }
-    } else if (FC_TY == 8u && FC_NT == 1u) {
+    } else if (FC_TY == 8u) {
         // Q8_0 (34B / 32 elems): 2 lanes per 32-elem block (16 elems/lane via 2x packed_ushort4 64-bit loads).
         // Halves scale loads, cuts weight load instructions 4x, and covers 512 cols per simdgroup iteration.
         uint nblk = a.cols >> 5;
         uint64_t rb = uint64_t(nblk) * 34ul;
-        if (nblk == 8u && FC_ROWS_PER_SG >= 2u) {
+        if (FC_NT == 1u && nblk == 8u && FC_ROWS_PER_SG >= 2u) {
             // 256 cols = 8 blocks -> 16-lane half-warp covers all 8 blocks with zero idle lanes and zero loop.
             uint half_w = lane >> 4;
             uint bi = (lane >> 1) & 7u;
@@ -715,8 +731,9 @@ kernel void gemv_q_f32(
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
+                    uint wrow = gemv_wrow(a, lr, sec);
                     const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(lr) * rb + uint64_t(bi) * 34ul;
+                        + uint64_t(wrow) * rb + uint64_t(bi) * 34ul;
                     float d = float(*((const device half*)blk));
                     uint2 q0 = ld8_a2(blk + 2u + hb * 16u);
                     uint2 q1 = ld8_a2(blk + 10u + hb * 16u);
@@ -751,37 +768,69 @@ kernel void gemv_q_f32(
             if (row_ok[rr]) {
                 bool sec = (row >= a.rows);
                 uint lr = sec ? (row - a.rows) : row;
+                uint wrow = gemv_wrow(a, lr, sec);
                 w_rows[rr] = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                    + uint64_t(lr) * rb + uint64_t(blk_off) * 34ul;
+                    + uint64_t(wrow) * rb + uint64_t(blk_off) * 34ul;
             }
         }
         uint q_off0 = 2u + hb * 16u;
         uint q_off1 = 10u + hb * 16u;
-        for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
-            uint bi = b0 + blk_off;
-            if (bi < nblk) {
-                const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
-                float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
-                for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
-                    if (row_ok[rr]) {
-                        const device uint8_t* blk = w_rows[rr];
-                        w_rows[rr] = blk + 16ul * 34ul;
-                        float d = float(*((const device half*)blk));
-                        uint2 q0 = ld8_a2(blk + q_off0);
-                        uint2 q1 = ld8_a2(blk + q_off1);
-                        acc[rr] += d * (
-                            dot(float4(as_type<char4>(q0.x)), xv0) +
-                            dot(float4(as_type<char4>(q0.y)), xv1) +
-                            dot(float4(as_type<char4>(q1.x)), xv2) +
-                            dot(float4(as_type<char4>(q1.y)), xv3)
-                        );
+        if (FC_NT == 1u) {
+            for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
+                uint bi = b0 + blk_off;
+                if (bi < nblk) {
+                    const device float4* x4 = (const device float4*)(x + bi * 32u + hb * 16u);
+                    float4 xv0 = x4[0], xv1 = x4[1], xv2 = x4[2], xv3 = x4[3];
+                    for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                        if (row_ok[rr]) {
+                            const device uint8_t* blk = w_rows[rr];
+                            w_rows[rr] = blk + 16ul * 34ul;
+                            float d = float(*((const device half*)blk));
+                            uint2 q0 = ld8_a2(blk + q_off0);
+                            uint2 q1 = ld8_a2(blk + q_off1);
+                            acc[rr] += d * (
+                                dot(float4(as_type<char4>(q0.x)), xv0) +
+                                dot(float4(as_type<char4>(q0.y)), xv1) +
+                                dot(float4(as_type<char4>(q1.x)), xv2) +
+                                dot(float4(as_type<char4>(q1.y)), xv3)
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint b0 = 0u; b0 < nblk; b0 += 16u) {
+                uint bi = b0 + blk_off;
+                if (bi < nblk) {
+                    uint elem_base = bi * 32u + hb * 16u;
+                    for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                        if (row_ok[rr]) {
+                            const device uint8_t* blk = w_rows[rr];
+                            w_rows[rr] = blk + 16ul * 34ul;
+                            float d = float(*((const device half*)blk));
+                            uint2 q0 = ld8_a2(blk + q_off0);
+                            uint2 q1 = ld8_a2(blk + q_off1);
+                            float4 c0 = float4(as_type<char4>(q0.x));
+                            float4 c1 = float4(as_type<char4>(q0.y));
+                            float4 c2 = float4(as_type<char4>(q1.x));
+                            float4 c3 = float4(as_type<char4>(q1.y));
+                            for (uint t = 0u; t < FC_NT; ++t) {
+                                const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base);
+                                acc[rr * FC_NT + t] += d * (
+                                    dot(c0, x4[0]) +
+                                    dot(c1, x4[1]) +
+                                    dot(c2, x4[2]) +
+                                    dot(c3, x4[3])
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
-    } else if (FC_TY == 8u || FC_TY == 2u) {
-        // Q8_0 (8, 34B, nt>1) & Q4_0 (2, 18B): 4 lanes cover one 32-elem block -> 8 blocks per simdgroup.
-        uint bb = (FC_TY == 8u) ? 34u : 18u;
+    } else if (FC_TY == 2u) {
+        // Q4_0 (2, 18B): 4 lanes cover one 32-elem block -> 8 blocks per simdgroup.
+        constexpr uint bb = 18u;
         uint nblk = a.cols >> 5;
         uint64_t rb = uint64_t(nblk) * uint64_t(bb);
         uint blk_off = lane >> 2;
@@ -798,8 +847,9 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(bi) * uint64_t(bb);
+                                + uint64_t(wrow) * rb + uint64_t(bi) * uint64_t(bb);
                             float d = float(*((const device half*)blk));
                             uint sh = (j >= 2u) ? 4u : 0u;
                             uint2 q = ld8_a2(blk + 2u + (j & 1u) * 8u);
@@ -814,25 +864,17 @@ kernel void gemv_q_f32(
                         if (row < tot_rows) {
                             bool sec = (row >= a.rows);
                             uint lr = sec ? (row - a.rows) : row;
+                            uint wrow = gemv_wrow(a, lr, sec);
                             const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                                + uint64_t(lr) * rb + uint64_t(bi) * uint64_t(bb);
+                                + uint64_t(wrow) * rb + uint64_t(bi) * uint64_t(bb);
                             float d = float(*((const device half*)blk));
-                            float4 w0, w1;
-                            if (FC_TY == 8u) {
-                                uint2 q = ld8_a2(blk + 2u + j * 8u);
-                                w0 = float4(as_type<char4>(q.x)) * d;
-                                w1 = float4(as_type<char4>(q.y)) * d;
-                            } else {
-                                uint sh = (j >= 2u) ? 4u : 0u;
-                                uint2 q = ld8_a2(blk + 2u + (j & 1u) * 8u);
-                                char4 c0 = as_type<char4>(vsub4((q.x >> sh) & 0x0F0F0F0Fu, 0x08080808u));
-                                char4 c1 = as_type<char4>(vsub4((q.y >> sh) & 0x0F0F0F0Fu, 0x08080808u));
-                                w0 = float4(c0) * d;
-                                w1 = float4(c1) * d;
-                            }
+                            uint sh = (j >= 2u) ? 4u : 0u;
+                            uint2 q = ld8_a2(blk + 2u + (j & 1u) * 8u);
+                            float4 c0 = float4(as_type<char4>(vsub4((q.x >> sh) & 0x0F0F0F0Fu, 0x08080808u)));
+                            float4 c1 = float4(as_type<char4>(vsub4((q.y >> sh) & 0x0F0F0F0Fu, 0x08080808u)));
                             for (uint t = 0u; t < FC_NT; ++t) {
                                 const device float4* x4 = (const device float4*)(x + uint64_t(t) * uint64_t(a.x_stride) + elem_base);
-                                acc[rr * FC_NT + t] += dot(w0, x4[0]) + dot(w1, x4[1]);
+                                acc[rr * FC_NT + t] += d * (dot(c0, x4[0]) + dot(c1, x4[1]));
                             }
                         }
                     }
@@ -858,8 +900,9 @@ kernel void gemv_q_f32(
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
+                    uint wrow = gemv_wrow(a, lr, sec);
                     const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(lr) * rb + uint64_t(s) * sbb;
+                        + uint64_t(wrow) * rb + uint64_t(s) * sbb;
                     float v[8];
                     deq8(blk, lane, FC_TY, a.tab_ptr, v);
                     float4 w0 = float4(v[0], v[1], v[2], v[3]);
@@ -883,8 +926,9 @@ kernel void gemv_q_f32(
                 if (row < tot_rows) {
                     bool sec = (row >= a.rows);
                     uint lr = sec ? (row - a.rows) : row;
+                    uint wrow = gemv_wrow(a, lr, sec);
                     const device uint8_t* blk = (const device uint8_t*)(sec ? a.w2_ptr : a.w_ptr)
-                        + uint64_t(lr) * rb + uint64_t(nsb) * sbb;
+                        + uint64_t(wrow) * rb + uint64_t(nsb) * sbb;
                     float v[8];
                     deq8(blk, lane, FC_TY, a.tab_ptr, v);
                     float4 w0 = float4(v[0], v[1], v[2], v[3]);

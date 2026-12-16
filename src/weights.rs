@@ -403,7 +403,7 @@ impl<'a> Weights<'a> {
         let mut todo = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
+                if name.ends_with("ffn_down_exps.weight") || name == "output.weight" { continue; }
                 if entry.n_expert != 1 {
                     crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
                     continue;
