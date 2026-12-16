@@ -6,7 +6,7 @@ use anyhow::ensure;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLSharedEvent};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod encode;
@@ -39,6 +39,9 @@ pub struct Metal {
     scheduler: CommandScheduler,
     scratch: Mutex<Scratch>,
     margin: AtomicUsize,
+    err_buf: Buf,
+    err_ptr: usize,
+    stalled: AtomicBool,
     kv_k_mode: u32,
     kv_v_mode: u32,
     force_xq: bool,
@@ -64,6 +67,8 @@ impl Metal {
         let pipelines = PipelineManager::new(device.clone());
         let scheduler = CommandScheduler::new(&device, residency.clone())?;
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        let (err_buf, err_raw) = residency.alloc_raw_retained(16)?;
+        unsafe { std::ptr::write_bytes(err_raw, 0, 16); }
         crate::say!(
             "metal device 0: {} (unified memory, recommendedWorkingSet {} MiB, maxBuffer {} MiB, maxThreadgroupMem {} B)",
             name,
@@ -79,6 +84,9 @@ impl Metal {
             scheduler,
             scratch: Mutex::new(Scratch::default()),
             margin: AtomicUsize::new(0),
+            err_buf,
+            err_ptr: err_raw as usize,
+            stalled: AtomicBool::new(false),
             kv_k_mode,
             kv_v_mode,
             force_xq,
@@ -117,13 +125,30 @@ impl Metal {
         self.pipelines.ensure_library_opts(lib_name, source, fast_math)
     }
 
+    fn check_and_reset_err(&self) {
+        unsafe {
+            let p = self.err_ptr as *mut u32;
+            if std::ptr::read_volatile(p) != 0 {
+                self.stalled.store(true, Ordering::Release);
+            }
+            std::ptr::write_volatile(p, 0);
+            std::ptr::write_volatile(p.add(1), 0);
+            std::ptr::write_volatile(p.add(2), 0);
+        }
+    }
+
     fn ensure_builtin(&self, lib_name: &'static str) -> anyhow::Result<()> {
         match lib_name {
             "deq" => { self.pipelines.ensure_library_opts("deq", shaders::DEQ_MSL, true)?; }
             "gemv" => { self.pipelines.ensure_library_opts("gemv", shaders::GEMV_MSL, true)?; }
+            "gemm" => { self.pipelines.ensure_library_opts("gemm", shaders::GEMM_MSL, true)?; }
             "ops" => { self.pipelines.ensure_library_opts("ops", shaders::OPS_MSL, false)?; }
             "attn" => { self.pipelines.ensure_library_opts("attn", shaders::ATTN_MSL, false)?; }
             "attn_dec" => { self.pipelines.ensure_library_opts("attn_dec", shaders::ATTN_MSL, true)?; }
+            "hc_ple" => { self.pipelines.ensure_library_opts("hc_ple", shaders::HC_PLE_MSL, false)?; }
+            "deltanet" => { self.pipelines.ensure_library_opts("deltanet", shaders::DELTANET_MSL, false)?; }
+            "moe" => { self.pipelines.ensure_library_opts("moe", shaders::MOE_MSL, false)?; }
+            "qsa" => { self.pipelines.ensure_library_opts("qsa", shaders::QSA_MSL, false)?; }
             _ => anyhow::bail!("metal: unknown builtin shader library '{lib_name}'"),
         }
         Ok(())
@@ -682,6 +707,7 @@ impl Backend for Metal {
             return Ok(());
         }
         self.scheduler.sync()?;
+        self.check_and_reset_err();
         let (_, buf_off, host_base) = self.residency.active_find_ref(src.addr(), off + dst.len())?;
         let src_ptr = (host_base + buf_off + off) as *const u8;
         unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), dst.len()) };
@@ -757,11 +783,14 @@ impl Backend for Metal {
     }
 
     fn sync(&self) -> anyhow::Result<()> {
-        self.scheduler.sync()
+        self.scheduler.sync()?;
+        self.check_and_reset_err();
+        Ok(())
     }
 
     fn sync_freed(&self) -> anyhow::Result<()> {
         self.scheduler.sync()?;
+        self.check_and_reset_err();
         self.residency.reclaim_completed();
         Ok(())
     }
@@ -822,7 +851,7 @@ impl Backend for Metal {
     }
 
     fn stalled(&self) -> bool {
-        false
+        self.stalled.swap(false, Ordering::AcqRel)
     }
 
     fn kv_words(&self, n: usize, hd: usize) -> usize {
@@ -833,13 +862,100 @@ impl Backend for Metal {
         crate::cuda::kv_mode_words(self.kv_v_mode, n, hd)
     }
 
-    fn gemm(&self, _ty: GgmlType, _rows: usize, _cols: usize, _tiles: u64, _n_tiles: usize, _x: u64, _x_stride: usize, _n_x: usize, _xrow: u64, _y: u64, _y_stride: usize, _act: i32) -> anyhow::Result<()> {
-        anyhow::bail!("metal: gemm is not yet implemented")
+    fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, _n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if rows == 0 || n_tiles == 0 {
+            return Ok(());
+        }
+        let ty_id = Self::quant_ty_id(ty)?;
+        let align_req = ty.block_elems().max(32);
+        ensure!(cols % align_req == 0, "metal: gemm {} cols {cols} must be a multiple of {align_req}", ty.name());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct GemmArgs {
+            w_ptr: u64,
+            tiles_ptr: u64,
+            x_ptr: u64,
+            xrow_ptr: u64,
+            y_ptr: u64,
+            rows: u32,
+            cols: u32,
+            n_m: u32,
+            x_stride: u32,
+            y_stride: u32,
+            act: u32,
+            scale: f32,
+        }
+        let args = GemmArgs {
+            w_ptr: 0,
+            tiles_ptr: tiles,
+            x_ptr: x,
+            xrow_ptr: xrow,
+            y_ptr: y,
+            rows: rows as u32,
+            cols: cols as u32,
+            n_m: 0,
+            x_stride: x_stride as u32,
+            y_stride: y_stride as u32,
+            act: (act & 3) as u32,
+            scale: 1.0,
+        };
+        self.dispatch_builtin(
+            "gemm",
+            "gemm_op",
+            &[MetalConst::U32(0, ty_id)],
+            struct_bytes(&args),
+            [rows.div_ceil(64), n_tiles, 2],
+            [128, 1, 1],
+            0,
+        )
     }
 
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        if n == 0 {
+        if n == 0 || w.rows == 0 {
             return Ok(());
+        }
+        let align_req = w.ty.block_elems().max(32);
+        if w.cols % align_req == 0 {
+            let ty_id = Self::quant_ty_id(w.ty)?;
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct GemmArgs {
+                w_ptr: u64,
+                tiles_ptr: u64,
+                x_ptr: u64,
+                xrow_ptr: u64,
+                y_ptr: u64,
+                rows: u32,
+                cols: u32,
+                n_m: u32,
+                x_stride: u32,
+                y_stride: u32,
+                act: u32,
+                scale: f32,
+            }
+            let args = GemmArgs {
+                w_ptr: w.ptr,
+                tiles_ptr: 0,
+                x_ptr: x,
+                xrow_ptr: 0,
+                y_ptr: y,
+                rows: w.rows as u32,
+                cols: w.cols as u32,
+                n_m: n as u32,
+                x_stride: x_stride as u32,
+                y_stride: y_stride as u32,
+                act: (act & 3) as u32,
+                scale: w.scale,
+            };
+            return self.dispatch_builtin(
+                "gemm",
+                "gemm_op",
+                &[MetalConst::U32(0, ty_id)],
+                struct_bytes(&args),
+                [w.rows.div_ceil(64), n.div_ceil(64), 1],
+                [128, 1, 1],
+                0,
+            );
         }
         let act_kind = act & 3;
         let tmp = if act_kind != 0 {
@@ -885,8 +1001,126 @@ impl Backend for Metal {
         self.dispatch_gemvq_pair(a, Some(b), x, x_stride, xq, ya, a.rows, yb, b.rows, nt)
     }
 
-    fn moe_gemv(&self, _ty: GgmlType, _rows: usize, _cols: usize, _w: u64, _stride: usize, _ids: u64, _k: usize, _x: u64, _x_stride: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> {
-        anyhow::bail!("metal: moe_gemv is not yet implemented")
+    fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(xg > 0 && k % xg == 0, "metal: moe_gemv k={k} must be divisible by xg={xg}");
+        let ty_id = Self::quant_ty_id(ty)?;
+        let align_req = ty.block_elems().max(32);
+        ensure!(cols % align_req == 0, "metal: moe_gemv {} cols {cols} must be a multiple of {align_req}", ty.name());
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeGemvArgs {
+            w_ptr: u64,
+            w_stride: u64,
+            w2_off: i64,
+            ids_ptr: u64,
+            x_ptr: u64,
+            xd_ptr: u64,
+            y_ptr: u64,
+            y2_off: i64,
+            x_stride: u32,
+            rows: u32,
+            cols: u32,
+            xg: u32,
+        }
+
+        let (w2_off, y2_off, z_dim) = match pair {
+            Some((wo, yo)) => (wo, yo, 2usize),
+            None => (0i64, 0i64, 1usize),
+        };
+        let nt_x = k / xg;
+        let is_float = ty.float_x();
+        let use_xq = !is_float && (xq != 0 || self.force_xq);
+        let xq_buf = if !is_float && xq == 0 && self.force_xq {
+            let need = nt_x * cols * 9 / 8;
+            let buf_ptr = self.scratch_alloc(|s| &mut s.xq, need)?;
+            self.quant_xq(x, x_stride, cols, nt_x, buf_ptr)?;
+            self.scheduler.barrier_next();
+            buf_ptr
+        } else {
+            xq
+        };
+
+        if is_float {
+            let rows_per_sg: u32 = if rows >= 256 && rows % 4 == 0 { 4 } else if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
+            let args = MoeGemvArgs {
+                w_ptr: w,
+                w_stride: stride as u64,
+                w2_off,
+                ids_ptr: ids,
+                x_ptr: x,
+                xd_ptr: 0,
+                y_ptr: y,
+                y2_off,
+                x_stride: x_stride as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                xg: xg as u32,
+            };
+            let tg_rows = 4 * rows_per_sg as usize;
+            self.dispatch_builtin(
+                "gemv",
+                "moe_gemv_f",
+                &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
+                struct_bytes(&args),
+                [rows.div_ceil(tg_rows), k, z_dim],
+                [128, 1, 1],
+                0,
+            )
+        } else if use_xq {
+            let args = MoeGemvArgs {
+                w_ptr: w,
+                w_stride: stride as u64,
+                w2_off,
+                ids_ptr: ids,
+                x_ptr: xq_buf,
+                xd_ptr: xq_buf + (nt_x * cols) as u64,
+                y_ptr: y,
+                y2_off,
+                x_stride: cols as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                xg: xg as u32,
+            };
+            self.dispatch_builtin(
+                "gemv",
+                "moe_gemv_q_xq",
+                &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, 1)],
+                struct_bytes(&args),
+                [rows.div_ceil(4), k, z_dim],
+                [128, 1, 1],
+                0,
+            )
+        } else {
+            let rows_per_sg: u32 = if rows >= 256 && rows % 4 == 0 { 4 } else if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
+            let args = MoeGemvArgs {
+                w_ptr: w,
+                w_stride: stride as u64,
+                w2_off,
+                ids_ptr: ids,
+                x_ptr: x,
+                xd_ptr: 0,
+                y_ptr: y,
+                y2_off,
+                x_stride: x_stride as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                xg: xg as u32,
+            };
+            let tg_rows = 4 * rows_per_sg as usize;
+            self.dispatch_builtin(
+                "gemv",
+                "moe_gemv_q_f32",
+                &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
+                struct_bytes(&args),
+                [rows.div_ceil(tg_rows), k, z_dim],
+                [128, 1, 1],
+                0,
+            )
+        }
     }
 
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
@@ -1065,23 +1299,347 @@ impl Backend for Metal {
         self.dispatch_builtin("ops", "conv_silu_op", &[], struct_bytes(&args), [ch.div_ceil(128), 1, 1], [128, 1, 1], 0)
     }
 
-    fn deltanet(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _interleave: bool, _dk: usize, _dv: usize, _scale: f32, _t: usize, _ych: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> {
-        anyhow::bail!("metal: deltanet is not yet implemented")
+    fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        if t == 0 || nv == 0 || dv == 0 {
+            return Ok(());
+        }
+        let (func_name, rows_per_tg) = match dk {
+            32 => ("deltanet_dk32", 32usize),
+            64 => ("deltanet_dk64", 32usize),
+            128 => ("deltanet_dk128", 32usize),
+            256 => ("deltanet_dk256", 16usize),
+            _ => anyhow::bail!("metal: deltanet unsupported dk={dk}"),
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DeltaNetArgs {
+            y_ptr: u64,
+            s_ptr: u64,
+            beta_ptr: u64,
+            g_ptr: u64,
+            o_ptr: u64,
+            snap_ptr: u64,
+            dtb_ptr: u64,
+            ga_ptr: u64,
+            tab_ptr: u64,
+            nk: u32,
+            nv: u32,
+            ilv: u32,
+            dk: u32,
+            dv: u32,
+            scale: f32,
+            t: u32,
+            ych: u32,
+            nsnap: u32,
+            snap_stride: u32,
+        }
+        let args = DeltaNetArgs {
+            y_ptr: y,
+            s_ptr: s,
+            beta_ptr: beta,
+            g_ptr: g,
+            o_ptr: o,
+            snap_ptr: snap,
+            dtb_ptr: dt_bias,
+            ga_ptr: a,
+            tab_ptr: 0,
+            nk: nk as u32,
+            nv: nv as u32,
+            ilv: u32::from(interleave),
+            dk: dk as u32,
+            dv: dv as u32,
+            scale,
+            t: t as u32,
+            ych: ych as u32,
+            nsnap: nsnap as u32,
+            snap_stride: 1,
+        };
+        self.dispatch_builtin(
+            "deltanet",
+            func_name,
+            &[],
+            struct_bytes(&args),
+            [nv, dv.div_ceil(rows_per_tg), 1],
+            [256, 1, 1],
+            0,
+        )
     }
 
-    fn conv_seq(&self, _qkv: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> {
-        anyhow::bail!("metal: conv_seq is not yet implemented")
+    fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        if ch == 0 || t == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ConvSeqArgs {
+            qkv_ptr: u64,
+            state_ptr: u64,
+            w_ptr: u64,
+            y_ptr: u64,
+            ch: u32,
+            kw: u32,
+            t: u32,
+            _pad: u32,
+        }
+        let sargs = ConvSeqArgs {
+            qkv_ptr: qkv,
+            state_ptr: state,
+            w_ptr: w,
+            y_ptr: y,
+            ch: ch as u32,
+            kw: kw as u32,
+            t: t as u32,
+            _pad: 0,
+        };
+        self.dispatch_builtin(
+            "deltanet",
+            "conv_seq_op",
+            &[],
+            struct_bytes(&sargs),
+            [(t * ch).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+        )?;
+        self.scheduler.barrier_next();
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ConvStateArgs {
+            qkv_ptr: u64,
+            state_ptr: u64,
+            snap_ptr: u64,
+            ch: u32,
+            kw: u32,
+            t: u32,
+            nsnap: u32,
+        }
+        let rargs = ConvStateArgs {
+            qkv_ptr: qkv,
+            state_ptr: state,
+            snap_ptr: snap,
+            ch: ch as u32,
+            kw: kw as u32,
+            t: t as u32,
+            nsnap: nsnap as u32,
+        };
+        self.dispatch_builtin(
+            "deltanet",
+            "conv_state_op",
+            &[],
+            struct_bytes(&rargs),
+            [ch.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            0,
+        )
+    }
+
+    fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcSiluArgs { x_ptr: u64, sc: f32, n: u32 }
+        let args = HcSiluArgs { x_ptr: x, sc, n: n as u32 };
+        self.dispatch_builtin("hc_ple", "hc_silu_op", &[], struct_bytes(&args), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        if n == 0 || nt == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcMixArgs { xn_ptr: u64, g_ptr: u64, out_ptr: u64, n: u32, hc: u32 }
+        let args = HcMixArgs { xn_ptr: xn, g_ptr: g, out_ptr: out, n: n as u32, hc: hc as u32 };
+        self.dispatch_builtin("hc_ple", "hc_mix_op", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
+    }
+
+    fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
+        if n == 0 || nt == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcWriteArgs { r_ptr: u64, out_ptr: u64, inj_ptr: u64, n: u32, hc: u32, clear: u32, _pad: u32 }
+        let args = HcWriteArgs { r_ptr: r, out_ptr: out, inj_ptr: inj, n: n as u32, hc: hc as u32, clear: u32::from(clear), _pad: 0 };
+        self.dispatch_builtin("hc_ple", "hc_write_op", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
+    }
+
+    fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        if n == 0 || hc == 0 || nt == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PleGateArgs { key_ptr: u64, query_ptr: u64, value_ptr: u64, gated_ptr: u64, n: u32, hc: u32 }
+        let args = PleGateArgs { key_ptr: key, query_ptr: query, value_ptr: value, gated_ptr: gated, n: n as u32, hc: hc as u32 };
+        self.dispatch_builtin("hc_ple", "ple_gate_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
+    }
+
+    fn ple_conv(&self, r: u64, gated: u64, norm: u64, kw: u64, ring: u64, step: u64, d: usize, nt: usize) -> anyhow::Result<()> {
+        if d == 0 || nt == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PleConvArgs { r_ptr: u64, gated_ptr: u64, norm_ptr: u64, kw_ptr: u64, ring_ptr: u64, step_ptr: u64, d: u32, nt: u32 }
+        let args = PleConvArgs { r_ptr: r, gated_ptr: gated, norm_ptr: norm, kw_ptr: kw, ring_ptr: ring, step_ptr: step, d: d as u32, nt: nt as u32 };
+        self.dispatch_builtin("hc_ple", "ple_conv_op", &[], struct_bytes(&args), [d.div_ceil(256), 1, 1], [256, 1, 1], 0)
+    }
+
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        let (ts_hi, ts_lo) = split_f64((base as f64).powf(-2.0 / n_rot as f64));
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaPoolArgs {
+            ik_ptr: u64,
+            ring_ptr: u64,
+            pool_ptr: u64,
+            w_ptr: u64,
+            step_ptr: u64,
+            ts_hi: f32,
+            ts_lo: f32,
+            t: u32,
+            n_rot: u32,
+            eps: f32,
+            off: u32,
+        }
+        let args = QsaPoolArgs {
+            ik_ptr: ik,
+            ring_ptr: ring,
+            pool_ptr: pool,
+            w_ptr: w,
+            step_ptr: step,
+            ts_hi,
+            ts_lo,
+            t: t as u32,
+            n_rot: n_rot as u32,
+            eps,
+            off: off as u32,
+        };
+        self.dispatch_builtin("qsa", "qsa_pool_op", &[], struct_bytes(&args), [t / 4 + 1, 1, 1], [128, 1, 1], 0)
+    }
+
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, _par: bool) -> anyhow::Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaScoreArgs {
+            q_ptr: u64,
+            pool_ptr: u64,
+            score_ptr: u64,
+            step_ptr: u64,
+            r0: i32,
+            rows: u32,
+            nbs: u32,
+            top: u32,
+        }
+        let sargs = QsaScoreArgs {
+            q_ptr: q,
+            pool_ptr: pool,
+            score_ptr: score,
+            step_ptr: step,
+            r0: r0 as i32,
+            rows: rows as u32,
+            nbs: nbs as u32,
+            top: top as u32,
+        };
+        self.dispatch_builtin("qsa", "qsa_score_op", &[], struct_bytes(&sargs), [64, rows.div_ceil(8), 1], [256, 1, 1], 0)?;
+        self.scheduler.barrier_next();
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSelectArgs {
+            score_ptr: u64,
+            sel_ptr: u64,
+            mask_ptr: u64,
+            step_ptr: u64,
+            r0: i32,
+            nbs: u32,
+            top: u32,
+            sst: u32,
+            mw: u32,
+            win: u32,
+        }
+        let sel_args = QsaSelectArgs {
+            score_ptr: score,
+            sel_ptr: sel,
+            mask_ptr: mask,
+            step_ptr: step,
+            r0: r0 as i32,
+            nbs: nbs as u32,
+            top: top as u32,
+            sst: sst as u32,
+            mw: mw as u32,
+            win: win as u32,
+        };
+        self.dispatch_builtin("qsa", "qsa_select_op", &[], struct_bytes(&sel_args), [rows, 1, 1], [256, 1, 1], 0)
     }
 
     fn dflash2_conv(&self, _x: u64, _dyn_w: u64, _base: u64, _out: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _part: usize) -> anyhow::Result<()> {
         anyhow::bail!("metal: dflash2_conv is not yet implemented")
     }
 
-    fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, _mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        ensure!(qm == 0, "metal: QSA sparse attention prefill is not yet implemented");
-        if t == 0 {
+    fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        if t == 0 || nh == 0 {
             return Ok(());
         }
+        let func_opt = match hd {
+            64 => Some("attn_prefill_hd64"),
+            128 => Some("attn_prefill_hd128"),
+            256 => Some("attn_prefill_hd256"),
+            _ => None,
+        };
+        if let Some(func) = func_opt {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct AttnPrefillArgs {
+                q_ptr: u64,
+                kc_ptr: u64,
+                vc_ptr: u64,
+                qg_ptr: u64,
+                out_ptr: u64,
+                step_ptr: u64,
+                qm_ptr: u64,
+                sink_ptr: u64,
+                t: u32,
+                nh: u32,
+                nkv: u32,
+                mw: u32,
+                scale: f32,
+                win: u32,
+            }
+            let args = AttnPrefillArgs {
+                q_ptr: q,
+                kc_ptr: kc,
+                vc_ptr: vc,
+                qg_ptr: qg,
+                out_ptr: out,
+                step_ptr: step,
+                qm_ptr: qm,
+                sink_ptr: sink,
+                t: t as u32,
+                nh: nh as u32,
+                nkv: nkv as u32,
+                mw: mw as u32,
+                scale,
+                win: win as u32,
+            };
+            return self.dispatch_builtin(
+                "attn",
+                func,
+                &[MetalConst::U32(3, self.kv_k_mode), MetalConst::U32(4, self.kv_v_mode)],
+                struct_bytes(&args),
+                [t.div_ceil(16), nh, 1],
+                [128, 1, 1],
+                0,
+            );
+        }
+        ensure!(qm == 0, "metal: QSA sparse attention prefill unsupported for hd={hd}");
         let step_buf = self.scratch_alloc(|s| &mut s.pf_step, t * 8)?;
         let part_buf = self.scratch_alloc(|s| &mut s.pf_part, nh * ATT_SPLITS * (hd + 2) * 4)?;
         #[repr(C)]
@@ -1104,8 +1662,38 @@ impl Backend for Metal {
         Ok(())
     }
 
-    fn moe_combine_seq(&self, _x: u64, _ye: u64, _wts: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> {
-        anyhow::bail!("metal: moe_combine_seq is not yet implemented")
+    fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
+        let total = t * n;
+        if total == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeCombineSeqArgs {
+            x_ptr: u64,
+            ye_ptr: u64,
+            wts_ptr: u64,
+            inv_ptr: u64,
+            sh_ptr: u64,
+            sg_ptr: u64,
+            k: u32,
+            n: u32,
+            t: u32,
+            _pad: u32,
+        }
+        let args = MoeCombineSeqArgs {
+            x_ptr: x,
+            ye_ptr: ye,
+            wts_ptr: wts,
+            inv_ptr: inv,
+            sh_ptr: sh,
+            sg_ptr: sg,
+            k: k as u32,
+            n: n as u32,
+            t: t as u32,
+            _pad: 0,
+        };
+        self.dispatch_builtin("moe", "moe_combine_seq_op", &[], struct_bytes(&args), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()> {
@@ -1162,22 +1750,151 @@ impl Backend for Metal {
     }
 
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
-        ensure!(sel == 0, "metal: QSA sparse attention decode is not yet implemented");
         let q_out = if self.force_xq { xq } else { 0 };
         self.dispatch_attn_decode_full(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, q_out, sel, sst, sink, win)?;
         Ok(q_out)
     }
 
-    fn router_topk(&self, _p: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize, _sigmoid: bool) -> anyhow::Result<()> {
-        anyhow::bail!("metal: router_topk is not yet implemented")
+    fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
+        if t == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(n <= 512 && k <= 32, "metal: router_topk n={n}, k={k} exceeds (512, 32)");
+        let func = if n <= 256 { "router_topk_r8" } else { "router_topk_r16" };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RouterTopkArgs {
+            p_ptr: u64,
+            ids_ptr: u64,
+            wts_ptr: u64,
+            n: u32,
+            k: u32,
+            extra_scale: f32,
+            use_sigmoid: u32,
+        }
+        let args = RouterTopkArgs {
+            p_ptr: p,
+            ids_ptr: ids,
+            wts_ptr: wts,
+            n: n as u32,
+            k: k as u32,
+            extra_scale,
+            use_sigmoid: u32::from(sigmoid),
+        };
+        self.dispatch_builtin("moe", func, &[], struct_bytes(&args), [t, 1, 1], [32, 1, 1], 0)
     }
 
-    fn moe_route(&self, _p: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _sigmoid: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
-        anyhow::bail!("metal: moe_route is not yet implemented")
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, _pid: u64, sigmoid: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
+        if t == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(n <= 512 && k <= 32, "metal: moe_route n={n}, k={k} exceeds (512, 32)");
+        let func = if n <= 256 { "moe_route_r8" } else { "moe_route_r16" };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeRouteArgs {
+            p_ptr: u64,
+            table_ptr: u64,
+            ids_ptr: u64,
+            wts_ptr: u64,
+            slots_ptr: u64,
+            wh_ptr: u64,
+            h_ptr: u64,
+            mb_ptr: u64,
+            step_ptr: u64,
+            n: u32,
+            k: u32,
+            extra_scale: f32,
+            nh: u32,
+            h_off: u32,
+            t_cnt: u32,
+            use_sigmoid: u32,
+        }
+        let args = MoeRouteArgs {
+            p_ptr: p,
+            table_ptr: table,
+            ids_ptr: ids,
+            wts_ptr: wts,
+            slots_ptr: slots,
+            wh_ptr: wh,
+            h_ptr: h,
+            mb_ptr: mb,
+            step_ptr: step,
+            n: n as u32,
+            k: k as u32,
+            extra_scale,
+            nh: nh as u32,
+            h_off: h_off as u32,
+            t_cnt: t as u32,
+            use_sigmoid: u32::from(sigmoid),
+        };
+        self.dispatch_builtin("moe", func, &[], struct_bytes(&args), [1, 1, 1], [256, 1, 1], 0)?;
+        if mb != 0 {
+            self.scheduler.kick()?;
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct MoeRouteSignalArgs {
+                slots_ptr: u64,
+                mb_ptr: u64,
+                step_ptr: u64,
+                kt: u32,
+                _pad: u32,
+            }
+            let sargs = MoeRouteSignalArgs {
+                slots_ptr: slots,
+                mb_ptr: mb,
+                step_ptr: step,
+                kt: (k * t) as u32,
+                _pad: 0,
+            };
+            self.dispatch_builtin("moe", "moe_route_signal_op", &[], struct_bytes(&sargs), [1, 1, 1], [1, 1, 1], 0)?;
+            self.scheduler.kick()?;
+        }
+        Ok(())
     }
 
-    fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _y_off: usize, _step: u64, _slots: u64, _n: usize, _t: usize) -> anyhow::Result<()> {
-        anyhow::bail!("metal: moe_combine is not yet implemented")
+    fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {
+        if n == 0 || t == 0 {
+            return Ok(());
+        }
+        if mb != 0 {
+            let (_, mb_off, mb_base) = self.residency.active_find_ref(mb, 68)?;
+            let (_, step_off, step_base) = self.residency.active_find_ref(step, 8)?;
+            self.scheduler.wait_mailbox(mb_base + mb_off, step_base + step_off)?;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MoeCombineArgs {
+            x_ptr: u64,
+            ye_ptr: u64,
+            w_ptr: u64,
+            sh_ptr: u64,
+            sg_ptr: u64,
+            mb_ptr: u64,
+            step_ptr: u64,
+            slots_ptr: u64,
+            err_ptr: u64,
+            k: u32,
+            y_off: u32,
+            n: u32,
+            nt: u32,
+        }
+        let args = MoeCombineArgs {
+            x_ptr: x,
+            ye_ptr: ye,
+            w_ptr: w,
+            sh_ptr: sh,
+            sg_ptr: sg,
+            mb_ptr: mb,
+            step_ptr: step,
+            slots_ptr: slots,
+            err_ptr: self.err_buf.addr(),
+            k: k as u32,
+            y_off: y_off as u32,
+            n: n as u32,
+            nt: t as u32,
+        };
+        self.dispatch_builtin("moe", "moe_combine_op", &[], struct_bytes(&args), [n.div_ceil(256), t, 1], [256, 1, 1], 0)
     }
 }
 

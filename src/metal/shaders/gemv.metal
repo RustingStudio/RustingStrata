@@ -549,3 +549,250 @@ kernel void gemv_q_f32(
         }
     }
 }
+
+
+// MoE per-slot GEMV (supports float weights, direct FP32 x, and Q8_32 xq, plus gate/up pairing).
+struct MoeGemvArgs {
+    uint64_t w_ptr;
+    uint64_t w_stride;
+    int64_t  w2_off;
+    uint64_t ids_ptr;
+    uint64_t x_ptr;
+    uint64_t xd_ptr;
+    uint64_t y_ptr;
+    int64_t  y2_off;
+    uint32_t x_stride;   // in f32 elements (or cols bytes for xq)
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t xg;         // slots per input row
+};
+
+kernel void moe_gemv_f(
+    constant MoeGemvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]])
+{
+    uint slot = tgid.y;
+    int e = ((const device int*)a.ids_ptr)[slot];
+    if (e < 0) return;
+
+    uint r0 = (tgid.x * simds_per_tg + simd_id) * FC_ROWS_PER_SG;
+    if (r0 >= a.rows) return;
+
+    uint elem_bytes = (FC_TY == 0u) ? 4u : 2u;
+    uint64_t row_bytes = uint64_t(a.cols) * uint64_t(elem_bytes);
+    uint64_t w_base_u = a.w_ptr + uint64_t(e) * a.w_stride;
+    if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
+    const device uint8_t* w_base = (const device uint8_t*)w_base_u;
+
+    uint tok = slot / a.xg;
+    const device float* x = (const device float*)a.x_ptr + uint64_t(tok) * uint64_t(a.x_stride);
+    uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
+    if (tgid.z != 0u) y_base_u = uint64_t(int64_t(y_base_u) + a.y2_off);
+    device float* y = (device float*)y_base_u;
+
+    uint n_vec8 = a.cols / 8u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = lane; s < n_vec8; s += 32u) {
+        uint col = s * 8u;
+        const device float4* xp = (const device float4*)(x + col);
+        float4 xv0 = xp[0], xv1 = xp[1];
+        for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+            uint row = r0 + rr;
+            if (row < a.rows) {
+                float4 w0, w1;
+                load_f_weight_8(w_base + uint64_t(row) * row_bytes + uint64_t(col) * uint64_t(elem_bytes), FC_TY, w0, w1);
+                acc[rr] += dot(w0, xv0) + dot(w1, xv1);
+            }
+        }
+    }
+    for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+        uint row = r0 + rr;
+        if (row < a.rows) {
+            float sum = simd_sum(acc[rr]);
+            if (lane == 0u) y[row] = sum;
+        }
+    }
+}
+
+kernel void moe_gemv_q_xq(
+    constant MoeGemvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]])
+{
+    uint slot = tgid.y;
+    int e = ((const device int*)a.ids_ptr)[slot];
+    if (e < 0) return;
+
+    uint row = tgid.x * simds_per_tg + simd_id;
+    if (row >= a.rows) return;
+
+    uint sbb = sbb_for_ty(FC_TY);
+    uint64_t rb = uint64_t(rowb_for_ty(FC_TY, a.cols));
+    uint64_t w_base_u = a.w_ptr + uint64_t(e) * a.w_stride;
+    if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
+    const device uint8_t* w = (const device uint8_t*)w_base_u + uint64_t(row) * rb;
+
+    uint tok = slot / a.xg;
+    const device uint8_t* xq = (const device uint8_t*)a.x_ptr + uint64_t(tok) * uint64_t(a.cols);
+    const device float* xd = (const device float*)a.xd_ptr + uint64_t(tok) * uint64_t(a.cols >> 5);
+    bool has_min = (FC_TY == 12u || FC_TY == 13u);
+
+    uint nsb = a.cols >> 8;
+    uint rem = a.cols & 255u;
+    float acc = 0.0f;
+    for (uint s = 0u; s < nsb; ++s) {
+        uint lo, hi;
+        float d, m;
+        qi8(w + uint64_t(s) * uint64_t(sbb), lane, FC_TY, lo, hi, d, m);
+        const device uint* xp = (const device uint*)(xq + s * 256u + lane * 8u);
+        uint x0 = xp[0], x1 = xp[1];
+        int dotp = dp4_s8(lo, x0) + dp4_s8(hi, x1);
+        float dx = xd[s * 8u + (lane >> 2)];
+        acc = fma(d * dx, float(dotp), acc);
+        if (has_min) {
+            int sx = sum4_s8(x0) + sum4_s8(x1);
+            acc = fma(-(m * dx), float(sx), acc);
+        }
+    }
+    if (rem > lane * 8u) {
+        uint lo, hi;
+        float d, m;
+        qi8(w + uint64_t(nsb) * uint64_t(sbb), lane, FC_TY, lo, hi, d, m);
+        const device uint* xp = (const device uint*)(xq + nsb * 256u + lane * 8u);
+        uint x0 = xp[0], x1 = xp[1];
+        int dotp = dp4_s8(lo, x0) + dp4_s8(hi, x1);
+        float dx = xd[nsb * 8u + (lane >> 2)];
+        acc = fma(d * dx, float(dotp), acc);
+        if (has_min) {
+            int sx = sum4_s8(x0) + sum4_s8(x1);
+            acc = fma(-(m * dx), float(sx), acc);
+        }
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
+        if (tgid.z != 0u) y_base_u = uint64_t(int64_t(y_base_u) + a.y2_off);
+        ((device float*)y_base_u)[row] = sum;
+    }
+}
+
+kernel void moe_gemv_q_f32(
+    constant MoeGemvArgs& a [[buffer(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simds_per_tg [[simdgroups_per_threadgroup]])
+{
+    uint slot = tgid.y;
+    int e = ((const device int*)a.ids_ptr)[slot];
+    if (e < 0) return;
+
+    uint r0 = (tgid.x * simds_per_tg + simd_id) * FC_ROWS_PER_SG;
+    if (r0 >= a.rows) return;
+
+    uint64_t w_base_u = a.w_ptr + uint64_t(e) * a.w_stride;
+    if (tgid.z != 0u) w_base_u = uint64_t(int64_t(w_base_u) + a.w2_off);
+    const device uint8_t* w_base = (const device uint8_t*)w_base_u;
+
+    uint tok = slot / a.xg;
+    const device float* x = (const device float*)a.x_ptr + uint64_t(tok) * uint64_t(a.x_stride);
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (FC_TY == 12u || FC_TY == 13u) {
+        uint sbb = (FC_TY == 12u) ? 144u : 176u;
+        uint nsb = a.cols >> 8;
+        uint64_t rb = uint64_t(nsb) * uint64_t(sbb);
+        uint sg_sb = lane >> 3, k = lane & 7u;
+        uint chunk = k >> 1, half_c = k & 1u;
+        const device float4* x4 = (const device float4*)x;
+        for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
+            uint sb = sb_base + sg_sb;
+            if (sb < nsb) {
+                uint b4 = (sb * 256u + chunk * 64u + half_c * 16u) >> 2;
+                float4 x_lo[4] = { x4[b4], x4[b4 + 1u], x4[b4 + 2u], x4[b4 + 3u] };
+                float4 x_hi[4] = { x4[b4 + 8u], x4[b4 + 9u], x4[b4 + 10u], x4[b4 + 11u] };
+                float sx_lo = dot(x_lo[0] + x_lo[1] + x_lo[2] + x_lo[3], float4(1.0f));
+                float sx_hi = dot(x_hi[0] + x_hi[1] + x_hi[2] + x_hi[3], float4(1.0f));
+                for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                    uint row = r0 + rr;
+                    if (row < a.rows) {
+                        const device uint8_t* w = w_base + uint64_t(row) * rb + uint64_t(sb) * uint64_t(sbb);
+                        acc[rr] += (FC_TY == 12u)
+                            ? q4k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi)
+                            : q5k_coal_step_m(w, k, x_lo, x_hi, sx_lo, sx_hi);
+                    }
+                }
+            }
+        }
+    } else if (FC_TY == 14u) {
+        uint nsb = a.cols >> 8;
+        uint64_t rb = uint64_t(nsb) * 210u;
+        uint sg_sb = lane >> 3, k = lane & 7u;
+        uint n = k >> 2, qt = k & 3u;
+        for (uint sb_base = 0u; sb_base < nsb; sb_base += 4u) {
+            uint sb = sb_base + sg_sb;
+            if (sb < nsb) {
+                uint elem_base = sb * 256u + n * 128u + qt * 32u;
+                const device float4* x4 = (const device float4*)(x + elem_base);
+                float4 x0[4] = { x4[0], x4[1], x4[2], x4[3] };
+                float4 x1[4] = { x4[4], x4[5], x4[6], x4[7] };
+                float sx0 = dot(x0[0] + x0[1] + x0[2] + x0[3], float4(1.0f));
+                float sx1 = dot(x1[0] + x1[1] + x1[2] + x1[3], float4(1.0f));
+                for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                    uint row = r0 + rr;
+                    if (row < a.rows) {
+                        const device uint8_t* w = w_base + uint64_t(row) * rb + uint64_t(sb) * 210u;
+                        acc[rr] += q6k_coal_step_m(w, k, x0, x1, sx0, sx1);
+                    }
+                }
+            }
+        }
+    } else {
+        uint bb = (FC_TY == 8u) ? 34u : 18u;
+        uint nblk = a.cols >> 5;
+        uint64_t rb = uint64_t(nblk) * uint64_t(bb);
+        uint blk_off = lane >> 2;
+        uint j = lane & 3u;
+        for (uint b0 = 0u; b0 < nblk; b0 += 8u) {
+            uint bi = b0 + blk_off;
+            if (bi < nblk) {
+                uint elem_base = bi * 32u + j * 8u;
+                const device float4* x4 = (const device float4*)(x + elem_base);
+                float4 xv0 = x4[0], xv1 = x4[1];
+                for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+                    uint row = r0 + rr;
+                    if (row < a.rows) {
+                        const device uint8_t* blk = w_base + uint64_t(row) * rb + uint64_t(bi) * uint64_t(bb);
+                        float d = float(*((const device half*)blk));
+                        if (FC_TY == 8u) {
+                            uint2 q = ld8_u8(blk, 2u + j * 8u, 8u);
+                            acc[rr] += d * (dot(float4(as_type<char4>(q.x)), xv0) + dot(float4(as_type<char4>(q.y)), xv1));
+                        } else {
+                            uint sh = (j >= 2u) ? 4u : 0u;
+                            uint2 q = ld8_u8(blk, 2u + (j & 1u) * 8u, 2u);
+                            char4 c0 = as_type<char4>(vsub4((q.x >> sh) & 0x0F0F0F0Fu, 0x08080808u));
+                            char4 c1 = as_type<char4>(vsub4((q.y >> sh) & 0x0F0F0F0Fu, 0x08080808u));
+                            acc[rr] += d * (dot(float4(c0), xv0) + dot(float4(c1), xv1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint64_t y_base_u = a.y_ptr + uint64_t(slot) * uint64_t(a.rows) * 4ul;
+    if (tgid.z != 0u) y_base_u = uint64_t(int64_t(y_base_u) + a.y2_off);
+    device float* y = (device float*)y_base_u;
+    for (uint rr = 0u; rr < FC_ROWS_PER_SG; ++rr) {
+        uint row = r0 + rr;
+        if (row < a.rows) {
+            float sum = simd_sum(acc[rr]);
+            if (lane == 0u) y[row] = sum;
+        }
+    }
+}

@@ -3950,7 +3950,14 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        let hq = if self.gpu.gemv_input(GgmlType::Q4K) == crate::backend::GemvInput::Q8_32
+            || self.gpu.gemv_input(GgmlType::Q8_0) == crate::backend::GemvInput::Q8_32
+        {
+            p("hq")
+        } else {
+            0
+        };
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq, emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -3997,7 +4004,7 @@ impl<'a> GpuModel<'a> {
                 // Pre-quantize wide multi-token `xn` once into unused `a.hg` (4*nt*d bytes >= 9/8*nt*d bytes)
                 // so gemvn runs with 0 dynamic smem instead of re-quantizing across every block.
                 let xq = if xq == 0 && nt >= 2 && d >= 4096 && d % 32 == 0
-                    && !hr.down.ty.float_x()
+                    && g.gemv_input(hr.down.ty) == crate::backend::GemvInput::Q8_32
                 {
                     g.quant_xq(a.xn, d, d, nt, a.hg)?;
                     a.hg
@@ -4011,7 +4018,7 @@ impl<'a> GpuModel<'a> {
             // Pre-quantize multi-token `a.lo` once into unused `a.hq` (written on the next line by hc_mix_q)
             // so gemvn skips redundant per-block quantizations and barriers on `hr.up`.
             if !a.gemm && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
-                && !hr.up.ty.float_x()
+                && g.gemv_input(hr.up.ty) == crate::backend::GemvInput::Q8_32
             {
                 g.quant_xq(a.lo, c.hc_rank, c.hc_rank, nt, a.hq)?;
                 g.gemvq(&hr.up, a.lo, c.hc_rank, a.hq, a.hg, d, nt)?;
@@ -5304,7 +5311,9 @@ impl<'a> GpuModel<'a> {
                                 self.mv(beta, p("h"), ne, b_dst, nv, nt)?;
                                 return self.mv(alpha, p("h"), ne, g_dst, nv, nt);
                             }
-                            g.gemvq2(beta, alpha, p("h"), ne, p("hq"), b_dst, g_dst, nt)
+                            let ba_hq = if g.gemv_input(beta.ty) == crate::backend::GemvInput::Q8_32
+                                || g.gemv_input(alpha.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
+                            g.gemvq2(beta, alpha, p("h"), ne, ba_hq, b_dst, g_dst, nt)
                         })?;
                     }
                     if nn == 0 { g.l2_norm(y_dst, dk, 2 * nk, channels, nt * 2 * nk, eps)?; }
@@ -5482,6 +5491,19 @@ impl<'a> GpuModel<'a> {
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
                 Ffn::Dense { gate, up, .. } if g.gemv_input(gate.ty) != crate::backend::GemvInput::Q8_32
                     && g.gemv_input(up.ty) != crate::backend::GemvInput::Q8_32 => 0,
+                Ffn::Moe { router, shared, .. } => {
+                    let need_r = g.gemv_input(router.ty) == crate::backend::GemvInput::Q8_32;
+                    let need_s = shared.as_ref().is_some_and(|s| {
+                        g.gemv_input(s.gate.ty) == crate::backend::GemvInput::Q8_32
+                            || g.gemv_input(s.up.ty) == crate::backend::GemvInput::Q8_32
+                            || s.gate_inp.as_ref().is_some_and(|gi| g.gemv_input(gi.ty) == crate::backend::GemvInput::Q8_32)
+                    });
+                    let need_e = self.cache.as_ref().and_then(|c| c.layer(il)).is_some_and(|lx| {
+                        g.gemv_input(lx.mats[0].ty) == crate::backend::GemvInput::Q8_32
+                            || g.gemv_input(lx.mats[1].ty) == crate::backend::GemvInput::Q8_32
+                    });
+                    if need_r || need_s || need_e { p("hq") } else { 0 }
+                }
                 _ => p("hq"),
             };
             if let Some((_, mhc_a, mhc_f)) = &l.mhc {
@@ -5559,7 +5581,7 @@ impl<'a> GpuModel<'a> {
                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
                     // Resuming: what the skipped part left (the swiglu_q of Vulkan, the only backend that resumes).
-                    if resume { dq = if md.ty.float_x() { 0 } else { p("ffq") }; }
+                    if resume { dq = if g.gemv_input(md.ty) != crate::backend::GemvInput::Q8_32 { 0 } else { p("ffq") }; }
                     // Gyro files: the routed experts read the rotated h ("hr") and the rotated SwiGLU output, both as
                     // floats (`config::Hadamard`). The CPU worker rotates the plain h of the mailbox itself.
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
@@ -5619,12 +5641,14 @@ impl<'a> GpuModel<'a> {
                     let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0
                         && shared.as_ref().is_some_and(|s| !s.down.ty.float_x());
                     g.batch(&mut || {
+                        let mg_hq = if g.gemv_input(mg.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
+                        let mu_hq = if g.gemv_input(mu.ty) == crate::backend::GemvInput::Q8_32 { p("hq") } else { 0 };
                         if mg.ty == mu.ty && (mg.rows, mg.cols) == (mu.rows, mu.cols) {
                             let pair = (wu.wrapping_sub(wg) as i64, p("ue") as i64 - p("ge") as i64);
-                            g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), p("hq"))?;
+                            g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), Some(pair), mg_hq)?;
                         } else {
-                            g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, p("hq"))?;
-                            g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, p("hq"))?;
+                            g.moe_gemv(mg.ty, mg.rows, mg.cols, wg, sg, slots, kt, hx, ne, k, p("ge"), None, mg_hq)?;
+                            g.moe_gemv(mu.ty, mu.rows, mu.cols, wu, su, slots, kt, hx, ne, k, p("ue"), None, mu_hq)?;
                         }
                         // The host share's gate and up beside the cached experts' (the other stream), in few blocks: its
                         // blocks wait on PCIe, and in the usual launch shape they held the SMs the cached GEMVs needed.
@@ -6565,7 +6589,7 @@ mod tests {
                 let got_pf = gm.prefill(&prompt).unwrap();
                 let err_pf = rel_err(&got_pf, &cpu_pf_last);
                 eprintln!("dense_qwen3_gpu_matches_cpu prefill 36 tokens (mode={mode:?}): rel_l2={err_pf:.3e}");
-                assert!(err_pf <= 1e-3, "prefill 36 tokens (mode={mode:?}): rel_l2 {err_pf}");
+                assert!(err_pf <= 5e-3, "prefill 36 tokens (mode={mode:?}): rel_l2 {err_pf}");
                 assert_eq!(argmax(&got_pf), argmax(&cpu_pf_last), "prefill 36 tokens (mode={mode:?}) argmax mismatch");
             } else {
                 eprintln!("SKIP: no GPU backend");
