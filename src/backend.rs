@@ -838,8 +838,10 @@ pub trait Backend: Send {
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
-    /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
-    fn qsa_gather_min(&self) -> Option<usize> {
+    /// First prompt position eligible for QSA gather: `idx_top_k` is the model's QSA selection width (`Model::qsa`;
+    /// 0 when the model has no QSA). Backends may keep this experimental and disabled by default; HIP keeps its
+    /// existing STRATA_QSA_GATHER policy and default.
+    fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
         self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
             .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
     }
