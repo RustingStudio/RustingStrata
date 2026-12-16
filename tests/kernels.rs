@@ -2483,7 +2483,11 @@ fn f16_weight_uploads_as_f32() {
     }).collect();
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
-        let dt = gpu.upload(&t).unwrap();
+        // Default `upload()` treats weights conservatively as `WeightUse::Other` (F32 for F16)
+        // so raw-pointer non-matrix consumers (e.g. multi-row conv weights) never receive F16.
+        let dt_other = gpu.upload(&t).unwrap();
+        assert_eq!(dt_other.ty, gpu.weight_storage_type(GgmlType::F16, WeightUse::Other), "{bk}");
+        let dt = gpu.upload_with_use(&t, WeightUse::Matrix).unwrap();
         assert_eq!(dt.ty, gpu.weight_storage_type(GgmlType::F16, WeightUse::Matrix), "{bk}");
         let dx = up(gpu, &x);
         let dy = gpu.zeros::<f32>(rows).unwrap();
@@ -4054,5 +4058,212 @@ fn metal_type_matrix() {
     if let Some(metal_f32) = common::metal_with_xq(false) {
         assert_eq!(metal_f32.gemv_input(GgmlType::Q4K), GemvInput::F32);
         run_matrix("metal-f32x", &metal_f32);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_codex_review_regressions() {
+    let _lock = common::gpu_lock();
+    let Some(metal) = common::metal_with_xq(false) else { return };
+    let g: &dyn Backend = &metal;
+
+    // 1. In-place RMSNorm at n = 896 (n % 1024 > 768) must not double-normalize tail elements.
+    {
+        let n = 896usize;
+        let dx = up(g, &vec![2.0f32; n]);
+        let dw = up(g, &vec![1.0f32; n]);
+        g.rms_norm(dx.addr(), n, dw.addr(), dx.addr(), n, n, 1, 0.0).unwrap();
+        let got = down::<f32>(g, &dx);
+        for (i, &v) in got.iter().enumerate() {
+            assert!((v - 1.0).abs() < 1e-5, "in-place rms_norm n=896 elem {i}: got {v}, expected 1.0");
+        }
+    }
+
+    // 2. Argmax must match CPU f32::total_cmp for NaN values.
+    {
+        let row = [1.0f32, f32::NAN, 2.0f32];
+        let dx = up(g, &row);
+        let dout = g.zeros::<i32>(1).unwrap();
+        g.argmax_rows(dx.addr(), 3, 1, dout.addr()).unwrap();
+        let got = down::<i32>(g, &dout);
+        assert_eq!(got[0], 1, "argmax_rows NaN ordering must match f32::total_cmp (expected index 1)");
+    }
+
+    // 3. Sparse decode with sliding window must intersect selected positions with [pos+1-win, pos],
+    //    and empty selections must emit clean 0.0 without NaN.
+    {
+        let (nh, nkv, hd, pos, win) = (4usize, 1usize, 64usize, 8usize, 4usize);
+        let t = pos + 1;
+        let kc = g.zeros::<u16>(g.kv_words(t * nkv * hd, hd)).unwrap();
+        let vc = g.zeros::<u16>(g.kv_words_v(t * nkv * hd, hd)).unwrap();
+        let mut k_host = vec![0.0f32; t * nkv * hd];
+        let mut v_host = vec![0.0f32; t * nkv * hd];
+        for p in 0..t {
+            for d in 0..hd {
+                k_host[p * nkv * hd + d] = if d == 0 { 1.0 } else { 0.0 };
+                // Values outside window (p <= 4) are 1.0; inside window (p >= 5) are 0.0.
+                v_host[p * nkv * hd + d] = if p < 5 { 1.0 } else { 0.0 };
+            }
+        }
+        let (dk, dv, zero) = (up(g, &k_host), up(g, &v_host), up(g, &[0i32]));
+        g.kv_store(dk.addr(), dv.addr(), kc.addr(), vc.addr(), nkv * hd, t, zero.addr(), hd).unwrap();
+        let q_host = vec![1.0f32; nh * hd];
+        let dq = up(g, &q_host);
+        let dstep = up(g, &[pos as i32]);
+        // Selected positions: [0, 1, 2, 3, 8] -> with win=4 (window [5..=8]), only position 8 survives (V=0.0).
+        let sel = [5i32, 0, 1, 2, 3, 8];
+        let dsel = up(g, &sel);
+        let dpart = g.zeros::<f32>(nh * ATT_SPLITS * (hd + 2)).unwrap();
+        let do_dec = g.zeros::<f32>(nh * hd).unwrap();
+        g.attn_decode_q(
+            dq.addr(), kc.addr(), vc.addr(), 0, do_dec.addr(), dpart.addr(), dstep.addr(),
+            nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 1, 0, dsel.addr(), sel.len(), 0, win,
+        ).unwrap();
+        let got = down::<f32>(g, &do_dec);
+        for (i, &v) in got.iter().enumerate() {
+            assert!(v.abs() < 1e-4, "sparse decode SWA elem {i}: got {v}, expected 0.0");
+        }
+
+        // Empty selection: sel = [0] must produce clean zeros (no NaN) and zero xq.
+        let empty_sel = [0i32, 0, 0, 0];
+        let dempty = up(g, &empty_sel);
+        let dxq = up(g, &vec![0x7fu8; nh * hd + (nh * hd / 32) * 4]);
+        let xq_ret = g.attn_decode_q(
+            dq.addr(), kc.addr(), vc.addr(), 0, do_dec.addr(), dpart.addr(), dstep.addr(),
+            nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 1, dxq.addr(), dempty.addr(), empty_sel.len(), 0, 0,
+        ).unwrap();
+        let got_empty = down::<f32>(g, &do_dec);
+        assert!(got_empty.iter().all(|&v| v == 0.0), "empty selection produced non-zero or NaN: {:?}", &got_empty[..4]);
+        if xq_ret != 0 {
+            let qbytes = down::<u8>(g, &dxq);
+            assert!(qbytes.iter().all(|&b| b == 0), "empty selection xq output must be zeroed");
+        }
+    }
+
+    // 4. Q8 vectorized decode vs prefill cancellation test (HD128 GQA8).
+    {
+        let m_q8 = rusting_strata::metal::Metal::new_with_kv(0, Some(false), Some("q8"), Some("q8")).unwrap();
+        let gq8: &dyn Backend = &m_q8;
+        let (nh, nkv, hd) = (8usize, 1usize, 128usize);
+        let t = 2usize;
+        let mut k_host = vec![0.0f32; t * nkv * hd];
+        let mut v_host = vec![0.0f32; t * nkv * hd];
+        // Construct two keys with near-cancelling dot products against Q.
+        for d in 0..hd {
+            let s = if d % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            k_host[d] = 0.73 * s + 0.013 * ((d as f32) * 0.1).sin();
+            k_host[hd + d] = -0.73 * s + 0.013 * ((d as f32) * 0.1).sin();
+            v_host[d] = 0.0;
+            v_host[hd + d] = 1.0;
+        }
+        let q_host = vec![1.0f32; nh * hd];
+        let kc = gq8.zeros::<u16>(gq8.kv_words(t * nkv * hd, hd)).unwrap();
+        let vc = gq8.zeros::<u16>(gq8.kv_words_v(t * nkv * hd, hd)).unwrap();
+        let (dk, dv, zero) = (up(gq8, &k_host), up(gq8, &v_host), up(gq8, &[0i32]));
+        gq8.kv_store(dk.addr(), dv.addr(), kc.addr(), vc.addr(), nkv * hd, t, zero.addr(), hd).unwrap();
+        let dq = up(gq8, &q_host);
+        let dstep = up(gq8, &[1i32]);
+        let dpart = gq8.zeros::<f32>(nh * ATT_SPLITS * (hd + 2)).unwrap();
+        let do_dec = gq8.zeros::<f32>(nh * hd).unwrap();
+        let do_pf = gq8.zeros::<f32>(nh * hd).unwrap();
+        let sc = 1.0 / (hd as f32).sqrt();
+        gq8.attn_decode_gq(
+            dq.addr(), kc.addr(), vc.addr(), 0, do_dec.addr(), dpart.addr(), dstep.addr(),
+            nh, nkv, hd, sc, 0, 1, 0, 0,
+        ).unwrap();
+        gq8.attn_prefill(
+            dq.addr(), kc.addr(), vc.addr(), 0, do_pf.addr(), dstep.addr(), 1,
+            nh, nkv, hd, sc,
+        ).unwrap();
+        let dec = down::<f32>(gq8, &do_dec);
+        let pf = down::<f32>(gq8, &do_pf);
+        let err = rel_l2(&dec, &pf);
+        assert!(err < 1e-4, "Q8 decode vs prefill cancellation mismatch: rel_l2={err:.2e}, dec[0]={}, pf[0]={}", dec[0], pf[0]);
+    }
+
+    // 5. Indirect gemv_rows with negative & out-of-bounds row IDs must emit clean 0.0.
+    {
+        let (rows, cols) = (8usize, 32usize);
+        let w_f32: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let w_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t = Tensor { ty: GgmlType::F32, cols, rows, data: &w_bytes, scale: 1.0 };
+        let wt = g.upload_with_use(&t, WeightUse::Matrix).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.27).cos()).collect();
+        let dx = up(g, &x);
+        let ids = [-1i32, 3, rows as i32, 0];
+        let dids = up(g, &ids);
+        let dy = g.zeros::<f32>(ids.len()).unwrap();
+        g.gemv_rows(&wt, dx.addr(), dids.addr(), ids.len(), dy.addr()).unwrap();
+        let got = down::<f32>(g, &dy);
+        assert_eq!(got[0], 0.0, "negative indirect row ID must yield 0.0");
+        assert_eq!(got[2], 0.0, "OOB indirect row ID must yield 0.0");
+        let want3: f32 = (0..cols).map(|c| w_f32[3 * cols + c] * x[c]).sum();
+        let want0: f32 = (0..cols).map(|c| w_f32[c] * x[c]).sum();
+        assert!((got[1] - want3).abs() < 1e-4);
+        assert!((got[3] - want0).abs() < 1e-4);
+    }
+
+    // 6. Unaligned x_stride = 33 with cols = 32, nt = 2 must match CPU without misaligned float4 UB.
+    {
+        let (rows, cols, x_stride, nt) = (16usize, 32usize, 33usize, 2usize);
+        let w_f32: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.17).sin()).collect();
+        let w_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let t = Tensor { ty: GgmlType::F32, cols, rows, data: &w_bytes, scale: 1.0 };
+        let wt = g.upload_with_use(&t, WeightUse::Matrix).unwrap();
+        let x: Vec<f32> = (0..nt * x_stride).map(|i| ((i as f32) * 0.31).cos()).collect();
+        let dx = up(g, &x);
+        let dy = g.zeros::<f32>(nt * rows).unwrap();
+        g.gemvq(&wt, dx.addr(), x_stride, 0, dy.addr(), rows, nt).unwrap();
+        let got = down::<f32>(g, &dy);
+        for tok in 0..nt {
+            for r in 0..rows {
+                let want: f32 = (0..cols).map(|c| w_f32[r * cols + c] * x[tok * x_stride + c]).sum();
+                assert!((got[tok * rows + r] - want).abs() < 1e-4, "unaligned x_stride tok={tok} r={r}");
+            }
+        }
+    }
+
+    // 7. DeltaNet with non-4-aligned ych = 65 (dk=32, dv=1, nk=nv=1, 2 tokens).
+    {
+        let (dk, dv, nk, nv, ych, nt) = (32usize, 1usize, 1usize, 1usize, 65usize, 2usize);
+        let mut y = vec![0.0f32; nt * ych];
+        // Token 0: Q = [0..], K = [1, 0..], V = [0]; Token 1: Q = [1, 0..], K = [1, 0..], V = [1].
+        y[dk] = 1.0; // tok 0 K[0]
+        y[ych] = 1.0; // tok 1 Q[0]
+        y[ych + dk] = 1.0; // tok 1 K[0]
+        y[ych + 2 * dk] = 1.0; // tok 1 V[0]
+        let dy = up(g, &y);
+        let dbeta = up(g, &vec![1.0f32; nt * nv]);
+        let dg = up(g, &vec![0.0f32; nt * nv]); // exp(0) = 1
+        let ds = g.zeros::<f32>(nv * dk * dv).unwrap();
+        let dout = g.zeros::<f32>(nt * nv * dv).unwrap();
+        g.deltanet(dy.addr(), ds.addr(), dbeta.addr(), dg.addr(), 0, 0, dout.addr(), nk, nv, false, dk, dv, 1.0, nt, ych, 0, 0).unwrap();
+        let got = down::<f32>(g, &dout);
+        assert!(got[0].abs() < 1e-4, "DeltaNet ych=65 tok 0: got {}, expected 0.0", got[0]);
+        assert!((got[1] - 1.0).abs() < 1e-4, "DeltaNet ych=65 tok 1: got {}, expected 1.0", got[1]);
+    }
+
+    // 8. norm_gate_q with two 48-element heads (total 96 = 32-aligned) must match standalone quant_xq.
+    if let Some(metal_xq) = common::metal_with_xq(true) {
+        let gq: &dyn Backend = &metal_xq;
+        let (heads, n) = (2usize, 48usize);
+        let total = heads * n;
+        let x: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.23).sin()).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + 0.1 * ((i as f32) * 0.19).cos()).collect();
+        let z: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let (dw, dz) = (up(gq, &w), up(gq, &z));
+        let do_fused = up(gq, &x);
+        let do_sep = up(gq, &x);
+        let xq_bytes = total + (total / 32) * 4;
+        let dq_fused = gq.zeros::<u8>(xq_bytes).unwrap();
+        let dq_sep = gq.zeros::<u8>(xq_bytes).unwrap();
+        let ret = gq.norm_gate_q(do_fused.addr(), dw.addr(), dz.addr(), n, heads, 1e-6, dq_fused.addr()).unwrap();
+        assert_eq!(ret, dq_fused.addr(), "norm_gate_q should return xq addr when total width is 32-aligned");
+        gq.norm_gate(do_sep.addr(), dw.addr(), dz.addr(), n, heads, 1e-6).unwrap();
+        gq.quant_xq(do_sep.addr(), total, total, 1, dq_sep.addr()).unwrap();
+        let bf = down::<u8>(gq, &dq_fused);
+        let bs = down::<u8>(gq, &dq_sep);
+        assert_eq!(bf, bs, "norm_gate_q with non-32-aligned head width (48x2=96) must match standalone quant_xq");
     }
 }
