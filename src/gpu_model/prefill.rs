@@ -763,9 +763,10 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
-        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
-        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
+        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
+        // STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
