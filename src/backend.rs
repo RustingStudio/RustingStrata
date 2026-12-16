@@ -1066,6 +1066,15 @@ pub trait Backend: Send {
                  _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _y: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
     }
+    /// Whether `lora_rows_subset` runs here (indexed output rows of `B`, for shortlisted vocabulary heads).
+    fn supports_lora_rows_subset(&self) -> bool { false }
+    /// Like `lora_rows`, but `B` has `b_rows` rows per expert and only output rows `row_ids[0..n_out]` are added into
+    /// `y` (rows `n_out` apart).
+    #[allow(clippy::too_many_arguments)]
+    fn lora_rows_subset(&self, _a: u64, _b: u64, _rank: usize, _n: usize, _b_rows: usize, _nexp: usize, _x: u64, _xq: u64, _rows: usize,
+                        _ids: u64, _gate: u64, _wts: u64, _mult: f32, _tmp: u64, _group: usize, _row_ids: u64, _n_out: usize, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_rows_subset not implemented", self.name())
+    }
 
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
     fn moe_prefetch_supported(&self) -> bool { false }

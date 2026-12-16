@@ -3378,6 +3378,17 @@ fn lora_rows_matches_host() {
             let e = rel_l2(&got.iter().zip(&y0).map(|(g, z)| g - z).collect::<Vec<_>>(), &want.iter().zip(&y0).map(|(w, z)| w - z).collect::<Vec<_>>());
             eprintln!("{bk} quant {quant}: delta rel err {e:.2e}");
             assert!(e < 1e-4, "{bk} quant {quant}: {e}");
+            if gpu.supports_lora_rows_subset() {
+                let row_ids: Vec<i32> = (0..ne as i32).step_by(3).collect();
+                let n_out = row_ids.len();
+                let (y0_s, got_s) = (y0.as_slice(), got.as_slice());
+                let y0_sub: Vec<f32> = (0..outs).flat_map(|d| row_ids.iter().map(move |&o| y0_s[d * ne + o as usize])).collect();
+                let want_sub: Vec<f32> = (0..outs).flat_map(|d| row_ids.iter().map(move |&o| got_s[d * ne + o as usize])).collect();
+                let (rib, ys) = (up(gpu, &row_ids), up(gpu, &y0_sub));
+                gpu.lora_rows_subset(ab.addr(), bb.addr(), rank, n, ne, nexp, xb.addr(), if quant { xq.addr() } else { 0 }, rows, ib.addr(), gb.addr(),
+                                     wb.addr(), mult, tmp.addr(), group, rib.addr(), n_out, ys.addr()).unwrap();
+                assert_eq!(down::<f32>(gpu, &ys), want_sub, "{bk} quant {quant}: lora_rows_subset");
+            }
         }
     }
 }

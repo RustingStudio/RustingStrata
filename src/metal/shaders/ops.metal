@@ -693,12 +693,13 @@ struct LoraBArgs {
     uint64_t wts_ptr;
     uint64_t tmp_ptr;
     uint64_t y_ptr;
+    uint64_t row_ids_ptr;
     uint32_t rank;
     uint32_t ne;
+    uint32_t b_rows;
     uint32_t nexp;
     uint32_t group;
     float mult;
-    uint32_t _pad;
 };
 
 kernel void lora_b_op(
@@ -709,6 +710,7 @@ kernel void lora_b_op(
     uint d = tgid.x;
     uint o = tgid.y * 256u + tid;
     if (o >= p.ne) return;
+    uint bo = (p.row_ids_ptr != 0ul) ? uint(((const device int*)p.row_ids_ptr)[o]) : o;
     const device int* ids = (const device int*)p.ids_ptr;
     const device int* gate = (const device int*)p.gate_ptr;
     const device float* wts = (const device float*)p.wts_ptr;
@@ -718,7 +720,7 @@ kernel void lora_b_op(
         uint row = d * p.group + j;
         int e = (p.nexp == 1u) ? 0 : ids[row];
         if (gate[row] < 0 || e < 0 || uint(e) >= p.nexp) continue;
-        const device float* bp = (const device float*)p.b_ptr + (uint64_t(e) * uint64_t(p.ne) + o) * uint64_t(p.rank);
+        const device float* bp = (const device float*)p.b_ptr + (uint64_t(e) * uint64_t(p.b_rows) + bo) * uint64_t(p.rank);
         const device float* tp = tmp + uint64_t(row) * uint64_t(p.rank);
         float t = 0.0f;
         for (uint r = 0u; r < p.rank; ++r) {
