@@ -2086,3 +2086,93 @@ fn serve_router_section_name_beats_filename() {
         result.unwrap();
     }
 }
+
+/// RFC 9110 media types are ASCII case-insensitive and exact (not prefix matches).
+#[test]
+fn content_type_matches_exact_media_type_case_insensitively() {
+    let parse = |ct: &str| {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: {ct}\r\nContent-Length: 2\r\n\r\n{{}}");
+        read_request(&mut raw.as_bytes()).unwrap()
+    };
+    for ct in ["application/json", "Application/JSON", "APPLICATION/JSON; charset=utf-8", "application/json ; charset=UTF-8"] {
+        let r = parse(ct);
+        assert!(r.json && !r.form, "{ct}: json={} form={}", r.json, r.form);
+    }
+    for ct in ["application/json-patch+json", "application/jsonl", "text/plain"] {
+        let r = parse(ct);
+        assert!(!r.json && !r.form, "{ct}: json={} form={}", r.json, r.form);
+    }
+    let form = parse("Application/X-WWW-Form-Urlencoded; charset=UTF-8");
+    assert!(!form.json && form.form);
+}
+
+/// Sampling parameters must stay finite and inside their documented range after casting to `f32`.
+#[test]
+fn chat_request_rejects_f32_overflow_underflow_and_endpoint_rounding() {
+    let mk = |extra: &str| format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#);
+    for extra in [
+        r#""temperature": 1e39"#,
+        r#""think_temperature": 1e39"#,
+        r#""answer_temperature": 1e39"#,
+        r#""top_p": 1e-50"#,
+        r#""repeat_penalty": 1e-50"#,
+        r#""dry_base": 1.00000001"#,
+    ] {
+        assert!(chat_request(mk(extra).as_bytes()).is_err(), "{extra} should be rejected");
+    }
+    let ok = chat_request(mk(r#""temperature": 0.0, "top_p": 1.0, "repeat_penalty": 5.0, "dry_base": 1.0001"#).as_bytes()).unwrap();
+    assert_eq!(ok.temperature, Some(0.0));
+    assert_eq!(ok.top_p, Some(1.0));
+    assert_eq!(ok.repeat_penalty, Some(5.0));
+    assert!(ok.dry_base.unwrap() > 1.0);
+}
+
+/// Inline `GET /slots` at `--parallel 1` distinguishes unloaded/loading/asleep (503), loaded CPU/own backend without
+/// slot state (501), and loaded GPU slots (200 with live `is_processing` and customer-key filtering).
+#[test]
+fn inline_slots_reply_matches_model_state_and_owner_filter() {
+    use rusting_strata::serve::{SlotSnapshot, Stats, inline_slots_reply};
+    let admin = Who { name: "admin".into(), id: 0, admin: true };
+    let owner7 = Who { name: "k7".into(), id: 7, admin: false };
+    let owner9 = Who { name: "k9".into(), id: 9, admin: false };
+
+    let (st, v) = inline_slots_reply(&Stats::default(), Some(&admin));
+    assert_eq!(st, "503 Service Unavailable");
+    assert_eq!(v["error"]["message"], "no model loaded");
+
+    let mut loading = Stats::default();
+    loading.unload(Some("m".into()));
+    assert_eq!(inline_slots_reply(&loading, Some(&admin)).0, "503 Service Unavailable");
+
+    let mut asleep = Stats::default();
+    asleep.model = Some("m".into());
+    asleep.unloaded = true;
+    assert_eq!(inline_slots_reply(&asleep, Some(&admin)).0, "503 Service Unavailable");
+
+    let mut cpu = Stats::default();
+    cpu.model = Some("m".into());
+    let (st, v) = inline_slots_reply(&cpu, Some(&admin));
+    assert_eq!(st, "501 Not Implemented");
+    assert_eq!(v["error"]["type"], "not_supported_error");
+
+    let mut gpu = Stats::default();
+    gpu.model = Some("m".into());
+    gpu.busy = 1;
+    gpu.slot_list = vec![SlotSnapshot {
+        id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
+        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+    }];
+    let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(st, "200 OK");
+    assert_eq!(v["n_slots"], 1);
+    assert_eq!(v["slots"][0]["is_processing"], true);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 42);
+
+    let (st, v) = inline_slots_reply(&gpu, Some(&owner7));
+    assert_eq!(st, "200 OK");
+    assert_eq!(v["slots"].as_array().unwrap().len(), 1);
+
+    let (st, v) = inline_slots_reply(&gpu, Some(&owner9));
+    assert_eq!(st, "200 OK");
+    assert!(v["slots"].as_array().unwrap().is_empty());
+}

@@ -3743,14 +3743,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
                         Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
                             && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let st = st.lock().unwrap();
-                            if st.loading || st.slot_list.is_empty() {
-                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
-                            }
-                            let mut slots = st.slot_list.clone();
-                            // One slot at `--parallel 1`: busy while a reply runs.
-                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
-                            return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
+                            let (status, body) = {
+                                let st = st.lock().unwrap();
+                                serve::inline_slots_reply(&st, who.as_ref())
+                            };
+                            return reply(body, status);
                         }
                         _ => {}
                     }
@@ -6578,7 +6575,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 a => return bad(&mut w, format!("action must be save, restore or erase, not {a:?}")),
             };
             let res = match &mut l.r {
-                Runner::Gpu(g) => slot_action(g, id, &action, file, who.id),
+                Runner::Gpu(g) => {
+                    let r = slot_action(g, id, &action, file, who.id);
+                    publish_slots(g, &mut s.stats.lock().unwrap());
+                    r
+                }
                 Runner::Slot(c) => {
                     let (back, rx) = std::sync::mpsc::channel();
                     c.tx.send(Job::Slot { slot: id, action, file, owner: who.id, back }).map_err(|_| anyhow::anyhow!("model gone"))
