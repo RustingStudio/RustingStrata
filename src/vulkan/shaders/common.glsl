@@ -4,7 +4,6 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
 
 // 1 on devices whose physical subgroup is 64 lanes, split into two logical 32-lane warps. Set on every pipeline.
@@ -173,15 +172,14 @@ void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
         if (abs(y - qf) >= 0.5) qf += sign(y);  // roundf: halves away from zero
         uint q = uint(clamp(int(qf), 0, 31));
         uint w = e % hd, rb = e / hd * ((hd / 32u) * 22u) + (w >> 5) * 22u;  // block base in bytes
-        uint bp = w & 31u, low4 = q & 15u;
-        // Elements j and j + 16 share byte j: lanes l and l ^ 16 exchange their low nibbles.
-        uint pair = low4 | (subgroupShuffleXor(low4, 16u) << 4);
+        uint bp = w & 31u, other = subgroupShuffleXor(q, 16u);
+        // Each pair shares a byte. Gather the high bits within each group of 16 lanes so a
+        // wave64 handles two independent blocks using only the shuffles we already require.
+        uint pair = (q & 15u) | ((other & 15u) << 4);
+        uint qh = ((q >> 4) | ((other >> 4) << 16)) << (bp & 15u);
+        for (uint o = 8u; o > 0u; o >>= 1u) qh |= subgroupShuffleXor(qh, o);
         if (bp < 16u) U8(uint64_t(c)).v[rb + 6u + bp] = uint8_t(pair);
-        // The 5th bit of each code is one ballot bit per block position; a block occupies subgroup lanes
-        // (raw >> 5) * 32 + bp, so its bits are all in .x or all in .y of the 128-bit ballot.
-        uvec4 bal = subgroupBallot(((q >> 4) & 1u) != 0u);
         if (bp == 0u) {
-            uint qh = uint((gl_SubgroupInvocationID >> 5u) == 0u ? bal.x : bal.y);
             c.v[rb / 2u] = uint16_t(f2h(d));
             c.v[(rb + 2u) / 2u] = uint16_t(qh);
             c.v[(rb + 4u) / 2u] = uint16_t(qh >> 16);
