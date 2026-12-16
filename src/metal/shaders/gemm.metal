@@ -169,8 +169,14 @@ inline void deq32_pair_to_tg(
             for (uint i = 0u; i < 8u; ++i) d4[o4 + i] = half4(0.0h);
             return;
         }
-        const device float4* p = (const device float4*)(w_row + uint64_t(k_blk) * 4ul);
-        for (uint i = 0u; i < 8u; ++i) d4[o4 + i] = half4(p[i]);
+        const device float* pf = (const device float*)(w_row + uint64_t(k_blk) * 4ul);
+        if ((ulong(pf) & 15ul) == 0ul) {
+            const device float4* p = (const device float4*)pf;
+            for (uint i = 0u; i < 8u; ++i) d4[o4 + i] = half4(p[i]);
+        } else {
+            const device packed_float4* p = (const device packed_float4*)pf;
+            for (uint i = 0u; i < 8u; ++i) d4[o4 + i] = half4(float4(p[i]));
+        }
     } else if (ty == 1u) {
         uint k_blk = k0 + hb * 32u;
         uint o4 = hb * 8u;
@@ -331,13 +337,20 @@ kernel void gemm_op(
     }
 
     bool sg_active_m = (sg_m < cur_m);
+    const bool x_aligned16 = ((ulong(X) & 15ul) == 0ul) && ((a.x_stride & 3u) == 0u);
     for (uint k0 = 0u; k0 < a.cols; k0 += BK) {
         if (fast_w32) {
             if (is_x_warp) {
                 threadgroup half4* x_dst = (threadgroup half4*)(Xs + half_tid * STRIDE);
                 if (half_tid < cur_m) {
-                    const device float4* xp = (const device float4*)(X + uint64_t(xr_row) * uint64_t(a.x_stride) + k0);
-                    for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(xp[i]);
+                    const device float* xpf = X + uint64_t(xr_row) * uint64_t(a.x_stride) + k0;
+                    if (x_aligned16) {
+                        const device float4* xp = (const device float4*)xpf;
+                        for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(xp[i]);
+                    } else {
+                        const device packed_float4* xp = (const device packed_float4*)xpf;
+                        for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(float4(xp[i]));
+                    }
                 } else {
                     for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(0.0h);
                 }
@@ -353,9 +366,16 @@ kernel void gemm_op(
         } else {
             threadgroup half4* x_dst = (threadgroup half4*)(Xs + r_x * STRIDE + hb_x * 16u);
             if (r_x < cur_m) {
-                const device float4* xp = (const device float4*)(X + uint64_t(xr_row) * uint64_t(a.x_stride) + k0 + hb_x * 16u);
-                x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
-                x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+                const device float* xpf = X + uint64_t(xr_row) * uint64_t(a.x_stride) + k0 + hb_x * 16u;
+                if (x_aligned16) {
+                    const device float4* xp = (const device float4*)xpf;
+                    x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
+                    x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+                } else {
+                    const device packed_float4* xp = (const device packed_float4*)xpf;
+                    x_dst[0] = half4(float4(xp[0])); x_dst[1] = half4(float4(xp[1]));
+                    x_dst[2] = half4(float4(xp[2])); x_dst[3] = half4(float4(xp[3]));
+                }
             } else {
                 x_dst[0] = half4(0.0h); x_dst[1] = half4(0.0h);
                 x_dst[2] = half4(0.0h); x_dst[3] = half4(0.0h);
@@ -470,14 +490,22 @@ kernel void gemm_op_m16(
         xr0 = (a.xrow_ptr != 0ul) ? uint(xrow[gm]) : gm;
     }
 
+    const bool x_aligned16 = ((ulong(X) & 15ul) == 0ul) && ((a.x_stride & 3u) == 0u);
     for (uint k0 = 0u; k0 < a.cols; k0 += BK) {
         if (r_x < BM) {
             uint k_elem = k0 + q_blk * 16u;
             threadgroup half4* x_dst = (threadgroup half4*)(Xs + r_x * STRIDE + q_blk * 16u);
             if (k_elem < a.cols && r_x < cur_m) {
-                const device float4* xp = (const device float4*)(X + uint64_t(xr0) * uint64_t(a.x_stride) + k_elem);
-                x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
-                x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+                const device float* xpf = X + uint64_t(xr0) * uint64_t(a.x_stride) + k_elem;
+                if (x_aligned16) {
+                    const device float4* xp = (const device float4*)xpf;
+                    x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
+                    x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+                } else {
+                    const device packed_float4* xp = (const device packed_float4*)xpf;
+                    x_dst[0] = half4(float4(xp[0])); x_dst[1] = half4(float4(xp[1]));
+                    x_dst[2] = half4(float4(xp[2])); x_dst[3] = half4(float4(xp[3]));
+                }
             } else {
                 x_dst[0] = half4(0.0h); x_dst[1] = half4(0.0h);
                 x_dst[2] = half4(0.0h); x_dst[3] = half4(0.0h);
@@ -597,13 +625,21 @@ kernel void gemm_op_m32(
         xr0 = (a.xrow_ptr != 0ul) ? uint(xrow[gm]) : gm;
     }
 
+    const bool x_aligned16 = ((ulong(X) & 15ul) == 0ul) && ((a.x_stride & 3u) == 0u);
     for (uint k0 = 0u; k0 < a.cols; k0 += BK) {
         uint k_elem = k0 + q_blk * 16u;
         threadgroup half4* x_dst = (threadgroup half4*)(Xs + r_x * STRIDE + q_blk * 16u);
         if (k_elem < a.cols && r_x < cur_m) {
-            const device float4* xp = (const device float4*)(X + uint64_t(xr0) * uint64_t(a.x_stride) + k_elem);
-            x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
-            x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+            const device float* xpf = X + uint64_t(xr0) * uint64_t(a.x_stride) + k_elem;
+            if (x_aligned16) {
+                const device float4* xp = (const device float4*)xpf;
+                x_dst[0] = half4(xp[0]); x_dst[1] = half4(xp[1]);
+                x_dst[2] = half4(xp[2]); x_dst[3] = half4(xp[3]);
+            } else {
+                const device packed_float4* xp = (const device packed_float4*)xpf;
+                x_dst[0] = half4(float4(xp[0])); x_dst[1] = half4(float4(xp[1]));
+                x_dst[2] = half4(float4(xp[2])); x_dst[3] = half4(float4(xp[3]));
+            }
         } else {
             x_dst[0] = half4(0.0h); x_dst[1] = half4(0.0h);
             x_dst[2] = half4(0.0h); x_dst[3] = half4(0.0h);
@@ -709,14 +745,21 @@ kernel void gemm_op_32(
     uint hb = half_tid & 1u;        // 0 or 1 (32 elems)
     bool is_w = (tid >= 64u);
 
+    const bool x_aligned16 = ((ulong(X) & 15ul) == 0ul) && ((a.x_stride & 3u) == 0u);
     for (uint k0 = 0u; k0 < a.cols; k0 += BK) {
         // Warps 0..1 load 32x64 of X concurrently with Warps 2..3 decoding 32x64 of W via deq32_pair_to_tg!
         if (!is_w) {
             uint kx = k0 + hb * 32u;
             threadgroup half4* x_dst = (threadgroup half4*)(Xs + row_local * STRIDE + hb * 32u);
             if (kx < a.cols && row_local < cur_m) {
-                const device float4* xp = (const device float4*)(X + uint64_t(m0_tile + row_local) * uint64_t(a.x_stride) + kx);
-                for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(xp[i]);
+                const device float* xpf = X + uint64_t(m0_tile + row_local) * uint64_t(a.x_stride) + kx;
+                if (x_aligned16) {
+                    const device float4* xp = (const device float4*)xpf;
+                    for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(xp[i]);
+                } else {
+                    const device packed_float4* xp = (const device packed_float4*)xpf;
+                    for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(float4(xp[i]));
+                }
             } else {
                 for (uint i = 0u; i < 8u; ++i) x_dst[i] = half4(0.0h);
             }
