@@ -6,7 +6,7 @@ use anyhow::ensure;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLSharedEvent};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod encode;
@@ -14,30 +14,56 @@ pub mod pipeline;
 pub mod residency;
 pub mod shaders;
 
-use encode::{CommandScheduler, MetalMoeSync};
+use encode::{CommandScheduler, GraphState, MetalMoeSync};
 use pipeline::{CompiledPipeline, MetalConst, PipelineManager};
-use residency::{ResidencyManager, SendSync};
+use residency::{MetalDevice, ResidencyManager};
+
+mod arg_seal {
+    pub trait Sealed {}
+}
+
+/// Sealed trait for audited `#[repr(C)]` Metal kernel argument structs with zero uninitialized padding.
+unsafe trait ArgBytes: Copy + arg_seal::Sealed {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast::<u8>(), std::mem::size_of::<Self>()) }
+    }
+}
+
+macro_rules! arg_struct {
+    (struct $name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct $name { $($field: $ty,)* }
+        impl arg_seal::Sealed for $name {}
+        unsafe impl ArgBytes for $name {}
+        const _: () = assert!(
+            std::mem::size_of::<$name>() == 0usize $(+ std::mem::size_of::<$ty>())*,
+            concat!("uninitialized padding detected in Metal argument struct ", stringify!($name))
+        );
+    };
+}
 
 #[derive(Default)]
 struct Scratch {
     xq: Option<Buf>,
     argmax_part: Option<Buf>,
-    pf_tmp: Option<Buf>,
     pf_part: Option<Buf>,
     pf_step: Option<Buf>,
 }
 
 /// Native Metal GPU backend.
 pub struct Metal {
-    device: SendSync<Retained<ProtocolObject<dyn MTLDevice>>>,
+    device: MetalDevice,
     name: String,
     residency: Arc<ResidencyManager>,
     pipelines: Arc<PipelineManager>,
     scheduler: Arc<CommandScheduler>,
+    graph_state: Mutex<GraphState>,
     scratch: Mutex<Scratch>,
-    margin: AtomicUsize,
     err_buf: Buf,
     err_ptr: usize,
+    err_lock: Mutex<()>,
     iq_tab: Buf,
     moe_syncs: Mutex<Vec<Arc<MetalMoeSync>>>,
     stalled: AtomicBool,
@@ -46,13 +72,33 @@ pub struct Metal {
     force_xq: bool,
 }
 
+fn parse_kv_mode_str(s: &str) -> u32 {
+    match s {
+        "q2" => 3,
+        "q4" => 2,
+        "q8" => 1,
+        "turbo4" | "turboquant" | "4" => 4,
+        "turbo3" | "3" => 5,
+        "turbo2" | "2" => 6,
+        _ => 0,
+    }
+}
+
 impl Metal {
     pub fn new(device_index: usize) -> anyhow::Result<Self> {
-        let force_xq = std::env::var("STRATA_METAL_XQ").ok().as_deref() == Some("1");
-        Self::new_with_xq(device_index, force_xq)
+        Self::new_with_kv(device_index, None, None, None)
     }
 
     pub fn new_with_xq(device_index: usize, force_xq: bool) -> anyhow::Result<Self> {
+        Self::new_with_kv(device_index, Some(force_xq), None, None)
+    }
+
+    pub fn new_with_kv(
+        device_index: usize,
+        force_xq: Option<bool>,
+        kv_k: Option<&str>,
+        kv_v: Option<&str>,
+    ) -> anyhow::Result<Self> {
         ensure!(device_index == 0, "metal: device index {device_index} invalid on Apple Silicon (only device 0)");
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| anyhow::anyhow!("Metal init: no Metal device available"))?;
@@ -65,7 +111,9 @@ impl Metal {
         let residency = ResidencyManager::new(device.clone())?;
         let pipelines = Arc::new(PipelineManager::new(device.clone()));
         let scheduler = Arc::new(CommandScheduler::new(&device, residency.clone())?);
-        let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        let force_xq = force_xq.unwrap_or_else(|| std::env::var("STRATA_METAL_XQ").ok().as_deref() == Some("1"));
+        let kv_k_mode = kv_k.map(parse_kv_mode_str).unwrap_or_else(crate::cuda::kv_k_mode);
+        let kv_v_mode = kv_v.map(parse_kv_mode_str).unwrap_or_else(crate::cuda::kv_v_mode);
         let (err_buf, err_raw) = residency.alloc_raw_retained(16)?;
         unsafe { std::ptr::write_bytes(err_raw, 0, 16); }
         let (tab_bytes, _) = crate::vulkan::iq_tables();
@@ -79,15 +127,16 @@ impl Metal {
             device.maxThreadgroupMemoryLength()
         );
         Ok(Self {
-            device: SendSync(device),
+            device: MetalDevice(device),
             name,
             residency,
             pipelines,
             scheduler,
+            graph_state: Mutex::new(GraphState::default()),
             scratch: Mutex::new(Scratch::default()),
-            margin: AtomicUsize::new(0),
             err_buf,
             err_ptr: err_raw as usize,
+            err_lock: Mutex::new(()),
             iq_tab,
             moe_syncs: Mutex::new(Vec::new()),
             stalled: AtomicBool::new(false),
@@ -136,6 +185,7 @@ impl Metal {
     }
 
     fn check_and_reset_err(&self) {
+        let _guard = self.err_lock.lock().unwrap();
         unsafe {
             let p = self.err_ptr as *mut u32;
             if std::ptr::read_volatile(p) != 0 {
@@ -180,12 +230,43 @@ impl Metal {
 
     fn scratch_alloc(&self, pick: impl FnOnce(&mut Scratch) -> &mut Option<Buf>, bytes: usize) -> anyhow::Result<u64> {
         let need = bytes.max(16);
-        let mut sc = self.scratch.lock().unwrap();
-        let slot = pick(&mut sc);
-        if slot.as_ref().is_none_or(|b| b.len() < need) {
-            *slot = Some(self.residency.alloc_shared(need)?);
-        }
-        Ok(slot.as_ref().unwrap().addr())
+        let buf = {
+            let mut sc = self.scratch.lock().unwrap();
+            let slot = pick(&mut sc);
+            if slot.as_ref().is_none_or(|b| b.len() < need) {
+                let replacing = slot.is_some();
+                if replacing {
+                    // Invalidate cached graphs BEFORE dropping the old scratch allocation so no graph can
+                    // ever replay a dangling GPU address.
+                    self.graph_state.lock().unwrap().graph_clear();
+                }
+                *slot = Some(self.residency.alloc_shared(need)?);
+            }
+            slot.as_ref().unwrap().clone()
+        };
+        let addr = buf.addr();
+        self.graph_state.lock().unwrap().retain_if_recording(buf);
+        Ok(addr)
+    }
+
+    fn dispatch_copy_bytes(&self, src_ptr: u64, dst_ptr: u64, bytes: usize) -> anyhow::Result<()> {
+        let b = bytes as u64;
+        let (mode, count) = if ((src_ptr | dst_ptr | b) & 15) == 0 {
+            (0u32, bytes / 16)
+        } else if ((src_ptr | dst_ptr | b) & 3) == 0 {
+            (1u32, bytes / 4)
+        } else {
+            (2u32, bytes)
+        };
+        arg_struct!(struct CopyBytesArgs {
+            src_ptr: u64,
+            dst_ptr: u64,
+            count: u64,
+            mode: u32,
+            _pad: u32,
+        });
+        let args = CopyBytesArgs { src_ptr, dst_ptr, count: count as u64, mode, _pad: 0 };
+        self.dispatch_builtin("ops", "copy_bytes_op", &[], args.as_bytes(), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn quant_ty_id(ty: GgmlType) -> anyhow::Result<u32> {
@@ -257,9 +338,7 @@ impl Metal {
         let align_req = a.ty.block_elems().max(32);
         ensure!(cols % align_req == 0, "metal: gemv {} cols {cols} must be a multiple of {align_req}", a.ty.name());
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GemvArgs {
+        arg_struct!(struct GemvArgs {
             w_ptr: u64,
             x_ptr: u64,
             xd_ptr: u64,
@@ -277,8 +356,8 @@ impl Metal {
             sc1: f32,
             sc2: f32,
             silu_sc: f32,
-            _pad: u32,
-        }
+            phys_rows: u32,
+        });
 
         let rows2 = b.map_or(0usize, |m| m.rows);
         let tot_rows = rows_a + rows2;
@@ -291,7 +370,7 @@ impl Metal {
             let need = nt * cols * 9 / 8;
             let buf_ptr = self.scratch_alloc(|s| &mut s.xq, need)?;
             self.quant_xq(x, x_stride, cols, nt, buf_ptr)?;
-            self.scheduler.barrier_next();
+            self.scheduler.barrier_next(&self.graph_state);
             buf_ptr
         } else {
             xq
@@ -322,13 +401,13 @@ impl Metal {
                     sc1: a.scale,
                     sc2,
                     silu_sc,
-                    _pad: 0,
+                    phys_rows: a.rows as u32,
                 };
                 self.dispatch_builtin(
                     "gemv",
                     "gemv_q_xq",
                     &[MetalConst::U32(0, ty_id), MetalConst::U32(1, cur_nt as u32)],
-                    struct_bytes(&args),
+                    args.as_bytes(),
                     [tot_rows.div_ceil(4), 1, 1],
                     [128, 1, 1],
                     0,
@@ -367,14 +446,14 @@ impl Metal {
                     sc1: a.scale,
                     sc2,
                     silu_sc,
-                    _pad: 0,
+                    phys_rows: a.rows as u32,
                 };
                 if use_split_k {
                     self.dispatch_builtin(
                         "gemv",
                         "gemv_q_f32_sk",
                         &[MetalConst::U32(0, ty_id)],
-                        struct_bytes(&args),
+                        args.as_bytes(),
                         [tot_rows, 1, 1],
                         [128, 1, 1],
                         0,
@@ -398,7 +477,7 @@ impl Metal {
                             MetalConst::U32(1, cur_nt as u32),
                             MetalConst::U32(2, rows_per_sg as u32),
                         ],
-                        struct_bytes(&args),
+                        args.as_bytes(),
                         [tot_rows.div_ceil(4 * rows_per_sg), 1, 1],
                         [128, 1, 1],
                         0,
@@ -425,9 +504,18 @@ impl Metal {
         if rows == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RmsNormArgs {
+        let (fused_xq, fallback_flat_xq) = if xq != 0 && n % 32 != 0 {
+            let total = rows.checked_mul(n).ok_or_else(|| anyhow::anyhow!("metal: rms_norm_q total overflow"))?;
+            if total % 32 == 0 && out_stride == n {
+                (0u64, Some(total))
+            } else {
+                ensure!(n % 32 == 0, "metal: rms_norm_q with xq requires n % 32 == 0 (got n={n}, rows={rows})");
+                (xq, None)
+            }
+        } else {
+            (xq, None)
+        };
+        arg_struct!(struct RmsNormArgs {
             x_ptr: u64,
             w_ptr: u64,
             o_ptr: u64,
@@ -446,12 +534,12 @@ impl Metal {
             eps: f32,
             ts_hi: f32,
             ts_lo: f32,
-        }
+        });
         let args = RmsNormArgs {
             x_ptr: x,
             w_ptr: w,
             o_ptr: out,
-            q_ptr: xq,
+            q_ptr: fused_xq,
             res_ptr: res,
             step_ptr: 0,
             v_ptr: 0,
@@ -467,7 +555,11 @@ impl Metal {
             ts_hi: 0.0,
             ts_lo: 0.0,
         };
-        self.dispatch_builtin("ops", "rms_norm_q", &[], struct_bytes(&args), [rows, 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "rms_norm_q", &[], args.as_bytes(), [rows, 1, 1], [256, 1, 1], 0)?;
+        if let Some(total) = fallback_flat_xq {
+            self.quant_xq(out, total, total, 1, xq)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -489,6 +581,9 @@ impl Metal {
         vc: u64,
         kvt: u64,
     ) -> anyhow::Result<()> {
+        ensure!(per > 0, "metal: rms_norm_rope requires per > 0");
+        ensure!(n_rot % 2 == 0, "metal: rms_norm_rope requires even n_rot (got {n_rot})");
+        ensure!(n_rot <= n, "metal: rms_norm_rope requires n_rot <= n (got n_rot={n_rot}, n={n})");
         if rows == 0 {
             return Ok(());
         }
@@ -497,18 +592,16 @@ impl Metal {
             let qkv = self.kv_k_mode > 0 || self.kv_v_mode > 0;
             let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
             ensure!(!qkv || n % 32 == 0, "metal: quantized KV cache requires head_dim % 32 == 0 (got {n})");
-            ensure!(!turbo || n % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {n})");
+            ensure!(!turbo || (n % 128 == 0 && n <= 512), "metal: turbo KV cache requires head_dim % 128 == 0 and <= 512 (got {n})");
         }
-        let ts = (f64::from(base)).powf(-2.0 / n_rot as f64);
+        let ts = if n_rot > 0 { (f64::from(base)).powf(-2.0 / n_rot as f64) } else { 1.0 };
         let (ts_hi, ts_lo) = split_f64(ts);
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RmsNormArgs {
+        arg_struct!(struct RmsNormRopeArgs {
             x_ptr: u64, w_ptr: u64, o_ptr: u64, q_ptr: u64, res_ptr: u64, step_ptr: u64,
             v_ptr: u64, kc_ptr: u64, vc_ptr: u64, kvt_ptr: u64, x_stride: u32, out_stride: u32, n: u32,
             per: u32, n_rot: u32, eps: f32, ts_hi: f32, ts_lo: f32,
-        }
-        let args = RmsNormArgs {
+        });
+        let args = RmsNormRopeArgs {
             x_ptr: x,
             w_ptr: w,
             o_ptr: out,
@@ -532,7 +625,7 @@ impl Metal {
             "ops",
             "rms_norm_rope_kv",
             &[MetalConst::U32(1, self.kv_k_mode), MetalConst::U32(2, self.kv_v_mode)],
-            struct_bytes(&args),
+            args.as_bytes(),
             [rows, 1, 1],
             [256, 1, 1],
             0,
@@ -552,15 +645,13 @@ impl Metal {
             return Ok(());
         }
         ensure!(n % 32 == 0, "metal: quant_xq n={n} must be a multiple of 32");
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct QuantXqArgs {
+        arg_struct!(struct QuantXqArgs {
             x_ptr: u64,
             u_ptr: u64,
             out_ptr: u64,
             x_stride: u32,
             n: u32,
-        }
+        });
         let args = QuantXqArgs {
             x_ptr: x,
             u_ptr: u,
@@ -568,7 +659,7 @@ impl Metal {
             x_stride: x_stride as u32,
             n: n as u32,
         };
-        self.dispatch_builtin("ops", "quant_xq", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [32, 1, 1], 0)
+        self.dispatch_builtin("ops", "quant_xq", &[], args.as_bytes(), [n.div_ceil(256), nt, 1], [32, 1, 1], 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -598,9 +689,13 @@ impl Metal {
         if nt == 0 {
             return Ok(());
         }
+        ensure!(
+            nkv > 0 && nh > 0 && nh % nkv == 0,
+            "metal: attn_decode requires nh > 0, nkv > 0, and nh % nkv == 0 (got nh={nh}, nkv={nkv})"
+        );
         ensure!(matches!(hd, 64 | 128 | 256 | 512), "metal: attn_decode hd={hd} unsupported");
         let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
-        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
+        ensure!(!turbo || (hd % 128 == 0 && hd <= 512), "metal: turbo KV cache requires head_dim % 128 == 0 and <= 512 (got {hd})");
         let per = hd / 32;
         let g = [4usize, 2, 1]
             .into_iter()
@@ -608,9 +703,7 @@ impl Metal {
             .unwrap_or(1);
         let pz = nh * splits * (hd + 2);
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct AttnDecodeArgs {
+        arg_struct!(struct AttnDecodeArgs {
             q_ptr: u64,
             kc_ptr: u64,
             vc_ptr: u64,
@@ -626,7 +719,7 @@ impl Metal {
             pz: u32,
             nt: u32,
             win: i32,
-        }
+        });
         let dargs = AttnDecodeArgs {
             q_ptr: q,
             kc_ptr: kc,
@@ -659,7 +752,7 @@ impl Metal {
                         MetalConst::U32(3, self.kv_k_mode),
                         MetalConst::U32(4, self.kv_v_mode),
                     ],
-                    struct_bytes(&dargs),
+                    dargs.as_bytes(),
                     [nh * nt, ATT_SPLITS_1, 1],
                     [256, 1, 1],
                     smem,
@@ -677,7 +770,7 @@ impl Metal {
                         MetalConst::U32(3, self.kv_k_mode),
                         MetalConst::U32(4, self.kv_v_mode),
                     ],
-                    struct_bytes(&dargs),
+                    dargs.as_bytes(),
                     [(nh / g) * nt, splits, 1],
                     [256, 1, 1],
                     smem,
@@ -686,9 +779,7 @@ impl Metal {
             Ok(())
         })?;
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct AttnMergeArgs {
+        arg_struct!(struct AttnMergeArgs {
             part_ptr: u64,
             qg_ptr: u64,
             out_ptr: u64,
@@ -699,7 +790,7 @@ impl Metal {
             ns: u32,
             ns1: u32,
             gq_min: i32,
-        }
+        });
         let margs = AttnMergeArgs {
             part_ptr: part,
             qg_ptr: qg,
@@ -716,7 +807,7 @@ impl Metal {
             "attn",
             "attn_merge_op",
             &[MetalConst::U32(4, self.kv_v_mode)],
-            struct_bytes(&margs),
+            margs.as_bytes(),
             [nh, 1, nt],
             [256, 1, 1],
             0,
@@ -757,11 +848,14 @@ impl Metal {
         threads: [usize; 3],
         dynamic_smem: usize,
     ) -> anyhow::Result<()> {
-        let tg_threads = threads[0] * threads[1] * threads[2];
+        let tg_threads = threads[0]
+            .checked_mul(threads[1])
+            .and_then(|v| v.checked_mul(threads[2]))
+            .ok_or_else(|| anyhow::anyhow!("metal: threadgroup size overflow: {threads:?}"))?;
         let (pipe, _) = self
             .pipelines
             .get_or_create_pipeline(lib_name, func_name, constants, tg_threads, dynamic_smem)?;
-        self.scheduler.dispatch(&pipe, args, grid, threads, dynamic_smem)
+        self.scheduler.dispatch(&self.graph_state, &pipe, args, grid, threads, dynamic_smem)
     }
 
     pub fn dispatch_compiled(
@@ -772,7 +866,7 @@ impl Metal {
         threads: [usize; 3],
         dynamic_smem: usize,
     ) -> anyhow::Result<()> {
-        self.scheduler.dispatch(pipe, args, grid, threads, dynamic_smem)
+        self.scheduler.dispatch(&self.graph_state, pipe, args, grid, threads, dynamic_smem)
     }
 
     pub fn sync_timed(&self) -> anyhow::Result<Option<std::time::Duration>> {
@@ -840,10 +934,11 @@ impl Backend for Metal {
             residency: self.residency.clone(),
             pipelines: self.pipelines.clone(),
             scheduler: self.scheduler.clone(),
+            graph_state: Mutex::new(GraphState::default()),
             scratch: Mutex::new(Scratch::default()),
-            margin: AtomicUsize::new(self.margin.load(Ordering::Relaxed)),
             err_buf,
             err_ptr: err_raw as usize,
+            err_lock: Mutex::new(()),
             iq_tab,
             moe_syncs: Mutex::new(Vec::new()),
             stalled: AtomicBool::new(false),
@@ -870,25 +965,28 @@ impl Backend for Metal {
     }
 
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
-        let margin = self.margin.load(Ordering::Relaxed);
-        if bytes >= (1 << 20) && margin > 0 {
-            let (free, _) = self.mem_info()?;
-            crate::backend::check_margin(bytes, free, margin)?;
-        }
         self.residency.alloc_shared(bytes)
     }
 
     fn set_vram_margin(&self, bytes: usize) {
-        self.margin.store(bytes, Ordering::Relaxed);
+        self.residency.set_vram_margin(bytes);
     }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         if src.is_empty() {
             return Ok(());
         }
+        let end = off
+            .checked_add(src.len())
+            .ok_or_else(|| anyhow::anyhow!("metal: htod offset overflow ({off} + {})", src.len()))?;
+        ensure!(end <= dst.len(), "metal: htod range {off}..{end} exceeds dst len {}", dst.len());
         self.scheduler.sync()?;
-        let (_, buf_off, host_base) = self.residency.active_find_ref(dst.addr(), off + src.len())?;
-        let dst_ptr = (host_base + buf_off + off) as *mut u8;
+        let _io_guard = self.residency.host_io_lock();
+        let (_, buf_off, host_base) = self.residency.active_find_ref(dst.addr(), end)?;
+        let dst_ptr = host_base
+            .checked_add(buf_off)
+            .and_then(|v| v.checked_add(off))
+            .ok_or_else(|| anyhow::anyhow!("metal: htod host pointer overflow"))? as *mut u8;
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len()) };
         Ok(())
     }
@@ -897,10 +995,18 @@ impl Backend for Metal {
         if dst.is_empty() {
             return Ok(());
         }
+        let end = off
+            .checked_add(dst.len())
+            .ok_or_else(|| anyhow::anyhow!("metal: dtoh offset overflow ({off} + {})", dst.len()))?;
+        ensure!(end <= src.len(), "metal: dtoh range {off}..{end} exceeds src len {}", src.len());
         self.scheduler.sync()?;
         self.check_and_reset_err();
-        let (_, buf_off, host_base) = self.residency.active_find_ref(src.addr(), off + dst.len())?;
-        let src_ptr = (host_base + buf_off + off) as *const u8;
+        let _io_guard = self.residency.host_io_lock();
+        let (_, buf_off, host_base) = self.residency.active_find_ref(src.addr(), end)?;
+        let src_ptr = host_base
+            .checked_add(buf_off)
+            .and_then(|v| v.checked_add(off))
+            .ok_or_else(|| anyhow::anyhow!("metal: dtoh host pointer overflow"))? as *const u8;
         unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), dst.len()) };
         Ok(())
     }
@@ -909,32 +1015,48 @@ impl Backend for Metal {
         if bytes == 0 {
             return Ok(());
         }
-        let src_ptr = src.addr() + src_off as u64;
-        let dst_ptr = dst.addr() + dst_off as u64;
+        let src_end = src_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod src offset overflow ({src_off} + {bytes})"))?;
+        let dst_end = dst_off
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod dst offset overflow ({dst_off} + {bytes})"))?;
+        ensure!(src_end <= src.len(), "metal: dtod src range {src_off}..{src_end} exceeds src len {}", src.len());
+        ensure!(dst_end <= dst.len(), "metal: dtod dst range {dst_off}..{dst_end} exceeds dst len {}", dst.len());
+        // Validate against the underlying residency allocations before computing/dispatching raw addresses.
+        let _ = self.residency.active_find_ref(src.addr(), src_end)?;
+        let _ = self.residency.active_find_ref(dst.addr(), dst_end)?;
+
+        let src_ptr = src
+            .addr()
+            .checked_add(src_off as u64)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod src address overflow"))?;
+        let dst_ptr = dst
+            .addr()
+            .checked_add(dst_off as u64)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod dst address overflow"))?;
         if src_ptr == dst_ptr {
             return Ok(());
         }
         let b = bytes as u64;
-        let overlaps = src_ptr < dst_ptr + b && dst_ptr < src_ptr + b;
+        let src_ptr_end = src_ptr
+            .checked_add(b)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod src end address overflow"))?;
+        let dst_ptr_end = dst_ptr
+            .checked_add(b)
+            .ok_or_else(|| anyhow::anyhow!("metal: dtod dst end address overflow"))?;
+        let overlaps = src_ptr < dst_ptr_end && dst_ptr < src_ptr_end;
         if overlaps {
-            let (sbuf, soff, _) = self.residency.active_find_ref(src.addr(), src_off + bytes)?;
-            let (dbuf, doff, _) = self.residency.active_find_ref(dst.addr(), dst_off + bytes)?;
-            // Flush prior compute writes to SLC before Blit DMA reads/writes overlapping regions.
-            self.scheduler.kick()?;
-            return self.scheduler.dtod(&sbuf, soff + src_off, &dbuf, doff + dst_off, bytes);
+            // Never pass overlapping ranges to MTLBlitCommandEncoder: stage through a temporary buffer
+            // using two ordered copies, preserving both steps and retaining `tmp` during graph() recording.
+            let tmp = self.residency.alloc_shared(bytes)?;
+            let tmp_ptr = tmp.addr();
+            self.graph_state.lock().unwrap().retain_if_recording(tmp.clone());
+            self.dispatch_copy_bytes(src_ptr, tmp_ptr, bytes)?;
+            self.scheduler.barrier_next(&self.graph_state);
+            return self.dispatch_copy_bytes(tmp_ptr, dst_ptr, bytes);
         }
-        let (mode, count) = if ((src_ptr | dst_ptr | b) & 15) == 0 {
-            (0u32, bytes / 16)
-        } else if ((src_ptr | dst_ptr | b) & 3) == 0 {
-            (1u32, bytes / 4)
-        } else {
-            (2u32, bytes)
-        };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct CopyBytesArgs { src_ptr: u64, dst_ptr: u64, count: u64, mode: u32, _pad: u32 }
-        let args = CopyBytesArgs { src_ptr, dst_ptr, count: count as u64, mode, _pad: 0 };
-        self.dispatch_builtin("ops", "copy_bytes_op", &[], struct_bytes(&args), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_copy_bytes(src_ptr, dst_ptr, bytes)
     }
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
@@ -951,28 +1073,13 @@ impl Backend for Metal {
         } else {
             (2u32, bytes)
         };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct ZeroBytesArgs { dst_ptr: u64, count: u64, mode: u32, _pad: u32 }
+        arg_struct!(struct ZeroBytesArgs { dst_ptr: u64, count: u64, mode: u32, _pad: u32 });
         let args = ZeroBytesArgs { dst_ptr, count: count as u64, mode, _pad: 0 };
-        self.dispatch_builtin("ops", "zero_bytes_op", &[], struct_bytes(&args), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "zero_bytes_op", &[], args.as_bytes(), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
-        let total_gpu = self.device.0.recommendedMaxWorkingSetSize() as usize;
-        let used_gpu = self.device.0.currentAllocatedSize().max(self.residency.pool_bytes());
-        let h_gpu = total_gpu.saturating_sub(used_gpu);
-        let h_sys = crate::memory::available_ram().map_or(h_gpu, |r| r as usize);
-        let reserve = std::env::var("STRATA_METAL_RESERVE_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(0, |mb| mb << 20);
-        // `recommendedMaxWorkingSetSize` already excludes macOS's OS reserve and `available_ram`
-        // excludes active/wired/compressed memory; `GpuModel` applies `--vram-margin` and scratch
-        // headroom on top, matching Vulkan UMA iGPU budgeting without subtracting an extra fixed reserve.
-        let free = h_gpu.min(h_sys).saturating_sub(reserve);
-        let total = crate::memory::total_ram().map_or(total_gpu, |r| (r as usize).min(total_gpu));
-        Ok((free.min(total), total))
+        self.residency.mem_info()
     }
 
     fn sync(&self) -> anyhow::Result<()> {
@@ -989,7 +1096,7 @@ impl Backend for Metal {
     }
 
     fn kick(&self) -> anyhow::Result<()> {
-        self.scheduler.kick()
+        self.scheduler.kick(&self.graph_state)
     }
 
     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
@@ -997,7 +1104,9 @@ impl Backend for Metal {
     }
 
     fn unpin_host(&self, data: &[u8]) {
-        self.residency.unpin_host(data)
+        if self.residency.unpin_host(data) {
+            self.graph_state.lock().unwrap().graph_clear();
+        }
     }
 
     fn host_ptr(&self, data: &[u8]) -> Option<u64> {
@@ -1018,7 +1127,7 @@ impl Backend for Metal {
     }
 
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.scheduler.batch(f)
+        self.scheduler.batch(&self.graph_state, f)
     }
 
     fn batch_overlaps(&self) -> bool {
@@ -1026,16 +1135,16 @@ impl Backend for Metal {
     }
 
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.scheduler.graph(key, f)
+        self.scheduler.graph(&self.graph_state, key, f)
     }
 
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
-        self.scheduler.graph_drop(key);
+        self.graph_state.lock().unwrap().graph_drop(key);
         Ok(())
     }
 
     fn graph_clear(&self) -> anyhow::Result<()> {
-        self.scheduler.graph_clear();
+        self.graph_state.lock().unwrap().graph_clear();
         Ok(())
     }
 
@@ -1102,12 +1211,14 @@ impl Backend for Metal {
         n_out: usize,
         y: u64,
     ) -> anyhow::Result<()> {
+        ensure!(
+            group > 0 && rows % group == 0,
+            "metal: lora_rows requires group > 0 and rows % group == 0 (got rows={rows}, group={group})"
+        );
         if rows == 0 || rank == 0 || n_out == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct LoraAArgs {
+        arg_struct!(struct LoraAArgs {
             a_ptr: u64,
             x_ptr: u64,
             xq_ptr: u64,
@@ -1118,7 +1229,7 @@ impl Backend for Metal {
             n: u32,
             nexp: u32,
             rows: u32,
-        }
+        });
         let a_args = LoraAArgs {
             a_ptr: a,
             x_ptr: x,
@@ -1131,11 +1242,9 @@ impl Backend for Metal {
             nexp: nexp as u32,
             rows: rows as u32,
         };
-        self.dispatch_builtin("ops", "lora_a_op", &[], struct_bytes(&a_args), [rows, rank, 1], [128, 1, 1], 0)?;
+        self.dispatch_builtin("ops", "lora_a_op", &[], a_args.as_bytes(), [rows, rank, 1], [128, 1, 1], 0)?;
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct LoraBArgs {
+        arg_struct!(struct LoraBArgs {
             b_ptr: u64,
             ids_ptr: u64,
             gate_ptr: u64,
@@ -1149,7 +1258,7 @@ impl Backend for Metal {
             nexp: u32,
             group: u32,
             mult: f32,
-        }
+        });
         let b_args = LoraBArgs {
             b_ptr: b,
             ids_ptr: ids,
@@ -1165,7 +1274,7 @@ impl Backend for Metal {
             group: group as u32,
             mult,
         };
-        self.dispatch_builtin("ops", "lora_b_op", &[], struct_bytes(&b_args), [rows / group, n_out.div_ceil(256), 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "lora_b_op", &[], b_args.as_bytes(), [rows / group, n_out.div_ceil(256), 1], [256, 1, 1], 0)
     }
 
     fn stalled(&self) -> bool {
@@ -1206,9 +1315,7 @@ impl Backend for Metal {
         let ty_id = Self::quant_ty_id(ty)?;
         let align_req = ty.block_elems().max(32);
         ensure!(cols % align_req == 0, "metal: gemm {} cols {cols} must be a multiple of {align_req}", ty.name());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GemmArgs {
+        arg_struct!(struct GemmGroupedArgs {
             w_ptr: u64,
             tiles_ptr: u64,
             x_ptr: u64,
@@ -1222,8 +1329,9 @@ impl Backend for Metal {
             y_stride: u32,
             act: u32,
             scale: f32,
-        }
-        let args = GemmArgs {
+            _pad: u32,
+        });
+        let args = GemmGroupedArgs {
             w_ptr: 0,
             tiles_ptr: tiles_dev,
             x_ptr: x,
@@ -1237,13 +1345,14 @@ impl Backend for Metal {
             y_stride: y_stride as u32,
             act: (act & 3) as u32,
             scale: 1.0,
+            _pad: 0,
         };
         if max_cnt <= 16 {
             self.dispatch_builtin(
                 "gemm",
                 "gemm_op_m16",
                 &[MetalConst::U32(0, ty_id)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(64), n_tiles, 1],
                 [128, 1, 1],
                 0,
@@ -1253,7 +1362,7 @@ impl Backend for Metal {
                 "gemm",
                 "gemm_op_m32",
                 &[MetalConst::U32(0, ty_id)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(64), n_tiles, max_cnt.div_ceil(32)],
                 [128, 1, 1],
                 0,
@@ -1268,9 +1377,7 @@ impl Backend for Metal {
         let ty_id = Self::quant_ty_id(ty)?;
         let align_req = ty.block_elems().max(32);
         ensure!(cols % align_req == 0, "metal: gemm {} cols {cols} must be a multiple of {align_req}", ty.name());
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GemmArgs {
+        arg_struct!(struct GemmArgs {
             w_ptr: u64,
             tiles_ptr: u64,
             x_ptr: u64,
@@ -1284,7 +1391,8 @@ impl Backend for Metal {
             y_stride: u32,
             act: u32,
             scale: f32,
-        }
+            _pad: u32,
+        });
         let args = GemmArgs {
             w_ptr: 0,
             tiles_ptr: tiles,
@@ -1299,12 +1407,13 @@ impl Backend for Metal {
             y_stride: y_stride as u32,
             act: (act & 3) as u32,
             scale: 1.0,
+            _pad: 0,
         };
         self.dispatch_builtin(
             "gemm",
             "gemm_op",
             &[MetalConst::U32(0, ty_id)],
-            struct_bytes(&args),
+            args.as_bytes(),
             [rows.div_ceil(64), n_tiles, 2],
             [128, 1, 1],
             0,
@@ -1316,87 +1425,65 @@ impl Backend for Metal {
             return Ok(());
         }
         let align_req = w.ty.block_elems().max(32);
-        if w.cols % align_req == 0 {
-            let ty_id = Self::quant_ty_id(w.ty)?;
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct GemmArgs {
-                w_ptr: u64,
-                tiles_ptr: u64,
-                x_ptr: u64,
-                xrow_ptr: u64,
-                y_ptr: u64,
-                tab_ptr: u64,
-                rows: u32,
-                cols: u32,
-                n_m: u32,
-                x_stride: u32,
-                y_stride: u32,
-                act: u32,
-                scale: f32,
-            }
-            let args = GemmArgs {
-                w_ptr: w.ptr,
-                tiles_ptr: 0,
-                x_ptr: x,
-                xrow_ptr: 0,
-                y_ptr: y,
-                tab_ptr: self.iq_tab.addr(),
-                rows: w.rows as u32,
-                cols: w.cols as u32,
-                n_m: n as u32,
-                x_stride: x_stride as u32,
-                y_stride: y_stride as u32,
-                act: (act & 3) as u32,
-                scale: w.scale,
-            };
-            if w.rows.div_ceil(64) * n.div_ceil(64) < 64 {
-                return self.dispatch_builtin(
-                    "gemm",
-                    "gemm_op_32",
-                    &[MetalConst::U32(0, ty_id)],
-                    struct_bytes(&args),
-                    [n.div_ceil(32), w.rows.div_ceil(32), 1],
-                    [128, 1, 1],
-                    0,
-                );
-            }
+        ensure!(
+            w.cols % align_req == 0,
+            "metal: gemm_dense {} cols {} must be a multiple of {align_req}",
+            w.ty.name(),
+            w.cols
+        );
+        let ty_id = Self::quant_ty_id(w.ty)?;
+        arg_struct!(struct GemmDenseArgs {
+            w_ptr: u64,
+            tiles_ptr: u64,
+            x_ptr: u64,
+            xrow_ptr: u64,
+            y_ptr: u64,
+            tab_ptr: u64,
+            rows: u32,
+            cols: u32,
+            n_m: u32,
+            x_stride: u32,
+            y_stride: u32,
+            act: u32,
+            scale: f32,
+            _pad: u32,
+        });
+        let args = GemmDenseArgs {
+            w_ptr: w.ptr,
+            tiles_ptr: 0,
+            x_ptr: x,
+            xrow_ptr: 0,
+            y_ptr: y,
+            tab_ptr: self.iq_tab.addr(),
+            rows: w.rows as u32,
+            cols: w.cols as u32,
+            n_m: n as u32,
+            x_stride: x_stride as u32,
+            y_stride: y_stride as u32,
+            act: (act & 3) as u32,
+            scale: w.scale,
+            _pad: 0,
+        };
+        if w.rows.div_ceil(64) * n.div_ceil(64) < 64 {
             return self.dispatch_builtin(
                 "gemm",
-                "gemm_op",
+                "gemm_op_32",
                 &[MetalConst::U32(0, ty_id)],
-                struct_bytes(&args),
-                [n.div_ceil(64), w.rows.div_ceil(64), 1],
+                args.as_bytes(),
+                [n.div_ceil(32), w.rows.div_ceil(32), 1],
                 [128, 1, 1],
                 0,
             );
         }
-        let act_kind = act & 3;
-        let tmp = if act_kind != 0 {
-            self.scratch_alloc(|s| &mut s.pf_tmp, 4 * 4 * w.rows)?
-        } else {
-            0
-        };
-        for r0 in (0..n).step_by(4) {
-            let cur = 4.min(n - r0);
-            let x_r = x + (r0 * x_stride * 4) as u64;
-            let y_r = y + (r0 * y_stride * 4) as u64;
-            if act_kind == 0 {
-                self.gemvn(w, x_r, x_stride, y_r, y_stride, cur)?;
-            } else {
-                self.gemvn(w, x_r, x_stride, tmp, w.rows, cur)?;
-                for i in 0..cur {
-                    let yi = y_r + (i * y_stride * 4) as u64;
-                    let ti = tmp + (i * w.rows * 4) as u64;
-                    if act_kind == 1 {
-                        self.swiglu(yi, ti, w.rows)?;
-                    } else {
-                        self.add(yi, ti, w.rows)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.dispatch_builtin(
+            "gemm",
+            "gemm_op",
+            &[MetalConst::U32(0, ty_id)],
+            args.as_bytes(),
+            [n.div_ceil(64), w.rows.div_ceil(64), 1],
+            [128, 1, 1],
+            0,
+        )
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
@@ -1444,9 +1531,7 @@ impl Backend for Metal {
         let align_req = ty.block_elems().max(32);
         ensure!(cols % align_req == 0, "metal: moe_gemv {} cols {cols} must be a multiple of {align_req}", ty.name());
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MoeGemvArgs {
+        arg_struct!(struct MoeGemvArgs {
             w_ptr: u64,
             w_stride: u64,
             w2_off: i64,
@@ -1460,7 +1545,7 @@ impl Backend for Metal {
             rows: u32,
             cols: u32,
             xg: u32,
-        }
+        });
 
         let (w2_off, y2_off, z_dim) = match pair {
             Some((wo, yo)) => (wo, yo, 2usize),
@@ -1473,7 +1558,7 @@ impl Backend for Metal {
             let need = nt_x * cols * 9 / 8;
             let buf_ptr = self.scratch_alloc(|s| &mut s.xq, need)?;
             self.quant_xq(x, x_stride, cols, nt_x, buf_ptr)?;
-            self.scheduler.barrier_next();
+            self.scheduler.barrier_next(&self.graph_state);
             buf_ptr
         } else {
             xq
@@ -1501,7 +1586,7 @@ impl Backend for Metal {
                 "gemv",
                 "moe_gemv_f",
                 &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(tg_rows), k, z_dim],
                 [128, 1, 1],
                 0,
@@ -1526,7 +1611,7 @@ impl Backend for Metal {
                 "gemv",
                 "moe_gemv_q_xq",
                 &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, 1)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(4), k, z_dim],
                 [128, 1, 1],
                 0,
@@ -1553,7 +1638,7 @@ impl Backend for Metal {
                 "gemv",
                 "moe_gemv_q_f32",
                 &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(tg_rows), k, z_dim],
                 [128, 1, 1],
                 0,
@@ -1568,11 +1653,9 @@ impl Backend for Metal {
         let ty_id = Self::quant_ty_id(w.ty)?;
         let align_req = w.ty.block_elems().max(32);
         ensure!(w.cols % align_req == 0, "metal: dequant {} cols {} must be a multiple of {align_req}", w.ty.name(), w.cols);
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct DequantArgs { w_ptr: u64, o_ptr: u64, tab_ptr: u64, cols: u32, sc: f32 }
+        arg_struct!(struct DequantArgs { w_ptr: u64, o_ptr: u64, tab_ptr: u64, cols: u32, sc: f32 });
         let args = DequantArgs { w_ptr: w.ptr, o_ptr: out, tab_ptr: self.iq_tab.addr(), cols: w.cols as u32, sc: w.scale };
-        self.dispatch_builtin("deq", "dequant_rows", &[MetalConst::U32(0, ty_id)], struct_bytes(&args), [rows, 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("deq", "dequant_rows", &[MetalConst::U32(0, ty_id)], args.as_bytes(), [rows, 1, 1], [256, 1, 1], 0)
     }
 
     fn quant_xq(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> {
@@ -1591,9 +1674,21 @@ impl Backend for Metal {
         if n == 0 || hc == 0 || nt == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RmsNormStreamsArgs {
+        let (fused_xq, fallback_xq) = if xq != 0 && n % 32 != 0 {
+            let row_w = hc.checked_mul(n).ok_or_else(|| anyhow::anyhow!("metal: rms_norm_streams width overflow"))?;
+            let total = row_w.checked_mul(nt).ok_or_else(|| anyhow::anyhow!("metal: rms_norm_streams total overflow"))?;
+            if row_w % 32 == 0 {
+                (0u64, Some((row_w, nt)))
+            } else if total % 32 == 0 {
+                (0u64, Some((total, 1)))
+            } else {
+                ensure!(n % 32 == 0, "metal: rms_norm_streams with xq requires n % 32 == 0 (got n={n}, hc={hc}, nt={nt})");
+                (xq, None)
+            }
+        } else {
+            (xq, None)
+        };
+        arg_struct!(struct RmsNormStreamsArgs {
             x_ptr: u64,
             w_ptr: u64,
             o_ptr: u64,
@@ -1602,18 +1697,22 @@ impl Backend for Metal {
             hc: u32,
             nt: u32,
             eps: f32,
-        }
+        });
         let args = RmsNormStreamsArgs {
             x_ptr: x,
             w_ptr: w,
             o_ptr: out,
-            q_ptr: xq,
+            q_ptr: fused_xq,
             n: n as u32,
             hc: hc as u32,
             nt: nt as u32,
             eps,
         };
-        self.dispatch_builtin("hc_ple", "rms_norm_streams_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "rms_norm_streams_op", &[], args.as_bytes(), [hc, nt, 1], [256, 1, 1], 0)?;
+        if let Some((q_n, q_nt)) = fallback_xq {
+            self.quant_xq(out, q_n, q_n, q_nt, xq)?;
+        }
+        Ok(())
     }
 
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
@@ -1622,34 +1721,42 @@ impl Backend for Metal {
         }
         const PARTS: usize = 64;
         let part_ptr = self.scratch_alloc(|s| &mut s.argmax_part, rows * PARTS * 8)?;
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct ArgmaxArgs { x_ptr: u64, part_ptr: u64, o_ptr: u64, n: u32, _pad: u32 }
+        arg_struct!(struct ArgmaxArgs { x_ptr: u64, part_ptr: u64, o_ptr: u64, n: u32, _pad: u32 });
         let args = ArgmaxArgs { x_ptr: x, part_ptr, o_ptr: out, n: n as u32, _pad: 0 };
-        self.dispatch_builtin("ops", "argmax_rows_op", &[MetalConst::Bool(0, false)], struct_bytes(&args), [PARTS, rows, 1], [256, 1, 1], 0)?;
-        self.dispatch_builtin("ops", "argmax_rows_op", &[MetalConst::Bool(0, true)], struct_bytes(&args), [rows, 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "argmax_rows_op", &[MetalConst::Bool(0, false)], args.as_bytes(), [PARTS, rows, 1], [256, 1, 1], 0)?;
+        self.dispatch_builtin("ops", "argmax_rows_op", &[MetalConst::Bool(0, true)], args.as_bytes(), [rows, 1, 1], [256, 1, 1], 0)
     }
 
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct L2NormArgs { x_ptr: u64, n: u32, per: u32, stride: u32, eps: f32 }
+        arg_struct!(struct L2NormArgs { x_ptr: u64, n: u32, per: u32, stride: u32, eps: f32 });
         let args = L2NormArgs { x_ptr: x, n: n as u32, per: per as u32, stride: stride as u32, eps };
-        self.dispatch_builtin("ops", "l2_norm", &[], struct_bytes(&args), [rows, 1, 1], [128, 1, 1], 0)
+        self.dispatch_builtin("ops", "l2_norm", &[], args.as_bytes(), [rows, 1, 1], [128, 1, 1], 0)
     }
 
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
+        ensure!(n_rot % 2 == 0, "metal: rope_pairs requires even n_rot (got {n_rot})");
+        ensure!(hi <= n_rot / 2, "metal: rope_pairs hi={hi} exceeds n_rot/2={}", n_rot / 2);
+        ensure!(per > 0 && heads % per == 0, "metal: rope_pairs requires per > 0 and heads % per == 0 (got heads={heads}, per={per})");
         if heads == 0 || lo >= hi {
             return Ok(());
         }
         let ts = (f64::from(base)).powf(-2.0 / n_rot as f64);
         let (ts_hi, ts_lo) = split_f64(ts);
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RopeArgs { x_ptr: u64, step_ptr: u64, stride: u32, per: u32, n_rot: u32, lo: u32, hi: u32, ts_hi: f32, ts_lo: f32 }
+        arg_struct!(struct RopeArgs {
+            x_ptr: u64,
+            step_ptr: u64,
+            stride: u32,
+            per: u32,
+            n_rot: u32,
+            lo: u32,
+            hi: u32,
+            ts_hi: f32,
+            ts_lo: f32,
+            _pad: u32,
+        });
         let args = RopeArgs {
             x_ptr: x,
             step_ptr: step,
@@ -1660,8 +1767,9 @@ impl Backend for Metal {
             hi: hi as u32,
             ts_hi,
             ts_lo,
+            _pad: 0,
         };
-        self.dispatch_builtin("ops", "rope_pairs", &[], struct_bytes(&args), [heads / per, 1, 1], [64, 1, 1], 0)
+        self.dispatch_builtin("ops", "rope_pairs", &[], args.as_bytes(), [heads / per, 1, 1], [64, 1, 1], 0)
     }
 
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
@@ -1687,20 +1795,16 @@ impl Backend for Metal {
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
         if n == 0 { return Ok(()); }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct VecPairArgs { a_ptr: u64, b_ptr: u64, n: u32, _pad: u32 }
-        let args = VecPairArgs { a_ptr: x, b_ptr: y, n: n as u32, _pad: 0 };
-        self.dispatch_builtin("ops", "vec_add", &[], struct_bytes(&args), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        arg_struct!(struct VecAddArgs { a_ptr: u64, b_ptr: u64, n: u32, _pad: u32 });
+        let args = VecAddArgs { a_ptr: x, b_ptr: y, n: n as u32, _pad: 0 };
+        self.dispatch_builtin("ops", "vec_add", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> {
         if n == 0 { return Ok(()); }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct VecPairArgs { a_ptr: u64, b_ptr: u64, n: u32, _pad: u32 }
-        let args = VecPairArgs { a_ptr: g, b_ptr: u, n: n as u32, _pad: 0 };
-        self.dispatch_builtin("ops", "vec_swiglu", &[], struct_bytes(&args), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        arg_struct!(struct VecSwigluArgs { a_ptr: u64, b_ptr: u64, n: u32, _pad: u32 });
+        let args = VecSwigluArgs { a_ptr: g, b_ptr: u, n: n as u32, _pad: 0 };
+        self.dispatch_builtin("ops", "vec_swiglu", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
@@ -1715,29 +1819,23 @@ impl Backend for Metal {
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         let total = n * rows;
         if total == 0 { return Ok(()); }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SituArgs { y_ptr: u64, s_ptr: u64, n: u32, rows: u32, beta: f32, lb: f32 }
+        arg_struct!(struct SituArgs { y_ptr: u64, s_ptr: u64, n: u32, rows: u32, beta: f32, lb: f32 });
         let args = SituArgs { y_ptr: y, s_ptr: scale, n: n as u32, rows: rows as u32, beta, lb };
-        self.dispatch_builtin("ops", "situ_op", &[], struct_bytes(&args), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "situ_op", &[], args.as_bytes(), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()> {
         if n == 0 { return Ok(()); }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SsmGatesArgs { beta_ptr: u64, g_ptr: u64, dt_ptr: u64, a_ptr: u64, n: u32, nv: u32 }
+        arg_struct!(struct SsmGatesArgs { beta_ptr: u64, g_ptr: u64, dt_ptr: u64, a_ptr: u64, n: u32, nv: u32 });
         let args = SsmGatesArgs { beta_ptr: beta, g_ptr: g, dt_ptr: dt_bias, a_ptr: a, n: n as u32, nv: nv as u32 };
-        self.dispatch_builtin("ops", "ssm_gates_op", &[], struct_bytes(&args), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "ssm_gates_op", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn conv_silu(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()> {
         if ch == 0 { return Ok(()); }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct ConvSiluArgs { qkv_ptr: u64, state_ptr: u64, w_ptr: u64, y_ptr: u64, ch: u32, kw: u32, nn: u32, eps: f32 }
+        arg_struct!(struct ConvSiluArgs { qkv_ptr: u64, state_ptr: u64, w_ptr: u64, y_ptr: u64, ch: u32, kw: u32, nn: u32, eps: f32 });
         let args = ConvSiluArgs { qkv_ptr: qkv, state_ptr: state, w_ptr: w, y_ptr: y, ch: ch as u32, kw: kw as u32, nn: nn as u32, eps };
-        self.dispatch_builtin("ops", "conv_silu_op", &[], struct_bytes(&args), [ch.div_ceil(128), 1, 1], [128, 1, 1], 0)
+        self.dispatch_builtin("ops", "conv_silu_op", &[], args.as_bytes(), [ch.div_ceil(128), 1, 1], [128, 1, 1], 0)
     }
 
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -1752,9 +1850,7 @@ impl Backend for Metal {
             256 => ("deltanet_dk256", 16usize, 256usize),
             _ => anyhow::bail!("metal: deltanet unsupported dk={dk}"),
         };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct DeltaNetArgs {
+        arg_struct!(struct DeltaNetArgs {
             y_ptr: u64,
             s_ptr: u64,
             beta_ptr: u64,
@@ -1774,7 +1870,7 @@ impl Backend for Metal {
             ych: u32,
             nsnap: u32,
             snap_stride: u32,
-        }
+        });
         let args = DeltaNetArgs {
             y_ptr: y,
             s_ptr: s,
@@ -1800,7 +1896,7 @@ impl Backend for Metal {
             "deltanet",
             func_name,
             &[],
-            struct_bytes(&args),
+            args.as_bytes(),
             [nv, dv.div_ceil(rows_per_tg), 1],
             [threads, 1, 1],
             0,
@@ -1811,9 +1907,7 @@ impl Backend for Metal {
         if ch == 0 || t == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct ConvSeqArgs {
+        arg_struct!(struct ConvSeqArgs {
             qkv_ptr: u64,
             state_ptr: u64,
             w_ptr: u64,
@@ -1822,7 +1916,7 @@ impl Backend for Metal {
             kw: u32,
             t: u32,
             _pad: u32,
-        }
+        });
         let sargs = ConvSeqArgs {
             qkv_ptr: qkv,
             state_ptr: state,
@@ -1837,15 +1931,13 @@ impl Backend for Metal {
             "deltanet",
             "conv_seq_op",
             &[],
-            struct_bytes(&sargs),
+            sargs.as_bytes(),
             [ch.div_ceil(256), t, 1],
             [256, 1, 1],
             0,
         )?;
-        self.scheduler.barrier_next();
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct ConvStateArgs {
+        self.scheduler.barrier_next(&self.graph_state);
+        arg_struct!(struct ConvStateArgs {
             qkv_ptr: u64,
             state_ptr: u64,
             snap_ptr: u64,
@@ -1853,7 +1945,7 @@ impl Backend for Metal {
             kw: u32,
             t: u32,
             nsnap: u32,
-        }
+        });
         let rargs = ConvStateArgs {
             qkv_ptr: qkv,
             state_ptr: state,
@@ -1867,7 +1959,7 @@ impl Backend for Metal {
             "deltanet",
             "conv_state_op",
             &[],
-            struct_bytes(&rargs),
+            rargs.as_bytes(),
             [ch.div_ceil(256), 1, 1],
             [256, 1, 1],
             0,
@@ -1878,42 +1970,34 @@ impl Backend for Metal {
         if n == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct HcSiluArgs { x_ptr: u64, sc: f32, n: u32 }
+        arg_struct!(struct HcSiluArgs { x_ptr: u64, sc: f32, n: u32 });
         let args = HcSiluArgs { x_ptr: x, sc, n: n as u32 };
-        self.dispatch_builtin("hc_ple", "hc_silu_op", &[], struct_bytes(&args), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "hc_silu_op", &[], args.as_bytes(), [n.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         if n == 0 || nt == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct HcMixArgs { xn_ptr: u64, g_ptr: u64, out_ptr: u64, n: u32, hc: u32 }
+        arg_struct!(struct HcMixArgs { xn_ptr: u64, g_ptr: u64, out_ptr: u64, n: u32, hc: u32 });
         let args = HcMixArgs { xn_ptr: xn, g_ptr: g, out_ptr: out, n: n as u32, hc: hc as u32 };
-        self.dispatch_builtin("hc_ple", "hc_mix_op", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "hc_mix_op", &[], args.as_bytes(), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
     }
 
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         if n == 0 || nt == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct HcWriteArgs { r_ptr: u64, out_ptr: u64, inj_ptr: u64, n: u32, hc: u32, clear: u32, _pad: u32 }
+        arg_struct!(struct HcWriteArgs { r_ptr: u64, out_ptr: u64, inj_ptr: u64, n: u32, hc: u32, clear: u32, _pad: u32 });
         let args = HcWriteArgs { r_ptr: r, out_ptr: out, inj_ptr: inj, n: n as u32, hc: hc as u32, clear: u32::from(clear), _pad: 0 };
-        self.dispatch_builtin("hc_ple", "hc_write_op", &[], struct_bytes(&args), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "hc_write_op", &[], args.as_bytes(), [n.div_ceil(256), nt, 1], [256, 1, 1], 0)
     }
 
     fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
         if self.force_xq || nt != 1 || hc != 4 || up.ty != GgmlType::Q8_0 || up.cols != 256 || up.rows != hc * n || n == 0 {
             return Ok(false);
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct HcUpMixQ8Args {
+        arg_struct!(struct HcUpMixQ8Args {
             w_ptr: u64,
             lo_ptr: u64,
             xn_ptr: u64,
@@ -1922,7 +2006,7 @@ impl Backend for Metal {
             hc: u32,
             rank: u32,
             scale: f32,
-        }
+        });
         let args = HcUpMixQ8Args {
             w_ptr: up.ptr,
             lo_ptr: lo,
@@ -1933,7 +2017,7 @@ impl Backend for Metal {
             rank: up.cols as u32,
             scale: up.scale,
         };
-        self.dispatch_builtin("hc_ple", "hc_up_mix_q8_r256_op", &[], struct_bytes(&args), [n.div_ceil(8), 1, 1], [128, 1, 1], 0)?;
+        self.dispatch_builtin("hc_ple", "hc_up_mix_q8_r256_op", &[], args.as_bytes(), [n.div_ceil(8), 1, 1], [128, 1, 1], 0)?;
         if xq != 0 {
             self.quant_xq(out, n, n, nt, xq)?;
         }
@@ -1948,9 +2032,21 @@ impl Backend for Metal {
             self.hc_write(r, out, inj, n, hc, nt, clear)?;
             return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct HcWriteNormArgs {
+        let (fused_xq, fallback_xq) = if xq != 0 && n % 32 != 0 {
+            let row_w = hc.checked_mul(n).ok_or_else(|| anyhow::anyhow!("metal: hc_write_norm width overflow"))?;
+            let total = row_w.checked_mul(nt).ok_or_else(|| anyhow::anyhow!("metal: hc_write_norm total overflow"))?;
+            if row_w % 32 == 0 {
+                (0u64, Some((row_w, nt)))
+            } else if total % 32 == 0 {
+                (0u64, Some((total, 1)))
+            } else {
+                ensure!(n % 32 == 0, "metal: hc_write_norm with xq requires n % 32 == 0 (got n={n}, hc={hc}, nt={nt})");
+                (xq, None)
+            }
+        } else {
+            (xq, None)
+        };
+        arg_struct!(struct HcWriteNormArgs {
             r_ptr: u64,
             out_ptr: u64,
             inj_ptr: u64,
@@ -1964,14 +2060,14 @@ impl Backend for Metal {
             clear: u32,
             eps: f32,
             _pad: f32,
-        }
+        });
         let args = HcWriteNormArgs {
             r_ptr: r,
             out_ptr: out,
             inj_ptr: inj,
             w_ptr: w,
             xn_ptr: xn,
-            q_ptr: xq,
+            q_ptr: fused_xq,
             cnt_ptr: cnt,
             n: n as u32,
             hc: hc as u32,
@@ -1980,39 +2076,38 @@ impl Backend for Metal {
             eps,
             _pad: 0.0,
         };
-        self.dispatch_builtin("hc_ple", "hc_write_norm_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "hc_write_norm_op", &[], args.as_bytes(), [hc, nt, 1], [256, 1, 1], 0)?;
+        if let Some((q_n, q_nt)) = fallback_xq {
+            self.quant_xq(xn, q_n, q_n, q_nt, xq)?;
+        }
+        Ok(())
     }
 
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         if n == 0 || hc == 0 || nt == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct PleGateArgs { key_ptr: u64, query_ptr: u64, value_ptr: u64, gated_ptr: u64, n: u32, hc: u32 }
+        arg_struct!(struct PleGateArgs { key_ptr: u64, query_ptr: u64, value_ptr: u64, gated_ptr: u64, n: u32, hc: u32 });
         let args = PleGateArgs { key_ptr: key, query_ptr: query, value_ptr: value, gated_ptr: gated, n: n as u32, hc: hc as u32 };
-        self.dispatch_builtin("hc_ple", "ple_gate_op", &[], struct_bytes(&args), [hc, nt, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "ple_gate_op", &[], args.as_bytes(), [hc, nt, 1], [256, 1, 1], 0)
     }
 
     fn ple_conv(&self, r: u64, gated: u64, norm: u64, kw: u64, ring: u64, step: u64, d: usize, nt: usize) -> anyhow::Result<()> {
         if d == 0 || nt == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct PleConvArgs { r_ptr: u64, gated_ptr: u64, norm_ptr: u64, kw_ptr: u64, ring_ptr: u64, step_ptr: u64, d: u32, nt: u32 }
+        arg_struct!(struct PleConvArgs { r_ptr: u64, gated_ptr: u64, norm_ptr: u64, kw_ptr: u64, ring_ptr: u64, step_ptr: u64, d: u32, nt: u32 });
         let args = PleConvArgs { r_ptr: r, gated_ptr: gated, norm_ptr: norm, kw_ptr: kw, ring_ptr: ring, step_ptr: step, d: d as u32, nt: nt as u32 };
-        self.dispatch_builtin("hc_ple", "ple_conv_op", &[], struct_bytes(&args), [d.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("hc_ple", "ple_conv_op", &[], args.as_bytes(), [d.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        ensure!(n_rot % 2 == 0 && n_rot <= 128, "metal: qsa_pool requires even n_rot <= 128 (got {n_rot})");
         if t == 0 {
             return Ok(());
         }
-        let (ts_hi, ts_lo) = split_f64((base as f64).powf(-2.0 / n_rot as f64));
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct QsaPoolArgs {
+        let (ts_hi, ts_lo) = if n_rot > 0 { split_f64((base as f64).powf(-2.0 / n_rot as f64)) } else { (1.0, 0.0) };
+        arg_struct!(struct QsaPoolArgs {
             ik_ptr: u64,
             ring_ptr: u64,
             pool_ptr: u64,
@@ -2024,7 +2119,7 @@ impl Backend for Metal {
             n_rot: u32,
             eps: f32,
             off: u32,
-        }
+        });
         let args = QsaPoolArgs {
             ik_ptr: ik,
             ring_ptr: ring,
@@ -2038,16 +2133,14 @@ impl Backend for Metal {
             eps,
             off: off as u32,
         };
-        self.dispatch_builtin("qsa", "qsa_pool_op", &[], struct_bytes(&args), [t / 4 + 1, 1, 1], [128, 1, 1], 0)
+        self.dispatch_builtin("qsa", "qsa_pool_op", &[], args.as_bytes(), [t / 4 + 1, 1, 1], [128, 1, 1], 0)
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, _par: bool) -> anyhow::Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct QsaScoreArgs {
+        arg_struct!(struct QsaScoreArgs {
             q_ptr: u64,
             pool_ptr: u64,
             score_ptr: u64,
@@ -2056,7 +2149,7 @@ impl Backend for Metal {
             rows: u32,
             nbs: u32,
             top: u32,
-        }
+        });
         let sargs = QsaScoreArgs {
             q_ptr: q,
             pool_ptr: pool,
@@ -2067,11 +2160,9 @@ impl Backend for Metal {
             nbs: nbs as u32,
             top: top as u32,
         };
-        self.dispatch_builtin("qsa", "qsa_score_op", &[], struct_bytes(&sargs), [64, rows.div_ceil(8), 1], [256, 1, 1], 0)?;
-        self.scheduler.barrier_next();
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct QsaSelectArgs {
+        self.dispatch_builtin("qsa", "qsa_score_op", &[], sargs.as_bytes(), [64, rows.div_ceil(8), 1], [256, 1, 1], 0)?;
+        self.scheduler.barrier_next(&self.graph_state);
+        arg_struct!(struct QsaSelectArgs {
             score_ptr: u64,
             sel_ptr: u64,
             mask_ptr: u64,
@@ -2082,7 +2173,7 @@ impl Backend for Metal {
             sst: u32,
             mw: u32,
             win: u32,
-        }
+        });
         let sel_args = QsaSelectArgs {
             score_ptr: score,
             sel_ptr: sel,
@@ -2095,7 +2186,7 @@ impl Backend for Metal {
             mw: mw as u32,
             win: win as u32,
         };
-        self.dispatch_builtin("qsa", "qsa_select_op", &[], struct_bytes(&sel_args), [rows, 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("qsa", "qsa_select_op", &[], sel_args.as_bytes(), [rows, 1, 1], [256, 1, 1], 0)
     }
 
     fn dflash2_conv(&self, _x: u64, _dyn_w: u64, _base: u64, _out: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _part: usize) -> anyhow::Result<()> {
@@ -2103,12 +2194,16 @@ impl Backend for Metal {
     }
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        if t == 0 || nh == 0 {
+        if t == 0 {
             return Ok(());
         }
+        ensure!(
+            nkv > 0 && nh > 0 && nh % nkv == 0,
+            "metal: attn_prefill requires nh > 0, nkv > 0, and nh % nkv == 0 (got nh={nh}, nkv={nkv})"
+        );
         let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
-        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
-        let gqa = nh / nkv.max(1);
+        ensure!(!turbo || (hd % 128 == 0 && hd <= 512), "metal: turbo KV cache requires head_dim % 128 == 0 and <= 512 (got {hd})");
+        let gqa = nh / nkv;
         let spec_opt = match hd {
             64 => Some(("attn_prefill_hd64", 1usize)),
             128 if gqa.is_multiple_of(8) => Some(("attn_prefill_hd128_g8", 8usize)),
@@ -2121,9 +2216,7 @@ impl Backend for Metal {
         };
         if let Some((func, qh)) = spec_opt {
             let qt = 32 / qh;
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct AttnPrefillArgs {
+            arg_struct!(struct AttnPrefillArgs {
                 q_ptr: u64,
                 kc_ptr: u64,
                 vc_ptr: u64,
@@ -2138,7 +2231,7 @@ impl Backend for Metal {
                 mw: u32,
                 scale: f32,
                 win: u32,
-            }
+            });
             let args = AttnPrefillArgs {
                 q_ptr: q,
                 kc_ptr: kc,
@@ -2159,7 +2252,7 @@ impl Backend for Metal {
                 "attn",
                 func,
                 &[MetalConst::U32(3, self.kv_k_mode), MetalConst::U32(4, self.kv_v_mode)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [t.div_ceil(qt), nh / qh, 1],
                 [256, 1, 1],
                 0,
@@ -2168,11 +2261,9 @@ impl Backend for Metal {
         ensure!(qm == 0, "metal: QSA sparse attention prefill unsupported for hd={hd}");
         let step_buf = self.scratch_alloc(|s| &mut s.pf_step, t * 8)?;
         let part_buf = self.scratch_alloc(|s| &mut s.pf_part, nh * ATT_SPLITS * (hd + 2) * 4)?;
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct FillStepsArgs { step0_ptr: u64, out_ptr: u64, t: u32, _pad: u32 }
+        arg_struct!(struct FillStepsArgs { step0_ptr: u64, out_ptr: u64, t: u32, _pad: u32 });
         let fargs = FillStepsArgs { step0_ptr: step, out_ptr: step_buf, t: t as u32, _pad: 0 };
-        self.dispatch_builtin("attn", "fill_prefill_steps", &[], struct_bytes(&fargs), [t.div_ceil(64), 1, 1], [64, 1, 1], 0)?;
+        self.dispatch_builtin("attn", "fill_prefill_steps", &[], fargs.as_bytes(), [t.div_ceil(64), 1, 1], [64, 1, 1], 0)?;
 
         let qg_stride = 2 * nh * hd;
         let q_stride = nh * hd;
@@ -2193,9 +2284,7 @@ impl Backend for Metal {
         if total == 0 {
             return Ok(());
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MoeCombineSeqArgs {
+        arg_struct!(struct MoeCombineSeqArgs {
             x_ptr: u64,
             ye_ptr: u64,
             wts_ptr: u64,
@@ -2206,7 +2295,7 @@ impl Backend for Metal {
             n: u32,
             t: u32,
             _pad: u32,
-        }
+        });
         let args = MoeCombineSeqArgs {
             x_ptr: x,
             ye_ptr: ye,
@@ -2219,7 +2308,7 @@ impl Backend for Metal {
             t: t as u32,
             _pad: 0,
         };
-        self.dispatch_builtin("moe", "moe_combine_seq_op", &[], struct_bytes(&args), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("moe", "moe_combine_seq_op", &[], args.as_bytes(), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
     }
 
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()> {
@@ -2232,11 +2321,23 @@ impl Backend for Metal {
             return Ok(0);
         }
         let q = if self.force_xq { xq } else { 0 };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct NormGateArgs { o_ptr: u64, w_ptr: u64, z_ptr: u64, q_ptr: u64, n: u32, sig: u32, eps: f32, _pad: f32 }
-        let args = NormGateArgs { o_ptr: o, w_ptr: w, z_ptr: z, q_ptr: q, n: n as u32, sig: 0, eps, _pad: 0.0 };
-        self.dispatch_builtin("ops", "norm_gate_op", &[], struct_bytes(&args), [heads, 1, 1], [128, 1, 1], 0)?;
+        let (fused_q, fallback_total) = if q != 0 && n % 32 != 0 {
+            let total = heads.checked_mul(n).ok_or_else(|| anyhow::anyhow!("metal: norm_gate_q total overflow"))?;
+            if total % 32 == 0 {
+                (0u64, Some(total))
+            } else {
+                ensure!(n % 32 == 0, "metal: norm_gate_q with xq requires n % 32 == 0 (got n={n}, heads={heads})");
+                (q, None)
+            }
+        } else {
+            (q, None)
+        };
+        arg_struct!(struct NormGateArgs { o_ptr: u64, w_ptr: u64, z_ptr: u64, q_ptr: u64, n: u32, sig: u32, eps: f32, _pad: f32 });
+        let args = NormGateArgs { o_ptr: o, w_ptr: w, z_ptr: z, q_ptr: fused_q, n: n as u32, sig: 0, eps, _pad: 0.0 };
+        self.dispatch_builtin("ops", "norm_gate_op", &[], args.as_bytes(), [heads, 1, 1], [128, 1, 1], 0)?;
+        if let Some(total) = fallback_total {
+            self.quant_xq(o, total, total, 1, q)?;
+        }
         Ok(q)
     }
 
@@ -2245,11 +2346,23 @@ impl Backend for Metal {
             return Ok(0);
         }
         let q = if self.force_xq { xq } else { 0 };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct NormGateArgs { o_ptr: u64, w_ptr: u64, z_ptr: u64, q_ptr: u64, n: u32, sig: u32, eps: f32, _pad: f32 }
-        let args = NormGateArgs { o_ptr: o, w_ptr: w, z_ptr: z, q_ptr: q, n: n as u32, sig: 1, eps, _pad: 0.0 };
-        self.dispatch_builtin("ops", "norm_gate_op", &[], struct_bytes(&args), [heads, 1, 1], [128, 1, 1], 0)?;
+        let (fused_q, fallback_total) = if q != 0 && n % 32 != 0 {
+            let total = heads.checked_mul(n).ok_or_else(|| anyhow::anyhow!("metal: norm_gate_sig total overflow"))?;
+            if total % 32 == 0 {
+                (0u64, Some(total))
+            } else {
+                ensure!(n % 32 == 0, "metal: norm_gate_sig with xq requires n % 32 == 0 (got n={n}, heads={heads})");
+                (q, None)
+            }
+        } else {
+            (q, None)
+        };
+        arg_struct!(struct NormGateSigArgs { o_ptr: u64, w_ptr: u64, z_ptr: u64, q_ptr: u64, n: u32, sig: u32, eps: f32, _pad: f32 });
+        let args = NormGateSigArgs { o_ptr: o, w_ptr: w, z_ptr: z, q_ptr: fused_q, n: n as u32, sig: 1, eps, _pad: 0.0 };
+        self.dispatch_builtin("ops", "norm_gate_op", &[], args.as_bytes(), [heads, 1, 1], [128, 1, 1], 0)?;
+        if let Some(total) = fallback_total {
+            self.quant_xq(o, total, total, 1, q)?;
+        }
         Ok(q)
     }
 
@@ -2258,17 +2371,15 @@ impl Backend for Metal {
         if total == 0 { return Ok(()); }
         let qkv = self.kv_k_mode > 0 || self.kv_v_mode > 0;
         let turbo = self.kv_k_mode >= 4 || self.kv_v_mode >= 4;
-        ensure!(!qkv || (hd % 32 == 0 && n % hd == 0), "metal: quantized KV requires hd % 32 == 0 and n % hd == 0 (got n={n}, hd={hd})");
-        ensure!(!turbo || hd % 128 == 0, "metal: turbo KV cache requires head_dim % 128 == 0 (got {hd})");
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct KvStoreArgs { k_ptr: u64, v_ptr: u64, kc_ptr: u64, vc_ptr: u64, step_ptr: u64, n: u32, total: u32, hd: u32 }
-        let args = KvStoreArgs { k_ptr: k, v_ptr: v, kc_ptr: kc, vc_ptr: vc, step_ptr: step, n: n as u32, total: total as u32, hd: hd as u32 };
+        ensure!(!qkv || (hd > 0 && hd % 32 == 0 && n % hd == 0), "metal: quantized KV requires hd > 0, hd % 32 == 0 and n % hd == 0 (got n={n}, hd={hd})");
+        ensure!(!turbo || (hd % 128 == 0 && hd <= 512), "metal: turbo KV cache requires head_dim % 128 == 0 and <= 512 (got {hd})");
+        arg_struct!(struct KvStoreArgs { k_ptr: u64, v_ptr: u64, kc_ptr: u64, vc_ptr: u64, step_ptr: u64, n: u32, total: u32, hd: u32, _pad: u32 });
+        let args = KvStoreArgs { k_ptr: k, v_ptr: v, kc_ptr: kc, vc_ptr: vc, step_ptr: step, n: n as u32, total: total as u32, hd: hd as u32, _pad: 0 };
         self.dispatch_builtin(
             "ops",
             "kv_store",
             &[MetalConst::U32(1, self.kv_k_mode), MetalConst::U32(2, self.kv_v_mode)],
-            struct_bytes(&args),
+            args.as_bytes(),
             [total.div_ceil(256), 1, 1],
             [256, 1, 1],
             0,
@@ -2286,14 +2397,13 @@ impl Backend for Metal {
     }
 
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
-        if t == 0 || k == 0 {
+        if t == 0 {
             return Ok(());
         }
+        ensure!(k > 0 && k <= n, "metal: router_topk requires 0 < k <= n (got k={k}, n={n})");
         ensure!(n <= 512 && k <= 32, "metal: router_topk n={n}, k={k} exceeds (512, 32)");
         let func = if n <= 256 { "router_topk_r8" } else { "router_topk_r16" };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct RouterTopkArgs {
+        arg_struct!(struct RouterTopkArgs {
             p_ptr: u64,
             ids_ptr: u64,
             wts_ptr: u64,
@@ -2301,7 +2411,7 @@ impl Backend for Metal {
             k: u32,
             extra_scale: f32,
             use_sigmoid: u32,
-        }
+        });
         let args = RouterTopkArgs {
             p_ptr: p,
             ids_ptr: ids,
@@ -2311,20 +2421,19 @@ impl Backend for Metal {
             extra_scale,
             use_sigmoid: u32::from(sigmoid),
         };
-        self.dispatch_builtin("moe", func, &[], struct_bytes(&args), [t, 1, 1], [32, 1, 1], 0)
+        self.dispatch_builtin("moe", func, &[], args.as_bytes(), [t, 1, 1], [32, 1, 1], 0)
     }
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, _pid: u64, sigmoid: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
-        if t == 0 || k == 0 {
+        if t == 0 {
             return Ok(());
         }
+        ensure!(k > 0 && k <= n, "metal: moe_route requires 0 < k <= n (got k={k}, n={n})");
         ensure!(n <= 512 && k <= 32, "metal: moe_route n={n}, k={k} exceeds (512, 32)");
         let func = if n <= 256 { "moe_route_r8" } else { "moe_route_r16" };
         let sync_opt = if mb != 0 { self.find_moe_sync(mb) } else { None };
         let use_ev = sync_opt.is_some();
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MoeRouteArgs {
+        arg_struct!(struct MoeRouteArgs {
             p_ptr: u64,
             table_ptr: u64,
             ids_ptr: u64,
@@ -2342,7 +2451,7 @@ impl Backend for Metal {
             t_cnt: u32,
             use_sigmoid: u32,
             write_flag: u32,
-        }
+        });
         let args = MoeRouteArgs {
             p_ptr: p,
             table_ptr: table,
@@ -2362,21 +2471,19 @@ impl Backend for Metal {
             use_sigmoid: u32::from(sigmoid),
             write_flag: u32::from(use_ev),
         };
-        self.dispatch_builtin("moe", func, &[], struct_bytes(&args), [1, 1, 1], [256, 1, 1], 0)?;
+        self.dispatch_builtin("moe", func, &[], args.as_bytes(), [1, 1, 1], [256, 1, 1], 0)?;
         if let Some(sync) = sync_opt {
             let (_, step_off, step_base) = self.residency.active_find_ref(step, 8)?;
-            self.scheduler.moe_signal(sync, step_base + step_off)?;
+            self.scheduler.moe_signal(&self.graph_state, sync, step_base + step_off)?;
         } else if mb != 0 {
-            self.scheduler.kick()?;
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct MoeRouteSignalArgs {
+            self.scheduler.kick(&self.graph_state)?;
+            arg_struct!(struct MoeRouteSignalArgs {
                 slots_ptr: u64,
                 mb_ptr: u64,
                 step_ptr: u64,
                 kt: u32,
                 _pad: u32,
-            }
+            });
             let sargs = MoeRouteSignalArgs {
                 slots_ptr: slots,
                 mb_ptr: mb,
@@ -2384,8 +2491,8 @@ impl Backend for Metal {
                 kt: (k * t) as u32,
                 _pad: 0,
             };
-            self.dispatch_builtin("moe", "moe_route_signal_op", &[], struct_bytes(&sargs), [1, 1, 1], [1, 1, 1], 0)?;
-            self.scheduler.kick()?;
+            self.dispatch_builtin("moe", "moe_route_signal_op", &[], sargs.as_bytes(), [1, 1, 1], [1, 1, 1], 0)?;
+            self.scheduler.kick(&self.graph_state)?;
         }
         Ok(())
     }
@@ -2397,15 +2504,13 @@ impl Backend for Metal {
         if mb != 0 {
             let (_, step_off, step_base) = self.residency.active_find_ref(step, 8)?;
             if let Some(sync) = self.find_moe_sync(mb) {
-                self.scheduler.moe_wait(sync, step_base + step_off)?;
+                self.scheduler.moe_wait(&self.graph_state, sync, step_base + step_off)?;
             } else {
                 let (_, mb_off, mb_base) = self.residency.active_find_ref(mb, 68)?;
-                self.scheduler.wait_mailbox(mb_base + mb_off, step_base + step_off)?;
+                self.scheduler.wait_mailbox(&self.graph_state, mb_base + mb_off, step_base + step_off)?;
             }
         }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MoeCombineArgs {
+        arg_struct!(struct MoeCombineArgs {
             x_ptr: u64,
             ye_ptr: u64,
             w_ptr: u64,
@@ -2419,7 +2524,7 @@ impl Backend for Metal {
             y_off: u32,
             n: u32,
             nt: u32,
-        }
+        });
         let args = MoeCombineArgs {
             x_ptr: x,
             ye_ptr: ye,
@@ -2435,7 +2540,7 @@ impl Backend for Metal {
             n: n as u32,
             nt: t as u32,
         };
-        self.dispatch_builtin("moe", "moe_combine_op", &[], struct_bytes(&args), [n.div_ceil(256), t, 1], [256, 1, 1], 0)
+        self.dispatch_builtin("moe", "moe_combine_op", &[], args.as_bytes(), [n.div_ceil(256), t, 1], [256, 1, 1], 0)
     }
 
     fn moe_gate_up_swiglu(
@@ -2453,6 +2558,10 @@ impl Backend for Metal {
         xg: usize,
         ge: u64,
     ) -> anyhow::Result<bool> {
+        ensure!(
+            xg > 0 && n_slots % xg == 0,
+            "metal: moe_gate_up_swiglu requires xg > 0 and n_slots % xg == 0 (got n_slots={n_slots}, xg={xg})"
+        );
         if self.force_xq
             || rows == 0
             || n_slots == 0
@@ -2463,9 +2572,7 @@ impl Backend for Metal {
         }
         let ty_id = Self::quant_ty_id(ty)?;
         let rows_per_sg: u32 = if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MoeGateUpSwigluArgs {
+        arg_struct!(struct MoeGateUpSwigluArgs {
             wg_ptr: u64,
             wu_ptr: u64,
             w_stride: u64,
@@ -2476,7 +2583,7 @@ impl Backend for Metal {
             rows: u32,
             cols: u32,
             xg: u32,
-        }
+        });
         let args = MoeGateUpSwigluArgs {
             wg_ptr: wg,
             wu_ptr: wu,
@@ -2495,7 +2602,7 @@ impl Backend for Metal {
             "gemv",
             "moe_gate_up_swiglu_f32",
             &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
-            struct_bytes(&args),
+            args.as_bytes(),
             [rows.div_ceil(tg_rows), n_slots, 1],
             [simds_per_tg * 32, 1, 1],
             0,
@@ -2533,9 +2640,7 @@ impl Backend for Metal {
         {
             let ty_id = Self::quant_ty_id(ty)?;
             let rows_per_sg: u32 = if rows >= 64 && rows % 2 == 0 { 2 } else { 1 };
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct MoeDownCombineArgs {
+            arg_struct!(struct MoeDownCombineArgs {
                 w_ptr: u64,
                 w_stride: u64,
                 slots_ptr: u64,
@@ -2548,7 +2653,7 @@ impl Backend for Metal {
                 cols: u32,
                 k: u32,
                 _pad: u32,
-            }
+            });
             let args = MoeDownCombineArgs {
                 w_ptr: w,
                 w_stride: stride as u64,
@@ -2568,7 +2673,7 @@ impl Backend for Metal {
                 "gemv",
                 "moe_down_combine_f32",
                 &[MetalConst::U32(0, ty_id), MetalConst::U32(1, 1), MetalConst::U32(2, rows_per_sg)],
-                struct_bytes(&args),
+                args.as_bytes(),
                 [rows.div_ceil(tg_rows), 1, 1],
                 [128, 1, 1],
                 0,
@@ -2580,13 +2685,249 @@ impl Backend for Metal {
 }
 
 #[inline]
-fn struct_bytes<T: Copy>(v: &T) -> &[u8] {
-    unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
-}
-
-#[inline]
 fn split_f64(v: f64) -> (f32, f32) {
     let hi = v as f32;
     let lo = (v - f64::from(hi)) as f32;
     (hi, lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_metal() -> Option<Metal> {
+        match Metal::new_with_kv(0, Some(false), Some("f16"), Some("f16")) {
+            Ok(m) => Some(m),
+            Err(e) if format!("{e:#}").contains("no Metal device") => None,
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn consecutive_watermark_prevents_premature_reclamation() {
+        let Some(m) = open_metal() else { return };
+        let base_wm = m.residency.completed_watermark();
+        let s1 = m.residency.next_submission_id();
+        let b1 = m.residency.alloc_shared(64).unwrap();
+        drop(b1); // Retired at submission s1
+        let s2 = m.residency.next_submission_id();
+        assert_eq!(s2, s1 + 1);
+        assert!(m.residency.retired_count() >= 1);
+
+        // Out-of-order completion of s2 must NOT advance watermark past s1 or reclaim b1!
+        m.residency.mark_completed(s2);
+        assert_eq!(m.residency.completed_watermark(), base_wm);
+        assert!(m.residency.retired_count() >= 1);
+
+        // Completing s1 advances watermark consecutively through BOTH s1 and s2 and reclaims b1!
+        m.residency.mark_completed(s1);
+        assert_eq!(m.residency.completed_watermark(), s2);
+        assert_eq!(m.residency.retired_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_dtod_direct_and_graphed() {
+        let Some(m) = open_metal() else { return };
+        let b: &dyn Backend = &m;
+
+        // Forward overlap (dst > src) and backward overlap (dst < src), both unaligned and 16B aligned.
+        for &(src_off, dst_off, len) in &[(0usize, 12, 48), (12, 0, 48), (0, 16, 128), (16, 0, 128)] {
+            let init: Vec<u8> = (0..192u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+            let mut want = init.clone();
+            want.copy_within(src_off..src_off + len, dst_off);
+
+            // Direct overlapping dtod
+            let buf = b.alloc(init.len()).unwrap();
+            b.htod(&init, &buf, 0).unwrap();
+            b.dtod(&buf, src_off, &buf, dst_off, len).unwrap();
+            let mut got = vec![0u8; init.len()];
+            b.dtoh(&buf, 0, &mut got).unwrap();
+            assert_eq!(got, want, "direct overlapping dtod ({src_off} -> {dst_off}, len={len})");
+
+            // Graphed overlapping dtod (cold capture + warm replay!)
+            let gbuf = b.alloc(init.len()).unwrap();
+            let key = ((src_off as u64) << 32) ^ ((dst_off as u64) << 16) ^ (len as u64) ^ 0xbeef;
+            for pass in 0..2 {
+                b.htod(&init, &gbuf, 0).unwrap();
+                b.graph(key, &mut || b.dtod(&gbuf, src_off, &gbuf, dst_off, len)).unwrap();
+                let mut ggot = vec![0u8; init.len()];
+                b.dtoh(&gbuf, 0, &mut ggot).unwrap();
+                assert_eq!(ggot, want, "graphed overlapping dtod pass={pass} ({src_off} -> {dst_off}, len={len})");
+            }
+            b.graph_drop(key).unwrap();
+        }
+    }
+
+    #[test]
+    fn checked_copy_bounds_and_overflow_rejection() {
+        let Some(m) = open_metal() else { return };
+        let b: &dyn Backend = &m;
+        let buf = b.alloc(64).unwrap();
+        let data = vec![1u8; 32];
+        let mut out = vec![0u8; 32];
+
+        // Overflowing offsets
+        assert!(b.htod(&data, &buf, usize::MAX - 8).is_err());
+        assert!(b.dtoh(&buf, usize::MAX - 8, &mut out).is_err());
+        assert!(b.dtod(&buf, usize::MAX - 8, &buf, 0, 16).is_err());
+        assert!(b.dtod(&buf, 0, &buf, usize::MAX - 8, 16).is_err());
+
+        // Out-of-bounds ranges
+        assert!(b.htod(&data, &buf, 40).is_err());
+        assert!(b.dtoh(&buf, 40, &mut out).is_err());
+        assert!(b.dtod(&buf, 40, &buf, 0, 32).is_err());
+        assert!(b.dtod(&buf, 0, &buf, 40, 32).is_err());
+    }
+
+    #[test]
+    fn share_has_independent_graph_and_batch_state() {
+        let Some(m1) = open_metal() else { return };
+        let m2_box = m1.share().unwrap();
+        let b1: &dyn Backend = &m1;
+        let b2: &dyn Backend = m2_box.as_ref();
+
+        let x1 = b1.alloc(16).unwrap();
+        let y1 = b1.alloc(16).unwrap();
+        let x2 = b2.alloc(16).unwrap();
+        let y2 = b2.alloc(16).unwrap();
+        let v1 = [1.0f32, 2.0, 3.0, 4.0];
+        let v2 = [10.0f32, 20.0, 30.0, 40.0];
+        b1.htod(bytemuck_f32(&v1), &x1, 0).unwrap();
+        b1.htod(bytemuck_f32(&v1), &y1, 0).unwrap();
+        b2.htod(bytemuck_f32(&v2), &x2, 0).unwrap();
+        b2.htod(bytemuck_f32(&v2), &y2, 0).unwrap();
+
+        // Record same graph key 42 on both handles with different buffers; clearing m1's graph must not affect m2.
+        b1.graph(42, &mut || b1.add(x1.addr(), y1.addr(), 4)).unwrap();
+        b2.graph(42, &mut || b2.add(x2.addr(), y2.addr(), 4)).unwrap();
+        b1.graph_clear().unwrap();
+        assert_eq!(m1.graph_state.lock().unwrap().graph_count(), 0);
+
+        // Replaying key 42 on b2 still runs b2's cached graph (adds y2 into x2 again -> 30, 60, 90, 120).
+        b2.graph(42, &mut || anyhow::bail!("should replay cached graph on b2, not re-record")).unwrap();
+        let mut out2 = [0u8; 16];
+        b2.dtoh(&x2, 0, &mut out2).unwrap();
+        let got2: Vec<f32> = out2.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got2, vec![30.0, 60.0, 90.0, 120.0]);
+    }
+
+    fn bytemuck_f32(s: &[f32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+    }
+
+    #[test]
+    fn kernel_dimension_guards_reject_invalid_shapes() {
+        let Some(m) = open_metal() else { return };
+        let b: &dyn Backend = &m;
+        let dummy = b.alloc(256).unwrap();
+        let a = dummy.addr();
+
+        // MoE router_topk / moe_route: k == 0 or k > n
+        assert!(b.router_topk(a, 8, 0, 1.0, a, a, 1, false).is_err());
+        assert!(b.router_topk(a, 8, 9, 1.0, a, a, 1, false).is_err());
+        assert!(b.moe_route(a, 8, 0, 1.0, a, a, a, a, a, a, 0, 0, 0, a, 1, 0, false, 0, 0).is_err());
+        assert!(b.moe_route(a, 8, 9, 1.0, a, a, a, a, a, a, 0, 0, 0, a, 1, 0, false, 0, 0).is_err());
+
+        // LoRA: group == 0 or rows % group != 0
+        assert!(b.lora_rows(a, a, 4, 32, 32, 1, a, 0, 4, a, a, a, 1.0, a, 0, a).is_err());
+        assert!(b.lora_rows(a, a, 4, 32, 32, 1, a, 0, 5, a, a, a, 1.0, a, 2, a).is_err());
+
+        // RoPE: odd n_rot, hi > n_rot/2, n_rot > n, qsa_pool n_rot > 128
+        assert!(b.rope_pairs(a, 64, 4, 4, 31, a, 10000.0, 0, 15).is_err());
+        assert!(b.rope_pairs(a, 64, 4, 4, 32, a, 10000.0, 0, 17).is_err());
+        assert!(b.rms_norm_rope(a, 64, a, a, 64, 4, 1e-6, 4, 66, a, 10000.0).is_err());
+        assert!(b.qsa_pool(a, a, a, a, a, 4, 130, 10000.0, 1e-6, 0).is_err());
+
+        // Attention: nkv == 0, nh == 0, nh % nkv != 0
+        assert!(b.attn_decode_gq(a, a, a, 0, a, a, a, 4, 0, 64, 0.125, 0, 1, 0, 0).is_err());
+        assert!(b.attn_decode_gq(a, a, a, 0, a, a, a, 5, 2, 64, 0.125, 0, 1, 0, 0).is_err());
+        assert!(b.attn_prefill(a, a, a, 0, a, a, 1, 5, 2, 64, 0.125).is_err());
+
+        // Fused MoE gate/up: xg == 0 or n_slots % xg != 0
+        assert!(b.moe_gate_up_swiglu(GgmlType::Q6K, 64, 256, a, a, 256, a, 4, a, 256, 0, a).is_err());
+        assert!(b.moe_gate_up_swiglu(GgmlType::Q6K, 64, 256, a, a, 256, a, 5, a, 256, 2, a).is_err());
+    }
+
+    #[test]
+    fn moe_sync_64bit_timeline_wraps_monotonically() {
+        let Some(m) = open_metal() else { return };
+        let sync = MetalMoeSync::new(&m.device.0, 0x1000, 64).unwrap();
+
+        // Near u32::MAX -> wrap to 1 -> skipped sequence 4
+        let e1 = sync.next_signal_ev(u32::MAX - 1);
+        let e2 = sync.next_signal_ev(u32::MAX - 1);
+        let e3 = sync.next_signal_ev(u32::MAX);
+        let e4 = sync.next_signal_ev(1);
+        let w4 = sync.cur_wait_ev(1);
+        let e5 = sync.next_signal_ev(4);
+
+        assert!(e1 < e2);
+        assert!(e2 < e3);
+        assert!(e3 < e4, "event timeline must stay strictly monotonic across u32::MAX -> 1 rollover");
+        assert_eq!(e4, w4);
+        assert!(e4 < e5);
+        assert_eq!(e4 >> 16, u64::from(u32::MAX) + 1);
+        assert_eq!(e5 >> 16, u64::from(u32::MAX) + 4);
+    }
+
+    #[test]
+    fn moe_signal_with_empty_cb_does_not_deadlock() {
+        let Some(m) = open_metal() else { return };
+        let (step_buf, step_raw) = m.residency.alloc_raw_retained(8).unwrap();
+        unsafe {
+            let p = step_raw.cast::<u32>();
+            p.write_volatile(0);
+            p.add(1).write_volatile(1); // seq = 1
+        }
+        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x2000, 64).unwrap());
+        // Force st.cb == None (exact state reached under STRATA_METAL_SYNC / STRATA_KPROF).
+        m.sync().unwrap();
+        m.scheduler.moe_signal(&m.graph_state, sync.clone(), step_raw as usize).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let want = (1u64 << 16) | 1;
+        let abort = (2u64 << 16) | 1;
+        assert!(sync.wait_gpu(want, abort, &stop), "moe_signal must signal GPU event even when st.cb is None");
+        drop(step_buf);
+    }
+
+    #[test]
+    fn pin_host_refcounts_duplicate_registrations() {
+        let Some(m) = open_metal() else { return };
+        let page = crate::gguf::sys_page_size();
+        // Allocate page-aligned memory via mmap-like aligned Vec padding.
+        let mut backing = vec![0u8; page * 3];
+        let base = backing.as_ptr() as usize;
+        let aligned_off = (page - (base % page)) % page;
+        let slice = &mut backing[aligned_off..aligned_off + page];
+        slice[0] = 0xAB;
+
+        assert!(m.pin_host(slice).unwrap());
+        let addr1 = m.host_ptr(slice).expect("pinned host_ptr must resolve");
+        assert!(m.pin_host(slice).unwrap());
+        let addr2 = m.host_ptr(slice).expect("re-pinned host_ptr must resolve");
+        assert_eq!(addr1, addr2);
+
+        // First unpin decrements refcount 2 -> 1; mapping must remain live.
+        m.unpin_host(slice);
+        assert_eq!(m.host_ptr(slice), Some(addr1));
+
+        // Second unpin decrements refcount 1 -> 0; mapping is removed and retired cleanly.
+        m.unpin_host(slice);
+        assert_eq!(m.host_ptr(slice), None);
+        m.sync_freed().unwrap();
+    }
+
+    #[test]
+    fn dispatch_compiled_validates_launch_limits() {
+        let Some(m) = open_metal() else { return };
+        m.ensure_builtin("ops").unwrap();
+        let (pipe, _) = m.get_pipeline("ops", "vec_add", &[], 256, 0).unwrap();
+        // Non-multiple of 32 when pipeline promised simd_multiple (256 % 32 == 0)
+        assert!(m.dispatch_compiled(&pipe, &[], [1, 1, 1], [33, 1, 1], 0).is_err());
+        // Exceeding max threadgroup memory (32768 B on Apple Silicon)
+        assert!(m.dispatch_compiled(&pipe, &[], [1, 1, 1], [32, 1, 1], 65536).is_err());
+        // Checked threadgroup size overflow
+        assert!(m.dispatch_compiled(&pipe, &[], [1, 1, 1], [usize::MAX, 2, 1], 0).is_err());
+    }
 }

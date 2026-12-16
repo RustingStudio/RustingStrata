@@ -28,24 +28,8 @@ fn hash16(v: &[u16]) -> u64 {
     h
 }
 
-fn set_kv(k: Option<&str>, v: Option<&str>) {
-    unsafe {
-        match k {
-            Some(s) => std::env::set_var("STRATA_KV_K", s),
-            None => std::env::remove_var("STRATA_KV_K"),
-        }
-        match v {
-            Some(s) => std::env::set_var("STRATA_KV_V", s),
-            None => std::env::remove_var("STRATA_KV_V"),
-        }
-        std::env::remove_var("STRATA_KV");
-        std::env::remove_var("STRATA_KV_Q8");
-    }
-}
-
 fn open_metal(k: &str, v: &str) -> Option<Metal> {
-    set_kv(Some(k), Some(v));
-    match Metal::new(0) {
+    match Metal::new_with_kv(0, None, Some(k), Some(v)) {
         Ok(m) => Some(m),
         Err(e) if format!("{e:#}").contains("no Metal device") => {
             eprintln!("SKIP: no Metal device: {e:#}");
@@ -107,7 +91,7 @@ fn metal_all_7_kv_formats_and_split_kv() {
     // 1. Symmetric legacy formats (f16, q8, q4, q2): exact cache byte identity + prefill vs decode consistency.
     let mut f16_ref = std::collections::HashMap::new();
     for mode in ["f16", "q8", "q4", "q2"] {
-        let Some(m) = open_metal(mode, mode) else { set_kv(None, None); return };
+        let Some(m) = open_metal(mode, mode) else { return };
         for &(ref_mode, nh, nkv, hd, want_kh, want_vh) in LEGACY_CACHE_HASHES.iter().filter(|e| e.0 == mode) {
             let (kc, vc, pf, dec) = run_kv_workload(&m, nh, nkv, hd, t, pos0);
             assert_eq!(hash16(&kc), want_kh, "metal {ref_mode} K cache hash mismatch ({nh},{nkv},{hd})");
@@ -128,7 +112,7 @@ fn metal_all_7_kv_formats_and_split_kv() {
     // 2. Symmetric TurboQuant formats (turbo4, turbo3, turbo2) for hd % 128 == 0.
     let turbo_shapes = [(4usize, 2usize, 128usize), (16, 2, 256), (8, 8, 128)];
     for mode in ["turbo4", "turbo3", "turbo2"] {
-        let Some(m) = open_metal(mode, mode) else { set_kv(None, None); return };
+        let Some(m) = open_metal(mode, mode) else { return };
         for &(nh, nkv, hd) in &turbo_shapes {
             let (_, _, pf, dec) = run_kv_workload(&m, nh, nkv, hd, t, pos0);
             let e_pd = rel_l2(&pf, &dec);
@@ -159,7 +143,7 @@ fn metal_all_7_kv_formats_and_split_kv() {
         ("q8", "turbo4"),
     ];
     for &(km, vm) in &split_pairs {
-        let Some(m) = open_metal(km, vm) else { set_kv(None, None); return };
+        let Some(m) = open_metal(km, vm) else { return };
         let (nh, nkv, hd) = (4, 2, 128);
         let (_, _, pf, dec) = run_kv_workload(&m, nh, nkv, hd, 24, 5);
         let e_pd = rel_l2(&pf, &dec);
@@ -167,7 +151,6 @@ fn metal_all_7_kv_formats_and_split_kv() {
         assert!(e_pd < 5e-4, "metal split K={km} V={vm} prefill vs decode: {e_pd:.2e}");
     }
 
-    set_kv(None, None);
 }
 
 #[test]
@@ -183,7 +166,7 @@ fn metal_kv_rows_matches_single_slot() {
     let slot_pos = [3usize, 7, 1, 12];
 
     for &(km, vm) in &[("f16", "f16"), ("q8", "q4"), ("turbo4", "turbo3")] {
-        let Some(metal) = open_metal(km, vm) else { set_kv(None, None); return };
+        let Some(metal) = open_metal(km, vm) else { return };
         let m: &dyn Backend = &metal;
         assert!(m.kv_rows(), "Metal must advertise kv_rows() == true");
 
@@ -268,5 +251,4 @@ fn metal_kv_rows_matches_single_slot() {
         assert!(err < 1e-5, "metal kv_rows ({km}/{vm}) output mismatch: {err:.2e}");
     }
 
-    set_kv(None, None);
 }
