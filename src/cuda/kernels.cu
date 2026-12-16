@@ -6,7 +6,7 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
-#define TURBO(MODE) MODE >= 4 && MODE < 7
+#define TURBO(MODE) ((MODE) >= 4 && (MODE) < 7)
 
 #if STRATA_HIP
 // AMD: the ISA converts f16 in one instruction, the compiler emits it for these.
