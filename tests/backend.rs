@@ -323,3 +323,30 @@ fn dflash_capture_interleaves_layers_across_tiles() {
         }
     }
 }
+
+// #468: two GPU handles see the same arena. Dropping its first user must leave the other
+// mapping valid, and dropping the last must allow the driver to register the range again.
+#[test]
+fn cuda_arena_registration_is_shared() {
+    let data = vec![37u8; 1 << 20];
+    let p = data.as_ptr() as usize;
+    for (bk, first) in common::backends() {
+        if bk != "cuda" { continue; }
+        let second = first.share().unwrap();
+        let next = first.share().unwrap();
+        let register = |g: &dyn rusting_strata::backend::Backend| g.host_register(p, data.len()).unwrap().unwrap();
+        assert_ne!(register(&*first), 0);
+        let dev = register(&*second);
+        assert_eq!(register(&*second), dev);
+        drop(first);
+        assert!(second.host_is_pinned(&data));
+        let out = second.alloc(data.len()).unwrap();
+        second.dtod(&rusting_strata::backend::Buf::new(dev, data.len(), ()), 0, &out, 0, data.len()).unwrap();
+        assert_eq!(second.get::<u8>(&out, 0, data.len()).unwrap(), data);
+        drop(out);
+        drop(second);
+        assert!(next.pin_host_rw(&data).unwrap(), "the last arena user must unregister it");
+        next.unpin_host(&data);
+        assert_ne!(register(&*next), 0);
+    }
+}
