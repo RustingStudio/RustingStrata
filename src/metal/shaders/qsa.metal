@@ -49,10 +49,11 @@ kernel void qsa_pool_op(
         sx[d] = x * fdiv(1.0f, sqrt(ss / 128.0f + p.eps)) * w[d];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint half_ = p.n_rot >> 1;
-        uint i = (d < half_) ? d : (d - half_);
+        uint half_ = min(p.n_rot, 128u) >> 1u;
+        uint rot_end = 2u * half_;
         float y = sx[d];
-        if (d < p.n_rot) {
+        if (d < rot_end) {
+            uint i = (d < half_) ? d : (d - half_);
             float sn, cs;
             rope_cs(float(4u * b + p.off), float2(p.ts_hi, p.ts_lo), i, sn, cs);
             y = (d < half_)
@@ -222,8 +223,10 @@ kernel void qsa_select_op(
     }
 
     if (p.mw > 0u) {
-        for (uint i = tid; i < p.mw; i += N) mask[mo + i] = 0u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < p.mw; i += N) {
+            atomic_store_explicit(&mask_a[mo + i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 
     uint span = nb - lo;
@@ -255,7 +258,7 @@ kernel void qsa_select_op(
     }
 
     if (p.mw > 0u) {
-        if (tid == 0u) {
+        if (tid == 0u && ((pos + 1u) & 3u) != 0u && (nb >> 5) < p.mw) {
             atomic_fetch_or_explicit(&mask_a[mo + (nb >> 5)], 1u << (nb & 31u), memory_order_relaxed);
         }
     } else {

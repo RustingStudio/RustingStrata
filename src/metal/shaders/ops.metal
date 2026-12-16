@@ -119,7 +119,7 @@ kernel void rms_norm_q(
     }
     float sc = 1.0f / sqrt(block_sum(s, tid, sm) / float(a.n) + a.eps);
 
-    if (a.q_ptr != 0ul) {
+    if (a.q_ptr != 0ul && (a.n & 31u) == 0u) {
         uint simd_id = tid >> 5;
         uint lane = tid & 31u;
         device int8_t* q_out = (device int8_t*)a.q_ptr + uint64_t(r) * uint64_t(a.n);
@@ -150,14 +150,14 @@ kernel void rms_norm_q(
             }
         }
     } else {
-        for (uint i = tid; i + 768u < a.n; i += 1024u) {
+        uint tail = a.n & ~1023u;
+        for (uint i = tid; i < tail; i += 1024u) {
             float v0 = (x[i] * sc) * w[i];
             float v1 = (x[i + 256u] * sc) * w[i + 256u];
             float v2 = (x[i + 512u] * sc) * w[i + 512u];
             float v3 = (x[i + 768u] * sc) * w[i + 768u];
             o[i] = v0; o[i + 256u] = v1; o[i + 512u] = v2; o[i + 768u] = v3;
         }
-        uint tail = (a.n & ~1023u);
         for (uint i = tail + tid; i < a.n; i += 256u) {
             o[i] = (x[i] * sc) * w[i];
         }
@@ -181,7 +181,7 @@ kernel void rms_norm_rope_kv(
     }
     float sc = 1.0f / sqrt(block_sum(s, tid, sm) / float(a.n) + a.eps);
 
-    uint h = a.n_rot / 2u;
+    uint h = min(a.n_rot, a.n) >> 1u;
     bool rows_mode = (a.kvt_ptr != 0ul);
     uint tok = r / a.per;
     float pos = float(rows_mode
@@ -195,16 +195,16 @@ kernel void rms_norm_rope_kv(
         o[i] = av * cs - bv * sn;
         o[i + h] = av * sn + bv * cs;
     }
-    for (uint i = a.n_rot + tid; i < a.n; i += 256u) {
+    for (uint i = 2u * h + tid; i < a.n; i += 256u) {
         o[i] = (x[i] * sc) * w[i];
     }
 
     if (a.kc_ptr != 0ul || (rows_mode && a.v_ptr != 0ul)) {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         const device uint64_t* kvt = (const device uint64_t*)a.kvt_ptr;
-        uint e0 = rows_mode
-            ? (uint(((const device int*)a.step_ptr)[2u * tok]) * a.per + (r % a.per)) * a.n
-            : (uint(((const device int*)a.step_ptr)[0]) * a.per + r) * a.n;
+        uint64_t e0 = rows_mode
+            ? (uint64_t(uint(((const device int*)a.step_ptr)[2u * tok])) * uint64_t(a.per) + uint64_t(r % a.per)) * uint64_t(a.n)
+            : (uint64_t(uint(((const device int*)a.step_ptr)[0])) * uint64_t(a.per) + uint64_t(r)) * uint64_t(a.n);
         device uint16_t* kc = (device uint16_t*)(rows_mode ? kvt[2u * tok] : a.kc_ptr);
         device uint16_t* vc = (device uint16_t*)(rows_mode ? kvt[2u * tok + 1u] : a.vc_ptr);
         const device float* vp = (const device float*)a.v_ptr + uint64_t(r) * uint64_t(a.n);
@@ -245,7 +245,7 @@ kernel void rms_norm_rope_kv(
             float vo = valid ? (tq_v ? tqv[i] : vp[i]) : 0.0f;
             float sk = tq_k ? sqrt(tq_group_reduce(valid ? ko * ko : 0.0f, tid, slot, tq_red)) : 1.0f;
             float sv = tq_v ? sqrt(tq_group_reduce(valid ? vo * vo : 0.0f, tid, slot, tq_red)) : 1.0f;
-            uint ei = e0 + min(i, a.n - 1u);
+            uint64_t ei = e0 + uint64_t(min(i, a.n - 1u));
             kv_put_ex(kc, ei, a.n, ko, sk, valid, FC_K_MODE, tid, slot, tq_red);
             kv_put_ex(vc, ei, a.n, vo, sv, valid, FC_V_MODE, tid, slot, tq_red);
         }
@@ -296,8 +296,9 @@ kernel void rope_pairs(
 {
     device float* x = (device float*)a.x_ptr;
     float pos = float(((const device int*)a.step_ptr)[0] + int(t));
-    uint half_ = a.n_rot / 2u;
-    for (uint i = a.lo + tid; i < a.hi; i += 64u) {
+    uint half_ = min(a.n_rot, a.stride) >> 1u;
+    uint hi = min(a.hi, half_);
+    for (uint i = a.lo + tid; i < hi; i += 64u) {
         float sn, cs;
         rope_cs(pos, float2(a.ts_hi, a.ts_lo), i, sn, cs);
         for (uint hd = 0u; hd < a.per; ++hd) {
@@ -328,7 +329,7 @@ kernel void kv_store(
 {
     uint i = tgid * 256u + tid;
     bool valid = (i < a.total);
-    uint e = uint(((const device int*)a.step_ptr)[0]) * a.n + (valid ? i : (a.total - 1u));
+    uint64_t e = uint64_t(uint(((const device int*)a.step_ptr)[0])) * uint64_t(a.n) + uint64_t(valid ? i : (a.total - 1u));
     float kv = valid ? ((const device float*)a.k_ptr)[i] : 0.0f;
     float vv = valid ? ((const device float*)a.v_ptr)[i] : 0.0f;
 
@@ -435,7 +436,7 @@ kernel void norm_gate_op(
         float g = (a.sig != 0u) ? sigmoid(z[i]) : silu(z[i]);
         o[i] = (o[i] * sc) * w[i] * g;
     }
-    if (a.q_ptr != 0ul) {
+    if (a.q_ptr != 0ul && (a.n & 31u) == 0u) {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         uint simd_id = tid >> 5;
         uint lane = tid & 31u;
@@ -534,17 +535,22 @@ struct ArgmaxArgs {
     uint32_t _pad;
 };
 
-inline void take_max(thread float& b, thread int& bi, float v, int vi) {
-    if (v > b || (v == b && vi < bi)) {
-        b = v; bi = vi;
+inline uint f32_total_key(float x) {
+    uint bits = as_type<uint>(x);
+    return bits ^ (-(bits >> 31u) | 0x80000000u);
+}
+
+inline void take_max(thread uint& bk, thread int& bi, uint vk, int vi, int n) {
+    if (vi < n && (bi == n || vk > bk || (vk == bk && vi < bi))) {
+        bk = vk; bi = vi;
     }
 }
 
-inline void argmax_reduce(thread float& b, thread int& bi) {
+inline void argmax_reduce(thread uint& bk, thread int& bi, int n) {
     for (uint o = 16u; o > 0u; o >>= 1u) {
-        float ov = simd_shuffle_xor(b, o);
+        uint ov = simd_shuffle_xor(bk, o);
         int oi = simd_shuffle_xor(bi, o);
-        take_max(b, bi, ov, oi);
+        take_max(bk, bi, ov, oi, n);
     }
 }
 
@@ -564,36 +570,36 @@ kernel void argmax_rows_op(
 
     int n = int(a.n);
     int bi = n;
-    float b = as_type<float>(0xff800000u);
+    uint bk = 0u;
 
     if (FC_FINAL) {
         if (tid < PARTS) {
             uint64_t pi = 2ul * (uint64_t(r) * PARTS + tid);
-            b = as_type<float>(part[pi]);
+            bk = as_type<uint>(part[pi]);
             bi = part[pi + 1ul];
         }
     } else {
         for (uint i = tgid.x * 256u + tid; i < a.n; i += 256u * PARTS) {
-            float v = x[i];
-            if (v > b || bi == n) { b = v; bi = int(i); }
+            uint vk = f32_total_key(x[i]);
+            if (bi == n || vk > bk) { bk = vk; bi = int(i); }
         }
     }
 
-    argmax_reduce(b, bi);
-    threadgroup float sv[8];
+    argmax_reduce(bk, bi, n);
+    threadgroup uint sv[8];
     threadgroup int si[8];
-    if (lane == 0u) { sv[w] = b; si[w] = bi; }
+    if (lane == 0u) { sv[w] = bk; si[w] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (w == 0u) {
-        b = (lane < 8u) ? sv[lane] : as_type<float>(0xff800000u);
+        bk = (lane < 8u) ? sv[lane] : 0u;
         bi = (lane < 8u) ? si[lane] : n;
-        argmax_reduce(b, bi);
+        argmax_reduce(bk, bi, n);
         if (lane == 0u) {
             if (FC_FINAL) {
                 o[r] = bi;
             } else {
                 uint64_t pi = 2ul * (uint64_t(r) * PARTS + tgid.x);
-                part[pi] = as_type<int>(b);
+                part[pi] = as_type<int>(bk);
                 part[pi + 1ul] = bi;
             }
         }

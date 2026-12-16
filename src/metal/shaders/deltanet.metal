@@ -142,13 +142,13 @@ inline void deltanet_impl(
     if (j >= p.dv) return;
 
     const device float* Y = (const device float*)y_addr;
-    const device float4* Y4 = (const device float4*)Y;
     device float4* SS4 = (device float4*)s_addr;
     const device float* BT = (const device float*)bt_addr;
     const device float* GG = (const device float*)g_addr;
     device float* OO = (device float*)o_addr;
     device float4* SNAP4 = (device float4*)p.snap_ptr;
     bool need_q = (o_addr != 0ul);
+    bool y_base_aligned = ((y_addr & 15ul) == 0ul);
     float dtb_v = (p.dtb_ptr != 0ul) ? ((const device float*)p.dtb_ptr)[vh] : 0.0f;
     float ga_v  = (p.dtb_ptr != 0ul) ? ((const device float*)p.ga_ptr)[vh] : 1.0f;
 
@@ -160,12 +160,16 @@ inline void deltanet_impl(
     }
 
     uint stride = (p.snap_stride > 0u) ? p.snap_stride : 1u;
-    uint k_off4 = (p.nk * DK + kh * DK) >> 2;
-    uint q_off4 = (kh * DK) >> 2;
-    uint v_off  = 2u * p.nk * DK + vh * p.dv + j;
+    uint k_off = p.nk * DK + kh * DK;
+    uint q_off = kh * DK;
+    uint v_off = 2u * p.nk * DK + vh * p.dv + j;
     for (uint tok = 0u; tok < p.t; ++tok) {
-        uint yt = tok * p.ych;
-        uint yt4 = yt >> 2;
+        uint64_t yt = uint64_t(tok) * uint64_t(p.ych);
+        bool y_aligned = y_base_aligned && ((uint(yt) & 3u) == 0u);
+        const device float* Yk = Y + yt + uint64_t(k_off);
+        const device float* Yq = Y + yt + uint64_t(q_off);
+        const device float4* Yk4 = (const device float4*)Yk;
+        const device float4* Yq4 = (const device float4*)Yq;
         float g = GG[tok * p.nv + vh];
         float bt = BT[tok * p.nv + vh];
         if (p.dtb_ptr != 0ul) {
@@ -173,13 +177,21 @@ inline void deltanet_impl(
             bt = sigmoid(bt);
         }
         float decay = expf_(g);
-        float vt = Y[yt + v_off];
+        float vt = Y[yt + uint64_t(v_off)];
 
         float sk = 0.0f;
-        for (uint i = 0u; i < NC; ++i) {
-            float4 st = r4[i] * decay;
-            r4[i] = st;
-            sk += dot(st, Y4[yt4 + k_off4 + s + L * i]);
+        if (y_aligned) {
+            for (uint i = 0u; i < NC; ++i) {
+                float4 st = r4[i] * decay;
+                r4[i] = st;
+                sk += dot(st, Yk4[s + L * i]);
+            }
+        } else {
+            for (uint i = 0u; i < NC; ++i) {
+                float4 st = r4[i] * decay;
+                r4[i] = st;
+                sk += dot(st, float4(*(const device packed_float4*)(Yk + 4u * (s + L * i))));
+            }
         }
         for (uint off = L >> 1; off > 0u; off >>= 1) {
             sk += simd_shuffle_xor(sk, off);
@@ -188,10 +200,19 @@ inline void deltanet_impl(
 
         if (need_q) {
             float oq = 0.0f;
-            for (uint i = 0u; i < NC; ++i) {
-                float4 st = fma(d, Y4[yt4 + k_off4 + s + L * i], r4[i]);
-                r4[i] = st;
-                oq += dot(st, Y4[yt4 + q_off4 + s + L * i]);
+            if (y_aligned) {
+                for (uint i = 0u; i < NC; ++i) {
+                    float4 st = fma(d, Yk4[s + L * i], r4[i]);
+                    r4[i] = st;
+                    oq += dot(st, Yq4[s + L * i]);
+                }
+            } else {
+                for (uint i = 0u; i < NC; ++i) {
+                    uint off = 4u * (s + L * i);
+                    float4 st = fma(d, float4(*(const device packed_float4*)(Yk + off)), r4[i]);
+                    r4[i] = st;
+                    oq += dot(st, float4(*(const device packed_float4*)(Yq + off)));
+                }
             }
             for (uint off = L >> 1; off > 0u; off >>= 1) {
                 oq += simd_shuffle_xor(oq, off);
@@ -200,8 +221,14 @@ inline void deltanet_impl(
                 OO[tok * p.nv * p.dv + vh * p.dv + j] = oq * p.scale;
             }
         } else {
-            for (uint i = 0u; i < NC; ++i) {
-                r4[i] = fma(d, Y4[yt4 + k_off4 + s + L * i], r4[i]);
+            if (y_aligned) {
+                for (uint i = 0u; i < NC; ++i) {
+                    r4[i] = fma(d, Yk4[s + L * i], r4[i]);
+                }
+            } else {
+                for (uint i = 0u; i < NC; ++i) {
+                    r4[i] = fma(d, float4(*(const device packed_float4*)(Yk + 4u * (s + L * i))), r4[i]);
+                }
             }
         }
 
