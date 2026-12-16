@@ -256,10 +256,10 @@ struct Engine {
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
     /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
@@ -302,13 +302,13 @@ struct Engine {
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
-    let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    let valid = |x: &str| matches!(x, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
     if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
-    else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+    else { Err(format!("unsupported --kv {s} (f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
-    let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
         // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
@@ -347,10 +347,10 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
     /// K cache type, as `--k` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
     k: Option<String>,
     /// V cache type, as `--v` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// The GGUF with the n-gram table, or the shard that is in another folder, as `--ple` of the other commands.
     #[arg(long)]
@@ -867,7 +867,7 @@ impl Engine {
         if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
-            e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
+            e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q5, q4, q2 or turbo4")?.into();
             (e.k, e.v) = (None, None);
         }
         if !v["status_interval"].is_null() {

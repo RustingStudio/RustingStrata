@@ -31,7 +31,7 @@ void main() {
         tq[t] = t < p.w ? v : 0.0;
         barrier();
         uint mode = p.which == 0u ? KV_MODE : VKV_MODE;
-        if (mode >= 4u) {
+        if (mode >= 4u && mode < 7u) {
             if (p.w == 128u && t < 32u) {
                 vec4 a = vec4(tq[4u * t], tq[4u * t + 1u], tq[4u * t + 2u], tq[4u * t + 3u]);
                 a = tq_wht4(a, t, false);
@@ -46,6 +46,6 @@ void main() {
         // All 128 invocations call the store so every WHT group's reduction slots are written, even at w = 64.
         uint dst_pos = (dst_at0 + tok) % p.dst_ring;
         uint dat = (dst_pos * rows + row) * p.w + t;
-        kv_put_tq_which(p.dst, dat, p.w, mode >= 4u ? tq[t] : v, sqrt_(ss) * f, t < p.w, p.which);
+        kv_put_tq_which(p.dst, dat, p.w, mode >= 4u && mode < 7u ? tq[t] : v, sqrt_(ss) * f, t < p.w, p.which);
     }
 }

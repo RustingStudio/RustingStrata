@@ -116,7 +116,8 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: usize) {
         set_kv_mode(mode);
         match rusting_strata::vulkan::Vk::new(0) {
             Ok(v) => Some(v),
-            Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); None }
+            // A mode Vulkan refuses on purpose (the turbo modes) skips the Vulkan pair like no device does.
+            Err(e) if format!("{e}") == "Vulkan init" || format!("{e}").contains("not ready on Vulkan") => { eprintln!("SKIP: vulkan: {e:#}"); None }
             Err(e) => panic!("{e:#}"),
         }
     };
@@ -198,6 +199,14 @@ fn q4_kv_attention_matches_f16() { assert_quant_kv("q4", 0.08, 18); }
 /// `--kv q2`: 2-bit affine KV cache (`kv_words(64) == 12`, 5.33x smaller than f16 for 512K-1M ctx).
 #[test]
 fn q2_kv_attention_matches_f16() { assert_quant_kv("q2", 0.35, 12); }
+
+/// `--kv q5`: Q5_0 KV cache on Vulkan and CUDA: a 32-value block of one f16 scale and 5-bit codes
+/// (`kv_words(64) == 22`), decode/prefill stay within the q5 quantization error against f16, prefill matches decode,
+/// and batched decode is bit-identical to single-token decode. The bound is q4's margin: q5's 5-bit codes are
+/// twice as fine (Vulkan measures 1.6-2.2e-2 vs f16, q4 3.7-4.8e-2), so the true error sits well under it
+/// (tighten once measured on CUDA hardware).
+#[test]
+fn q5_kv_attention_matches_f16() { assert_quant_kv("q5", 0.08, 22); }
 
 /// `serve --parallel` with `--kv q8`: the three slots each get a q8_0-sized KV cache, and one batched decode forward
 /// over all of them gives the same logits, bit for bit, as decoding each slot alone. The per-slot `kc`/`vc` are

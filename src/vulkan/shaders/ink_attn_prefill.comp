@@ -11,8 +11,8 @@ layout(constant_id = 1) const uint PER = 4;  // head_dim / 32
 // When kc_new != 0 and kp >= pos (SWA chunk prefill without overwriting history < pos), reads kp - pos from kc_new/vc_new.
 // One warp per query token (4 queries per workgroup x, head h = workgroup y).
 // The legacy cache keeps main's lane + 32*j layout; a turbo half uses the contiguous WHT layout.
-uint kidx(uint j, uint lane) { if (K_MODE >= 4u) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u); return lane + 32u * j; }
-uint vidx(uint j, uint lane) { if (V_MODE >= 4u) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u); return lane + 32u * j; }
+uint kidx(uint j, uint lane) { if (TURBO(K_MODE)) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u); return lane + 32u * j; }
+uint vidx(uint j, uint lane) { if (TURBO(V_MODE)) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u); return lane + 32u * j; }
 void main() {
     uint t = gl_WorkGroupID.x * 4u + WARP, h = gl_WorkGroupID.y, lane = LANE;
     if (t >= p.nt) return;
