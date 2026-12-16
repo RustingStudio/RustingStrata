@@ -2031,17 +2031,29 @@ impl Backend for Gpu {
 
     fn copy_beside_overlaps(&self) -> bool { true }
 
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
         self.copy_independent(f)
     }
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.in_copy.store(true, Relaxed);
+        struct Off<'a>(&'a AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
+        let prev = self.in_copy.swap(true, Relaxed);
+        let _off = Off(&self.in_copy, prev);
         let r = f();
-        self.in_copy.store(false, Relaxed);
         *self.copy_ev.lock().unwrap() = Some(self.copy.record_event(None)?);
         r
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        self.wait_mark(&self.copy, main_mark)
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {

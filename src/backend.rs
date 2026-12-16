@@ -189,6 +189,37 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub(crate) fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -317,9 +348,17 @@ pub trait Backend: Send {
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Whether `copy_beside` puts its copies on a queue of their own, beside the ops queued after them.
     fn copy_beside_overlaps(&self) -> bool { false }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
+    /// Enable the copy path for asynchronous weight streaming on this model-owned backend.
+    fn enable_stream_copy(&self) {}
     /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
-    /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Ops after this see the copies of the last `copy_beside` or `copy_independent` (GPU-side wait where
+    /// supported, without stalling the CPU).
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Inside `copy_beside`: a mark after the copies queued so far, for `copy_wait`.
     fn copy_mark(&self) -> anyhow::Result<usize> { Ok(0) }

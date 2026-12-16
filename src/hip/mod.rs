@@ -86,6 +86,7 @@ pub struct Gpu {
     /// and re-record the slot at an earlier point than the copies.
     copyq: ffi::Stream,
     copying: std::sync::atomic::AtomicBool,
+    stream_copy: std::sync::atomic::AtomicBool,
     copy_ev: Event,
     copy_pending: std::sync::atomic::AtomicBool,
     /// `copy_mark`'s events, a ring of their own: only `copyq` records them, one per staged group of a layer, and
@@ -626,7 +627,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copyq, copying: Default::default(), stream_copy: Default::default(), copy_ev, copy_pending: Default::default(), copy_marks, next_copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, gather_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)),
                  q6r: Mutex::new((q6r, None)) })
@@ -723,13 +724,22 @@ impl Gpu {
         self.use_dev();
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
-        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging). Only bypass the ring when
+        // `src` lies wholly inside a registered range or wholly outside every one (a straddling slice can be rejected
+        // by hipMemcpyAsync; see PR #339).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        let pins = self.pinned.read().unwrap();
+        let (fully_in, touches) = (
+            pins.iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b),
+            pins.iter().any(|&(a, b, _, _)| s0 < b && a < s1),
+        );
+        if fully_in || (src.len() < RING_MIN && !touches) {
+            drop(pins);
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
         }
+        drop(pins);
         let mut g = self.staging.lock().unwrap();
         for (i, c) in src.chunks(RING).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
@@ -1516,10 +1526,22 @@ impl Backend for Gpu {
 
     fn copy_beside_overlaps(&self) -> bool { *STAGE_EARLY }
 
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
+    fn enable_stream_copy(&self) {
+        self.stream_copy.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        self.wait_mark(self.copyq, main_mark)
+    }
+
     /// `STRATA_STAGE_EARLY`: the copies of `f` on `copyq`, after the kernels queued so far and beside those queued
     /// after, until `copy_join`. Unset: `f` as is, on the kernels' stream.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return f() }
+        if !*STAGE_EARLY && !self.stream_copy.load(std::sync::atomic::Ordering::Relaxed) { return f() }
         let start = self.mark(self.stream)?;
         self.wait_mark(self.copyq, start)?;
         self.copy_independent(f)
@@ -1527,7 +1549,7 @@ impl Backend for Gpu {
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !*STAGE_EARLY { return f() }
+        if !*STAGE_EARLY && !self.stream_copy.load(std::sync::atomic::Ordering::Relaxed) { return f() }
         self.use_dev();
         let prev = self.copying.swap(true, Relaxed);
         let r = f();
