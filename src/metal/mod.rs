@@ -1027,6 +1027,10 @@ impl Backend for Metal {
         true
     }
 
+    fn supports_lora_rows_subset(&self) -> bool {
+        true
+    }
+
     fn lora_rows(
         &self,
         a: u64,
@@ -1046,7 +1050,31 @@ impl Backend for Metal {
         group: usize,
         y: u64,
     ) -> anyhow::Result<()> {
-        if rows == 0 || rank == 0 || ne == 0 {
+        self.lora_rows_subset(a, b, rank, n, ne, nexp, x, xq, rows, ids, gate, wts, mult, tmp, group, 0, ne, y)
+    }
+
+    fn lora_rows_subset(
+        &self,
+        a: u64,
+        b: u64,
+        rank: usize,
+        n: usize,
+        b_rows: usize,
+        nexp: usize,
+        x: u64,
+        xq: u64,
+        rows: usize,
+        ids: u64,
+        gate: u64,
+        wts: u64,
+        mult: f32,
+        tmp: u64,
+        group: usize,
+        row_ids: u64,
+        n_out: usize,
+        y: u64,
+    ) -> anyhow::Result<()> {
+        if rows == 0 || rank == 0 || n_out == 0 {
             return Ok(());
         }
         #[repr(C)]
@@ -1086,12 +1114,13 @@ impl Backend for Metal {
             wts_ptr: u64,
             tmp_ptr: u64,
             y_ptr: u64,
+            row_ids_ptr: u64,
             rank: u32,
             ne: u32,
+            b_rows: u32,
             nexp: u32,
             group: u32,
             mult: f32,
-            _pad: u32,
         }
         let b_args = LoraBArgs {
             b_ptr: b,
@@ -1100,14 +1129,15 @@ impl Backend for Metal {
             wts_ptr: wts,
             tmp_ptr: tmp,
             y_ptr: y,
+            row_ids_ptr: row_ids,
             rank: rank as u32,
-            ne: ne as u32,
+            ne: n_out as u32,
+            b_rows: b_rows as u32,
             nexp: nexp as u32,
             group: group as u32,
             mult,
-            _pad: 0,
         };
-        self.dispatch_builtin("ops", "lora_b_op", &[], struct_bytes(&b_args), [rows / group, ne.div_ceil(256), 1], [256, 1, 1], 0)
+        self.dispatch_builtin("ops", "lora_b_op", &[], struct_bytes(&b_args), [rows / group, n_out.div_ceil(256), 1], [256, 1, 1], 0)
     }
 
     fn stalled(&self) -> bool {
