@@ -14,7 +14,7 @@ fn main() -> anyhow::Result<()> {
 mod macos {
     use half::f16;
     use memmap2::{Mmap, MmapMut};
-    use rusting_strata::backend::{Backend, WeightUse};
+    use rusting_strata::backend::{Backend, Buf, WeightUse};
     use rusting_strata::gguf::sys_page_size;
     use rusting_strata::memory::{available_ram, total_ram};
     use rusting_strata::metal::pipeline::MetalConst;
@@ -23,6 +23,47 @@ mod macos {
     use rusting_strata::weights::Tensor;
     use std::io::Write;
     use std::time::{Duration, Instant};
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn create_exclusive_temp_file(prefix: &str) -> anyhow::Result<(TempFileGuard, std::fs::File)> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(seq);
+            let rnd = h.finish();
+            let path = dir.join(format!("{prefix}_{pid}_{ts}_{seq}_{rnd:016x}.bin"));
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => return Ok((TempFileGuard(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("failed to create unique temporary file in {}", dir.display())
+    }
 
     const PROBE_MSL: &str = r#"
 #include <metal_stdlib>
@@ -751,33 +792,28 @@ kernel void gemv_q4_k_f32_coal_split(
             }
 
             // (b) File read-only mmap with trailing partial page
-            let tmp_path = std::env::temp_dir().join(format!("strata_metal_nocopy_{}.bin", std::process::id()));
             let file_len: usize = 128 * 1024 + 512;
             {
-                let mut f = std::fs::File::create(&tmp_path)?;
+                let (_tmp_guard, mut f) = create_exclusive_temp_file("strata_metal_nocopy")?;
                 let data: Vec<u8> = (0..file_len).map(|i| ((i * 7 + 3) & 0x7F) as u8).collect();
                 f.write_all(&data)?;
                 f.sync_all()?;
+                let ro_map = unsafe { Mmap::map(&f)? };
+                let ro_slice: &[u8] = &ro_map;
+                let pinned_ro = m.pin_host(ro_slice)?;
+                let ro_gpu = m.host_ptr(ro_slice);
+                if pinned_ro && ro_gpu.is_some() {
+                    let out = m.alloc(4)?;
+                    let args = NoCopyArgs { src_ptr: ro_gpu.unwrap(), out_ptr: out.addr(), n_u32: file_len as u32, _pad: 0 };
+                    m.dispatch_compiled(&p_nc, struct_bytes(&args), [file_len.div_ceil(64), 1, 1], [64, 1, 1], 0)?;
+                    let got = (&m as &dyn Backend).get::<u32>(&out, 0, 1)?[0];
+                    let want: u32 = ro_slice.iter().map(|&b| u32::from(b)).sum();
+                    println!("  read-only file Mmap ({file_len} B): pinned={pinned_ro}, gpu_sum={got}, host_sum={want}, match={}", got == want);
+                    m.unpin_host(ro_slice);
+                } else {
+                    println!("  read-only file Mmap ({file_len} B): pinned={pinned_ro}, host_ptr={ro_gpu:?} (fallback required)");
+                }
             }
-            let f = std::fs::File::open(&tmp_path)?;
-            let ro_map = unsafe { Mmap::map(&f)? };
-            let ro_slice: &[u8] = &ro_map;
-            let pinned_ro = m.pin_host(ro_slice)?;
-            let ro_gpu = m.host_ptr(ro_slice);
-            if pinned_ro && ro_gpu.is_some() {
-                let out = m.alloc(4)?;
-                let args = NoCopyArgs { src_ptr: ro_gpu.unwrap(), out_ptr: out.addr(), n_u32: file_len as u32, _pad: 0 };
-                m.dispatch_compiled(&p_nc, struct_bytes(&args), [file_len.div_ceil(64), 1, 1], [64, 1, 1], 0)?;
-                let got = (&m as &dyn Backend).get::<u32>(&out, 0, 1)?[0];
-                let want: u32 = ro_slice.iter().map(|&b| u32::from(b)).sum();
-                println!("  read-only file Mmap ({file_len} B): pinned={pinned_ro}, gpu_sum={got}, host_sum={want}, match={}", got == want);
-                m.unpin_host(ro_slice);
-            } else {
-                println!("  read-only file Mmap ({file_len} B): pinned={pinned_ro}, host_ptr={ro_gpu:?} (fallback required)");
-            }
-            drop(ro_map);
-            drop(f);
-            let _ = std::fs::remove_file(&tmp_path);
             assert!(anon_ok, "anon MmapMut NoCopy failed");
         }
 
@@ -1002,6 +1038,8 @@ kernel void gemv_q4_k_f32_coal_split(
                 med_a as f64 / 1e3, gbs_a, 100.0 * gbs_a / stream_gbs);
 
             // Benchmark direct FP32 variants (measured inside batch to isolate kernel bandwidth without artificial barriers)
+            // Distinct output buffer per concurrent dispatch so unordered dispatches never alias output writes.
+            let hot_by: Vec<Buf> = (0..8).map(|_| m.alloc(rows * 4)).collect::<anyhow::Result<_>>()?;
             for &(label, pipe, grid_x, tpg) in &[
                 ("FP32 (tg=64  r1 u2)", &p_f32_64_r1, rows.div_ceil(2), 64usize),
                 ("FP32 (tg=128 r1 u4)", &p_f32_128_r1, rows.div_ceil(4), 128),
@@ -1023,13 +1061,14 @@ kernel void gemv_q4_k_f32_coal_split(
                 let mut b_gpu = Vec::new();
                 for rep in 0..25 {
                     m.batch(&mut || {
-                        for _ in 0..8 {
-                            m.dispatch_compiled(pipe, struct_bytes(&args_b), grid, [tpg, 1, 1], 0)?;
+                        for y_buf in &hot_by {
+                            let args_i = GemvArgs { y_ptr: y_buf.addr(), ..args_b };
+                            m.dispatch_compiled(pipe, struct_bytes(&args_i), grid, [tpg, 1, 1], 0)?;
                         }
                         Ok(())
                     })?;
                     let dt = m.sync_timed()?.unwrap();
-                    if rep >= 5 { b_gpu.push(dt.as_nanos() / 8); }
+                    if rep >= 5 { b_gpu.push(dt.as_nanos() / hot_by.len() as u128); }
                 }
                 let med_b = median_ns(b_gpu);
                 let gbs_b = w_bytes.len() as f64 / med_b as f64;
@@ -1037,6 +1076,7 @@ kernel void gemv_q4_k_f32_coal_split(
                 println!("    [Hot-SLC batch]  {label}: {:.2} us/op, W-eff={:.2} GB/s ({:.1}% of stream), total={:.2} GB/s",
                     med_b as f64 / 1e3, gbs_b, 100.0 * gbs_b / stream_gbs, tot_gbs_b);
             }
+            drop(hot_by);
 
             // Cold-DRAM Ring (>= 80 MiB across distinct buffers so every op misses ~24 MiB SLC)
             let ring_slots = (80usize << 20).div_ceil(w_bytes.len()).max(3);
@@ -1094,10 +1134,13 @@ kernel void gemv_q4_k_f32_coal_split(
                     let dt = m.sync_timed()?.unwrap();
                     if rep >= 4 { cold_bar_ns.push(dt.as_nanos() / ring_ops as u128); }
                 }
+                // Cap each unordered batch to `ring_slots` so every concurrent dispatch reads a distinct
+                // Cold-DRAM weight slot and writes a distinct output slot (no write-write hazard).
+                let bat_ops = ring_slots;
                 let mut cold_bat_ns = Vec::new();
                 for rep in 0..16 {
                     m.batch(&mut || {
-                        for _ in 0..ring_ops {
+                        for _ in 0..bat_ops {
                             let s = ring_idx % ring_slots;
                             ring_idx += 1;
                             let b_s = GemvArgs { w_ptr: ring_bw[s].addr(), x_ptr: bx.addr(), y_ptr: ring_by[s].addr(), rows: rows as u32, cols: cols as u32 };
@@ -1106,7 +1149,7 @@ kernel void gemv_q4_k_f32_coal_split(
                         Ok(())
                     })?;
                     let dt = m.sync_timed()?.unwrap();
-                    if rep >= 4 { cold_bat_ns.push(dt.as_nanos() / ring_ops as u128); }
+                    if rep >= 4 { cold_bat_ns.push(dt.as_nanos() / bat_ops as u128); }
                 }
                 let med_bar = median_ns(cold_bar_ns);
                 let med_bat = median_ns(cold_bat_ns);

@@ -179,18 +179,17 @@ kernel void stream_read_u4(
             GgmlType::Q4_0,
         ];
         println!("\n[2] Cold-DRAM Ring GEMV Across Core Formats (Q8_32 XQ=1 vs F32 XQ=0)");
-        for &mode_xq in &["1", "0"] {
-            unsafe { std::env::set_var("STRATA_METAL_XQ", mode_xq) };
-            let m = Metal::new(0)?;
-            let mode_name = if mode_xq == "1" { "Q8_32 (XQ=1)" } else { "F32 (XQ=0)" };
+        for &force_xq in &[true, false] {
+            let m = Metal::new_with_xq(0, force_xq)?;
+            let mode_name = if force_xq { "Q8_32 (XQ=1)" } else { "F32 (XQ=0)" };
             println!("\n  --- {mode_name} ---");
             for &(rows, cols) in &[(4096usize, 4096usize), (14336usize, 4096usize)] {
                 let x = make_x(cols);
                 let bx = m.alloc(cols * 4)?;
                 (&m as &dyn Backend).put(&x, &bx, 0)?;
                 for &ty in &types {
-                    if mode_xq == "0" && ty.float_x() {
-                        continue; // float types read F32 directly regardless of STRATA_METAL_XQ
+                    if !force_xq && ty.float_x() {
+                        continue; // float types read F32 directly regardless of force_xq
                     }
                     let w_bytes = make_synth_weights(ty, rows, cols);
                     let w_mib = w_bytes.len() as f64 / 1048576.0;
@@ -207,7 +206,7 @@ kernel void stream_read_u4(
                     // Verify accuracy against CPU reference on slot 0
                     let t_ref = Tensor { ty, rows, cols, data: &w_bytes, scale: 1.0 };
                     let mut want = vec![0f32; rows];
-                    let x_ref = if !ty.float_x() && mode_xq == "1" { as_seen_q8_32(&x) } else { x.clone() };
+                    let x_ref = if !ty.float_x() && force_xq { as_seen_q8_32(&x) } else { x.clone() };
                     t_ref.matvec(&x_ref, &mut want);
                     (&m as &dyn Backend).gemv(&ring_w[0], bx.addr(), ring_y[0].addr())?;
                     let got = (&m as &dyn Backend).get::<f32>(&ring_y[0], 0, rows)?;
@@ -226,10 +225,13 @@ kernel void stream_read_u4(
                         let dt = m.sync_timed()?.unwrap();
                         if rep >= 4 { bar_ns.push(dt.as_nanos() / ring_ops as u128); }
                     }
+                    // Cap each unordered batch to `ring_slots` so every concurrent dispatch reads a distinct
+                    // Cold-DRAM weight slot and writes a distinct output slot (no write-write hazard).
+                    let bat_ops = ring_slots;
                     let mut bat_ns = Vec::new();
                     for rep in 0..14 {
                         (&m as &dyn Backend).batch(&mut || {
-                            for _ in 0..ring_ops {
+                            for _ in 0..bat_ops {
                                 let s = idx % ring_slots;
                                 idx += 1;
                                 (&m as &dyn Backend).gemv(&ring_w[s], bx.addr(), ring_y[s].addr())?;
@@ -237,7 +239,7 @@ kernel void stream_read_u4(
                             Ok(())
                         })?;
                         let dt = m.sync_timed()?.unwrap();
-                        if rep >= 4 { bat_ns.push(dt.as_nanos() / ring_ops as u128); }
+                        if rep >= 4 { bat_ns.push(dt.as_nanos() / bat_ops as u128); }
                     }
                     let med_bar = median_ns(bar_ns);
                     let med_bat = median_ns(bat_ns);
@@ -255,7 +257,6 @@ kernel void stream_read_u4(
                 }
             }
         }
-        unsafe { std::env::remove_var("STRATA_METAL_XQ") };
         Ok(())
     }
 
