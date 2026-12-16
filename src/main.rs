@@ -812,6 +812,9 @@ impl Engine {
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
+        // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
+        // and compiling its kernels just to look for a calibration file.
+        if arch == "deepseek41" && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
         let Some(&d) = self.device.first() else { return };

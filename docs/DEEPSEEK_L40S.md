@@ -4,16 +4,16 @@ Not yet measured on L40S. The settings follow from the code and from the synthet
 (`tests/deepseek_synthetic.rs`, run on one RTX 3060 listed twice). Measure on the real host before you trust them, and
 add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
 
-## Recommended command
+## Starting configuration
 
 ```bash
-M=/models/DeepSeek-V4.1-Flash.gguf          # the first shard of a split GGUF also works
-rustingstrata serve --model $M --gpu --device 0,1 --threads <physical cores> --addr 0.0.0.0:8080
+M=/models/DeepSeek-V4.1-Flash-1214.gguf  # for a split GGUF use the first shard
+rustingstrata serve --model "$M" --gpu --device 0,1 --addr 127.0.0.1:18236
 ```
 
 ```bash
 # quick speed check with the per-token profile
-STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512,4096 --tg 128
+STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --pp 512,4096 --tg 128 --reps 3
 ```
 
 What the model supports is in [MODELS.md](MODELS.md). All flags are in [USAGE.md](USAGE.md).
@@ -27,16 +27,20 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 | `--gpu` | on | DeepSeek uses the GPU with or without this flag. |
 | `STRATA_DS_GPU` | `1` | `0` runs everything on the CPU, which is slow. |
 | `--device 0,1` (`STRATA_DS_DEVICES`) | every CUDA device | The GPUs to use. |
-| `--threads N` | one per physical core | CPU threads. The CPU computes the experts that miss VRAM. |
+| `--threads N` | one per physical core | CPU threads for host work, including a share of the experts that miss VRAM. |
 | `--ctx N` (`STRATA_DS_CTX`) | the trained context | Prompt plus reply limit in tokens. |
 | `STRATA_DS_GPU_FRACTION` | `0.95`, or `0.8` on a card with less than 8 GB free | Share of free VRAM for the weight budget. |
 | `STRATA_DS_GPU_EXPERTS` | unset | The weight budget in GB, split between the GPUs in proportion to their free VRAM. |
-| `STRATA_DS_ROOM_GB` | free VRAM less the expert cache and 768 MB | GB of plain weights a GPU takes before the layers move on to the next GPU. |
+| `STRATA_DS_ROOM_GB` | automatic whole-layer split | GB of plain weights a GPU takes before the layers move on to the next GPU. |
 | `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
 | `STRATA_DS_CPU_SHARE` | adapts per layer | Share of the VRAM misses that the CPU computes, 0 to 1. Set it only to test a fixed split. |
 
-- To balance the two cards, set `STRATA_DS_ROOM_GB` to about half of the plain-weight total. A layer's plain weights
-  and its attention stay on one GPU.
+- Start with automatic placement. DeepSeek divides whole layers in proportion to the weight budgets.
+  Once the plain weights are loaded, it divides the routed layers by remaining cache space and prefers
+  the card holding each layer's shared expert. An expert can spill to another card if its preferred card fills.
+- The 1214 Engram table stays in host memory. Include it when sizing RAM. Once the model fits in RAM
+  and preload has queued its reads, DeepSeek skips per-expert readahead. Leave preload on automatic
+  for a machine that also runs other workloads.
 - `STRATA_DS_CHUNK`: a larger chunk gives each routed expert more tokens per weight read. With 384 experts and 6 used,
   512 gives each expert about 8 tokens. 2048 gives about 32, if the scratch memory fits.
 
@@ -45,15 +49,15 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 - The log has a `cuda device N: ...` line for each GPU.
 - `STRATA_DS_PROF=1` prints one line per forward pass: the time in `experts` and `attn`, `gpu-round-trips`,
   `vram-expert-lookups hit` and `miss`, and `disk_read_MB`.
-- With 1 TB of RAM the page cache holds the whole GGUF. Experts that miss VRAM are then read from RAM, not from disk.
+- Compare cold and warm runs separately. Check whether disk reads fall after warmup and how many expert uploads each card still needs.
 - `gpu-round-trips` counts the host-device synchronizations per token. Each one waits for the GPU, so fewer is better.
-  The count grows with the layer count. The synthetic 2-layer model reports 11 per decoded token on one GPU and 14
-  with the layers split over two device entries.
+  Compare device 0 alone with devices 0,1 using the same prompt length, context, thread count and GGUF.
+  Record per-device uploads and hits alongside prompt and decode speeds. Running two device entries on one card
+  tests placement and output, but cannot measure scaling across physical cards.
 
 ## CPU threads
 
-The experts that miss VRAM run on the CPU. On this host the CPU sets much of the decode speed, and most of the prefill
-speed when the expert cache is small. Time the CPU expert kernels on the serving host:
+The CPU and GPU can share cache misses. Time the CPU expert kernels on the serving host before tuning the split.
 
 ```bash
 cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <threads> 8
