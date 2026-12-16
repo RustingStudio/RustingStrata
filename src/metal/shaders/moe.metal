@@ -133,6 +133,7 @@ struct MoeRouteArgs {
     uint h_off;
     uint t_cnt;
     uint use_sigmoid;
+    uint write_flag;
 };
 
 template <uint R>
@@ -189,6 +190,13 @@ inline void moe_route_impl(
     if (tid == 0u) {
         atomic_exchange_explicit(&mb_a[1], a.t_cnt, memory_order_relaxed);
         atomic_exchange_explicit(&mb_a[8], 0u, memory_order_relaxed);
+    }
+    if (a.write_flag != 0u) {
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint flag_idx = (tg_miss != 0u) ? 0u : 2u;
+            atomic_exchange_explicit(&mb_a[flag_idx], uint(step[1]), memory_order_relaxed);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Metal command encoding, explicit `MTLBarrierScopeBuffers`, `Vec<RecordedOp>` graph replay,
 //! `MTLSharedEvent` timeline synchronization, and command-buffer submission tracking.
 
+use crate::backend::MoeSync;
 use crate::metal::pipeline::CompiledPipeline;
 use crate::metal::residency::{ResidencyManager, SendSync};
 use anyhow::ensure;
@@ -14,10 +15,104 @@ use objc2_metal::{
 };
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+
+/// Per-`CpuWorker` async GPU<->CPU `MTLSharedEvent` synchronization pair for partial-resident MoE.
+pub(crate) struct MetalMoeSync {
+    pub(crate) gpu_ev: SendSync<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    pub(crate) cpu_ev: SendSync<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    pub(crate) mb_start: u64,
+    pub(crate) mb_end: u64,
+    detached: AtomicBool,
+}
+
+impl MetalMoeSync {
+    pub(crate) fn new(device: &ProtocolObject<dyn MTLDevice>, mb_addr: u64, bytes: usize) -> anyhow::Result<Self> {
+        let gpu_ev = device
+            .newSharedEvent()
+            .ok_or_else(|| anyhow::anyhow!("metal: failed to create MoE GPU MTLSharedEvent"))?;
+        let cpu_ev = device
+            .newSharedEvent()
+            .ok_or_else(|| anyhow::anyhow!("metal: failed to create MoE CPU MTLSharedEvent"))?;
+        gpu_ev.setSignaledValue(0);
+        cpu_ev.setSignaledValue(0);
+        Ok(Self {
+            gpu_ev: SendSync(gpu_ev),
+            cpu_ev: SendSync(cpu_ev),
+            mb_start: mb_addr,
+            mb_end: mb_addr.saturating_add(bytes as u64),
+            detached: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn contains(&self, addr: u64) -> bool {
+        !self.is_detached() && addr >= self.mb_start && addr < self.mb_end
+    }
+}
+
+impl MoeSync for MetalMoeSync {
+    fn wait_gpu(&self, val: u64, abort_val: u64, stop: &AtomicBool) -> bool {
+        let mut spins = 0u32;
+        loop {
+            let cur = self.gpu_ev.0.signaledValue();
+            if self.detached.load(Ordering::Acquire) || stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if cur >= abort_val {
+                return false;
+            }
+            if cur >= val {
+                return true;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 2048 {
+                std::hint::spin_loop();
+            } else {
+                let _ = self.gpu_ev.0.waitUntilSignaledValue_timeoutMS(val, 1);
+            }
+        }
+    }
+
+    fn signal_gpu(&self, val: u64) {
+        self.cpu_ev.0.setSignaledValue(val);
+    }
+
+    fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+        self.gpu_ev.0.setSignaledValue(u64::MAX >> 1);
+        self.cpu_ev.0.setSignaledValue(u64::MAX >> 1);
+    }
+}
 
 /// `STRATA_METAL_SYNC=1`: use serial dispatch and commit/wait after every kernel dispatch for debugging.
 static SYNC_EACH: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_METAL_SYNC").is_some());
+
+/// `STRATA_METAL_CONCURRENT=1`: opt into `MTLDispatchType::Concurrent` with explicit `memoryBarrierWithScope(Buffers)`.
+/// Default uses `MTLDispatchType::Serial` which avoids per-dispatch full-buffer L1 flushes on Apple Silicon.
+static USE_SERIAL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_METAL_CONCURRENT").is_none());
+
+/// `STRATA_KPROF=1`: measure hardware GPU time (`GPUEndTime - GPUStartTime`) of every kernel dispatch.
+pub(crate) static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
+static KPROF_MAP: LazyLock<Mutex<HashMap<String, (f64, u64)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn kprof_dump() {
+    let mut v: Vec<(String, (f64, u64))> = KPROF_MAP.lock().unwrap().drain().collect();
+    if v.is_empty() {
+        return;
+    }
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let tot: f64 = v.iter().map(|e| e.1.0).sum();
+    eprintln!("kprof: {:<56} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
+    for (n, (ms, c)) in &v {
+        eprintln!("kprof: {:<56} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot.max(1e-9));
+    }
+    eprintln!("kprof: all kernels {:.2} ms over {} launches", tot, v.iter().map(|e| e.1.1).sum::<u64>());
+}
 
 #[derive(Clone)]
 pub(crate) struct RecordedOp {
@@ -34,6 +129,8 @@ pub(crate) enum RecordedStep {
     Dispatch(RecordedOp),
     Kick,
     WaitMailbox { mb_host: usize, step_host: usize },
+    MoeSignal { sync: Arc<MetalMoeSync>, step_host: usize },
+    MoeWait { sync: Arc<MetalMoeSync>, step_host: usize },
 }
 
 #[derive(Clone)]
@@ -52,6 +149,8 @@ struct EncoderState {
     in_batch: bool,
     batch_had_op: bool,
     batch_entry_barrier: bool,
+    moe_last_seq: u32,
+    moe_next_ord: u32,
     recording: Option<Vec<RecordedStep>>,
     graphs: HashMap<u64, RecordedGraph>,
 }
@@ -103,6 +202,8 @@ impl CommandScheduler {
                 in_batch: false,
                 batch_had_op: false,
                 batch_entry_barrier: false,
+                moe_last_seq: 0,
+                moe_next_ord: 0,
                 recording: None,
                 graphs: HashMap::new(),
             }),
@@ -148,7 +249,7 @@ impl CommandScheduler {
     ) -> anyhow::Result<&'a ProtocolObject<dyn MTLComputeCommandEncoder>> {
         Self::ensure_cb(queue, residency, chain_event, st)?;
         if st.enc.is_none() {
-            let dtype = if *SYNC_EACH {
+            let dtype = if *SYNC_EACH || *USE_SERIAL {
                 MTLDispatchType::Serial
             } else {
                 MTLDispatchType::Concurrent
@@ -196,8 +297,62 @@ impl CommandScheduler {
         if grid.contains(&0) || threads.contains(&0) {
             return Ok(());
         }
+        if *KPROF {
+            // Flush any previously queued work before measuring this dispatch in isolation.
+            Self::end_compute_encoder(None, st);
+            st.fence_pending = false;
+            if let Some(prev) = st.cb.take() {
+                let prev_sub = st.cb_sub_id;
+                st.cb_sub_id = 0;
+                prev.0.commit();
+                prev.0.waitUntilCompleted();
+                Self::check_cb(&prev.0)?;
+                residency.mark_completed(prev_sub);
+            }
+            let cb = queue
+                .commandBuffer()
+                .ok_or_else(|| anyhow::anyhow!("metal: kprof commandBuffer failed"))?;
+            if std::mem::take(&mut st.chain_pending) {
+                cb.encodeWaitForEvent_value(chain_event, st.chain_seq);
+            }
+            let sub_id = residency.next_submission_id();
+            let enc = cb
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
+                .ok_or_else(|| anyhow::anyhow!("metal: kprof computeCommandEncoder failed"))?;
+            enc.setComputePipelineState(&pipe.pso.0);
+            if !args.is_empty() {
+                ensure!(args.len() <= 4096, "metal: setBytes args {} B exceeds 4096 B limit", args.len());
+                unsafe {
+                    let ptr = NonNull::new(args.as_ptr() as *mut std::ffi::c_void).unwrap();
+                    enc.setBytes_length_atIndex(ptr, args.len(), 0);
+                }
+            }
+            if dynamic_smem > 0 {
+                let aligned = dynamic_smem.next_multiple_of(16);
+                unsafe { enc.setThreadgroupMemoryLength_atIndex(aligned, 0) };
+            }
+            let tg_count = MTLSize { width: grid[0], height: grid[1], depth: grid[2] };
+            let tg_size = MTLSize { width: threads[0], height: threads[1], depth: threads[2] };
+            enc.dispatchThreadgroups_threadsPerThreadgroup(tg_count, tg_size);
+            enc.endEncoding();
+            let t0 = std::time::Instant::now();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Self::check_cb(&cb)?;
+            residency.mark_completed(sub_id);
+            let gs = cb.GPUStartTime();
+            let ge = cb.GPUEndTime();
+            let gpu_ms = if ge > gs && gs > 0.0 { (ge - gs) * 1000.0 } else { wall_ms };
+            let key = format!("{} g={}x{}x{} t={}", pipe.label, grid[0], grid[1], grid[2], threads[0]);
+            let mut m = KPROF_MAP.lock().unwrap();
+            let e = m.entry(key).or_insert((0.0, 0));
+            e.0 += gpu_ms;
+            e.1 += 1;
+            return Ok(());
+        }
         let enc = Self::ensure_compute_encoder(queue, residency, chain_event, fence, st)?;
-        if explicit_barrier {
+        if explicit_barrier && !*USE_SERIAL {
             enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         enc.setComputePipelineState(&pipe.pso.0);
@@ -360,6 +515,66 @@ impl CommandScheduler {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     }
 
+    fn exec_moe_signal(&self, st: &mut EncoderState, sync: &MetalMoeSync, step_host: usize) {
+        let seq = unsafe { (step_host as *const u32).add(1).read_volatile() };
+        if seq != st.moe_last_seq {
+            st.moe_last_seq = seq;
+            st.moe_next_ord = 0;
+        }
+        let ord = st.moe_next_ord;
+        st.moe_next_ord += 1;
+        let ev_val = sync.make_ev(seq, ord);
+        Self::end_compute_encoder(None, st);
+        st.fence_pending = false;
+        st.cb_sub_id = 0;
+        if let Some(cb) = st.cb.take() {
+            st.chain_seq += 1;
+            st.chain_pending = true;
+            let gpu_ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*sync.gpu_ev.0);
+            cb.0.encodeSignalEvent_value(gpu_ev, ev_val);
+            cb.0.encodeSignalEvent_value(&self.chain_event.0, st.chain_seq);
+            cb.0.commit();
+        }
+    }
+
+    fn exec_moe_wait(&self, st: &mut EncoderState, sync: &MetalMoeSync, step_host: usize) -> anyhow::Result<()> {
+        let seq = unsafe { (step_host as *const u32).add(1).read_volatile() };
+        let ord = st.moe_next_ord.saturating_sub(1);
+        let ev_val = sync.make_ev(seq, ord);
+        Self::end_compute_encoder(None, st);
+        st.fence_pending = false;
+        st.cb_sub_id = 0;
+        if let Some(cb) = st.cb.take() {
+            st.chain_seq += 1;
+            st.chain_pending = true;
+            cb.0.encodeSignalEvent_value(&self.chain_event.0, st.chain_seq);
+            cb.0.commit();
+        }
+        let cb = Self::ensure_cb(&self.queue.0, &self.residency, &self.chain_event.0, st)?;
+        let cpu_ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*sync.cpu_ev.0);
+        cb.encodeWaitForEvent_value(cpu_ev, ev_val);
+        Ok(())
+    }
+
+    pub(crate) fn moe_signal(&self, sync: Arc<MetalMoeSync>, step_host: usize) -> anyhow::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(rec) = st.recording.as_mut() {
+            rec.push(RecordedStep::MoeSignal { sync, step_host });
+            return Ok(());
+        }
+        self.exec_moe_signal(&mut st, &sync, step_host);
+        Ok(())
+    }
+
+    pub(crate) fn moe_wait(&self, sync: Arc<MetalMoeSync>, step_host: usize) -> anyhow::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(rec) = st.recording.as_mut() {
+            rec.push(RecordedStep::MoeWait { sync, step_host });
+            return Ok(());
+        }
+        self.exec_moe_wait(&mut st, &sync, step_host)
+    }
+
     pub(crate) fn wait_mailbox(&self, mb_host: usize, step_host: usize) -> anyhow::Result<()> {
         {
             let mut st = self.state.lock().unwrap();
@@ -410,6 +625,12 @@ impl CommandScheduler {
                     drop(st);
                     Self::host_wait_mailbox(*mb_host, *step_host);
                     st = self.state.lock().unwrap();
+                }
+                RecordedStep::MoeSignal { sync, step_host } => {
+                    self.exec_moe_signal(&mut st, sync, *step_host);
+                }
+                RecordedStep::MoeWait { sync, step_host } => {
+                    self.exec_moe_wait(&mut st, sync, *step_host)?;
                 }
             }
         }
