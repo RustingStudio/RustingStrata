@@ -1299,6 +1299,7 @@ impl GpuModel<'_> {
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
+                    anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];

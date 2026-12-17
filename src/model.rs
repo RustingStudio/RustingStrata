@@ -2465,6 +2465,61 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// CPU `output.weight` LoRA is never baked (even when `fast_matvec = false`) and is applied at runtime via `lora_rt`.
+    #[test]
+    fn cpu_output_weight_runtime_lora() {
+        let path = std::env::temp_dir().join(format!("strata_output_rt_lora_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let (in_dim, rank, out_dim) = (64usize, 3usize, 8usize);
+        let scale = 0.75f32;
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.04).collect();
+        let adapter = adapter_file("output_rt_lora", "output.weight", in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+        let spec = [(adapter.display().to_string(), scale)];
+        let mult = scale * 2.0 / rank as f32; // `adapter_file` writes `adapter.lora.alpha = 2.0`
+
+        for fast_matvec in [false, true] {
+            let plain = Model::load_with_matvec(&g, None, &[], fast_matvec).unwrap();
+            let m = Model::load_with_matvec(&g, None, &spec, fast_matvec).unwrap();
+
+            assert!(!m.w.lora_baked.contains("output.weight"), "fast_matvec={fast_matvec}: output.weight must not be baked");
+            let out_ptr = m.w.get("output.weight").unwrap().data.as_ptr() as usize;
+            let rt_entries = m.lora_rt.get(&out_ptr).expect("output.weight must be registered in lora_rt");
+            assert_eq!(rt_entries.len(), 1, "fast_matvec={fast_matvec}: expected one runtime LoRA entry for output.weight");
+
+            let norm = plain.w.get("output_norm.weight").unwrap().to_f32();
+            let (mut st_plain, mut st_lora) = (State::new(&plain.cfg), State::new(&m.cfg));
+            for &tok in &[1u32, 3] {
+                let (base_logits, hid) = plain.step_h(&mut st_plain, tok);
+                let got_logits = m.step(&mut st_lora, tok);
+                assert_eq!(got_logits.len(), out_dim);
+
+                let mut h = vec![0f32; in_dim];
+                ops::rms_norm(&hid, &norm, plain.cfg.eps, &mut h);
+                let mut delta = vec![0f32; out_dim];
+                for r in 0..rank {
+                    let ah: f32 = (0..in_dim).map(|i| a[r * in_dim + i] * h[i]).sum();
+                    for o in 0..out_dim {
+                        delta[o] += mult * b[o * rank + r] * ah;
+                    }
+                }
+                assert!(delta.iter().any(|d| d.abs() > 1e-3), "fast_matvec={fast_matvec} tok={tok}: expected non-trivial LoRA delta");
+
+                for o in 0..out_dim {
+                    let want = base_logits[o] + delta[o];
+                    let got = got_logits[o];
+                    assert!(got.is_finite() && want.is_finite(), "fast_matvec={fast_matvec} tok={tok} o={o}: non-finite logits got={got} want={want}");
+                    let err = (got - want).abs();
+                    assert!(err < 1e-5, "fast_matvec={fast_matvec} tok={tok} o={o}: err={err} got={got} want={want}");
+                }
+            }
+        }
+        drop(g);
+        std::fs::remove_file(&adapter).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn nvfp4_per_expert_scales_fail_at_load() {
         use crate::gguf::TensorInfo;

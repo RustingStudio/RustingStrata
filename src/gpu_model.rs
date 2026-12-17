@@ -1043,6 +1043,8 @@ pub struct GpuModel<'a> {
     cpu_frac: f64,
     /// Eligible MoE layers since the last CPU timing sample.
     cpu_unsampled: usize,
+    /// Expert tensor slices registered via `gpu.pin_host` during `load_part`, unpinned in `Drop::drop`.
+    pinned_host: Vec<&'a [u8]>,
     /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
     /// Declared after `gpu`, so they are freed after it.
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
@@ -1058,15 +1060,45 @@ impl Drop for GpuModel<'_> {
         if let Some((Some(h), _, _)) = self.drafts_off.as_mut() {
             h.worker.take();
         }
+        // Release host registrations while `self.gpu` and the mapped model file (`self.m`) are still alive.
+        for s in self.pinned_host.drain(..) {
+            self.gpu.unpin_host(s);
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            cache.unpin_mapped(&*self.gpu);
+        }
+    }
+}
+
+/// RAII cleanup for host registrations (`pin_host` and `ExpertCache`'s mapped ranges) if `load_part_snap`
+/// returns early with an error before transferring ownership into `GpuModel`.
+struct LoadPinGuard<'a, 'g> {
+    gpu: &'g dyn Backend,
+    cache: Option<ExpertCache>,
+    pinned_host: Vec<&'a [u8]>,
+}
+
+impl Drop for LoadPinGuard<'_, '_> {
+    fn drop(&mut self) {
+        for s in self.pinned_host.drain(..) {
+            self.gpu.unpin_host(s);
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            cache.unpin_mapped(self.gpu);
+        }
     }
 }
 
 /// Clear captured GPU graphs whenever an `ExpertCache` placement update changed full-residency status
 /// OR failed partway (so stale captured graphs can never survive a failed swap/settle/resize).
-pub(super) fn finish_cache_update(gpu: &dyn Backend, res: anyhow::Result<bool>) -> anyhow::Result<()> {
+/// Returns whether the cache update changed placement/residency.
+pub(super) fn finish_cache_update(gpu: &dyn Backend, res: anyhow::Result<bool>) -> anyhow::Result<bool> {
     match res {
-        Ok(true) => gpu.graph_clear(),
-        Ok(false) => Ok(()),
+        Ok(true) => {
+            gpu.graph_clear()?;
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
         Err(e) => {
             let _ = gpu.graph_clear();
             Err(e)
@@ -1712,6 +1744,7 @@ impl<'a> GpuModel<'a> {
                 })
             } else { None }
         } else { None };
+        let mut pin_guard = LoadPinGuard { gpu: &*gpu, cache: None, pinned_host: Vec::new() };
         let mtp_head = if mtp {
             let il = c.n_layer;
             if let Some(ec) = c.eagle3.clone() {
@@ -1950,7 +1983,6 @@ impl<'a> GpuModel<'a> {
             if rank > 0 { lora_tmp = Some(gpu.zeros::<f32>(TMAX.max(chunk.min(ctx)) * ke * rank)?); }
         }
         let mut pf_arena: Option<Buf> = None;
-        let mut arena_cache = None;
         if auto.is_some() && arena_bytes <= pf_slab_rest + (64 << 20) {
             crate::say!("--chunk dynamic: the {} MB left after the margin and the attention buffers hold no arena with a prefill buffer; this load runs a fixed chunk", arena_bytes >> 20);
         }
@@ -1971,18 +2003,21 @@ impl<'a> GpuModel<'a> {
                         }
                         let kept = want > 0 && evict > 0 && c.keep_evicted(&*gpu, evict);
                         if want > 0 && !kept {
+                            c.unpin_mapped(&*gpu);
                             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
                         } else {
                             if std::env::var_os("STRATA_EXPERT_MB").is_some() {
                                 crate::say!("--chunk dynamic: STRATA_EXPERT_MB is not used, the arena sizes the expert pools");
                             }
-                            crate::say!("--chunk dynamic: arena {} MB of VRAM (expert pool {} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
-                                a.len() >> 20, c.slot_bytes_total() >> 20, held >> 20,
+                            let arena_mb = a.len() >> 20;
+                            let slot_mb = c.slot_bytes_total() >> 20;
+                            pin_guard.cache = Some(c);
+                            pf_arena = Some(a);
+                            crate::say!("--chunk dynamic: arena {arena_mb} MB of VRAM (expert pool {slot_mb} MB; {} MB kept outside it for the attention buffers of a deep pass), {}; VRAM {} MB free",
+                                held >> 20,
                                 if kept { format!("host cache {} MB of RAM reserved", evict >> 20) }
                                 else { "no room to grow the buffer, so no host cache".to_string() },
                                 (&*gpu).mem_info()?.0 >> 20);
-                            arena_cache = Some(c);
-                            pf_arena = Some(a);
                         }
                     }
                     Err(e) => crate::say!("--chunk dynamic: {e:#}; the prefill buffer gets its own VRAM"),
@@ -2093,9 +2128,7 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
-        let cache = if let Some(c) = arena_cache {
-            Some(c)
-        } else if c.is_moe() {
+        if pin_guard.cache.is_none() && c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
             let budget = match std::env::var("STRATA_EXPERT_MB")
@@ -2126,37 +2159,41 @@ impl<'a> GpuModel<'a> {
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };
-            Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
-        } else { None };
+            pin_guard.cache = Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?);
+        }
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
         // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
         // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
         // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
-        if let Some(cache) = cache.as_ref().filter(|_| {
-            crate::weights::mlock_experts_on()
+        if let LoadPinGuard { cache: Some(cache), pinned_host, .. } = &mut pin_guard {
+            if crate::weights::mlock_experts_on()
                 && crate::weights::fits_ram()
                 && !(gpu.host_share() && !m.w.g.anon_spans().is_empty())
-        }) {
-            let t0 = std::time::Instant::now();
-            let mut bytes = 0usize;
-            let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
-            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
-                for name in crate::expert_cache::MATS {
-                    let Ok(w) = m.w.layer(il, name) else { continue };
-                    match gpu.pin_host(w.data) {
-                        Ok(true) => bytes += w.data.len(),
-                        Ok(false) => break 'pin,
-                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+            {
+                let t0 = std::time::Instant::now();
+                let mut bytes = 0usize;
+                let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
+                'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
+                    for name in crate::expert_cache::MATS {
+                        let Ok(w) = m.w.layer(il, name) else { continue };
+                        match gpu.pin_host(w.data) {
+                            Ok(true) => {
+                                pinned_host.push(w.data);
+                                bytes += w.data.len();
+                            }
+                            Ok(false) => break 'pin,
+                            Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+                        }
                     }
                 }
+                if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
             }
-            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
         }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
-        let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
+        let host_exp = if pin_guard.cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
         // SAFETY: `m: &'a Model<'a>` is borrowed for `'a`, keeping `*m` alive and at a stable address
         // while `GpuModel<'a>` lives; `GpuModel::drop` stops and joins `self.worker` before backend
         // teardown and before `'a` ends, and any early error in `load_part` drops `worker` before returning.
@@ -2193,7 +2230,7 @@ impl<'a> GpuModel<'a> {
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
-            cache.as_ref().map_or(String::new(), |x| if x.mapped() {
+            pin_guard.cache.as_ref().map_or(String::new(), |x| if x.mapped() {
                 format!("; plus {} of {} experts read in place from the model file ({:.0} MB)", x.resident_count(), x.total_experts(), mb(x.mapped_bytes()))
             } else {
                 format!("; plus {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))
@@ -2201,7 +2238,7 @@ impl<'a> GpuModel<'a> {
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
-        if let Some(ca) = &cache {
+        if let Some(ca) = &pin_guard.cache {
             let k = c.n_expert_used;
             let per = (0..ca.layers_len()).map(|il| ca.active_set_bytes(il, k)).max().unwrap_or(0);
             crate::detail!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
@@ -2214,11 +2251,14 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
+        let cache = pin_guard.cache.take();
+        let pinned_host = std::mem::take(&mut pin_guard.pinned_host);
+        drop(pin_guard);
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2830,8 +2870,7 @@ impl<'a> GpuModel<'a> {
                     g.gpu.sync_freed()?;
                     let before = cache.slot_bytes_total();
                     let want = (before + g.gpu.mem_info()?.0).saturating_sub(keep);
-                    if cache.resize(g.m, &*g.gpu, want)? {
-                        g.gpu.graph_clear()?;
+                    if finish_cache_update(&*g.gpu, cache.resize(g.m, &*g.gpu, want))? {
                         g.gpu.sync_freed()?;
                         crate::say!("vram: expert cache {} -> {} MB ({} of {} slots), {} MB of VRAM free",
                             before >> 20, cache.slot_bytes_total() >> 20, cache.slots(), cache.full().1, g.gpu.mem_info()?.0 >> 20);
@@ -2975,7 +3014,7 @@ impl<'a> GpuModel<'a> {
             let mut err = None;
             for attempt in 0..2 {
                 if let Some(cache) = q.cache.as_mut() {
-                    if cache.resize(q.m, &*q.gpu, budget)? { q.gpu.graph_clear()?; }
+                    finish_cache_update(&*q.gpu, cache.resize(q.m, &*q.gpu, budget))?;
                 }
                 q.gpu.sync_freed()?;
                 match prefill::Scratch::new(q.m, &*q.gpu, chunk) {
@@ -3065,7 +3104,14 @@ impl<'a> GpuModel<'a> {
         if free >= need { return f(); }
         let prev_budget = cache.slot_bytes_total();
         let want = (prev_budget + free).saturating_sub(need);
-        if !cache.resize(self.m, &*self.gpu, want)? { return f(); }
+        let shrunk = match cache.resize(self.m, &*self.gpu, want) {
+            Ok(changed) => changed,
+            Err(e) => {
+                let _ = self.gpu.graph_clear();
+                return Err(e);
+            }
+        };
+        if !shrunk { return f(); }
         let ready = self.gpu.graph_clear().and_then(|_| self.gpu.sync_freed());
         after_cache_shrink(ready, f, || {
             let cur_budget = cache.slot_bytes_total();
@@ -3073,19 +3119,18 @@ impl<'a> GpuModel<'a> {
             let target = (cur_budget + self.gpu.mem_info()?.0)
                 .saturating_sub(self.vram_margin)
                 .min(prev_budget);
-            let resized = match cache.resize(self.m, &*self.gpu, target) {
-                Ok(changed) => changed,
+            let restore_res = match cache.resize(self.m, &*self.gpu, target) {
+                Ok(changed) => Ok(changed),
                 Err(e) => {
                     // Target growth failed (e.g. VRAM taken elsewhere); recover the smaller valid pool size
                     // (or 1-slot floor) so the cache is never left with empty pools.
                     cache.resize(self.m, &*self.gpu, cur_budget)
                         .or_else(|_| cache.resize(self.m, &*self.gpu, 0))
-                        .map_err(|r| anyhow::anyhow!("restoring expert cache failed ({r:#}) after {e:#}"))?;
-                    true
+                        .map(|_| true)
+                        .map_err(|r| anyhow::anyhow!("restoring expert cache failed ({r:#}) after {e:#}"))
                 }
             };
-            if resized {
-                self.gpu.graph_clear()?;
+            if finish_cache_update(&*self.gpu, restore_res)? {
                 self.gpu.sync_freed()?;
             }
             Ok(())
@@ -5796,6 +5841,7 @@ impl<'a> GpuModel<'a> {
                     let kt = nt * k;
                     let ids = self.ids.addr();
                     let cache = self.cache.as_ref().unwrap();
+                    anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     let lx = cache.layer(il).unwrap();
                     let [mg, mu, md] = lx.mats;
                     let [(wg, sg), (wu, su), (wd, sd)] = cache.mat_addrs(lx);
@@ -6500,12 +6546,233 @@ mod tests {
             fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
         }
         let gpu = CountClear(std::sync::atomic::AtomicUsize::new(0));
-        super::finish_cache_update(&gpu, Ok(false)).unwrap();
+        assert!(!super::finish_cache_update(&gpu, Ok(false)).unwrap());
         assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 0);
-        super::finish_cache_update(&gpu, Ok(true)).unwrap();
+        assert!(super::finish_cache_update(&gpu, Ok(true)).unwrap());
         assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(super::finish_cache_update(&gpu, Err(anyhow::anyhow!("swap failed"))).is_err());
         assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 2, "failed cache update must clear captured graphs");
+    }
+
+    #[test]
+    fn resize_error_clears_graphs_poisoned_refuses_moe_forward_and_drop_unpins() {
+        use crate::backend::{Backend, Buf, GpuTensor};
+        use crate::quant::GgmlType;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+
+        struct StubState {
+            next: AtomicU64,
+            mem: Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+            fail_alloc: AtomicBool,
+            free_bytes: AtomicUsize,
+            graph_clears: AtomicUsize,
+            pinned: Mutex<Vec<(usize, usize)>>,
+            unpinned: Mutex<Vec<(usize, usize)>>,
+        }
+        struct ResizeStub(Arc<StubState>);
+        impl Backend for ResizeStub {
+            fn name(&self) -> &'static str { "resize-stub" }
+            fn device(&self) -> String { "resize-stub".into() }
+            fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+                if self.0.fail_alloc.load(Relaxed) {
+                    anyhow::bail!("injected alloc OOM");
+                }
+                let len = bytes.max(1);
+                let addr = self.0.next.fetch_add(((len as u64).next_multiple_of(4096)).max(4096), Relaxed);
+                self.0.mem.lock().unwrap().insert(addr, vec![0u8; len]);
+                Ok(Buf::new(addr, len, ()))
+            }
+            fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+                let mut guard = self.0.mem.lock().unwrap();
+                guard.get_mut(&dst.addr()).unwrap()[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+                let guard = self.0.mem.lock().unwrap();
+                dst.copy_from_slice(&guard.get(&src.addr()).unwrap()[off..off + dst.len()]);
+                Ok(())
+            }
+            fn dtod(&self, a: &Buf, ao: usize, c: &Buf, co: usize, n: usize) -> anyhow::Result<()> {
+                let mut guard = self.0.mem.lock().unwrap();
+                let tmp = guard.get(&a.addr()).unwrap()[ao..ao + n].to_vec();
+                guard.get_mut(&c.addr()).unwrap()[co..co + n].copy_from_slice(&tmp);
+                Ok(())
+            }
+            fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+                if let Some(buf) = self.0.mem.lock().unwrap().get_mut(&dst.addr()) { buf.fill(0); }
+                Ok(())
+            }
+            fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
+                Ok((self.0.free_bytes.load(Relaxed), 2 << 30))
+            }
+            fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+            fn graph_clear(&self) -> anyhow::Result<()> {
+                self.0.graph_clears.fetch_add(1, Relaxed);
+                Ok(())
+            }
+            fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+                self.0.pinned.lock().unwrap().push((data.as_ptr() as usize, data.len()));
+                Ok(true)
+            }
+            fn unpin_host(&self, data: &[u8]) {
+                self.0.unpinned.lock().unwrap().push((data.as_ptr() as usize, data.len()));
+            }
+            fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+                let len = words.max(1);
+                let mut v = vec![0u32; len].into_boxed_slice();
+                let ptr = v.as_mut_ptr();
+                Ok((Buf::new(0x2000, len * 4, v), ptr))
+            }
+            fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+            fn kv_rows(&self) -> bool { true }
+            fn int8_gemm(&self, _: GgmlType) -> bool { false }
+            fn graph(&self, _: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+            fn gemm(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemm_dense(&self, _: &GpuTensor, _: usize, _: u64, _: usize, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemv(&self, _: &GpuTensor, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn gemvn(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn gemvq(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_gemv(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: Option<(i64, i64)>, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn dequant(&self, _: &GpuTensor, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn quant_xq(&self, _: u64, _: usize, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_q(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn argmax_rows(&self, _: u64, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn l2_norm(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rope_pairs(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64, _: f32, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_rope_kv(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: f32, _: u64, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn add(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn swiglu(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn ssm_gates(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_silu(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn deltanet(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: bool, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn dflash2_conv(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_prefill_m(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32, _: u64, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn norm_gate(&self, _: u64, _: u64, _: u64, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn kv_store(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_decode_gq(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: i32, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn router_topk(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: usize, _: bool) -> anyhow::Result<()> { Ok(()) }
+            fn moe_route(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize, _: u64, _: bool, _: u64, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+        }
+
+        let dir = std::env::temp_dir().join(format!("strata_resize_poison_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_moe.gguf");
+        crate::testutil::make_qwen3moe(&path);
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        let norm = m.w.get("blk.0.attn_norm.weight").unwrap();
+        m.w.built.insert("blk.0.attn_q_norm.weight".into(), norm);
+        m.w.built.insert("blk.0.attn_k_norm.weight".into(), norm);
+
+        let state = Arc::new(StubState {
+            next: AtomicU64::new(0x1_0000),
+            mem: Default::default(),
+            fail_alloc: AtomicBool::new(false),
+            free_bytes: AtomicUsize::new(1 << 30),
+            graph_clears: AtomicUsize::new(0),
+            pinned: Default::default(),
+            unpinned: Default::default(),
+        });
+        let mut gm = GpuModel::load(&m, Box::new(ResizeStub(state.clone())), 32, 8, 0, 0).unwrap();
+        assert!(!gm.cache.as_ref().unwrap().poisoned());
+
+        // 1. `vram_reserve` resize error clears captured graphs and leaves cache poisoned.
+        let c0 = state.graph_clears.load(Relaxed);
+        state.fail_alloc.store(true, Relaxed);
+        assert!(gm.vram_reserve(Some(2 << 30)).is_err());
+        assert_eq!(state.graph_clears.load(Relaxed), c0 + 1, "failed vram_reserve resize must clear graphs");
+        assert!(gm.cache.as_ref().unwrap().poisoned());
+
+        // 2. Poisoned cache refuses both decode (`layer`) and prefill (`prefill_chunk_to`) MoE forward cleanly.
+        state.fail_alloc.store(false, Relaxed);
+        let layer_err = gm
+            .layer(0, &gm.layers[0], &gm.x, 0, gm.step_buf.addr(), gm.worker.as_ref(), 1, 0, 0, false, false)
+            .unwrap_err();
+        assert!(layer_err.to_string().contains("expert cache is poisoned"), "{layer_err:#}");
+        let prefill_err = gm.prefill_chunk_to(&[1, 2], None, None, None).unwrap_err();
+        assert!(prefill_err.to_string().contains("expert cache is poisoned"), "{prefill_err:#}");
+
+        // 3. Recover cache, then verify `pf_set` resize error clears graphs.
+        gm.vram_reserve(Some(0)).unwrap();
+        assert!(!gm.cache.as_ref().unwrap().poisoned());
+        let c1 = state.graph_clears.load(Relaxed);
+        gm.vram_margin = 1 << 30;
+        state.free_bytes.store(0, Relaxed);
+        state.fail_alloc.store(true, Relaxed);
+        assert!(gm.pf_set(4).is_err());
+        assert_eq!(state.graph_clears.load(Relaxed), c1 + 1, "failed pf_set resize must clear graphs");
+        assert!(gm.cache.as_ref().unwrap().poisoned());
+        gm.vram_margin = 0;
+
+        // 4. Recover cache, then verify `with_vram_room` shrink error clears graphs.
+        state.fail_alloc.store(false, Relaxed);
+        state.free_bytes.store(1 << 30, Relaxed);
+        gm.vram_reserve(Some(0)).unwrap();
+        let c2 = state.graph_clears.load(Relaxed);
+        state.free_bytes.store(16 << 20, Relaxed);
+        state.fail_alloc.store(true, Relaxed);
+        assert!(gm.with_vram_room(64 << 20, || Ok(())).is_err());
+        assert_eq!(state.graph_clears.load(Relaxed), c2 + 1, "failed with_vram_room shrink must clear graphs");
+        assert!(gm.cache.as_ref().unwrap().poisoned());
+
+        // 5. Recover cache, then verify `with_vram_room` restore error clears graphs.
+        state.fail_alloc.store(false, Relaxed);
+        state.free_bytes.store(1 << 30, Relaxed);
+        gm.vram_reserve(Some(0)).unwrap();
+        let c3 = state.graph_clears.load(Relaxed);
+        state.free_bytes.store(16 << 20, Relaxed);
+        let st_for_cb = state.clone();
+        let restore_err = gm
+            .with_vram_room(64 << 20, move || {
+                st_for_cb.fail_alloc.store(true, Relaxed);
+                st_for_cb.free_bytes.store(1 << 30, Relaxed);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(restore_err.to_string().contains("restoring expert cache failed"), "{restore_err:#}");
+        assert_eq!(
+            state.graph_clears.load(Relaxed),
+            c3 + 2,
+            "with_vram_room must clear graphs on shrink and on failed restore"
+        );
+        assert!(gm.cache.as_ref().unwrap().poisoned());
+
+        // 6. `GpuModel::drop` unpins every registered slice in `pinned_host`.
+        let w = m.w.layer(0, "ffn_gate_exps.weight").unwrap();
+        assert!(gm.gpu.pin_host(w.data).unwrap());
+        gm.pinned_host.push(w.data);
+        drop(gm);
+        let mut pinned = state.pinned.lock().unwrap().clone();
+        let mut unpinned = state.unpinned.lock().unwrap().clone();
+        pinned.sort_unstable();
+        unpinned.sort_unstable();
+        assert!(!pinned.is_empty());
+        assert_eq!(pinned, unpinned, "GpuModel::drop must unpin every pinned host slice");
+
+        // 7. `LoadPinGuard::drop` unpins slices on early load error.
+        let guard_stub = ResizeStub(state.clone());
+        let before_unpin = state.unpinned.lock().unwrap().len();
+        {
+            assert!(guard_stub.pin_host(w.data).unwrap());
+            let _guard = super::LoadPinGuard {
+                gpu: &guard_stub,
+                cache: None,
+                pinned_host: vec![w.data],
+            };
+        }
+        assert_eq!(
+            state.unpinned.lock().unwrap().len(),
+            before_unpin + 1,
+            "LoadPinGuard::drop must unpin on early return"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

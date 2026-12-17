@@ -16,7 +16,8 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLDispatchType,
     MTLEvent, MTLFence, MTLSharedEvent, MTLSize,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Bound;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockWriteGuard};
@@ -48,12 +49,18 @@ pub(crate) struct MetalMoeSync {
     pub(crate) cpu_ev: MetalSharedEvent,
     pub(crate) mb_start: u64,
     pub(crate) mb_end: u64,
+    graph_epoch: Arc<AtomicU64>,
     detached: AtomicBool,
     timeline: Mutex<MoeTimeline>,
 }
 
 impl MetalMoeSync {
-    pub(crate) fn new(device: &ProtocolObject<dyn MTLDevice>, mb_addr: u64, bytes: usize) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        mb_addr: u64,
+        bytes: usize,
+        graph_epoch: Arc<AtomicU64>,
+    ) -> anyhow::Result<Self> {
         let (gpu_ev, cpu_ev) = autoreleasepool(|_| {
             let gpu_ev = device
                 .newSharedEvent()
@@ -70,6 +77,7 @@ impl MetalMoeSync {
             cpu_ev: MetalSharedEvent(cpu_ev),
             mb_start: mb_addr,
             mb_end: mb_addr.saturating_add(bytes as u64),
+            graph_epoch,
             detached: AtomicBool::new(false),
             timeline: Mutex::new(MoeTimeline {
                 last_seq: 0,
@@ -167,6 +175,7 @@ impl MoeSync for MetalMoeSync {
 
     fn detach(&self) {
         self.detached.store(true, Ordering::Release);
+        self.graph_epoch.fetch_add(1, Ordering::AcqRel);
         self.gpu_ev.0.setSignaledValue(u64::MAX >> 1);
         self.cpu_ev.0.setSignaledValue(u64::MAX >> 1);
     }
@@ -299,7 +308,7 @@ impl ReentrantHandleLock {
         loop {
             if self
                 .owner
-                .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -493,48 +502,88 @@ impl Drop for ReplayBarrierGuard<'_> {
     }
 }
 
+const MAX_ASYNC_ERRORS: usize = 64;
+
+struct HandleErrorCursor {
+    watermark_seen: u64,
+    above_seen: BTreeSet<u64>,
+}
+
 /// Tracks async command-buffer errors by submission ID and per-handle observation cursors
 /// so one handle syncing or dropping can never erase an unobserved error for another live handle.
 struct AsyncErrorState {
-    active_handles: HashMap<u64, u64>,
-    errors: VecDeque<(u64, String)>,
+    active_handles: HashMap<u64, HandleErrorCursor>,
+    errors: BTreeMap<u64, String>,
 }
 
 impl AsyncErrorState {
     fn new() -> Self {
         Self {
             active_handles: HashMap::new(),
-            errors: VecDeque::new(),
+            errors: BTreeMap::new(),
         }
+    }
+
+    fn register(&mut self, handle_id: u64, init_seen: u64) {
+        self.active_handles.insert(
+            handle_id,
+            HandleErrorCursor {
+                watermark_seen: init_seen,
+                above_seen: BTreeSet::new(),
+            },
+        );
+    }
+
+    fn unregister(&mut self, handle_id: u64) {
+        self.active_handles.remove(&handle_id);
+        self.prune();
     }
 
     fn record(&mut self, sub_id: u64, msg: String) {
         if self.active_handles.is_empty() {
             return;
         }
-        if self.errors.iter().any(|&(id, _)| id == sub_id) {
-            return;
-        }
-        self.errors.push_back((sub_id, msg));
+        self.errors.entry(sub_id).or_insert(msg);
         self.prune();
-    }
-
-    fn take_for_handle(&mut self, handle_id: u64) -> anyhow::Result<()> {
-        let seen = self.active_handles.get(&handle_id).copied().unwrap_or(0);
-        let first_unseen = self
-            .errors
-            .iter()
-            .find(|&&(id, _)| id > seen)
-            .map(|(_, msg)| msg.clone());
-        if let Some(max_id) = self.errors.iter().map(|&(id, _)| id).max() {
-            if let Some(cursor) = self.active_handles.get_mut(&handle_id) {
-                if max_id > *cursor {
-                    *cursor = max_id;
-                }
+        let mut trimmed = false;
+        while self.errors.len() > MAX_ASYNC_ERRORS {
+            let _ = self.errors.pop_first();
+            trimmed = true;
+        }
+        if trimmed {
+            let errors = &self.errors;
+            for cursor in self.active_handles.values_mut() {
+                cursor.above_seen.retain(|id| errors.contains_key(id));
             }
         }
+    }
+
+    fn take_for_handle(&mut self, handle_id: u64, watermark: u64) -> anyhow::Result<()> {
+        let first_unseen = if let Some(cursor) = self.active_handles.get(&handle_id) {
+            self.errors
+                .range((Bound::Excluded(cursor.watermark_seen), Bound::Unbounded))
+                .find(|(id, _)| !cursor.above_seen.contains(id))
+                .map(|(&id, msg)| (id, msg.clone()))
+        } else {
+            self.errors.iter().next().map(|(&id, msg)| (id, msg.clone()))
+        };
+        let max_le_wm = self.errors.range(..=watermark).next_back().map(|(&id, _)| id);
+        if let Some(cursor) = self.active_handles.get_mut(&handle_id) {
+            if let Some(max_id) = max_le_wm {
+                if max_id > cursor.watermark_seen {
+                    cursor.watermark_seen = max_id;
+                }
+            }
+            if let Some((unseen_id, _)) = &first_unseen {
+                if *unseen_id > watermark {
+                    cursor.above_seen.insert(*unseen_id);
+                }
+            }
+            let wm_seen = cursor.watermark_seen;
+            cursor.above_seen.retain(|&id| id > wm_seen);
+        }
         self.prune();
-        if let Some(msg) = first_unseen {
+        if let Some((_, msg)) = first_unseen {
             anyhow::bail!("{msg}");
         }
         Ok(())
@@ -545,13 +594,18 @@ impl AsyncErrorState {
             self.errors.clear();
             return;
         }
-        let min_seen = self.active_handles.values().copied().min().unwrap_or(0);
-        while let Some(&(id, _)) = self.errors.front() {
-            if id <= min_seen {
-                self.errors.pop_front();
-            } else {
-                break;
-            }
+        let min_cursor = self
+            .active_handles
+            .values()
+            .map(|c| c.watermark_seen)
+            .min()
+            .unwrap_or(0);
+        while self
+            .errors
+            .first_key_value()
+            .is_some_and(|(&id, _)| id <= min_cursor)
+        {
+            let _ = self.errors.pop_first();
         }
     }
 }
@@ -641,13 +695,12 @@ impl CommandScheduler {
     pub(crate) fn register_handle(&self, handle_id: u64) {
         let mut errs = self.async_errors.lock().unwrap();
         let init_seen = self.residency.completed_watermark();
-        errs.active_handles.insert(handle_id, init_seen);
+        errs.register(handle_id, init_seen);
     }
 
     pub(crate) fn unregister_handle(&self, handle_id: u64) {
         let mut errs = self.async_errors.lock().unwrap();
-        errs.active_handles.remove(&handle_id);
-        errs.prune();
+        errs.unregister(handle_id);
     }
 
     #[cfg(test)]
@@ -668,6 +721,16 @@ impl CommandScheduler {
     #[cfg(test)]
     pub(crate) fn inject_async_error_for_test(&self, sub_id: u64, msg: &str) {
         self.async_errors.lock().unwrap().record(sub_id, msg.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_async_error_for_test(&self, handle_id: u64, watermark: u64) -> anyhow::Result<()> {
+        self.async_errors.lock().unwrap().take_for_handle(handle_id, watermark)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn async_error_count_for_test(&self) -> usize {
+        self.async_errors.lock().unwrap().errors.len()
     }
 
     pub(crate) fn shared_event(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
@@ -703,7 +766,11 @@ impl CommandScheduler {
     }
 
     fn take_async_error_for_handle(&self, handle_id: u64) -> anyhow::Result<()> {
-        self.async_errors.lock().unwrap().take_for_handle(handle_id)
+        let watermark = self.residency.completed_watermark();
+        self.async_errors
+            .lock()
+            .unwrap()
+            .take_for_handle(handle_id, watermark)
     }
 
     /// Reap any already-completed async command buffers so errors are captured and
@@ -976,6 +1043,13 @@ impl CommandScheduler {
     ) -> anyhow::Result<()> {
         pipe.validate_launch(threads, dynamic_smem)?;
         ensure!(args.len() <= 4096, "metal: setBytes args {} B exceeds 4096 B limit", args.len());
+        for (dim, &g) in grid.iter().enumerate() {
+            ensure!(
+                u32::try_from(g).is_ok(),
+                "metal: '{}' grid dim {dim} size {g} exceeds u32::MAX",
+                pipe.label
+            );
+        }
         if grid.contains(&0) || threads.contains(&0) {
             return Ok(());
         }

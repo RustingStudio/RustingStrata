@@ -221,6 +221,10 @@ impl ResidencyManager {
         self.graph_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn graph_epoch_arc(&self) -> Arc<AtomicU64> {
+        self.graph_epoch.clone()
+    }
+
     pub(crate) fn bump_graph_epoch(&self) -> u64 {
         self.graph_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }

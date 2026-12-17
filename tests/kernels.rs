@@ -2299,9 +2299,9 @@ fn vulkan_type_matrix() {
                 let got = down::<f32>(gpu, &dq);
                 let mut want = vec![0f32; rows * cols];
                 for (r, out) in want.chunks_exact_mut(cols).enumerate() { t.row(r, out); }
-                let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
-                let diff = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-                if diff > 1e-5 * scale { dequant = "fail"; note = format!("dequant max diff {diff} vs scale {scale}"); }
+                let scale = nan_max(want.iter().map(|v| v.abs()).fold(0f32, nan_max), 1e-30);
+                let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, nan_max);
+                if !scale.is_finite() || !diff.is_finite() || diff > 1e-5 * scale { dequant = "fail"; note = format!("dequant max diff {diff} vs scale {scale}"); }
             }
             Err(e) if not_impl(&e) => { dequant = "unsupported"; note = format!("dequant: {e:#}"); }
             Err(e) => panic!("{}: dequant: {e:#}", ty.name()),
@@ -2314,7 +2314,7 @@ fn vulkan_type_matrix() {
         match gpu.gemv(&dt, dx.addr(), dy.addr()) {
             Ok(()) => {
                 let e = rel_l2(&down::<f32>(gpu, &dy)[..rows], &want[0]);
-                if e > 1e-4 { gemv = "fail"; note = format!("gemv rel err {e}"); }
+                if !e.is_finite() || e > 1e-4 { gemv = "fail"; note = format!("gemv rel err {e}"); }
             }
             Err(e) if not_impl(&e) => { gemv = "unsupported"; note = format!("gemv: {e:#}"); }
             Err(e) => panic!("{}: gemv: {e:#}", ty.name()),
@@ -2325,7 +2325,7 @@ fn vulkan_type_matrix() {
                 let got = down::<f32>(gpu, &dy);
                 for k in 0..nt {
                     let e = rel_l2(&got[k * rows..(k + 1) * rows], &want[k]);
-                    if e > 1e-4 { gemvn = "fail"; note = format!("gemvn token {k} rel err {e}"); }
+                    if !e.is_finite() || e > 1e-4 { gemvn = "fail"; note = format!("gemvn token {k} rel err {e}"); }
                 }
                 gemvn_got = Some(got);
             }
@@ -2361,7 +2361,7 @@ fn vulkan_type_matrix() {
                     let mut w = vec![0f32; rows];
                     all.expert(e as usize, ne).matvec(&as_seen(ty, &x[k * cols..(k + 1) * cols]), &mut w);
                     let err = rel_l2(g, &w);
-                    if err > 1e-4 { moe_gemv = "fail"; note = format!("moe_gemv expert {e} rel err {err}: {note}"); }
+                    if !err.is_finite() || err > 1e-4 { moe_gemv = "fail"; note = format!("moe_gemv expert {e} rel err {err}: {note}"); }
                 }
             }
             Err(e) if not_impl(&e) => { moe_gemv = "unsupported"; note = format!("moe_gemv: {e:#}"); }
@@ -2383,7 +2383,7 @@ fn vulkan_type_matrix() {
                     }
                 }
                 let e = rel_l2(&down::<f32>(gpu, &dym), &want);
-                if e > 1e-4 { gemm_dense = "fail"; note = format!("gemm_dense rel err {e}: {note}"); }
+                if !e.is_finite() || e > 1e-4 { gemm_dense = "fail"; note = format!("gemm_dense rel err {e}: {note}"); }
             }
             Err(e) if not_impl(&e) => { gemm_dense = "unsupported"; note = format!("gemm_dense: {e:#}"); }
             Err(e) => panic!("{}: gemm_dense: {e:#}", ty.name()),
@@ -2408,7 +2408,7 @@ fn vulkan_type_matrix() {
                     }
                 }
                 let e = rel_l2(&got, &want);
-                if e > 1e-4 { gemm = "fail"; note = format!("gemm rel err {e}: {note}"); }
+                if !e.is_finite() || e > 1e-4 { gemm = "fail"; note = format!("gemm rel err {e}: {note}"); }
             }
             Err(e) if not_impl(&e) => { gemm = "unsupported"; note = format!("gemm: {e:#}"); }
             Err(e) => panic!("{}: gemm: {e:#}", ty.name()),
@@ -3221,8 +3221,8 @@ fn tensor_scale_applies_to_all_gpu_ops() {
             let got = down::<f32>(g, &dq);
             let mut want = vec![0f32; rows * cols];
             for (r, out) in want.chunks_exact_mut(cols).enumerate() { ta.row(r, out); }
-            let diff = got.iter().zip(&want).fold(0f32, |mx, (a, b)| mx.max((a - b).abs()));
-            assert!(diff <= 1e-5, "{bk} {} dequant scaled max diff {diff}", ty.name());
+            let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, nan_max);
+            assert!(diff.is_finite() && diff <= 1e-5, "{bk} {} dequant scaled max diff {diff}", ty.name());
 
             // 2. gemv & gemvn
             let x = xs(nt * cols + 7)[7..].to_vec();
@@ -3978,9 +3978,9 @@ fn synthetic_dequant_and_gemv_core_types() {
             let got_dq = down::<f32>(gpu, &dq);
             let mut want_dq = vec![0f32; dq_rows * cols];
             for (r, out) in want_dq.chunks_exact_mut(cols).enumerate() { t.row(r, out); }
-            let scale = want_dq.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let diff = got_dq.iter().zip(&want_dq).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-            assert!(diff <= 1e-4 * scale.max(1e-6), "{bk} {} dequant diff {diff} vs scale {scale}", ty.name());
+            let scale = want_dq.iter().map(|v| v.abs()).fold(0f32, nan_max);
+            let diff = got_dq.iter().zip(&want_dq).map(|(a, b)| (a - b).abs()).fold(0f32, nan_max);
+            assert!(scale.is_finite() && diff.is_finite() && diff <= 1e-4 * nan_max(scale, 1e-6), "{bk} {} dequant diff {diff} vs scale {scale}", ty.name());
 
             // 2. gemv / gemvn (nt=1..=6) / gemvq (xq=0 & explicit xq!=0) / gemvq2 (equal & unequal)
             let x_all: Vec<f32> = (0..6).flat_map(|i| xs(cols + i).into_iter().skip(i)).collect();
@@ -4437,7 +4437,7 @@ fn metal_codex_review_regressions() {
     // 10. Empty physical matrix (rows = 0) indirect gemv_rows must NOT bypass phys_rows bound.
     {
         let cols = 32usize;
-        let empty_buf = g.alloc(4).unwrap();
+        let empty_buf = up(g, &vec![1.0f32; 2 * cols]);
         let wt_empty = rusting_strata::backend::GpuTensor::new(GgmlType::F32, 0, cols, empty_buf);
         let dx = up(g, &vec![1.0f32; cols]);
         let dids = up(g, &[0i32, 1i32]);

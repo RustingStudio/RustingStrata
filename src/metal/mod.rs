@@ -6,7 +6,7 @@ use anyhow::ensure;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLSharedEvent};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod encode;
@@ -69,6 +69,7 @@ pub struct Metal {
     residency: Arc<ResidencyManager>,
     pipelines: Arc<PipelineManager>,
     scheduler: Arc<CommandScheduler>,
+    live_handles: Arc<AtomicUsize>,
     graph_state: HandleGraphState,
     scratch: Mutex<Scratch>,
     err_buf: Buf,
@@ -144,6 +145,7 @@ impl Metal {
             residency,
             pipelines,
             scheduler,
+            live_handles: Arc::new(AtomicUsize::new(1)),
             graph_state,
             scratch: Mutex::new(Scratch::default()),
             err_buf,
@@ -267,14 +269,17 @@ impl Metal {
         Ok((addr, lease))
     }
 
-    fn dispatch_copy_bytes(&self, src_ptr: u64, dst_ptr: u64, bytes: usize) -> anyhow::Result<()> {
+    fn dispatch_copy_bytes(&self, mut src_ptr: u64, mut dst_ptr: u64, bytes: usize) -> anyhow::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let b = bytes as u64;
-        let (mode, count) = if ((src_ptr | dst_ptr | b) & 15) == 0 {
-            (0u32, bytes / 16)
+        let (mode, elem_bytes, mut remaining) = if ((src_ptr | dst_ptr | b) & 15) == 0 {
+            (0u32, 16u64, bytes / 16)
         } else if ((src_ptr | dst_ptr | b) & 3) == 0 {
-            (1u32, bytes / 4)
+            (1u32, 4u64, bytes / 4)
         } else {
-            (2u32, bytes)
+            (2u32, 1u64, bytes)
         };
         arg_struct!(struct CopyBytesArgs {
             src_ptr: u64,
@@ -283,8 +288,25 @@ impl Metal {
             mode: u32,
             _pad: u32,
         });
-        let args = CopyBytesArgs { src_ptr, dst_ptr, count: count as u64, mode, _pad: 0 };
-        self.dispatch_builtin("ops", "copy_bytes_op", &[], args.as_bytes(), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        const MAX_CHUNK: usize = (u32::MAX as usize) & !255;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_CHUNK);
+            let args = CopyBytesArgs { src_ptr, dst_ptr, count: chunk as u64, mode, _pad: 0 };
+            self.dispatch_builtin("ops", "copy_bytes_op", &[], args.as_bytes(), [chunk.div_ceil(256), 1, 1], [256, 1, 1], 0)?;
+            remaining -= chunk;
+            if remaining > 0 {
+                let advance = (chunk as u64)
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("metal: copy_bytes_op chunk byte offset overflow"))?;
+                src_ptr = src_ptr
+                    .checked_add(advance)
+                    .ok_or_else(|| anyhow::anyhow!("metal: copy_bytes_op src_ptr overflow"))?;
+                dst_ptr = dst_ptr
+                    .checked_add(advance)
+                    .ok_or_else(|| anyhow::anyhow!("metal: copy_bytes_op dst_ptr overflow"))?;
+            }
+        }
+        Ok(())
     }
 
     fn quant_ty_id(ty: GgmlType) -> anyhow::Result<u32> {
@@ -378,7 +400,10 @@ impl Metal {
         });
 
         let rows2 = b.map_or(0usize, |m| m.rows);
-        let tot_rows = rows_a + rows2;
+        let tot_rows = rows_a
+            .checked_add(rows2)
+            .ok_or_else(|| anyhow::anyhow!("metal: gemv tot_rows overflow"))?;
+        let _ = to_u32(tot_rows, "gemv tot_rows")?;
         let w2_ptr = b.map_or(0u64, |m| m.ptr);
         let sc2 = b.map_or(1.0f32, |m| m.scale);
 
@@ -408,11 +433,41 @@ impl Metal {
 
         for t0 in (0..nt).step_by(4) {
             let cur_nt = 4.min(nt - t0);
-            let ya_off = ya + (t0 * ya_stride * 4) as u64;
-            let yb_off = if rows2 > 0 { yb + (t0 * yb_stride * 4) as u64 } else { 0 };
+            let ya_bytes = t0
+                .checked_mul(ya_stride)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| anyhow::anyhow!("metal: gemv ya byte offset overflow"))?;
+            let ya_off = ya
+                .checked_add(ya_bytes as u64)
+                .ok_or_else(|| anyhow::anyhow!("metal: gemv ya pointer overflow"))?;
+            let yb_off = if rows2 > 0 {
+                let yb_bytes = t0
+                    .checked_mul(yb_stride)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv yb byte offset overflow"))?;
+                yb.checked_add(yb_bytes as u64)
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv yb pointer overflow"))?
+            } else {
+                0
+            };
             if use_xq {
-                let x_data = xq_buf + (t0 * cols) as u64;
-                let x_scales = xq_buf + (nt * cols + t0 * (cols / 32) * 4) as u64;
+                let x_data_bytes = t0
+                    .checked_mul(cols)
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv xq data byte offset overflow"))?;
+                let x_data = xq_buf
+                    .checked_add(x_data_bytes as u64)
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv xq data pointer overflow"))?;
+                let x_scales_bytes = nt
+                    .checked_mul(cols)
+                    .and_then(|base| {
+                        t0.checked_mul(cols / 32)
+                            .and_then(|v| v.checked_mul(4))
+                            .and_then(|off| base.checked_add(off))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv xq scale byte offset overflow"))?;
+                let x_scales = xq_buf
+                    .checked_add(x_scales_bytes as u64)
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv xq scale pointer overflow"))?;
                 let args = GemvArgs {
                     w_ptr: a.ptr,
                     x_ptr: x_data,
@@ -457,7 +512,13 @@ impl Metal {
                             | GgmlType::F16
                             | GgmlType::BF16
                     );
-                let x_off = x + (t0 * x_stride * 4) as u64;
+                let x_bytes = t0
+                    .checked_mul(x_stride)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv x byte offset overflow"))?;
+                let x_off = x
+                    .checked_add(x_bytes as u64)
+                    .ok_or_else(|| anyhow::anyhow!("metal: gemv x pointer overflow"))?;
                 let args = GemvArgs {
                     w_ptr: a.ptr,
                     x_ptr: x_off,
@@ -752,9 +813,11 @@ impl Metal {
         let nh_nt = nh
             .checked_mul(nt)
             .ok_or_else(|| anyhow::anyhow!("metal: attn_decode grid overflow (nh={nh}, nt={nt})"))?;
+        let _ = to_u32(nh_nt, "attn_decode nh*nt")?;
         let gqa_grid = (nh / g)
             .checked_mul(nt)
             .ok_or_else(|| anyhow::anyhow!("metal: attn_decode gqa grid overflow (nh={nh}, g={g}, nt={nt})"))?;
+        let _ = to_u32(gqa_grid, "attn_decode gqa_grid")?;
         let sst_u32 = to_u32(sst, "attn_decode sst")?;
         let nh_u32 = to_u32(nh, "attn_decode nh")?;
         let nkv_u32 = to_u32(nkv, "attn_decode nkv")?;
@@ -963,7 +1026,7 @@ impl Drop for Metal {
         // Wait for in-flight GPU work WITHOUT erasing unobserved async errors needed by sibling handles.
         self.scheduler.sync_for_drop();
         self.scheduler.unregister_handle(self.graph_state.handle_id());
-        if Arc::strong_count(&self.scheduler) == 1 {
+        if self.live_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.residency.drain_all();
             let _ = self.pipelines.flush_archive();
             if *encode::KPROF {
@@ -992,12 +1055,14 @@ impl Backend for Metal {
         unsafe { std::ptr::copy_nonoverlapping(tab_bytes.as_ptr(), tab_raw, tab_bytes.len()); }
         let graph_state = HandleGraphState::new(self.residency.graph_epoch());
         self.scheduler.register_handle(graph_state.handle_id());
+        self.live_handles.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(Self {
             device: self.device.clone(),
             name: self.name.clone(),
             residency: self.residency.clone(),
             pipelines: self.pipelines.clone(),
             scheduler: self.scheduler.clone(),
+            live_handles: self.live_handles.clone(),
             graph_state,
             scratch: Mutex::new(Scratch::default()),
             err_buf,
@@ -1046,7 +1111,7 @@ impl Backend for Metal {
         ensure!(end <= dst.len(), "metal: htod range {off}..{end} exceeds dst len {}", dst.len());
         self.scheduler.with_exclusive_host_access(self.graph_state.handle_id(), || {
             let _io_guard = self.residency.host_io_lock();
-            let (_, buf_off, host_base) = self.residency.active_find_ref(dst.addr(), end)?;
+            let (_keepalive, buf_off, host_base) = self.residency.active_find_ref(dst.addr(), end)?;
             let dst_ptr = host_base
                 .checked_add(buf_off)
                 .and_then(|v| v.checked_add(off))
@@ -1067,7 +1132,7 @@ impl Backend for Metal {
         self.scheduler.with_exclusive_host_access(self.graph_state.handle_id(), || {
             self.check_and_reset_err();
             let _io_guard = self.residency.host_io_lock();
-            let (_, buf_off, host_base) = self.residency.active_find_ref(src.addr(), end)?;
+            let (_keepalive, buf_off, host_base) = self.residency.active_find_ref(src.addr(), end)?;
             let src_ptr = host_base
                 .checked_add(buf_off)
                 .and_then(|v| v.checked_add(off))
@@ -1138,18 +1203,32 @@ impl Backend for Metal {
         }
         let _exec = self.graph_state.lock_exec();
         self.graph_state.retain_if_recording(dst.clone());
-        let dst_ptr = dst.addr();
+        let mut dst_ptr = dst.addr();
         let b = bytes as u64;
-        let (mode, count) = if ((dst_ptr | b) & 15) == 0 {
-            (0u32, bytes / 16)
+        let (mode, elem_bytes, mut remaining) = if ((dst_ptr | b) & 15) == 0 {
+            (0u32, 16u64, bytes / 16)
         } else if ((dst_ptr | b) & 3) == 0 {
-            (1u32, bytes / 4)
+            (1u32, 4u64, bytes / 4)
         } else {
-            (2u32, bytes)
+            (2u32, 1u64, bytes)
         };
         arg_struct!(struct ZeroBytesArgs { dst_ptr: u64, count: u64, mode: u32, _pad: u32 });
-        let args = ZeroBytesArgs { dst_ptr, count: count as u64, mode, _pad: 0 };
-        self.dispatch_builtin("ops", "zero_bytes_op", &[], args.as_bytes(), [count.div_ceil(256), 1, 1], [256, 1, 1], 0)
+        const MAX_CHUNK: usize = (u32::MAX as usize) & !255;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_CHUNK);
+            let args = ZeroBytesArgs { dst_ptr, count: chunk as u64, mode, _pad: 0 };
+            self.dispatch_builtin("ops", "zero_bytes_op", &[], args.as_bytes(), [chunk.div_ceil(256), 1, 1], [256, 1, 1], 0)?;
+            remaining -= chunk;
+            if remaining > 0 {
+                let advance = (chunk as u64)
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("metal: zero_bytes_op chunk byte offset overflow"))?;
+                dst_ptr = dst_ptr
+                    .checked_add(advance)
+                    .ok_or_else(|| anyhow::anyhow!("metal: zero_bytes_op dst_ptr overflow"))?;
+            }
+        }
+        Ok(())
     }
 
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
@@ -1186,7 +1265,7 @@ impl Backend for Metal {
             let _gate = self.scheduler.host_access_gate_write();
             let released = self.residency.unpin_host(data);
             if released {
-                let _ = self.scheduler.sync_for_handle(self.graph_state.handle_id());
+                self.scheduler.sync_for_drop();
                 self.residency.reclaim_completed();
             }
             released
@@ -1201,12 +1280,18 @@ impl Backend for Metal {
     }
 
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
-        let (buf, ptr) = self.residency.alloc_raw_retained(4 * words.max(1))?;
+        let bytes = words
+            .max(1)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("metal: host_mailbox byte size overflow"))?;
+        let (buf, ptr) = self.residency.alloc_raw_retained(bytes)?;
         Ok((buf, ptr.cast()))
     }
 
     fn moe_sync_for(&self, mb_addr: u64, bytes: usize) -> Option<Arc<dyn MoeSync>> {
-        let sync = Arc::new(MetalMoeSync::new(&self.device.0, mb_addr, bytes).ok()?);
+        let sync = Arc::new(
+            MetalMoeSync::new(&self.device.0, mb_addr, bytes, self.residency.graph_epoch_arc()).ok()?,
+        );
         let mut syncs = self.moe_syncs.lock().unwrap();
         syncs.retain(|s| !s.is_detached());
         syncs.push(sync.clone());
@@ -1695,13 +1780,19 @@ impl Backend for Metal {
                 0,
             )
         } else if use_xq {
+            let xd_off = nt_x
+                .checked_mul(cols)
+                .ok_or_else(|| anyhow::anyhow!("metal: moe_gemv xq scale offset overflow"))?;
+            let xd_ptr = xq_buf
+                .checked_add(xd_off as u64)
+                .ok_or_else(|| anyhow::anyhow!("metal: moe_gemv xq scale pointer overflow"))?;
             let args = MoeGemvArgs {
                 w_ptr: w,
                 w_stride: stride as u64,
                 w2_off,
                 ids_ptr: ids,
                 x_ptr: xq_buf,
-                xd_ptr: xq_buf + (nt_x * cols) as u64,
+                xd_ptr,
                 y_ptr: y,
                 y2_off,
                 tab_ptr: self.iq_tab.addr(),
@@ -1947,6 +2038,7 @@ impl Backend for Metal {
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         let total = n.checked_mul(rows).ok_or_else(|| anyhow::anyhow!("metal: situ total overflow"))?;
         if total == 0 { return Ok(()); }
+        let _ = to_u32(total, "situ total")?;
         arg_struct!(struct SituArgs { y_ptr: u64, s_ptr: u64, n: u32, rows: u32, beta: f32, lb: f32 });
         let args = SituArgs { y_ptr: y, s_ptr: scale, n: to_u32(n, "situ n")?, rows: to_u32(rows, "situ rows")?, beta, lb };
         self.dispatch_builtin("ops", "situ_op", &[], args.as_bytes(), [total.div_ceil(256), 1, 1], [256, 1, 1], 0)
@@ -2431,14 +2523,45 @@ impl Backend for Metal {
         self.dispatch_builtin("attn", "fill_prefill_steps", &[], fargs.as_bytes(), [t.div_ceil(64), 1, 1], [64, 1, 1], 0)?;
         self.scheduler.barrier_next(&self.graph_state);
 
-        let qg_stride = 2 * nh * hd;
-        let q_stride = nh * hd;
+        let q_stride = nh
+            .checked_mul(hd)
+            .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill q_stride overflow"))?;
+        let qg_stride = q_stride
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill qg_stride overflow"))?;
+        let q_row_bytes = q_stride
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill q_row_bytes overflow"))?;
+        let qg_row_bytes = qg_stride
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill qg_row_bytes overflow"))?;
         for i in 0..t {
-            let qi = q + (i * q_stride * 4) as u64;
-            let qgi = if qg != 0 { qg + (i * qg_stride * 4) as u64 } else { 0 };
-            let oi = out + (i * q_stride * 4) as u64;
+            let q_off = i
+                .checked_mul(q_row_bytes)
+                .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill q byte offset overflow"))?;
+            let qi = q
+                .checked_add(q_off as u64)
+                .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill q pointer overflow"))?;
+            let qgi = if qg != 0 {
+                let qg_off = i
+                    .checked_mul(qg_row_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill qg byte offset overflow"))?;
+                qg.checked_add(qg_off as u64)
+                    .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill qg pointer overflow"))?
+            } else {
+                0
+            };
+            let oi = out
+                .checked_add(q_off as u64)
+                .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill out pointer overflow"))?;
+            let step_off = i
+                .checked_mul(8)
+                .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill step byte offset overflow"))?;
+            let step_i = step_buf
+                .checked_add(step_off as u64)
+                .ok_or_else(|| anyhow::anyhow!("metal: attn_prefill step pointer overflow"))?;
             self.dispatch_attn_decode_full(
-                qi, kc, vc, qgi, oi, part_buf, step_buf + (i * 8) as u64,
+                qi, kc, vc, qgi, oi, part_buf, step_i,
                 nh, nkv, hd, scale, att_gqa_min(), 1, 0, 0, 0, sink, win, 0, ATT_SPLITS,
             )?;
             if i + 1 < t {
@@ -2656,9 +2779,14 @@ impl Backend for Metal {
             use_sigmoid: u32::from(sigmoid),
             write_flag: u32::from(use_ev),
         };
-        self.dispatch_builtin("moe", func, &[], args.as_bytes(), [1, 1, 1], [256, 1, 1], 0)?;
-        if let Some(sync) = sync_opt {
+        let sync_step = if let Some(sync) = sync_opt {
             let step_view = self.residency.retain_u32_view(step, 2)?;
+            Some((sync, step_view))
+        } else {
+            None
+        };
+        self.dispatch_builtin("moe", func, &[], args.as_bytes(), [1, 1, 1], [256, 1, 1], 0)?;
+        if let Some((sync, step_view)) = sync_step {
             self.scheduler.moe_signal(&self.graph_state, sync, step_view)?;
         } else if mb != 0 {
             self.scheduler.kick(&self.graph_state)?;
@@ -2890,6 +3018,14 @@ mod tests {
         }
     }
 
+    fn open_metal_xq() -> Option<Metal> {
+        match Metal::new_with_kv(0, Some(true), Some("f16"), Some("f16")) {
+            Ok(m) => Some(m),
+            Err(e) if format!("{e:#}").contains("no Metal device") => None,
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+
     #[test]
     fn consecutive_watermark_prevents_premature_reclamation() {
         let Some(m) = open_metal() else { return };
@@ -3038,7 +3174,7 @@ mod tests {
     #[test]
     fn moe_sync_64bit_timeline_wraps_monotonically() {
         let Some(m) = open_metal() else { return };
-        let sync = MetalMoeSync::new(&m.device.0, 0x1000, 64).unwrap();
+        let sync = MetalMoeSync::new(&m.device.0, 0x1000, 64, m.residency.graph_epoch_arc()).unwrap();
 
         // Near u32::MAX -> wrap to 1 -> skipped sequence 4
         let e1 = sync.next_signal_ev(u32::MAX - 1).unwrap();
@@ -3062,7 +3198,7 @@ mod tests {
         let Some(m) = open_metal() else { return };
 
         // 1. Ordinal overflow guard: 0..=65534 succeed (65535 calls), 65536th (ord == 65535) errors.
-        let sync_ovf = MetalMoeSync::new(&m.device.0, 0x1000, 64).unwrap();
+        let sync_ovf = MetalMoeSync::new(&m.device.0, 0x1000, 64, m.residency.graph_epoch_arc()).unwrap();
         let mut last = 0u64;
         for ord in 0..65535u32 {
             let ev = sync_ovf.next_signal_ev(1).expect("ord < 65535 must succeed");
@@ -3080,7 +3216,7 @@ mod tests {
         // 2. End-to-end producer (MetalMoeSync + real MTLSharedEvent) <-> consumer (MoeSync::make_ev_64)
         // across u32::MAX -> 1 rollover including an abandoned forward and skipped sequence numbers.
         let (step_buf, step_raw) = m.residency.alloc_raw_retained(8).unwrap();
-        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x3000, 64).unwrap());
+        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x3000, 64, m.residency.graph_epoch_arc()).unwrap());
         let step_view = m.residency.retain_u32_view(step_buf.addr(), 2).unwrap();
 
         let consumer_sync = sync.clone();
@@ -3147,7 +3283,7 @@ mod tests {
             p.write_volatile(0);
             p.add(1).write_volatile(1); // seq = 1
         }
-        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x2000, 64).unwrap());
+        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x2000, 64, m.residency.graph_epoch_arc()).unwrap());
         let step_view = m.residency.retain_u32_view(step_buf.addr(), 2).unwrap();
         // Force st.cb == None (exact state reached under STRATA_METAL_SYNC / STRATA_KPROF).
         m.sync().unwrap();
@@ -3262,6 +3398,33 @@ mod tests {
         // Failed graph capture must also preserve incoming pending barrier.
         assert!(b.graph(7002, &mut || anyhow::bail!("boom")).is_err());
         assert!(m.graph_state.needs_barrier(), "failed graph capture must preserve pending barrier");
+
+        // Actual failed graph replay (cached graph hits Replay, fails inside exec_moe_signal on detached sync)
+        // MUST also preserve the incoming pending barrier!
+        let (step_buf, step_raw) = m.residency.alloc_raw_retained(8).unwrap();
+        unsafe {
+            let p = step_raw.cast::<u32>();
+            p.write_volatile(0);
+            p.add(1).write_volatile(1);
+        }
+        let step_view = m.residency.retain_u32_view(step_buf.addr(), 2).unwrap();
+        // Use an isolated epoch Arc here so detaching exercises failed replay_graph() directly
+        // rather than epoch-driven cache invalidation (tested separately).
+        let isolated_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sync = Arc::new(MetalMoeSync::new(&m.device.0, 0x4000, 64, isolated_epoch).unwrap());
+        b.graph(7003, &mut || m.scheduler.moe_signal(&m.graph_state, sync.clone(), step_view.clone())).unwrap();
+        sync.detach();
+        b.add(x.addr(), y.addr(), 4).unwrap();
+        assert!(m.graph_state.needs_barrier(), "dispatch before failed replay must set needs_barrier=true");
+        let replay_err = b
+            .graph(7003, &mut || anyhow::bail!("must replay cached graph, not re-record"))
+            .unwrap_err();
+        assert!(
+            format!("{replay_err:#}").contains("detached"),
+            "expected detached-sync replay error, got: {replay_err:#}"
+        );
+        assert!(m.graph_state.needs_barrier(), "failed graph replay must preserve pending barrier");
+        drop(step_buf);
         b.sync().unwrap();
     }
 
@@ -3458,5 +3621,199 @@ mod tests {
         assert!(m.residency.retain_u32_view(buf.addr(), 4).is_ok());
         assert!(m.residency.retain_u32_view(buf.addr() + 1, 1).is_err(), "unaligned address must be rejected");
         assert!(m.residency.retain_u32_view(buf.addr() + 12, 2).is_err(), "out-of-bounds word count must be rejected");
+    }
+
+    #[test]
+    fn composite_ops_insert_internal_barriers_in_concurrent_batch_and_graph() {
+        let Some(m) = open_metal_xq() else { return };
+        m.scheduler.set_concurrent_for_test(true);
+        let b: &dyn Backend = &m;
+
+        let x = b.alloc(256).unwrap();
+        let w = b.alloc(256).unwrap();
+        let z = b.alloc(256).unwrap();
+        let o = b.alloc(256).unwrap();
+        let xq = b.alloc(256).unwrap();
+        let out_i32 = b.alloc(64).unwrap();
+        let mw = b.alloc(256).unwrap();
+        let ids = b.alloc(16).unwrap();
+        let y = b.alloc(128).unwrap();
+        let ov = b.alloc(128).unwrap();
+
+        let ones = vec![1.0f32; 32];
+        b.htod(bytemuck_f32(&ones), &x, 0).unwrap();
+        b.htod(bytemuck_f32(&ones), &w, 0).unwrap();
+        b.htod(bytemuck_f32(&ones), &z, 0).unwrap();
+        b.htod(bytemuck_f32(&ones), &o, 0).unwrap();
+
+        // 7 composite ops, each requiring 1 internal barrier between producer and consumer dispatches:
+        // 1. norm_gate_q (non-32 fallback), 2. norm_gate_sig (non-32 fallback),
+        // 3. rms_norm_q (non-32 fallback), 4. rms_norm_streams (non-32 fallback),
+        // 5. argmax_rows, 6. moe_gemv (force_xq=true), 7. overlapping dtod.
+        const EXPECTED_INTERNAL_BARRIERS: u64 = 7;
+        let run_all = || -> anyhow::Result<()> {
+            let _ = b.norm_gate_q(o.addr(), w.addr(), z.addr(), 16, 2, 1e-6, xq.addr())?;
+            let _ = b.norm_gate_sig(o.addr(), w.addr(), z.addr(), 16, 2, 1e-6, xq.addr())?;
+            b.rms_norm_q(x.addr(), 16, w.addr(), o.addr(), 16, 16, 2, 1e-6, xq.addr(), 0)?;
+            b.rms_norm_streams(x.addr(), w.addr(), o.addr(), 16, 2, 1, 1e-6, xq.addr())?;
+            b.argmax_rows(x.addr(), 32, 1, out_i32.addr())?;
+            b.moe_gemv(GgmlType::Q8_0, 4, 32, mw.addr(), 4 * 34, ids.addr(), 1, x.addr(), 32, 1, y.addr(), None, 0)?;
+            b.dtod(&ov, 0, &ov, 16, 64)?;
+            Ok(())
+        };
+
+        // Direct batch (fresh handle, no entry barrier): exactly 7 internal barriers.
+        let c0 = m.scheduler.concurrent_barrier_count();
+        b.batch(&mut || run_all()).unwrap();
+        let c1 = m.scheduler.concurrent_barrier_count();
+        assert_eq!(
+            c1 - c0,
+            EXPECTED_INTERNAL_BARRIERS,
+            "direct batch must emit 1 internal concurrent barrier per composite op"
+        );
+        b.sync().unwrap();
+
+        // Cold graph capture + replay (1 entry barrier from prior batch + 7 internal barriers).
+        let c2 = m.scheduler.concurrent_barrier_count();
+        b.graph(9100, &mut || b.batch(&mut || run_all())).unwrap();
+        let c3 = m.scheduler.concurrent_barrier_count();
+        assert_eq!(
+            c3 - c2,
+            EXPECTED_INTERNAL_BARRIERS + 1,
+            "cold graph replay must emit entry barrier + all internal barriers"
+        );
+
+        // Warm graph replays inside batch: 1st consumes entry barrier (1 + 7), 2nd has no entry barrier (7).
+        let c4 = m.scheduler.concurrent_barrier_count();
+        b.batch(&mut || {
+            b.graph(9100, &mut || anyhow::bail!("must replay cached graph (1st)"))?;
+            b.graph(9100, &mut || anyhow::bail!("must replay cached graph (2nd)"))
+        }).unwrap();
+        let c5 = m.scheduler.concurrent_barrier_count();
+        assert_eq!(
+            c5 - c4,
+            2 * EXPECTED_INTERNAL_BARRIERS + 1,
+            "warm graph replays inside batch must preserve all internal concurrent barriers"
+        );
+        b.sync().unwrap();
+    }
+
+    #[test]
+    fn moe_sync_detach_bumps_graph_epoch_and_invalidates_graphs() {
+        let Some(m1) = open_metal() else { return };
+        let m2_box = m1.share().unwrap();
+        let b1: &dyn Backend = &m1;
+        let b2: &dyn Backend = m2_box.as_ref();
+
+        let sync = b1.moe_sync_for(0x5000, 64).expect("moe_sync_for must succeed");
+        let x = b1.alloc(16).unwrap();
+        let y = b1.alloc(16).unwrap();
+        let mut b2_runs = 0usize;
+        b1.graph(7100, &mut || b1.add(x.addr(), y.addr(), 4)).unwrap();
+        b2.graph(7100, &mut || {
+            b2_runs += 1;
+            b2.add(x.addr(), y.addr(), 4)
+        }).unwrap();
+        assert_eq!(b2_runs, 1);
+
+        let epoch_before = m1.residency.graph_epoch();
+        sync.detach();
+        assert!(
+            m1.residency.graph_epoch() > epoch_before,
+            "MetalMoeSync::detach() must increment shared graph_epoch"
+        );
+        assert_eq!(m1.graph_state.graph_count(m1.residency.graph_epoch()), 0);
+        b2.graph(7100, &mut || {
+            b2_runs += 1;
+            b2.add(x.addr(), y.addr(), 4)
+        }).unwrap();
+        assert_eq!(b2_runs, 2, "sibling handle graph must be invalidated after MetalMoeSync::detach()");
+        b1.sync().unwrap();
+    }
+
+    #[test]
+    fn unpin_host_does_not_swallow_async_error_for_self() {
+        let Some(m) = open_metal() else { return };
+        let page = crate::gguf::sys_page_size();
+        let mut backing = vec![0u8; page * 3];
+        let base = backing.as_ptr() as usize;
+        let aligned_off = (page - (base % page)) % page;
+        let slice = &mut backing[aligned_off..aligned_off + page];
+
+        assert!(m.pin_host(slice).unwrap());
+        let err_sub = m.residency.current_submission_id() + 50;
+        m.scheduler.inject_async_error_for_test(err_sub, "injected fault before unpin");
+
+        // Final unpin drains GPU work via sync_for_drop() and MUST NOT consume the error for `self`.
+        m.unpin_host(slice);
+        let r = m.sync();
+        assert!(r.is_err(), "unpin_host() must not swallow recorded async error for self");
+        assert!(format!("{:#}", r.unwrap_err()).contains("injected fault before unpin"));
+        assert!(m.sync().is_ok(), "subsequent sync after observing error must succeed");
+    }
+
+    #[test]
+    fn async_error_state_handles_out_of_order_sub_ids_without_dropping_lower_ids() {
+        let Some(m) = open_metal() else { return };
+        let hid = m.graph_state.handle_id();
+        let base = m.residency.completed_watermark();
+
+        // Higher sub_id completes with error while lower sub_id (base + 1) is still in flight (watermark == base).
+        m.scheduler.inject_async_error_for_test(base + 2, "higher sub_id error");
+        let err_hi = m.scheduler.take_async_error_for_test(hid, base).unwrap_err();
+        assert!(format!("{err_hi:#}").contains("higher sub_id error"));
+        assert!(
+            m.scheduler.take_async_error_for_test(hid, base).is_ok(),
+            "same above-watermark error must not repeat"
+        );
+
+        // Lower sub_id (base + 1) now fails out of order and watermark catches up to base + 2.
+        m.scheduler.inject_async_error_for_test(base + 1, "lower sub_id error");
+        let err_lo = m.scheduler.take_async_error_for_test(hid, base + 2).unwrap_err();
+        assert!(
+            format!("{err_lo:#}").contains("lower sub_id error"),
+            "out-of-order lower sub_id error must not be skipped or prematurely pruned"
+        );
+        assert!(m.scheduler.take_async_error_for_test(hid, base + 2).is_ok());
+        assert_eq!(m.scheduler.async_error_count_for_test(), 0, "observed errors <= watermark must prune");
+
+        // Verify bounded cap on retained errors (<= 64 entries).
+        for i in 0..70u64 {
+            m.scheduler.inject_async_error_for_test(base + 100 + i, "overflow fault");
+        }
+        assert!(m.scheduler.async_error_count_for_test() <= 64);
+        let _ = m.scheduler.take_async_error_for_test(hid, base + 200);
+        assert_eq!(m.scheduler.async_error_count_for_test(), 0);
+    }
+
+    #[test]
+    fn situ_tot_rows_and_grid_u32_limits_rejected() {
+        let Some(m) = open_metal() else { return };
+        let b: &dyn Backend = &m;
+        let dummy = b.alloc(256).unwrap();
+        let a = dummy.addr();
+
+        // situ: total = n * rows > u32::MAX (while n and rows individually fit in u32)
+        assert!(b.situ(a, 1 << 20, 1 << 13, a, 1.0, 0.0).is_err());
+
+        // dispatch_gemvq_pair: tot_rows = rows_a + rows2 > u32::MAX and usize overflow
+        let t1 = GpuTensor::new(GgmlType::F32, (u32::MAX as usize) - 10, 32, dummy.clone());
+        let t2 = GpuTensor::new(GgmlType::F32, 20, 32, dummy.clone());
+        assert!(b.gemvq2(&t1, &t2, a, 32, 0, a, a, 1).is_err());
+        let t_max = GpuTensor::new(GgmlType::F32, usize::MAX, 32, dummy.clone());
+        assert!(b.gemvq2(&t_max, &t2, a, 32, 0, a, a, 1).is_err());
+
+        // CommandScheduler::dispatch: any grid dim > u32::MAX rejected
+        m.ensure_builtin("ops").unwrap();
+        let (pipe, _) = m.get_pipeline("ops", "vec_add", &[], 256, 0).unwrap();
+        assert!(m.dispatch_compiled(&pipe, &[], [(u32::MAX as usize) + 1, 1, 1], [32, 1, 1], 0).is_err());
+        assert!(m.dispatch_compiled(&pipe, &[], [1, (u32::MAX as usize) + 1, 1], [32, 1, 1], 0).is_err());
+        assert!(m.dispatch_compiled(&pipe, &[], [1, 1, (u32::MAX as usize) + 1], [32, 1, 1], 0).is_err());
+
+        // dispatch_attn_decode_full: nh * nt > u32::MAX rejected
+        assert!(b.attn_decode_gq(a, a, a, 0, a, a, a, 1 << 16, 1 << 16, 64, 0.125, 0, 1 << 17, 0, 0).is_err());
+
+        // host_mailbox: words * 4 overflow rejected
+        assert!(b.host_mailbox(usize::MAX).is_err());
     }
 }

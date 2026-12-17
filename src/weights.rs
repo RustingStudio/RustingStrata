@@ -403,7 +403,8 @@ impl<'a> Weights<'a> {
         let mut todo = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
-                // `output.weight` is deferred to `GpuModel::load_part` (GPU runtime `lora_rows`, or RAM-checked F32 fallback).
+                // `output.weight` is deferred from baking and handled at runtime by both `GpuModel::load_part`
+                // (GPU runtime `lora_rows`, or RAM-checked F32 fallback) and CPU `Model::apply_lora` (`lora_rt`).
                 if name.ends_with("ffn_down_exps.weight") || name == "output.weight" { continue; }
                 if entry.n_expert != 1 {
                     crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);

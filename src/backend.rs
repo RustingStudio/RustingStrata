@@ -232,10 +232,6 @@ pub trait MoeSync: Send + Sync {
     fn make_ev_64(&self, ev_gen: u64, ord: u32) -> u64 {
         (ev_gen << 16) | (u64::from(ord) + 1)
     }
-    /// Compute the strictly monotonic event value for token `seq` and 0-based active MoE layer `ord`.
-    fn make_ev(&self, seq: u32, ord: u32) -> u64 {
-        self.make_ev_64(u64::from(seq), ord)
-    }
     /// Wait until the GPU has signaled `val` (or `stop` becomes true, or the signaled value reaches `abort_val`).
     /// Returns `true` when `val` was reached without aborting or stopping.
     fn wait_gpu(&self, val: u64, abort_val: u64, stop: &std::sync::atomic::AtomicBool) -> bool;
