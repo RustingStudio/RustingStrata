@@ -575,7 +575,7 @@ impl DenseStreamBudget {
     }
 
     /// Estimated free VRAM required before allocations begin for `resident_layers` + state + all staging buffers.
-    pub(super) fn required_vram(&self) -> anyhow::Result<usize> {
+    pub fn required_vram(&self) -> anyhow::Result<usize> {
         let mut total = self.post_load_reserve()?;
         for bytes in [
             self.resident_weights,

@@ -428,6 +428,34 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
+/// Resolve `WeightStreamConfig` for `--resident-layers`, honoring explicit CLI/env overrides first and falling back
+/// to calibrated `dense_stream` values when compatible with the active mode.
+fn calibrated_dense_stream_config(
+    cal: &serde_json::Value,
+    mode_flag: Option<WeightStreamMode>,
+    buffers_env: Option<&str>,
+    prefetch_env: Option<&str>,
+) -> anyhow::Result<WeightStreamConfig> {
+    let ds = cal["dense_stream"].as_object();
+    let mode = mode_flag
+        .or_else(|| {
+            ds.and_then(|d| d.get("weight_stream"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| WeightStreamMode::parse(s).ok())
+        })
+        .unwrap_or(WeightStreamMode::Sync);
+    let cal_buf = ds
+        .and_then(|d| d.get("buffers"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&b| match mode {
+            WeightStreamMode::Sync => b == 1,
+            WeightStreamMode::Async => b == 1 || b == 2,
+        })
+        .map(|b| b.to_string());
+    WeightStreamConfig::resolve(mode, buffers_env.or(cal_buf.as_deref()), prefetch_env)
+}
+
 /// Whole MiB of optional cache that fit after the model and streaming host reserve.
 fn stream_cache_ram_with_cap(requested_mib: usize, cap: u64, minimum_owned: u64) -> anyhow::Result<usize> {
     anyhow::ensure!(minimum_owned <= cap, "dense streaming needs at least {minimum_owned} B of owned host RAM (model and streaming reserve), over the {cap} B RAM cap");
@@ -474,6 +502,12 @@ struct CalibSetup {
     /// As `--host-share` of the other commands.
     #[arg(long, value_name = "N", value_parser = parse_host_share)]
     host_share: Option<i32>,
+    /// Dense layer streaming (GPU): fix the first N layers resident in VRAM and stream the rest from host RAM.
+    #[arg(long, value_name = "N")]
+    resident_layers: Option<usize>,
+    /// Dense weight streaming transfer mode (`sync` or `async`). Activates dense streaming calibration.
+    #[arg(long, value_name = "sync|async", value_parser = parse_weight_stream_arg)]
+    weight_stream: Option<WeightStreamMode>,
 }
 
 impl CalibSetup {
@@ -804,6 +838,22 @@ impl Engine {
         self.effective_weight_stream_config_with(buffers.as_deref(), prefetch.as_deref())
     }
 
+    /// Resolve `WeightStreamConfig` when `--resident-layers` is active, applying calibrated `dense_stream`
+    /// `weight_stream` and `buffers` unless explicitly overridden by CLI flags or environment variables.
+    fn effective_weight_stream_config_calibrated(&self, cal: &serde_json::Value) -> anyhow::Result<Option<WeightStreamConfig>> {
+        if self.resident_layers.is_none() {
+            return self.effective_weight_stream_config();
+        }
+        let buffers_env = std::env::var("STRATA_WEIGHT_BUFFERS").ok();
+        let prefetch_env = std::env::var("STRATA_WEIGHT_PREFETCH").ok();
+        Ok(Some(calibrated_dense_stream_config(
+            cal,
+            self.weight_stream,
+            buffers_env.as_deref(),
+            prefetch_env.as_deref(),
+        )?))
+    }
+
     fn validate_streaming_cli(&self) -> anyhow::Result<()> {
         let _ = self.effective_weight_stream_config()?;
         let Some(res) = self.resident_layers else { return Ok(()); };
@@ -1128,8 +1178,14 @@ impl Engine {
         let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
+        let ds_cal = self.resident_layers.and_then(|_| v["dense_stream"].as_object());
+        let ds_chunk = ds_cal.and_then(|d| d.get("chunk")).and_then(|x| x.as_u64()).map(|x| x as usize);
+        let ds_short = ds_cal.and_then(|d| d.get("short")).and_then(|x| x.as_u64()).map(|x| x as usize);
+        let chunk_cal = if self.resident_layers.is_some() { ds_chunk.is_some() } else { get("chunk").is_some() };
+        let short_cal = if self.resident_layers.is_some() { ds_short.is_some() } else { get("short").is_some() };
         self.chunk = Some(match self.chunk {
             Some(c) => c,
+            None if self.resident_layers.is_some() => ChunkArg::Fixed(ds_chunk.unwrap_or(4096)),
             None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
         });
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
@@ -1153,8 +1209,8 @@ impl Engine {
             mtp_cal = cal_mtp.is_some();
         }
         let short = self.short.unwrap_or_else(|| {
-            if self.resident_layers.is_some_and(|r| r < m.cfg.n_layer) {
-                2
+            if let Some(r) = self.resident_layers {
+                ds_short.unwrap_or(if r < m.cfg.n_layer { 2 } else { 32 })
             } else {
                 get("short").unwrap_or(32)
             }
@@ -1174,8 +1230,8 @@ impl Engine {
                 Err(_) => e.kv.clone(),
             };
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
-            setting_source("short", short_given, get("short").is_some()),
+            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, chunk_cal), setting_source("mtp", mtp_given, mtp_cal),
+            setting_source("short", short_given, short_cal),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
         if !fast_cpu && let Some(n) = threads { global_pool(n); }
@@ -1232,7 +1288,7 @@ impl Engine {
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
-        let stream_cfg = self.effective_weight_stream_config()?;
+        let stream_cfg = self.effective_weight_stream_config_calibrated(&v)?;
         let mut g = if let Some(res) = self.resident_layers {
             let cfg = stream_cfg.unwrap_or_default();
             if let Some(cap) = self.ram_cap() {
@@ -1460,6 +1516,8 @@ impl Engine {
             prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac,
             host_share: (self.host_share != 0).then_some(self.host_share),
+            resident_layers: self.resident_layers,
+            weight_stream: self.weight_stream,
         }
     }
 
@@ -2472,9 +2530,15 @@ enum Cmd {
         /// Tokens greedily decoded per workload.
         #[arg(long, default_value_t = 64)]
         tg: usize,
-        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096]
+        /// Prefill chunk sizes to search, comma-separated. [default: 256,512,1024,2048,4096; 32,64,128,256,512 for dense streaming]
         #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         chunk_values: Option<Vec<usize>>,
+        /// Enable dense weight streaming calibration (auto-derives feasible --resident-layers candidates from VRAM budget).
+        #[arg(long)]
+        dense_stream: bool,
+        /// Resident dense layer counts to search, comma-separated (activates dense streaming calibration).
+        #[arg(long, value_delimiter = ',')]
+        resident_layers_values: Option<Vec<usize>>,
         /// Extra task corpus: `user:PATH` (a prompt file), `coding` or `prose`. Repeatable.
         #[arg(long)]
         task: Vec<String>,
@@ -3378,7 +3442,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
-                         samples, reps, warmup, pp, tg, chunk_values, task, seed,
+                         samples, reps, warmup, pp, tg, chunk_values, dense_stream, resident_layers_values, task, seed,
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
             term::live(false, interval, pretty, graph);
@@ -3389,6 +3453,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
 
             if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, backend,
                                              device, ctx, vram_margin, kv, setup, pp, tg, reps, samples, seed, out, dry_run }) = sub {
+                anyhow::ensure!(setup.resident_layers.is_none() && setup.weight_stream.is_none(), "calibrate spec is not supported with dense weight streaming");
                 set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;
                 let mut s = CalibSettings::new(model);
                 s.extra = setup.args();
@@ -3402,14 +3467,27 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
 
             let Some(model) = model else { anyhow::bail!("--model PATH is required (or use `calibrate spec --model PATH`)") };
+            anyhow::ensure!(
+                setup.resident_layers.is_none() || resident_layers_values.is_none(),
+                "use either --resident-layers N or --resident-layers-values A,B,C, not both"
+            );
+            let dense_stream_on = dense_stream || setup.resident_layers.is_some() || resident_layers_values.is_some() || setup.weight_stream.is_some();
             let mut settings = CalibSettings::new(model.clone());
             settings.backend = backend;
             settings.device = device;
             settings.vram_margin = vram_margin;
             settings.kv = kv;
             settings.extra = setup.args();
-            if let Some(v) = chunk_values { settings.chunk_values = v; }
-            settings.threads_values = threads_to_search(setup.threads, physical_cores());
+            settings.dense_stream = dense_stream_on;
+            settings.resident_layers = setup.resident_layers;
+            settings.resident_layers_values = resident_layers_values.unwrap_or_default();
+            settings.weight_stream = setup.weight_stream;
+            if let Some(v) = chunk_values {
+                settings.chunk_values = v;
+            } else if dense_stream_on {
+                settings.chunk_values = vec![32, 64, 128, 256, 512];
+            }
+            settings.threads_values = if dense_stream_on { vec![] } else { threads_to_search(setup.threads, physical_cores()) };
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -4571,6 +4649,16 @@ struct CalibSettings {
     mtp_values: Vec<usize>,
     /// CPU-thread counts the pass after the main search measures (empty: no pass). See [`thread_candidates`].
     threads_values: Vec<usize>,
+    /// Whether dense weight streaming calibration is active.
+    dense_stream: bool,
+    /// Fixed resident layer count (`--resident-layers N`), if pinned.
+    resident_layers: Option<usize>,
+    /// Resident layer counts to search (auto-derived from VRAM budget when empty and `resident_layers` is `None`).
+    resident_layers_values: Vec<usize>,
+    /// Pinned streaming mode (`--weight-stream sync|async`), if given.
+    weight_stream: Option<WeightStreamMode>,
+    /// Valid `WeightStreamConfig` candidates indexed by the `stream_cfg` knob.
+    stream_configs: Vec<WeightStreamConfig>,
 }
 
 impl CalibSettings {
@@ -4581,7 +4669,36 @@ impl CalibSettings {
             chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
             spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
+            dense_stream: false, resident_layers: None, resident_layers_values: vec![], weight_stream: None,
+            stream_configs: vec![],
         }
+    }
+
+    fn dense_stream_active(&self) -> bool {
+        self.dense_stream
+            || self.resident_layers.is_some()
+            || !self.resident_layers_values.is_empty()
+            || self.weight_stream.is_some()
+            || !self.stream_configs.is_empty()
+    }
+
+    fn resolve_resident_layers(&self, knobs: &Knobs) -> Option<usize> {
+        if !self.dense_stream_active() { return None; }
+        knobs.i("resident_layers")
+            .or(self.resident_layers)
+            .or_else(|| self.resident_layers_values.first().copied())
+    }
+
+    fn resolve_stream_config(&self, knobs: &Knobs) -> Option<WeightStreamConfig> {
+        if !self.dense_stream_active() { return None; }
+        if !self.stream_configs.is_empty() {
+            let idx = knobs.i("stream_cfg").unwrap_or(0).min(self.stream_configs.len() - 1);
+            return Some(self.stream_configs[idx]);
+        }
+        Some(match self.weight_stream {
+            Some(WeightStreamMode::Async) => WeightStreamConfig::async_double(),
+            _ => WeightStreamConfig::sync(),
+        })
     }
 }
 
@@ -4678,10 +4795,12 @@ fn parse_drafts(v: &serde_json::Value, stdout: &str) -> (usize, usize) {
 
 /// Build the `bench` child-process argument vector for one calibration measurement sample.
 fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usize, json: &Path, prompt: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let chunk = knobs.i("chunk").unwrap_or(4096);
-    let short = knobs.i("short").unwrap_or(32);
+    let ds = s.dense_stream_active();
+    let chunk = knobs.i("chunk").unwrap_or(if ds { 32 } else { 4096 });
+    let short = knobs.i("short").unwrap_or(if ds { 2 } else { 32 });
     // In a spec sweep the mtp knob holds an index into --mtp; in the main search it is the value itself.
-    let mtp = if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
+    let mtp = if ds { 0 }
+              else if s.mtp_values.is_empty() { knobs.i("mtp").unwrap_or(0) }
               else { s.mtp_values[knobs.i("mtp").unwrap_or(0).min(s.mtp_values.len() - 1)] };
     let mut args: Vec<std::ffi::OsString> = vec![
         "bench".into(),
@@ -4704,6 +4823,12 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
+    if let Some(res) = s.resolve_resident_layers(knobs) {
+        args.extend(["--resident-layers".into(), res.to_string().into()]);
+    }
+    if let Some(cfg) = s.resolve_stream_config(knobs) {
+        args.extend(["--weight-stream".into(), cfg.mode.as_str().into()]);
+    }
     if !s.spec_types.is_empty() {
         let ti = knobs.i("spec_type").unwrap_or(0).min(s.spec_types.len() - 1);
         let di = knobs.i("draft_max").unwrap_or(0).min(s.draft_max.len() - 1);
@@ -4743,6 +4868,10 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_DS_CHUNK", chunk.to_string());
         c.env("STRATA_GLM_CHUNK", chunk.to_string());
         c.env("STRATA_G4_CHUNK", chunk.to_string());
+        if let Some(cfg) = s.resolve_stream_config(knobs) {
+            c.env("STRATA_WEIGHT_BUFFERS", cfg.buffers.to_string());
+            c.env("STRATA_WEIGHT_PREFETCH", cfg.prefetch.to_string());
+        }
         c
     };
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
@@ -4887,6 +5016,31 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         Some((_, values)) => if !values.contains(&c) { values.push(c) },
         None => dropped.push((reason, vec![c])),
     };
+    if s.dense_stream_active() {
+        let mut chunks: Vec<usize> = Vec::new();
+        let cap = p.max(32);
+        for &c in &s.chunk_values {
+            if chunks.contains(&c) { continue; }
+            if c > s.ctx {
+                drop(c, format!("larger than --ctx {}", s.ctx));
+            } else if c > cap {
+                drop(c, format!("larger than max --pp {p} (adds VRAM scratch without splitting prompts)"));
+            } else {
+                chunks.push(c);
+            }
+        }
+        if chunks.is_empty() {
+            let v = p.min(s.ctx).max(1);
+            chunks.push(v);
+            added.push(format!("chunk {v} added: no given value fits --ctx {} and --pp", s.ctx));
+        }
+        chunks.sort_unstable();
+        let mut notes: Vec<String> = dropped.into_iter()
+            .map(|(reason, values)| format!("chunk {} dropped: {reason}", values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")))
+            .collect();
+        notes.extend(added);
+        return Some((chunks.into_iter().map(|c| c as f64).collect(), notes));
+    }
     let mut chunks: Vec<usize> = Vec::new();
     for &c in &s.chunk_values {
         if chunks.contains(&c) {
@@ -5000,13 +5154,181 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     picked
 }
 
+/// Human-readable label for a `WeightStreamConfig` candidate.
+fn stream_config_label(cfg: WeightStreamConfig) -> String {
+    match cfg.mode {
+        WeightStreamMode::Sync => "sync".to_string(),
+        WeightStreamMode::Async => format!("async-{}", cfg.buffers),
+    }
+}
+
+/// Valid `WeightStreamConfig` candidates to search for dense streaming, given optional pinned CLI `--weight-stream`,
+/// backend async support, and optional `STRATA_WEIGHT_BUFFERS`.
+fn stream_config_candidates(
+    mode: Option<WeightStreamMode>,
+    async_supported: bool,
+    pinned_buffers: Option<usize>,
+) -> anyhow::Result<Vec<WeightStreamConfig>> {
+    if let Some(b) = pinned_buffers {
+        anyhow::ensure!(b == 1 || b == 2, "invalid STRATA_WEIGHT_BUFFERS={b} (expected 1 or 2)");
+    }
+    match mode {
+        Some(WeightStreamMode::Sync) => {
+            anyhow::ensure!(pinned_buffers.is_none_or(|b| b == 1), "--weight-stream sync requires STRATA_WEIGHT_BUFFERS=1");
+            Ok(vec![WeightStreamConfig::sync()])
+        }
+        Some(WeightStreamMode::Async) => {
+            anyhow::ensure!(async_supported, "--weight-stream async is not supported on this backend/device");
+            Ok(match pinned_buffers {
+                Some(1) => vec![WeightStreamConfig::async_single()],
+                Some(2) => vec![WeightStreamConfig::async_double()],
+                _ => vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()],
+            })
+        }
+        None => {
+            let mut v = Vec::new();
+            if pinned_buffers.is_none_or(|b| b == 1) {
+                v.push(WeightStreamConfig::sync());
+            }
+            if async_supported {
+                if pinned_buffers.is_none_or(|b| b == 1) { v.push(WeightStreamConfig::async_single()); }
+                if pinned_buffers.is_none_or(|b| b == 2) { v.push(WeightStreamConfig::async_double()); }
+            }
+            anyhow::ensure!(!v.is_empty(), "STRATA_WEIGHT_BUFFERS=2 requires an async-capable backend");
+            Ok(v)
+        }
+    }
+}
+
+/// Compact, sorted, deduplicated candidate grid of `resident_layers` in `0..=max_sync_fit`.
+/// Always includes `0`, `max_sync_fit`, and `max_async2_fit` (when smaller than `max_sync_fit`) so the search
+/// directly compares max-resident sync against max-resident double-buffered async.
+fn resident_layer_grid(n_layer: usize, max_sync_fit: usize, max_async2_fit: Option<usize>) -> Vec<usize> {
+    let hi = max_sync_fit.min(n_layer);
+    let mut v = vec![0, hi];
+    if let Some(a) = max_async2_fit.map(|x| x.min(hi)) {
+        v.push(a);
+    }
+    if hi >= 4 {
+        v.push(hi / 4);
+        v.push(hi / 2);
+        v.push((hi * 3) / 4);
+    } else if hi >= 2 {
+        v.push(hi / 2);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Read the value following `flag` in `CalibSettings::extra`, if present.
+fn extra_flag<'a>(extra: &'a [String], flag: &str) -> Option<&'a str> {
+    extra.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
+}
+
+/// Validate dense streaming prerequisites and resolve `stream_configs` and `resident_layers_values`
+/// (auto-deriving feasible `resident_layers` via `GpuModel::stream_budget` when not explicitly given).
+fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> anyhow::Result<CalibSettings> {
+    anyhow::ensure!(
+        !rusting_strata::config::OWN_ARCHS.contains(&arch),
+        "dense weight streaming calibration is not supported for '{arch}' models"
+    );
+    anyhow::ensure!(s.device.len() == 1, "dense weight streaming calibration requires a single GPU (--device)");
+    anyhow::ensure!(s.aux.is_none(), "dense weight streaming calibration does not support --mtp-model or --draft-model");
+    anyhow::ensure!(!s.extra.iter().any(|a| a == "--arena"), "dense weight streaming calibration does not support --arena");
+    let (k, v) = effective_kv(&s.kv, extra_flag(&s.extra, "--k"), extra_flag(&s.extra, "--v"))?;
+    anyhow::ensure!(k == "f16" && v == "f16", "dense weight streaming calibration requires f16 K and V caches (--kv f16; got K={k}, V={v})");
+
+    let pinned_buffers = match std::env::var("STRATA_WEIGHT_BUFFERS").ok() {
+        Some(raw) => Some(raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_BUFFERS={raw:?} (expected 1 or 2)"))?),
+        None => None,
+    };
+    if let Ok(raw) = std::env::var("STRATA_WEIGHT_PREFETCH") {
+        let p = raw.trim().parse::<usize>().with_context(|| format!("invalid STRATA_WEIGHT_PREFETCH={raw:?} (expected 0)"))?;
+        anyhow::ensure!(p == 0, "unsupported STRATA_WEIGHT_PREFETCH={p} (only 0 is supported)");
+    }
+
+    let m = Model::load(g)?;
+    anyhow::ensure!(!m.cfg.is_moe(), "dense weight streaming calibration applies only to dense models (got MoE model)");
+    let n_layer = m.cfg.n_layer;
+
+    // Open GPU 0 only long enough to inspect async capability and VRAM budget, then drop it before any bench child runs.
+    let (stream_configs, resident_values) = {
+        let gpu = backend::open(s.backend.as_deref(), s.device[0])?;
+        let async_cap = gpu.async_copy_capability();
+        let stream_configs = stream_config_candidates(s.weight_stream, async_cap.is_supported(), pinned_buffers)?;
+        let resident_values = if let Some(res) = s.resident_layers {
+            anyhow::ensure!(res <= n_layer, "--resident-layers {res} exceeds model layer count {n_layer}");
+            vec![res]
+        } else if !s.resident_layers_values.is_empty() {
+            let mut v = s.resident_layers_values.clone();
+            for &r in &v {
+                anyhow::ensure!(r <= n_layer, "--resident-layers-values {r} exceeds model layer count {n_layer}");
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            let (free0, _) = gpu.mem_info()?;
+            let margin_mb = vram_margins(&s.vram_margin, &s.device)?[0];
+            let margin = margin_mb << 20;
+            let ram_margin_mb = extra_flag(&s.extra, "--ram-margin").and_then(|x| x.parse::<usize>().ok()).unwrap_or(512);
+            let max_ram_mb = extra_flag(&s.extra, "--max-ram").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+            let ram_cap = memory::ram_cap((ram_margin_mb as u64) << 20, (max_ram_mb as u64) << 20);
+            let min_chunk = s.chunk_values.iter().copied().min().unwrap_or(32).min(s.ctx).max(1);
+            let fits = |res: usize, cfg: WeightStreamConfig| -> bool {
+                let Ok(b) = GpuModel::stream_budget(&m, &*gpu, s.ctx, min_chunk, res, margin, cfg) else { return false };
+                let Ok(req) = b.required_vram() else { return false };
+                if req > free0 { return false; }
+                if let Some(cap) = ram_cap {
+                    let Ok(host) = b.total_host_bytes(m.ram_estimate(), gpu.name()) else { return false };
+                    if u64::try_from(host).map_or(true, |h| h > cap) { return false; }
+                }
+                true
+            };
+            let base_cfg = stream_configs.first().copied().unwrap_or_else(WeightStreamConfig::sync);
+            let max_sync = (0..=n_layer).rev().find(|&r| fits(r, base_cfg));
+            let Some(max_sync_fit) = max_sync else {
+                anyhow::bail!(
+                    "dense streaming does not fit in free VRAM ({} MiB) even at 0 resident layers with --ctx {} and --chunk {min_chunk}; lower --ctx or --vram-margin",
+                    free0 >> 20, s.ctx
+                );
+            };
+            let max_async2_fit = stream_configs
+                .iter()
+                .find(|c| c.mode == WeightStreamMode::Async && c.buffers == 2)
+                .and_then(|&cfg| (0..=max_sync_fit).rev().find(|&r| fits(r, cfg)));
+            resident_layer_grid(n_layer, max_sync_fit, max_async2_fit)
+        };
+        (stream_configs, resident_values)
+    };
+
+    let mut out = s.clone();
+    out.dense_stream = true;
+    out.stream_configs = stream_configs;
+    out.resident_layers_values = resident_values;
+    out.threads_values.clear();
+    Ok(out)
+}
+
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
+/// In dense streaming mode, searches `chunk`, `resident_layers` (when multiple candidates), and `stream_cfg`
+/// (sync / async-1 / async-2), fixing `mtp = 0` and `short = 2`.
 fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
     let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
+    if s.dense_stream_active() {
+        if s.resident_layers_values.len() > 1 {
+            space.push(KnobSpec::new("resident_layers", s.resident_layers_values.iter().map(|&r| r as f64), true));
+        }
+        if s.stream_configs.len() > 1 {
+            space.push(KnobSpec::new("stream_cfg", (0..s.stream_configs.len()).map(|i| i as f64), true));
+        }
+        return space;
+    }
     if !own {
         let mtp: Vec<f64> = if has_mtp { vec![0.0, 1.0, 2.0, 4.0] } else { vec![0.0] };
         // `short` skips chunked prefill for prompts shorter than the threshold. The old 16/32/64/128 candidates
@@ -5069,6 +5391,26 @@ fn baseline_knobs(space: &[KnobSpec], arch: &str) -> Knobs {
             "chunk" => default_chunk,
             "short" => 32.0,
             "mtp" => 0.0,
+            _ => s.values.first().copied().unwrap_or(0.0),
+        };
+        k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
+    }
+    k
+}
+
+/// Baseline knobs taking dense streaming into account: smallest safe chunk, highest feasible resident layers,
+/// and `sync` mode (if present in `s.stream_configs`), so `async` and larger chunks are scored against a safe baseline.
+fn baseline_knobs_for(space: &[KnobSpec], arch: &str, settings: &CalibSettings) -> Knobs {
+    if !settings.dense_stream_active() {
+        return baseline_knobs(space, arch);
+    }
+    let mut k = Knobs::default();
+    let sync_idx = settings.stream_configs.iter().position(|c| c.mode == WeightStreamMode::Sync).unwrap_or(0) as f64;
+    for s in space {
+        let v = match s.name.as_str() {
+            "chunk" => s.values.first().copied().unwrap_or(32.0),
+            "resident_layers" => s.values.last().copied().unwrap_or(0.0),
+            "stream_cfg" => sync_idx,
             _ => s.values.first().copied().unwrap_or(0.0),
         };
         k.set(&s.name, if s.values.contains(&v) { v } else { s.values[0] });
@@ -5167,6 +5509,71 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     Ok(path)
 }
 
+/// Pure merge used by dense streaming calibration: writes `dense_stream` without overwriting non-streaming
+/// top-level knobs (`chunk`, `mtp`, `short`, `threads`) or `spec`.
+fn merge_dense_stream_calibration(
+    mut old: serde_json::Value,
+    dense_stream: &serde_json::Value,
+    search: &serde_json::Value,
+    workloads: &serde_json::Value,
+    arch: &str,
+    gpu: &str,
+    bytes: u64,
+) -> serde_json::Value {
+    old["schema"] = json!(2);
+    old["arch"] = json!(arch);
+    old["gpu"] = json!(gpu);
+    old["bytes"] = json!(bytes);
+    old["dense_stream"] = dense_stream.clone();
+    old["dense_stream_search"] = search.clone();
+    if old.get("workloads").is_none() {
+        old["workloads"] = workloads.clone();
+    }
+    old
+}
+
+fn write_dense_stream_calibration(
+    s: &CalibSettings,
+    result: &calibrate::SearchResult,
+    workloads: &[Workload],
+    arch: &str,
+    backend: &str,
+    gpu: &str,
+) -> anyhow::Result<PathBuf> {
+    let path = calibration_path(&s.model, backend, &s.device);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let old: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let best = &result.best;
+    let first = best.measurements.first().cloned().unwrap_or_default();
+    let res = s.resolve_resident_layers(&best.knobs).unwrap_or(0);
+    let cfg = s.resolve_stream_config(&best.knobs).unwrap_or_default();
+    let chunk = best.knobs.i("chunk").unwrap_or(32);
+    let ds = json!({
+        "resident_layers": res,
+        "weight_stream": cfg.mode.as_str(),
+        "buffers": cfg.buffers,
+        "chunk": chunk,
+        "short": 2,
+        "ctx": s.ctx,
+        "measured": {
+            "prefill_tok_s": round1(first.prefill_tok_s),
+            "decode_tok_s": round1(first.decode_tok_s),
+        },
+    });
+    let search = json!({
+        "samples_used": result.samples_used,
+        "score": round1(result.best.score * 1000.0) / 1000.0,
+        "stop_reason": result.stop_reason,
+        "elapsed_ms": result.elapsed_ms,
+        "seed": result.seed,
+    });
+    let wl = serde_json::to_value(workloads)?;
+    let v = merge_dense_stream_calibration(old, &ds, &search, &wl, arch, gpu, std::fs::metadata(&s.model)?.len());
+    std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
+    write_report(s, result)?;
+    Ok(path)
+}
+
 /// Pure merge used by a spec sweep: it must not replace the engine knobs measured by a previous run.
 fn merge_spec_calibration(mut old: serde_json::Value, spec: &serde_json::Value, arch: &str, gpu: &str, bytes: u64) -> serde_json::Value {
     old["schema"] = json!(2);
@@ -5208,25 +5615,46 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+    let prepared_ds;
+    let s = if s.dense_stream_active() {
+        prepared_ds = prepare_dense_stream_settings(s, &g, &arch)?;
+        &prepared_ds
+    } else {
+        s
+    };
     // The head file next to a model without one is measured too, as `--mtp-model`, the way later runs find it.
     let with_head;
-    let s = match (s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
+    let s = match (!s.dense_stream_active() && s.aux.is_none() && !model_has_mtp(&g, false)).then(|| find_mtp_head(&s.model, &g)).flatten() {
         Some(p) => { say!("MTP head: {}", p.display()); with_head = CalibSettings { aux: Some(("--mtp-model", p)), ..s.clone() }; &with_head }
         None => s,
     };
-    let has_mtp = model_has_mtp(&g, s.aux.is_some());
+    let has_mtp = !s.dense_stream_active() && model_has_mtp(&g, s.aux.is_some());
     let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
     }).collect();
-    say!("calibrate {arch}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
+    let mode_tag = if s.dense_stream_active() { " (dense stream)" } else { "" };
+    say!("calibrate {arch}{mode_tag}: {} workloads, {}-sample budget, scoring prefill and decode equally", workloads.len(), s.samples);
     // Each sample is a `bench` run of its own on every device given; this process opens only the first, for its name.
     if s.device.len() > 1 { say!("  devices {}", s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")); }
     for w in &workloads { say!("  {}", w.label()); }
-    say!("knobs: {}", space.iter().map(|k| format!("{}=[{}]", k.name, k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("  "));
+    let knob_desc = space.iter().map(|k| {
+        let vals = if k.name == "stream_cfg" {
+            k.values.iter().filter_map(|&v| s.stream_configs.get(v.round() as usize).map(|&c| stream_config_label(c))).collect::<Vec<_>>().join(",")
+        } else {
+            k.values.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(",")
+        };
+        format!("{}=[{vals}]", k.name)
+    }).collect::<Vec<_>>().join("  ");
+    say!("knobs: {knob_desc}");
+    if s.dense_stream_active() {
+        if let Some(res) = s.resident_layers { say!("  resident_layers fixed: {res}"); }
+        if s.stream_configs.len() == 1 { say!("  stream_cfg fixed: {}", stream_config_label(s.stream_configs[0])); }
+    }
     if let Some((_, notes)) = chunk_candidates(&arch, s) { for n in notes { say!("  {n}"); } }
-    say!("baseline (current defaults): {}", baseline_knobs(&space, &arch).label());
+    let base_knobs = baseline_knobs_for(&space, &arch, s);
+    say!("baseline (current defaults): {}", base_knobs.label());
     if s.dry_run { say!("dry run: no measurements taken"); return Ok(()); }
 
     let _calibration_live = term::calibration_start(s.samples + 1);
@@ -5234,7 +5662,6 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
 
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
-    let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
     let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads));
@@ -5279,17 +5706,37 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
-    if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
+    if !s.dense_stream_active() && !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
         if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure) {
             result.best.knobs.set("threads", t as f64);
         }
     }
-    let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
+    let path = if s.dense_stream_active() {
+        let res = s.resolve_resident_layers(&result.best.knobs).unwrap_or(0);
+        let cfg = s.resolve_stream_config(&result.best.knobs).unwrap_or_default();
+        let chunk = result.best.knobs.i("chunk").unwrap_or(32);
+        say!("dense stream best: --resident-layers {res} --weight-stream {} --chunk {chunk} --short 2 (buffers={})", cfg.mode.as_str(), cfg.buffers);
+        write_dense_stream_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+    } else {
+        write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?
+    };
     println!("{}\nwritten to {}", serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?)?, path.display());
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        let set: Vec<(&str, String)> = if s.dense_stream_active() {
+            let res = s.resolve_resident_layers(k).unwrap_or(0);
+            let cfg = s.resolve_stream_config(k).unwrap_or_default();
+            let chunk = k.i("chunk").unwrap_or(32);
+            vec![
+                ("resident-layers", res.to_string()),
+                ("weight-stream", cfg.mode.as_str().to_string()),
+                ("chunk", chunk.to_string()),
+                ("short", "2".to_string()),
+            ]
+        } else {
+            ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect()
+        };
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
         say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
     }
@@ -5390,6 +5837,13 @@ fn serve_calib_settings(model: &Path, engine: &Engine, margins_mb: &[usize]) -> 
     s.vram_margin = margins_mb.iter().map(usize::to_string).collect();
     s.samples = 12;
     s.pp = vec![512];
+    if engine.resident_layers.is_some() {
+        s.dense_stream = true;
+        s.resident_layers = engine.resident_layers;
+        s.weight_stream = engine.weight_stream;
+        s.chunk_values = vec![32, 64, 128, 256, 512];
+        s.pp = vec![512.min(engine.ctx.saturating_sub(s.tg)).max(1)];
+    }
     s
 }
 
@@ -9014,6 +9468,168 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+
+    #[test]
+    fn calibrate_parses_dense_streaming_flags() {
+        let cli = Cli::try_parse_from([
+            "rustingstrata", "calibrate", "--model", "m.gguf",
+            "--dense-stream", "--weight-stream", "async", "--resident-layers-values", "0,6,12",
+        ]).unwrap();
+        let Some(Cmd::Calibrate { dense_stream, resident_layers_values, setup, .. }) = cli.cmd else {
+            panic!("expected calibrate");
+        };
+        assert!(dense_stream);
+        assert_eq!(resident_layers_values, Some(vec![0, 6, 12]));
+        assert_eq!(setup.resident_layers, None);
+        assert_eq!(setup.weight_stream, Some(WeightStreamMode::Async));
+
+        let cli2 = Cli::try_parse_from([
+            "rustingstrata", "calibrate", "--model", "m.gguf", "--resident-layers", "12",
+        ]).unwrap();
+        let Some(Cmd::Calibrate { dense_stream, resident_layers_values, setup, .. }) = cli2.cmd else {
+            panic!("expected calibrate");
+        };
+        assert!(!dense_stream);
+        assert_eq!(resident_layers_values, None);
+        assert_eq!(setup.resident_layers, Some(12));
+        // `CalibSetup::args()` does not emit --resident-layers or --weight-stream so bench_sample_args never duplicates them.
+        assert!(!setup.args().iter().any(|a| a == "--resident-layers" || a == "--weight-stream"));
+    }
+
+    #[test]
+    fn stream_config_candidates_respect_backend_and_pins() {
+        assert_eq!(
+            stream_config_candidates(None, true, None).unwrap(),
+            vec![WeightStreamConfig::sync(), WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
+        );
+        assert_eq!(
+            stream_config_candidates(None, false, None).unwrap(),
+            vec![WeightStreamConfig::sync()]
+        );
+        assert_eq!(
+            stream_config_candidates(Some(WeightStreamMode::Async), true, None).unwrap(),
+            vec![WeightStreamConfig::async_single(), WeightStreamConfig::async_double()]
+        );
+        assert_eq!(
+            stream_config_candidates(Some(WeightStreamMode::Async), true, Some(2)).unwrap(),
+            vec![WeightStreamConfig::async_double()]
+        );
+        assert!(stream_config_candidates(Some(WeightStreamMode::Async), false, None).is_err());
+        assert!(stream_config_candidates(Some(WeightStreamMode::Sync), true, Some(2)).is_err());
+        assert!(stream_config_candidates(None, false, Some(2)).is_err());
+    }
+
+    #[test]
+    fn resident_layer_grid_includes_zero_sync_max_and_async2_max() {
+        assert_eq!(resident_layer_grid(32, 14, Some(12)), vec![0, 3, 7, 10, 12, 14]);
+        assert_eq!(resident_layer_grid(24, 0, Some(0)), vec![0]);
+        assert_eq!(resident_layer_grid(24, 3, Some(2)), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn dense_stream_space_baseline_and_bench_args() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        s.dense_stream = true;
+        s.ctx = 256;
+        s.pp = vec![128];
+        s.tg = 64;
+        s.chunk_values = vec![32, 64, 128, 256, 512];
+        s.resident_layers_values = vec![0, 6, 12];
+        s.stream_configs = vec![
+            WeightStreamConfig::sync(),
+            WeightStreamConfig::async_single(),
+            WeightStreamConfig::async_double(),
+        ];
+
+        let space = build_space("qwen3", &s, true);
+        let names: Vec<&str> = space.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, vec!["chunk", "resident_layers", "stream_cfg"]);
+        assert_eq!(space[0].values, vec![32.0, 64.0, 128.0]); // 256 and 512 dropped (> max pp 128)
+        assert!(!space[0].reload);
+        assert!(space[1].reload);
+        assert!(space[2].reload);
+
+        let base = baseline_knobs_for(&space, "qwen3", &s);
+        assert_eq!(base.i("chunk"), Some(32));
+        assert_eq!(base.i("resident_layers"), Some(12));
+        assert_eq!(base.i("stream_cfg"), Some(0)); // sync
+
+        let mut cand = base.clone();
+        cand.set("chunk", 64.0);
+        cand.set("resident_layers", 6.0);
+        cand.set("stream_cfg", 2.0); // async-2
+        let args: Vec<String> = bench_sample_args(&s, &cand, &[128], 2, Path::new("out.json"), None)
+            .into_iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let val = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str());
+        assert_eq!(val("--chunk"), Some("64"));
+        assert_eq!(val("--mtp"), Some("0"));
+        assert_eq!(val("--short"), Some("2"));
+        assert_eq!(val("--resident-layers"), Some("6"));
+        assert_eq!(val("--weight-stream"), Some("async"));
+        assert_eq!(s.resolve_stream_config(&cand), Some(WeightStreamConfig::async_double()));
+    }
+
+    #[test]
+    fn dense_stream_calibration_merge_and_load_preserve_existing_knobs() {
+        let old = serde_json::json!({
+            "schema": 2,
+            "chunk": 4096,
+            "mtp": 2,
+            "short": 32,
+            "spec": {"prose": {"spec_type": "ngram-simple"}}
+        });
+        let ds = serde_json::json!({
+            "resident_layers": 12,
+            "weight_stream": "async",
+            "buffers": 2,
+            "chunk": 64,
+            "short": 2,
+        });
+        let merged = merge_dense_stream_calibration(
+            old,
+            &ds,
+            &serde_json::json!({"samples_used": 10, "score": 2.1}),
+            &serde_json::json!([{"pp": 128, "tg": 64, "task": "prose"}]),
+            "qwen3",
+            "GTX 1050",
+            12345,
+        );
+        // Existing non-streaming knobs and spec section stay intact.
+        assert_eq!(merged["chunk"], 4096);
+        assert_eq!(merged["mtp"], 2);
+        assert_eq!(merged["spec"]["prose"]["spec_type"], "ngram-simple");
+        assert_eq!(merged["dense_stream"]["resident_layers"], 12);
+        assert_eq!(merged["dense_stream"]["chunk"], 64);
+
+        // Loader picks up calibrated async-2 when no CLI/env overrides are given.
+        assert_eq!(
+            calibrated_dense_stream_config(&merged, None, None, None).unwrap(),
+            WeightStreamConfig::async_double()
+        );
+        // Explicit env STRATA_WEIGHT_BUFFERS=1 overrides calibrated buffers=2.
+        assert_eq!(
+            calibrated_dense_stream_config(&merged, None, Some("1"), None).unwrap(),
+            WeightStreamConfig::async_single()
+        );
+        // Explicit CLI --weight-stream sync ignores incompatible calibrated buffers=2 cleanly.
+        assert_eq!(
+            calibrated_dense_stream_config(&merged, Some(WeightStreamMode::Sync), None, None).unwrap(),
+            WeightStreamConfig::sync()
+        );
+    }
+
+    #[test]
+    fn serve_calib_settings_forwards_dense_stream_options() {
+        let Cli { cmd: Some(Cmd::Serve { engine, .. }), .. } = Cli::try_parse_from([
+            "rustingstrata", "serve", "--gpu", "--ctx", "256", "--resident-layers", "12", "--weight-stream", "async",
+        ]).unwrap() else { panic!("expected serve") };
+        let s = serve_calib_settings(Path::new("m.gguf"), &engine, &[256]);
+        assert!(s.dense_stream_active());
+        assert_eq!(s.resident_layers, Some(12));
+        assert_eq!(s.weight_stream, Some(WeightStreamMode::Async));
+        assert_eq!(s.chunk_values, vec![32, 64, 128, 256, 512]);
+        assert_eq!(s.pp, vec![192]); // 256 - 64 = 192 fits ctx
     }
 }
 

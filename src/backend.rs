@@ -198,7 +198,7 @@ impl AsyncCopyCapability {
         }
     }
 
-    pub(crate) fn is_supported(self) -> bool {
+    pub fn is_supported(self) -> bool {
         !matches!(self, Self::Unsupported)
     }
 
