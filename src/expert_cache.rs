@@ -26,7 +26,7 @@ pub struct LayerExperts {
 }
 
 /// `home`: the slots the pool had when it was made; `fit_below` gives a pool back up to it, never past.
-struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)>, home: usize }
+struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<Option<(usize, usize)>>, home: usize }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pages { Drop, Cold }
@@ -163,6 +163,9 @@ pub struct ExpertCache {
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     arena: bool,
+    /// Set when a device table sync fails after VRAM slot weights were modified, so host/device tables
+    /// may disagree; subsequent swaps are refused and residency queries report false.
+    poisoned: bool,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -349,7 +352,7 @@ impl ExpertCache {
         }
         let prompt = vec![0.0; counts.len()];
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped };
+            arena: arena.is_some() && !mapped, poisoned: false };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -379,8 +382,9 @@ impl ExpertCache {
         for (k, i) in order.into_iter().enumerate() {
             let p = self.layers[i / n].as_ref().unwrap().pool;
             let slot = self.pools[p].owner.len();
-            self.pools[p].owner.push((i / n, i % n));
+            self.pools[p].owner.push(None);
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
+            self.pools[p].owner[slot] = Some((i / n, i % n));
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
         Ok(())
@@ -395,13 +399,15 @@ impl ExpertCache {
         let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
         let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
         let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
-        if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
+        if !self.poisoned && want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
+        self.poisoned = true;
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         self.pools.clear();
         // Queued work may still read the old pools; the backend frees them for good at this sync.
         gpu.sync_freed()?;
         self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
         self.fill(m, gpu, false)?;
+        self.poisoned = false;
         Ok(true)
     }
 
@@ -455,36 +461,45 @@ impl ExpertCache {
             let stride = self.pools[p].slot_bytes;
             let last = self.pools[p].owner.len() - 1;
             let victim = self.coldest_slot(p).unwrap_or(last);
-            let (il, e) = self.pools[p].owner[victim];
-            let put = match self.evict_put(gpu, p, il, e, victim) {
-                Ok(v) => v,
-                Err(err) => { let _ = gpu.sync(); self.sync_dirty(gpu, &dirty)?; return Err(err) }
-            };
-            if !put {
-                out_why = "host memory full";
-                break;
+            let victim_owner = self.pools[p].owner[victim];
+            if let Some((il, e)) = victim_owner {
+                let put = match self.evict_put(gpu, p, il, e, victim) {
+                    Ok(v) => v,
+                    Err(err) => { let _ = gpu.sync(); self.sync_dirty(gpu, &dirty)?; return Err(err) }
+                };
+                if !put {
+                    out_why = "host memory full";
+                    break;
+                }
             }
             let mut moved = None;
             if victim != last {
-                let (tl, te) = self.pools[p].owner[last];
-                if let Err(err) = gpu.dtod(&self.pools[p].buf, last * stride, &self.pools[p].buf, victim * stride, stride) {
-                    if let Some(ev) = self.evict.as_mut() {
-                        if let Some((o, b)) = ev.at.remove(&(il, e)) { ev.give(o, b); }
+                if let Some((tl, te)) = self.pools[p].owner[last] {
+                    if let Err(err) = gpu.dtod(&self.pools[p].buf, last * stride, &self.pools[p].buf, victim * stride, stride) {
+                        if let Some((il, e)) = victim_owner {
+                            if let Some(ev) = self.evict.as_mut() {
+                                if let Some((o, b)) = ev.at.remove(&(il, e)) { ev.give(o, b); }
+                            }
+                        }
+                        let _ = gpu.sync();
+                        self.sync_dirty(gpu, &dirty)?;
+                        return Err(err);
                     }
-                    let _ = gpu.sync();
-                    self.sync_dirty(gpu, &dirty)?;
-                    return Err(err);
+                    self.pools[p].owner[victim] = Some((tl, te));
+                    self.layers[tl].as_mut().unwrap().table[te] = victim as i32;
+                    moved = Some(tl);
+                } else {
+                    self.pools[p].owner[victim] = None;
                 }
-                self.pools[p].owner[victim] = (tl, te);
-                self.layers[tl].as_mut().unwrap().table[te] = victim as i32;
-                moved = Some(tl);
             }
-            self.layers[il].as_mut().unwrap().table[e] = -1;
+            if let Some((il, e)) = victim_owner {
+                self.layers[il].as_mut().unwrap().table[e] = -1;
+                dirty[il] = true;
+            }
             self.pools[p].owner.pop();
             let base = self.pools[p].buf.addr();
             let view = Buf::new(base, last * stride, self.pools[p].buf.clone());
             self.pools[p].buf = view;
-            dirty[il] = true;
             if let Some(tl) = moved { dirty[tl] = true; }
             changed = true;
             out += 1;
@@ -537,7 +552,10 @@ impl ExpertCache {
 
     fn coldest_slot(&self, p: usize) -> Option<usize> {
         let n = self.n_expert;
-        let score = |s: usize| { let (il, e) = self.pools[p].owner[s]; self.counts[il * n + e] + 0.01 * self.long[il * n + e] };
+        let score = |s: usize| match self.pools[p].owner[s] {
+            Some((il, e)) => self.counts[il * n + e] + 0.01 * self.long[il * n + e],
+            None => f32::NEG_INFINITY,
+        };
         (0..self.pools[p].owner.len()).min_by(|&a, &b| score(a).total_cmp(&score(b)))
     }
 
@@ -585,7 +603,7 @@ impl ExpertCache {
             None => place_in(&mut self.layers, &mut self.pools, n, m, gpu, il, e, at / stride, Pages::Cold),
         };
         if let Err(err) = r { self.pools[p].buf = old; return Err(err) }
-        self.pools[p].owner.push((il, e));
+        self.pools[p].owner.push(Some((il, e)));
         Ok(Some((il, parked.is_some())))
     }
 
@@ -653,19 +671,25 @@ impl ExpertCache {
     /// Cache slot of expert `e` in layer `il`, or -1.
     pub fn slot(&self, il: usize, e: usize) -> i32 { self.layers[il].as_ref().map_or(-1, |l| l.table[e]) }
     pub fn resident(&self, il: usize, e: usize) -> bool { self.layers[il].as_ref().is_some_and(|l| l.table[e] >= 0) }
+    pub fn poisoned(&self) -> bool { self.poisoned }
     pub fn resident_count(&self) -> usize {
-        if self.mapped { self.total_experts() } else { self.pools.iter().map(|p| p.owner.len()).sum() }
+        if self.mapped {
+            self.total_experts()
+        } else {
+            self.pools.iter().map(|p| p.owner.iter().filter(|o| o.is_some()).count()).sum()
+        }
     }
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
-    pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
+    pub fn fully_resident(&self) -> bool { !self.poisoned && self.total_experts() > 0 && self.resident_count() == self.total_experts() }
 
     /// Whether every routed expert of MoE layer `il` is resident on the GPU.
     pub fn layer_fully_resident(&self, il: usize) -> bool {
-        self.mapped || self.layers.get(il).and_then(|l| l.as_ref()).is_some_and(|lx| lx.table.iter().all(|&s| s >= 0))
+        !self.poisoned
+            && (self.mapped || self.layers.get(il).and_then(|l| l.as_ref()).is_some_and(|lx| lx.table.iter().all(|&s| s >= 0)))
     }
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
@@ -720,6 +744,7 @@ impl ExpertCache {
     /// Returns whether any layer's full-residency status changed (callers must clear captured graphs when `true`).
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<bool> {
         if self.mapped { self.prompt.fill(0.0); return Ok(false); }
+        anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
         let mut changed = false;
         let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
@@ -732,8 +757,11 @@ impl ExpertCache {
             } else {
                 usize::MAX
             };
-            changed = self.swap(m, gpu, max_swaps)?;
+            let res = self.swap(m, gpu, max_swaps);
             if let Some(k) = kept { self.counts = k; }
+            self.prompt.fill(0.0);
+            changed = res?;
+            return Ok(changed);
         }
         self.prompt.fill(0.0);
         Ok(changed)
@@ -789,12 +817,14 @@ impl ExpertCache {
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
         if self.mapped { return Ok(false); }
         if self.profile.is_none() { return Ok(false); }
+        anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
         self.swap(m, gpu, max_swaps)
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
         let prev = self.residency_snapshot();
         let n = self.n_expert;
         for p in 0..self.pools.len() {
@@ -802,21 +832,68 @@ impl ExpertCache {
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
             smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
             let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
+            let cnt = |s: usize, me: &Self| match me.pools[p].owner[s] {
+                Some((il, e)) => me.counts[il * n + e],
+                None => f32::NEG_INFINITY,
+            };
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
+            let mut failed: Option<anyhow::Error> = None;
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
-                let (oil, oe) = self.pools[p].owner[slot];
-                self.layers[oil].as_mut().unwrap().table[oe] = -1;
-                self.pools[p].owner[slot] = (h / n, h % n);
-                self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
-                touched.extend([oil, h / n]);
-                self.swaps += 1;
+                if self.pools[p].owner[slot].is_some() && self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                let old = self.pools[p].owner[slot];
+                let (nil, ne) = (h / n, h % n);
+                // Evict the old owner before writing into `slot`: if `place` fails midway, the
+                // slot's device memory may be partially overwritten, so the old expert must remain
+                // unmapped (-1) and `slot` stays unassigned (`None`).
+                if let Some((oil, oe)) = old {
+                    self.layers[oil].as_mut().unwrap().table[oe] = -1;
+                    touched.push(oil);
+                }
+                self.pools[p].owner[slot] = None;
+                match self.place(m, gpu, nil, ne, slot, false, Pages::Cold) {
+                    Ok(()) => {
+                        self.pools[p].owner[slot] = Some((nil, ne));
+                        touched.push(nil);
+                        self.swaps += 1;
+                    }
+                    Err(err) => {
+                        // Ensure the incomplete target remains unmapped in the host table as well.
+                        self.layers[nil].as_mut().unwrap().table[ne] = -1;
+                        touched.push(nil);
+                        failed = Some(err);
+                        break;
+                    }
+                }
             }
-            touched.sort();
+            touched.sort_unstable();
             touched.dedup();
-            for il in touched { self.sync_table(gpu, il)?; }
+            let mut sync_err: Option<anyhow::Error> = None;
+            for il in touched {
+                if let Err(err) = self.sync_table(gpu, il) {
+                    // Device table for `il` may still point at partially overwritten slots: poison
+                    // the cache and clear host metadata for `il` so stale slots are never trusted.
+                    self.poisoned = true;
+                    if let Some(lx) = self.layers[il].as_mut() {
+                        lx.table.fill(-1);
+                    }
+                    for pool in &mut self.pools {
+                        for slot_owner in &mut pool.owner {
+                            if slot_owner.is_some_and(|(l, _)| l == il) {
+                                *slot_owner = None;
+                            }
+                        }
+                    }
+                    if sync_err.is_none() { sync_err = Some(err); }
+                }
+            }
+            match (failed, sync_err) {
+                (Some(place_err), Some(s_err)) => {
+                    return Err(place_err.context(format!("expert swap failed and device table sync also failed: {s_err:#}")));
+                }
+                (Some(err), None) | (None, Some(err)) => return Err(err),
+                (None, None) => {}
+            }
         }
         Ok(self.residency_changed(&prev))
     }
@@ -1160,10 +1237,10 @@ pub(crate) mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false, poisoned: false };
         for il in 0..layers {
             for e in 0..resident {
-                c.pools[0].owner.push((il, e));
+                c.pools[0].owner.push(Some((il, e)));
                 c.layers[il].as_mut().unwrap().table[e] = e as i32;
             }
         }
@@ -1194,7 +1271,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false, poisoned: false,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1287,5 +1364,302 @@ pub(crate) mod tests {
         c.blend_prompt(true);
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
+    }
+
+    /// Fault-injecting backend for `ExpertCache::swap` / `settle` tests: stores written bytes per
+    /// allocated buffer so tests can inspect the device `table_dev`, can fail the Nth `htod` to a
+    /// pool buffer (mid-expert partial overwrite), can fail `sync_table` writes to a specific
+    /// `table_dev` address, and counts `graph_clear` calls.
+    struct FaultBackend {
+        next_addr: std::sync::atomic::AtomicU64,
+        mem: std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+        pool_addrs: std::sync::Mutex<std::collections::HashSet<u64>>,
+        pool_htod_count: std::sync::atomic::AtomicUsize,
+        fail_pool_htod_at: std::sync::atomic::AtomicUsize,
+        fail_addr: std::sync::atomic::AtomicU64,
+        graph_clears: std::sync::atomic::AtomicUsize,
+    }
+    impl FaultBackend {
+        fn new() -> Self {
+            Self {
+                next_addr: std::sync::atomic::AtomicU64::new(0x1_0000),
+                mem: Default::default(),
+                pool_addrs: Default::default(),
+                pool_htod_count: std::sync::atomic::AtomicUsize::new(0),
+                fail_pool_htod_at: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                fail_addr: std::sync::atomic::AtomicU64::new(0),
+                graph_clears: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn track_pools(&self, cache: &ExpertCache) {
+            let mut set = self.pool_addrs.lock().unwrap();
+            set.clear();
+            for p in &cache.pools {
+                set.insert(p.buf.addr());
+            }
+            self.pool_htod_count.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn read_table(&self, lx: &LayerExperts) -> Vec<i32> {
+            let guard = self.mem.lock().unwrap();
+            let bytes = guard.get(&lx.table_dev.addr()).expect("table_dev allocated");
+            bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        }
+    }
+    impl Backend for FaultBackend {
+        fn name(&self) -> &'static str { "fault-stub" }
+        fn device(&self) -> String { "fault stub".into() }
+        fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+            let len = bytes.max(1);
+            let addr = self.next_addr.fetch_add(((len as u64).next_multiple_of(4096)).max(4096), std::sync::atomic::Ordering::Relaxed);
+            self.mem.lock().unwrap().insert(addr, vec![0u8; len]);
+            Ok(Buf::new(addr, len, ()))
+        }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            let addr = dst.addr();
+            if self.fail_addr.load(std::sync::atomic::Ordering::Relaxed) == addr {
+                anyhow::bail!("injected sync_table failure at {addr:#x}");
+            }
+            if self.pool_addrs.lock().unwrap().contains(&addr) {
+                let n = self.pool_htod_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == self.fail_pool_htod_at.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("injected mid-expert htod failure #{n}");
+                }
+            }
+            let mut guard = self.mem.lock().unwrap();
+            let buf = guard.get_mut(&addr).expect("buffer exists");
+            buf[off..off + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+        fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+            let guard = self.mem.lock().unwrap();
+            let buf = guard.get(&src.addr()).expect("buffer exists");
+            dst.copy_from_slice(&buf[off..off + dst.len()]);
+            Ok(())
+        }
+        fn dtod(&self, a: &Buf, ao: usize, c: &Buf, co: usize, n: usize) -> anyhow::Result<()> {
+            let mut guard = self.mem.lock().unwrap();
+            let tmp = guard.get(&a.addr()).unwrap()[ao..ao + n].to_vec();
+            guard.get_mut(&c.addr()).unwrap()[co..co + n].copy_from_slice(&tmp);
+            Ok(())
+        }
+        fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+            if let Some(buf) = self.mem.lock().unwrap().get_mut(&dst.addr()) { buf.fill(0); }
+            Ok(())
+        }
+        fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+        fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+        fn graph_clear(&self) -> anyhow::Result<()> {
+            self.graph_clears.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+            let v = vec![0u32; words.max(1)].into_boxed_slice();
+            Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
+        }
+        fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+        fn kv_rows(&self) -> bool { true }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn graph(&self, _k: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemm_dense(&self, _w: &crate::backend::GpuTensor, _n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _a: i32) -> anyhow::Result<()> { Ok(()) }
+        fn gemv(&self, _w: &crate::backend::GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
+        fn gemvn(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn gemvq(&self, _w: &crate::backend::GpuTensor, _x: u64, _xs: usize, _xq: u64, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_gemv(&self, _ty: GgmlType, _r: usize, _c: usize, _w: u64, _s: usize, _ids: u64, _k: usize, _x: u64, _xs: usize, _xg: usize, _y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> { Ok(()) }
+        fn dequant(&self, _w: &crate::backend::GpuTensor, _r: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _os: usize, _n: usize, _r: usize, _e: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+        fn argmax_rows(&self, _x: u64, _n: usize, _r: usize, _o: u64) -> anyhow::Result<()> { Ok(()) }
+        fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _r: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+        fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+        fn add(&self, _x: u64, _y: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+        fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+        fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn deltanet(&self, y: u64, s: u64, b: u64, g: u64, d: u64, a: u64, o: u64, nk: usize, nv: usize, i: bool, dk: usize, dv: usize, sc: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+            let _ = (y, s, b, g, d, a, o, nk, nv, i, dk, dv, sc, t, ych, snap, nsnap);
+            Ok(())
+        }
+        fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+        fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+        fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+        fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+        fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+        fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+        fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+        fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    fn make_partial_moe_cache(tag: &str) -> (PathBuf, crate::gguf::Gguf, FaultBackend) {
+        let p = std::env::temp_dir().join(format!("strata-{}-{tag}.gguf", std::process::id()));
+        crate::testutil::make_qwen3moe(&p);
+        let g = crate::gguf::Gguf::open(&p).unwrap();
+        (p, g, FaultBackend::new())
+    }
+
+    /// Mid-swap `htod` failure (e.g., 2nd matrix of 3 fails after gate matrix already overwrote
+    /// the slot) must leave BOTH the old partially-overwritten expert and the incomplete new
+    /// expert unmapped (-1) in host and device tables, keep the slot unassigned (`None`), and
+    /// remain recoverable on a subsequent healthy swap.
+    #[test]
+    fn swap_mid_htod_failure_unmaps_old_and_new_on_host_and_device() {
+        let (p, g, stub) = make_partial_moe_cache("swap-htod-fail");
+        let m = Model::load(&g).unwrap();
+        // Size budget for half the experts so we have both resident and cold experts.
+        let one_slot: usize = MATS.iter().map(|name| m.w.layer(0, name).unwrap().expert(0, m.cfg.n_expert).data.len()).sum::<usize>().next_multiple_of(16);
+        let half = (m.cfg.n_layer * m.cfg.n_expert / 2).max(2);
+        let mut cache = ExpertCache::new(&m, &stub, half * one_slot, 0, 0..m.cfg.n_layer).unwrap();
+        cache.profile = Some(p.with_extension("profile"));
+        let n = m.cfg.n_expert;
+        let (oil, oe) = cache.pools[0].owner[0].expect("slot 0 initially occupied");
+        let (nil, ne) = (0..m.cfg.n_layer)
+            .flat_map(|il| (0..n).map(move |e| (il, e)))
+            .find(|&(il, e)| cache.layer(il).is_some() && cache.slot(il, e) < 0)
+            .expect("at least one cold expert");
+        let prev_res = cache.resident_count();
+        cache.counts.fill(10.0);
+        cache.counts[oil * n + oe] = 0.0;
+        cache.counts[nil * n + ne] = 100.0;
+
+        // Fail the 2nd htod into the pool (matrix 0 already overwrote slot 0 in VRAM!).
+        stub.track_pools(&cache);
+        stub.fail_pool_htod_at.store(2, std::sync::atomic::Ordering::Relaxed);
+        let err = cache.adapt(&m, &stub, 1).unwrap_err();
+        assert!(err.to_string().contains("injected mid-expert htod failure"), "{err:#}");
+        assert!(!cache.poisoned(), "device table sync succeeded so cache is consistent");
+        assert_eq!(cache.slot(oil, oe), -1, "partially overwritten old expert must be unmapped in host table");
+        assert_eq!(cache.slot(nil, ne), -1, "incomplete new expert must stay unmapped in host table");
+        assert_eq!(stub.read_table(cache.layer(oil).unwrap())[oe], -1, "old expert must be -1 in device table");
+        assert_eq!(stub.read_table(cache.layer(nil).unwrap())[ne], -1, "new expert must be -1 in device table");
+        assert_eq!(cache.pools[0].owner[0], None, "failed slot must stay unassigned");
+        assert_eq!(cache.resident_count(), prev_res - 1);
+        assert!(!cache.layer_fully_resident(oil));
+
+        // Subsequent healthy swap refills the unassigned slot cleanly.
+        stub.fail_pool_htod_at.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        cache.adapt(&m, &stub, 1).unwrap();
+        assert_eq!(cache.slot(nil, ne), 0, "hot expert refills the empty slot");
+        assert_eq!(stub.read_table(cache.layer(nil).unwrap())[ne], 0);
+        assert_eq!(cache.pools[0].owner[0], Some((nil, ne)));
+        assert_eq!(cache.resident_count(), prev_res);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// When a multi-swap batch completes swap #0 and fails mid-`htod` on swap #1, swap #0 is
+    /// synced cleanly while swap #1 leaves both its old and new experts at -1 on host and device.
+    #[test]
+    fn swap_second_htod_failure_commits_first_and_unmaps_second() {
+        let (p, g, stub) = make_partial_moe_cache("swap-second-fail");
+        let m = Model::load(&g).unwrap();
+        let one_slot: usize = MATS.iter().map(|name| m.w.layer(0, name).unwrap().expert(0, m.cfg.n_expert).data.len()).sum::<usize>().next_multiple_of(16);
+        let half = (m.cfg.n_layer * m.cfg.n_expert / 2).max(2);
+        let mut cache = ExpertCache::new(&m, &stub, half * one_slot, 0, 0..m.cfg.n_layer).unwrap();
+        cache.profile = Some(p.with_extension("profile"));
+        let n = m.cfg.n_expert;
+        let (oil0, oe0) = cache.pools[0].owner[0].unwrap();
+        let (oil1, oe1) = cache.pools[0].owner[1].unwrap();
+        let cold: Vec<(usize, usize)> = (0..m.cfg.n_layer)
+            .flat_map(|il| (0..n).map(move |e| (il, e)))
+            .filter(|&(il, e)| cache.layer(il).is_some() && cache.slot(il, e) < 0)
+            .take(2)
+            .collect();
+        assert_eq!(cold.len(), 2);
+        let ((nil0, ne0), (nil1, ne1)) = (cold[0], cold[1]);
+
+        cache.counts.fill(10.0);
+        cache.counts[oil0 * n + oe0] = 0.0;
+        cache.counts[oil1 * n + oe1] = 1.0;
+        cache.counts[nil0 * n + ne0] = 200.0;
+        cache.counts[nil1 * n + ne1] = 150.0;
+
+        // 3 matrices for swap #0 succeed; 2nd matrix of swap #1 (5th pool htod) fails.
+        stub.track_pools(&cache);
+        stub.fail_pool_htod_at.store(5, std::sync::atomic::Ordering::Relaxed);
+        assert!(cache.adapt(&m, &stub, 2).is_err());
+
+        // Swap #0 committed cleanly on host and device.
+        assert_eq!(cache.slot(oil0, oe0), -1);
+        assert_eq!(stub.read_table(cache.layer(oil0).unwrap())[oe0], -1);
+        assert_eq!(cache.slot(nil0, ne0), 0);
+        assert_eq!(stub.read_table(cache.layer(nil0).unwrap())[ne0], 0);
+        // Swap #1 unmapped both old and new on host and device.
+        assert_eq!(cache.slot(oil1, oe1), -1);
+        assert_eq!(stub.read_table(cache.layer(oil1).unwrap())[oe1], -1);
+        assert_eq!(cache.slot(nil1, ne1), -1);
+        assert_eq!(stub.read_table(cache.layer(nil1).unwrap())[ne1], -1);
+        assert_eq!(cache.pools[0].owner[1], None);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// When `sync_table` fails, the cache must mark itself poisoned, clear host mappings for the
+    /// unsynced layer, report non-residency, and reject subsequent `adapt`/`settle` calls.
+    #[test]
+    fn swap_sync_table_failure_poisons_cache_and_clears_layer() {
+        let (p, g, stub) = make_partial_moe_cache("swap-sync-fail");
+        let m = Model::load(&g).unwrap();
+        let one_slot: usize = MATS.iter().map(|name| m.w.layer(0, name).unwrap().expert(0, m.cfg.n_expert).data.len()).sum::<usize>().next_multiple_of(16);
+        let half = (m.cfg.n_layer * m.cfg.n_expert / 2).max(2);
+        let mut cache = ExpertCache::new(&m, &stub, half * one_slot, 0, 0..m.cfg.n_layer).unwrap();
+        cache.profile = Some(p.with_extension("profile"));
+        let n = m.cfg.n_expert;
+        let (oil, oe) = cache.pools[0].owner[0].unwrap();
+        let (nil, ne) = (0..m.cfg.n_layer)
+            .flat_map(|il| (0..n).map(move |e| (il, e)))
+            .find(|&(il, e)| cache.layer(il).is_some() && cache.slot(il, e) < 0)
+            .unwrap();
+        cache.counts.fill(10.0);
+        cache.counts[oil * n + oe] = 0.0;
+        cache.counts[nil * n + ne] = 100.0;
+
+        stub.track_pools(&cache);
+        let fail_tbl = cache.layer(oil).unwrap().table_dev.addr();
+        stub.fail_addr.store(fail_tbl, std::sync::atomic::Ordering::Relaxed);
+        let err = cache.adapt(&m, &stub, 1).unwrap_err();
+        assert!(err.to_string().contains("injected sync_table failure"), "{err:#}");
+        assert!(cache.poisoned(), "failed table sync must poison the cache");
+        assert!(!cache.layer_fully_resident(oil));
+        assert!(!cache.fully_resident());
+        assert_eq!(cache.slot(oil, oe), -1, "old expert must not remain mapped");
+        for e in 0..n {
+            assert_eq!(cache.slot(oil, e), -1, "all host entries of failed layer must be cleared");
+        }
+        // Subsequent adapt and settle calls are rejected once poisoned.
+        stub.fail_addr.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(cache.adapt(&m, &stub, 1).is_err());
+        assert!(cache.settle(&m, &stub, true).is_err());
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// `settle(..., keep_decode=true)` restores decode `counts` and clears `prompt` even when `swap` fails.
+    #[test]
+    fn settle_failure_restores_decode_counts_and_clears_prompt() {
+        let (p, g, stub) = make_partial_moe_cache("settle-fail");
+        let m = Model::load(&g).unwrap();
+        let one_slot: usize = MATS.iter().map(|name| m.w.layer(0, name).unwrap().expert(0, m.cfg.n_expert).data.len()).sum::<usize>().next_multiple_of(16);
+        let half = (m.cfg.n_layer * m.cfg.n_expert / 2).max(2);
+        let mut cache = ExpertCache::new(&m, &stub, half * one_slot, 0, 0..m.cfg.n_layer).unwrap();
+        cache.profile = Some(p.with_extension("profile"));
+        let n = m.cfg.n_expert;
+        let (oil, oe) = cache.pools[0].owner[0].unwrap();
+        let (nil, ne) = (0..m.cfg.n_layer)
+            .flat_map(|il| (0..n).map(move |e| (il, e)))
+            .find(|&(il, e)| cache.layer(il).is_some() && cache.slot(il, e) < 0)
+            .unwrap();
+        cache.counts.fill(10.0);
+        cache.counts[oil * n + oe] = 0.0;
+        let saved_counts = cache.counts.clone();
+        cache.steady = 1000.0;
+        cache.record_prompt(nil, &[ne as i32; 64]);
+
+        stub.track_pools(&cache);
+        stub.fail_pool_htod_at.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(cache.settle(&m, &stub, true).is_err());
+        assert_eq!(cache.counts, saved_counts, "keep_decode counts must be restored on settle error");
+        assert!(cache.prompt.iter().all(|&x| x == 0.0), "prompt counts must be cleared on settle error");
+        std::fs::remove_file(&p).ok();
     }
 }

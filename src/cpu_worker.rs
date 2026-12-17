@@ -83,23 +83,77 @@ pub fn tail_skip_report() -> Option<String> {
     (picks > 0).then(|| format!("tail skip: {dropped} of {picks} CPU expert picks dropped ({:.1}%)", 100.0 * dropped as f64 / picks as f64))
 }
 
+/// Upper bound on configured MoE layers (strictly `< 65535`) matching the 16-bit MoE event ordinal
+/// field in [`MoeSync::make_ev_64`].
+const MAX_CONFIGURED_LAYERS: usize = 65535;
+
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
 /// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mailbox {
+    k: usize,
+    n: usize,
+    h: usize,
+    y: usize,
+    stride: usize,
+}
 
 impl Mailbox {
+    pub fn try_new(k: usize, n: usize) -> anyhow::Result<Mailbox> {
+        let route_words = 3usize
+            .checked_mul(TMAX)
+            .and_then(|v| v.checked_mul(k))
+            .and_then(|v| IDS.checked_add(v))
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: routing words (k={k})"))?;
+        let h = route_words
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: h alignment (k={k})"))?;
+        let act_words = TMAX
+            .checked_mul(n)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: activation words (n={n})"))?;
+        let y = h
+            .checked_add(act_words)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: y offset (k={k}, n={n})"))?;
+        let end = y
+            .checked_add(act_words)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: total words (k={k}, n={n})"))?;
+        let stride = end
+            .checked_next_multiple_of(16)
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: stride alignment (k={k}, n={n})"))?;
+        stride
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("mailbox layout overflow: stride bytes (stride={stride})"))?;
+        Ok(Mailbox { k, n, h, y, stride })
+    }
+
     pub fn new(k: usize, n: usize) -> Mailbox {
-        let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        Self::try_new(k, n).expect("mailbox layout overflow")
+    }
+
+    pub fn k(&self) -> usize { self.k }
+    pub fn n(&self) -> usize { self.n }
+    pub fn h(&self) -> usize { self.h }
+    pub fn y(&self) -> usize { self.y }
+    pub fn stride(&self) -> usize { self.stride }
+
+    pub(crate) fn layer_word_offset(&self, il: usize) -> anyhow::Result<usize> {
+        il.checked_mul(self.stride)
+            .ok_or_else(|| anyhow::anyhow!("mailbox word offset overflow for layer {il} (stride={})", self.stride))
+    }
+
+    pub(crate) fn layer_byte_offset(&self, il: usize) -> anyhow::Result<usize> {
+        self.layer_word_offset(il)?
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("mailbox byte offset overflow for layer {il} (stride={})", self.stride))
     }
 }
 
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
-    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
-    pub dev: u64,
-    pub layout: Mailbox,
+    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride()`).
+    dev: u64,
+    layout: Mailbox,
     seq: u32,
     timeout: Duration,
     ev_gen: u64,
@@ -118,21 +172,64 @@ pub struct CpuWorker {
     thread: Option<JoinHandle<()>>,
 }
 
+fn validate_configured_layers(moe_layers: &[usize], max_layers: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        moe_layers.len() < MAX_CONFIGURED_LAYERS,
+        "CpuWorker: {} configured MoE layers exceeds the 16-bit event ordinal limit (< {MAX_CONFIGURED_LAYERS})",
+        moe_layers.len()
+    );
+    anyhow::ensure!(
+        moe_layers.windows(2).all(|w| w[0] < w[1]),
+        "CpuWorker: configured MoE layers {moe_layers:?} must be strictly ascending without duplicates"
+    );
+    for &il in moe_layers {
+        anyhow::ensure!(
+            il < max_layers,
+            "CpuWorker: configured MoE layer {il} is out of bounds (must be < {max_layers})"
+        );
+    }
+    Ok(())
+}
+
 fn validate_active_layers(configured: &[usize], active: &[usize]) -> bool {
     active.windows(2).all(|w| w[0] < w[1])
         && active.iter().all(|il| configured.binary_search(il).is_ok())
 }
 
 impl CpuWorker {
-    /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
-    pub fn new(m: &Model, gpu: &dyn Backend, mut moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
-        moe_layers.sort_unstable();
-        moe_layers.dedup();
+    /// Mailboxes cover layers up to the largest of `moe_layers`.
+    ///
+    /// # Safety
+    /// The spawned worker thread stores a raw pointer to `*m` and dereferences it until `CpuWorker`
+    /// is dropped (which signals stop and joins the thread). Callers must keep `*m` alive and
+    /// pinned at a stable memory address for the entire lifetime of the returned `CpuWorker`, and
+    /// must drop the `CpuWorker` (never leak it via `mem::forget`) before `*m` is moved or dropped.
+    pub(crate) unsafe fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let max_layers = c.n_layer.checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: n_layer overflow ({})", c.n_layer))?;
+        validate_configured_layers(&moe_layers, max_layers)?;
+        let layout = Mailbox::try_new(c.n_expert_used, c.n_embd)?;
+        let n_slots = moe_layers.last().map_or(0, |&il| il + 1);
+        let len = layout.stride.checked_mul(n_slots)
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: mailbox word count overflow (stride={}, slots={n_slots})", layout.stride))?;
+        let total_bytes = len.checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("CpuWorker: mailbox byte size overflow (words={len})"))?;
         let (mem, host) = gpu.host_mailbox(len)?;
+        anyhow::ensure!(
+            mem.len() >= total_bytes,
+            "CpuWorker: backend returned {} byte mailbox, need at least {total_bytes}",
+            mem.len()
+        );
         let (host, dev) = (host as usize, mem.addr());
+        anyhow::ensure!(
+            host.checked_add(total_bytes).is_some(),
+            "CpuWorker: mailbox host address range overflow"
+        );
+        anyhow::ensure!(
+            dev.checked_add(total_bytes as u64).is_some(),
+            "CpuWorker: mailbox device address range overflow"
+        );
         let moe_sync = gpu.moe_sync_for(dev, mem.len());
 
         let (tx, rx) = mpsc::channel::<(u32, u64, Vec<usize>)>();
@@ -148,7 +245,7 @@ impl CpuWorker {
         let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
         let sync_w = moe_sync.clone();
         let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = layout;
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -182,14 +279,17 @@ impl CpuWorker {
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
-            let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            let w = |i: usize| {
+                let byte_off = i.checked_mul(std::mem::size_of::<u32>()).expect("mailbox byte offset overflow");
+                host.checked_add(byte_off).expect("mailbox host address overflow")
+            };
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             while let Ok((seq, ev_gen, active_layers)) = rx.recv() {
                 let first_il = active_layers.first().copied().unwrap_or(0);
-                let first = first_il * lay.stride;
+                let first = active_layers.first().map_or(0, |&il| lay.layer_word_offset(il).expect("mailbox layer offset overflow"));
                 for (ord, &il) in active_layers.iter().enumerate() {
-                    let b = il * lay.stride;
-                    let at = |o: usize| (w(b + o)) as *mut u32;
+                    let b = lay.layer_word_offset(il).expect("mailbox layer offset overflow");
+                    let at = |o: usize| (w(b.checked_add(o).expect("mailbox field offset overflow"))) as *mut u32;
                     let mut ev_val = 0u64;
                     if let Some(sync) = &sync_w {
                         ev_val = sync.make_ev_64(ev_gen, ord as u32);
@@ -344,6 +444,23 @@ impl CpuWorker {
         Ok(())
     }
 
+    /// Read-only mailbox geometry allocated for this worker.
+    pub fn layout(&self) -> &Mailbox { &self.layout }
+
+    /// Base device address of the worker's mailbox allocation.
+    pub fn dev(&self) -> u64 { self.dev }
+
+    /// Device address of layer `il`'s mailbox.
+    pub fn mb(&self, il: usize) -> u64 {
+        assert!(
+            self.layers.binary_search(&il).is_ok(),
+            "CpuWorker::mb: layer {il} is not in configured layers {:?}",
+            self.layers
+        );
+        let byte_off = self.layout.layer_byte_offset(il).expect("CpuWorker::mb: mailbox byte offset overflow");
+        self.dev.checked_add(byte_off as u64).expect("CpuWorker::mb: device address overflow")
+    }
+
     /// Start a new token across all configured MoE layers: returns the sequence number the GPU must publish with.
     pub fn begin(&mut self) -> u32 {
         let layers = self.layers.clone();
@@ -371,7 +488,7 @@ impl CpuWorker {
             "CpuWorker::routing: layer {il} is not in configured layers {:?}",
             self.layers
         );
-        let b = il * self.layout.stride;
+        let b = self.layout.layer_word_offset(il).expect("CpuWorker::routing: mailbox offset overflow");
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
@@ -382,7 +499,10 @@ impl CpuWorker {
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
-        self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
+        self.layers.iter().copied().find(|&il| {
+            let b = self.layout.layer_word_offset(il).expect("CpuWorker::stalled_layer: mailbox offset overflow");
+            unsafe { (self.host as *const u32).add(b + VERDICT).read_volatile() == 2 }
+        })
     }
 
     /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
@@ -836,5 +956,31 @@ mod tests {
         assert!(ev_before < abort_before, "abort_val must exceed all ords of gen_before");
         assert_eq!(abort_before, ev_after, "next gen ord 0 matches previous gen abort_val");
         assert!(ev_after > ev_before, "64-bit event value stays strictly monotonic past u32::MAX");
+    }
+
+    #[test]
+    fn mailbox_try_new_checks_arithmetic_overflow() {
+        let lay = Mailbox::try_new(8, 2048).unwrap();
+        assert_eq!((lay.k(), lay.n()), (8, 2048));
+        assert!(lay.h() >= IDS + 3 * TMAX * 8 && lay.h() % 16 == 0);
+        assert_eq!(lay.y(), lay.h() + TMAX * 2048);
+        assert!(lay.stride() >= lay.y() + TMAX * 2048 && lay.stride() % 16 == 0);
+        assert!(Mailbox::try_new(usize::MAX, 16).is_err(), "k overflow rejected");
+        assert!(Mailbox::try_new(8, usize::MAX).is_err(), "n overflow rejected");
+        assert!(Mailbox::try_new(8, usize::MAX / (2 * TMAX)).is_err(), "stride*4 byte overflow rejected");
+    }
+
+    #[test]
+    fn validate_configured_layers_enforces_bounds_order_and_ordinal_limit() {
+        // n_layer = 4 -> max_layers = 5 (covers main 0..4 and MTP layer 4).
+        assert!(validate_configured_layers(&[], 5).is_ok());
+        assert!(validate_configured_layers(&[0, 2, 4], 5).is_ok());
+        assert!(validate_configured_layers(&[4], 5).is_ok());
+        assert!(validate_configured_layers(&[5], 5).is_err(), "layer == n_layer + 1 rejected");
+        assert!(validate_configured_layers(&[2, 2], 5).is_err(), "duplicate layer rejected");
+        assert!(validate_configured_layers(&[3, 1], 5).is_err(), "unsorted layers rejected");
+        let too_many: Vec<usize> = (0..MAX_CONFIGURED_LAYERS).collect();
+        assert!(validate_configured_layers(&too_many, MAX_CONFIGURED_LAYERS + 1).is_err(), "65535 layers rejected");
+        assert!(validate_configured_layers(&too_many[..MAX_CONFIGURED_LAYERS - 1], MAX_CONFIGURED_LAYERS + 1).is_ok());
     }
 }

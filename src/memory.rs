@@ -54,7 +54,25 @@ pub fn total_ram() -> Option<u64> {
     None
 }
 
-/// RAM that programs can still take (Linux MemAvailable, Windows ullAvailPhys, or macOS free + inactive VM pages), or `None`.
+/// Conservative, non-overlapping Darwin available page count:
+/// `free_count` on XNU includes `speculative_count` (which is also counted in `external_page_count`),
+/// so subtract `speculative_count` first, then add only inactive reclaimable file-backed pages
+/// (`inactive_count.min(external_page_count)`), avoiding both speculative double-counting and
+/// active file-backed pages.
+#[cfg(any(target_os = "macos", test))]
+fn darwin_available_pages(
+    free_count: u32,
+    speculative_count: u32,
+    inactive_count: u32,
+    external_page_count: u32,
+) -> u64 {
+    let free = u64::from(free_count.saturating_sub(speculative_count));
+    let reclaimable = u64::from(inactive_count.min(external_page_count));
+    free.saturating_add(reclaimable)
+}
+
+/// RAM that programs can still take (Linux MemAvailable, Windows ullAvailPhys, or macOS non-speculative free +
+/// inactive file-backed VM pages), or `None`.
 pub fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -141,10 +159,12 @@ pub fn available_ram() -> Option<u64> {
         let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
         let ok = unsafe { host_statistics64(host.0, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
         if ok == 0 {
-            // Free (which already includes speculative pages on Darwin) plus file-backed page cache
-            // (external) reflects physical RAM available without displacing anonymous, wired, or
-            // compressed memory and without double-counting overlapping VM buckets.
-            let pages = u64::from(vm.free_count).saturating_add(u64::from(vm.external_page_count));
+            let pages = darwin_available_pages(
+                vm.free_count,
+                vm.speculative_count,
+                vm.inactive_count,
+                vm.external_page_count,
+            );
             let bytes = pages.saturating_mul(page_size as u64);
             return Some(total_ram().map_or(bytes, |t| bytes.min(t)));
         }
@@ -199,11 +219,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn darwin_available_pages_is_conservative_and_non_overlapping() {
+        // Speculative pages are part of free_count and must not be double-counted with external_page_count.
+        assert_eq!(darwin_available_pages(100, 30, 50, 80), 70 + 50);
+        // Speculative exceeding free_count saturates at 0.
+        assert_eq!(darwin_available_pages(20, 50, 40, 10), 10);
+        // Active-only file-backed pages (inactive == 0) are not counted as immediately reclaimable.
+        assert_eq!(darwin_available_pages(100, 10, 0, 500), 90);
+        // Anonymous-only inactive pages (external == 0) are not counted as immediately reclaimable.
+        assert_eq!(darwin_available_pages(100, 10, 500, 0), 90);
+        // Inactive file-backed contribution is bounded by the smaller of inactive and external.
+        assert_eq!(darwin_available_pages(100, 0, 200, 75), 175);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_ram_queries_succeed() {
         let total = total_ram().expect("total_ram on macOS");
         let avail = available_ram().expect("available_ram on macOS");
+        eprintln!("macOS RAM: available {} MiB / total {} MiB", avail >> 20, total >> 20);
         assert!(total > (1 << 30), "unexpected total_ram: {total}");
         assert!(avail > 0 && avail <= total, "unexpected available_ram: {avail} vs {total}");
     }

@@ -16,9 +16,9 @@ pub(super) struct HostExperts { pub gate_up: Mat<'static>, pub down: Mat<'static
 pub(super) struct InkWorker {
     _mem: Buf,
     host: usize,
-    /// Device address of the mailboxes: run `il` at `dev + 4 * il * layout.stride`.
-    pub dev: u64,
-    pub layout: Mailbox,
+    /// Device address of the mailboxes: run `il` at `dev + 4 * il * layout.stride()`.
+    dev: u64,
+    layout: Mailbox,
     seq: u32,
     tx: Option<mpsc::Sender<u32>>,
     stop: Arc<AtomicBool>,
@@ -30,23 +30,36 @@ impl InkWorker {
     /// `runs`: (mailbox index, layer) of every layer run with a mailbox, in the order a token runs them;
     /// `experts[ip]` the host experts of each such layer.
     pub fn new(be: &dyn Backend, cfg: &Inkling2Config, runs: Vec<(usize, usize)>, experts: Vec<Option<HostExperts>>) -> Result<Self> {
-        let layout = Mailbox::new(cfg.n_used, cfg.n_embd);
-        let len = layout.stride * runs.iter().map(|r| r.0 + 1).max().unwrap_or(1);
+        let layout = Mailbox::try_new(cfg.n_used, cfg.n_embd)?;
+        let n_slots = runs.iter().try_fold(1usize, |acc, r| {
+            r.0.checked_add(1).map(|next| acc.max(next))
+        }).ok_or_else(|| anyhow::anyhow!("InkWorker: mailbox slot count overflow"))?;
+        let len = layout.stride().checked_mul(n_slots)
+            .ok_or_else(|| anyhow::anyhow!("InkWorker: mailbox word count overflow"))?;
+        let total_bytes = len.checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("InkWorker: mailbox byte size overflow"))?;
         let (mem, host) = be.host_mailbox(len)?;
+        anyhow::ensure!(mem.len() >= total_bytes, "InkWorker: backend mailbox too small ({} < {total_bytes})", mem.len());
         let (host, dev) = (host as usize, mem.addr());
+        anyhow::ensure!(host.checked_add(total_bytes).is_some(), "InkWorker: mailbox host address overflow");
+        anyhow::ensure!(dev.checked_add(total_bytes as u64).is_some(), "InkWorker: mailbox device address overflow");
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn, cfg) = (stop.clone(), busy_ns.clone(), cfg.clone());
-        let lay = Mailbox::new(cfg.n_used, cfg.n_embd);
+        let lay = layout;
         // Its own pool, as `CpuWorker`'s: the expert passes start on the spinning thread at once.
         let pool = rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads())
             .thread_name(|i| format!("inkling-experts-{i}")).build()?;
         let thread = std::thread::Builder::new().name("inkling-cpu-experts".into()).spawn(move || pool.install(move || {
-            let w = |i: usize| (host + 4 * i) as *mut u32;
+            let w = |i: usize| {
+                let byte_off = i.checked_mul(std::mem::size_of::<u32>()).expect("InkWorker: mailbox byte offset overflow");
+                host.checked_add(byte_off).expect("InkWorker: mailbox host address overflow") as *mut u32
+            };
             let ne = cfg.n_expert;
             while let Ok(seq) = rx.recv() {
                 for &(il, ip) in &runs {
-                    let at = |o: usize| w(il * lay.stride + o);
+                    let base = lay.layer_word_offset(il).expect("InkWorker: mailbox layer offset overflow");
+                    let at = |o: usize| w(base.checked_add(o).expect("InkWorker: mailbox field offset overflow"));
                     // A newer seq anywhere: the GPU moved on without waiting for this one.
                     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
                     let mut r;
@@ -58,12 +71,12 @@ impl InkWorker {
                     if r != seq { continue; }
                     fence(Ordering::SeqCst);
                     let t0 = std::time::Instant::now();
-                    let k = lay.k;
+                    let k = lay.k();
                     let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
                     unsafe { read_wc(at(IDS), &mut v) };
-                    let mut h = vec![0u32; lay.n.next_multiple_of(4)];
-                    unsafe { read_wc(at(lay.h), &mut h) };
-                    let h: Vec<f32> = h[..lay.n].iter().map(|&b| f32::from_bits(b)).collect();
+                    let mut h = vec![0u32; lay.n().next_multiple_of(4)];
+                    unsafe { read_wc(at(lay.h()), &mut h) };
+                    let h: Vec<f32> = h[..lay.n()].iter().map(|&b| f32::from_bits(b)).collect();
                     let ex = experts[ip].as_ref().expect("a mailbox run of a layer without host experts");
                     // `--tail-skip`; when it drops every CPU expert, `run_experts` of nothing writes the zeros the
                     // combine adds.
@@ -73,7 +86,7 @@ impl InkWorker {
                         (ex.gate_up.expert_host(e, ne), ex.down.expert_host(e, ne), f32::from_bits(v[k + j]), ex.gu_scale[e])
                     }).collect();
                     let y = run_experts(&list, &h, &cfg);
-                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, lay.n) };
+                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y()) as *mut f32, lay.n()) };
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
@@ -84,6 +97,9 @@ impl InkWorker {
         Ok(InkWorker { _mem: mem, host, dev, layout, seq: 0, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
+    /// Read-only mailbox geometry allocated for this worker.
+    pub fn layout(&self) -> &Mailbox { &self.layout }
+
     /// Start a token: the sequence number the kernels must find in `step[1]`.
     pub fn begin(&mut self) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
@@ -92,13 +108,17 @@ impl InkWorker {
     }
 
     /// Mailbox of run `il` on the device.
-    pub fn mb(&self, il: usize) -> u64 { self.dev + (4 * il * self.layout.stride) as u64 }
+    pub fn mb(&self, il: usize) -> u64 {
+        let byte_off = self.layout.layer_byte_offset(il).expect("InkWorker::mb: mailbox byte offset overflow");
+        self.dev.checked_add(byte_off as u64).expect("InkWorker::mb: device address overflow")
+    }
 
     /// The routing of run `il` in the last token: (expert, slot or -1) for each of its k experts.
     pub fn routing(&self, il: usize) -> Vec<(usize, i32)> {
-        let k = self.layout.k;
+        let k = self.layout.k();
+        let base = self.layout.layer_word_offset(il).expect("InkWorker::routing: mailbox offset overflow");
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
-        unsafe { read_wc((self.host as *const u32).add(il * self.layout.stride + IDS), &mut v) };
+        unsafe { read_wc((self.host as *const u32).add(base + IDS), &mut v) };
         (0..k).map(|j| (v[j] as usize, v[2 * k + j] as i32)).collect()
     }
 

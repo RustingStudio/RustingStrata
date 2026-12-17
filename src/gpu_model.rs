@@ -612,6 +612,19 @@ struct Shortlist {
     in_set: Vec<bool>,
 }
 
+/// Upload a raw-pointer kernel operand (norm gamma, conv base) strictly as F32 device storage.
+/// Converts F16/BF16 (or any scaled/non-F32 tensor) via `to_f32()` so kernels reading raw `f32*`
+/// pointers never misinterpret BF16 or quantized bytes as F32.
+fn upload_f32_operand(gpu: &dyn Backend, arena: &arena::WeightArena, t: &crate::weights::Tensor<'_>) -> anyhow::Result<GpuTensor> {
+    if t.ty == GgmlType::F32 && t.scale == 1.0 {
+        return arena.upload_with_use(gpu, t, crate::backend::WeightUse::Other);
+    }
+    let f = t.to_f32();
+    let b = gpu.alloc(f.len() * std::mem::size_of::<f32>())?;
+    gpu.put(&f, &b, 0)?;
+    Ok(GpuTensor::new(GgmlType::F32, t.rows, t.cols, b))
+}
+
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
 /// addresses, so the two must agree (and fit the target's shared buffers) before anything is allocated.
 pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend: &str) -> anyhow::Result<()> {
@@ -621,33 +634,54 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend:
         && dc.n_rot <= hd && ff > 0 && (dc.mask_token_id as usize) < c.n_vocab,
         "draft model: bad DFlash metadata (layers {}, embd {ne} for a {} target, heads {}/{}x{hd}, rope {}, ff {ff}, mask token {})",
         dc.n_layer, c.n_embd, dc.n_head, dc.n_head_kv, dc.n_rot, dc.mask_token_id);
-    let dim = |name: String, rows: usize, cols: usize| -> anyhow::Result<()> {
+    let dim_mat = |name: String, rows: usize, cols: usize| -> anyhow::Result<()> {
         let t = m.w.get(&name)?;
-        // Auxiliary drafts bypass the target GGUF type check. F16 is expanded on upload.
+        // Auxiliary drafts bypass the target GGUF type check. F16 is expanded on upload when needed.
         ensure!(t.ty == GgmlType::F16 || t.ty.gpu(backend),
             "draft model: {name} has type {}, which the {backend} backend does not support yet", t.ty.name());
         ensure!(t.rows == rows && t.cols == cols, "draft model: {name} is {}x{}, its metadata needs {rows}x{cols}", t.rows, t.cols);
         Ok(())
     };
-    dim("dflash.fc.weight".into(), ne, dc.target_layer_ids.len() * c.n_embd)?;
-    for n in ["hidden_norm", "norm"] { dim(format!("dflash.{n}.weight"), 1, ne)?; }
+    let check_raw_f32_ty = |name: &str, t: &crate::weights::Tensor<'_>| -> anyhow::Result<()> {
+        // Raw-pointer operands (norms, conv bases) are always converted to F32 on upload; reject
+        // arbitrary quantized/matrix storage types here rather than misinterpreting raw bytes.
+        ensure!(matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16),
+            "draft model: {name} has type {}, expected F32, F16, or BF16 for raw F32 kernel operand", t.ty.name());
+        ensure!(t.data.len() >= t.rows.saturating_mul(t.row_bytes()),
+            "draft model: {name} is truncated ({} bytes for {}x{} {})", t.data.len(), t.rows, t.cols, t.ty.name());
+        Ok(())
+    };
+    let dim_f32 = |name: String, rows: usize, cols: usize| -> anyhow::Result<()> {
+        let t = m.w.get(&name)?;
+        check_raw_f32_ty(&name, &t)?;
+        ensure!(t.rows == rows && t.cols == cols, "draft model: {name} is {}x{}, its metadata needs {rows}x{cols}", t.rows, t.cols);
+        Ok(())
+    };
+    dim_mat("dflash.fc.weight".into(), ne, dc.target_layer_ids.len() * c.n_embd)?;
+    for n in ["hidden_norm", "norm"] { dim_f32(format!("dflash.{n}.weight"), 1, ne)?; }
     let (k, g) = (dc.conv_kernel_size, dc.conv_group_size);
     ensure!(k == 0 || (g > 0 && ne.is_multiple_of(g)), "draft model: conv group size {g} does not divide {ne}");
     for il in 0..dc.n_layer {
-        let l = |s: &str, rows, cols| dim(format!("dflash.blk.{il}.{s}.weight"), rows, cols);
-        for (s, rows, cols) in [("attn_norm", 1, ne), ("ffn_norm", 1, ne), ("attn_q_norm", 1, hd), ("attn_k_norm", 1, hd), ("attn_q", q, ne),
-            ("attn_k", kv, ne), ("attn_v", kv, ne), ("attn_output", ne, q), ("ffn_gate", ff, ne), ("ffn_up", ff, ne), ("ffn_down", ne, ff)] {
-            l(s, rows, cols)?;
+        let l_f32 = |s: &str, rows, cols| dim_f32(format!("dflash.blk.{il}.{s}.weight"), rows, cols);
+        let l_mat = |s: &str, rows, cols| dim_mat(format!("dflash.blk.{il}.{s}.weight"), rows, cols);
+        for (s, rows, cols) in [("attn_norm", 1, ne), ("ffn_norm", 1, ne), ("attn_q_norm", 1, hd), ("attn_k_norm", 1, hd)] {
+            l_f32(s, rows, cols)?;
+        }
+        for (s, rows, cols) in [("attn_q", q, ne), ("attn_k", kv, ne), ("attn_v", kv, ne), ("attn_output", ne, q),
+            ("ffn_gate", ff, ne), ("ffn_up", ff, ne), ("ffn_down", ne, ff)] {
+            l_mat(s, rows, cols)?;
         }
         if k > 0 {
             for s in ["attn_conv", "mlp_conv"] {
-                l(&format!("{s}_proj"), 2 * k * (ne / g), ne)?;
-                let b = m.w.get(&format!("dflash.blk.{il}.{s}_base.weight"))?;  // [2, K, H], indexed flat
+                l_mat(&format!("{s}_proj"), 2 * k * (ne / g), ne)?;
+                let bname = format!("dflash.blk.{il}.{s}_base.weight");
+                let b = m.w.get(&bname)?;  // [2, K, H], indexed flat
+                check_raw_f32_ty(&bname, &b)?;
                 ensure!(b.rows * b.cols == 2 * k * ne, "draft model: layer {il} {s}_base has {} values, its metadata needs {}", b.rows * b.cols, 2 * k * ne);
             }
         }
     }
-    if dc.selector_rank > 0 { dim("dflash.selector.hidden_proj.weight".into(), dc.selector_rank, ne)?; }
+    if dc.selector_rank > 0 { dim_mat("dflash.selector.hidden_proj.weight".into(), dc.selector_rank, ne)?; }
     Ok(())
 }
 
@@ -705,11 +739,13 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
 }
 
 struct MtpHead {
+    /// Declared first so the worker thread is joined before any MTP GPU buffer is dropped.
+    worker: Option<CpuWorker>,
     layer: Layer, eh_proj: Option<GpuTensor>, enorm: GpuTensor, hnorm: GpuTensor,
     /// The head's norm, or with hyper-connections its read (`nextn.hc_head_*`). Rows of `eh` and `x` are then per
     /// stream: hc_n times as wide.
     head_norm: Option<GpuTensor>, hc_head: Option<HcRead>,
-    worker: Option<CpuWorker>, step_buf: Buf, emb: Buf, eh: Buf, x: Buf, pos: usize,
+    step_buf: Buf, emb: Buf, eh: Buf, x: Buf, pos: usize,
     eagle: Option<Eagle3Gpu>,
     /// Row 0 of the main model's `x` (or `eagle.cur_g`) at `save_state`.
     saved_x: Buf,
@@ -819,6 +855,9 @@ struct PfAuto { min: usize, max: usize }
 
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    /// Declared before `gpu` (and also dropped first in `Drop::drop`) so the background CPU worker
+    /// thread is joined before backend/buffer teardown and before `self.m`'s lifetime `'a` ends.
+    worker: Option<CpuWorker>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -839,7 +878,6 @@ pub struct GpuModel<'a> {
     /// Scratch activations by name.
     bufs: HashMap<&'static str, Buf>,
     x: Buf,
-    worker: Option<CpuWorker>,
     logits: Buf,
     /// Argmax of each logits row (greedy MTP: no full logits copy).
     amax: Buf,
@@ -1010,6 +1048,32 @@ pub struct GpuModel<'a> {
     hand: Vec<Box<dyn crate::backend::SharedHost>>,
 }
 
+impl Drop for GpuModel<'_> {
+    fn drop(&mut self) {
+        // Stop and join all CPU expert workers before backend/buffer teardown and before `self.m` ends.
+        self.worker.take();
+        if let Some(h) = self.mtp.as_mut() {
+            h.worker.take();
+        }
+        if let Some((Some(h), _, _)) = self.drafts_off.as_mut() {
+            h.worker.take();
+        }
+    }
+}
+
+/// Clear captured GPU graphs whenever an `ExpertCache` placement update changed full-residency status
+/// OR failed partway (so stale captured graphs can never survive a failed swap/settle/resize).
+pub(super) fn finish_cache_update(gpu: &dyn Backend, res: anyhow::Result<bool>) -> anyhow::Result<()> {
+    match res {
+        Ok(true) => gpu.graph_clear(),
+        Ok(false) => Ok(()),
+        Err(e) => {
+            let _ = gpu.graph_clear();
+            Err(e)
+        }
+    }
+}
+
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
 pub fn split_shares(spec: &str, n: usize) -> anyhow::Result<Vec<f64>> {
     let v = spec.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0)
@@ -1046,7 +1110,33 @@ fn output_lora_baked_bytes(m: &Model<'_>, has_lora_rows: bool) -> Option<usize> 
     has_out_lora.then(|| base.rows.saturating_mul(base.cols).saturating_mul(4))
 }
 
-fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, has_lora_rows: bool) -> usize {
+/// Device bytes allocated for runtime `output.weight` LoRA (when not baked into F32): every matching
+/// adapter's F32 `A` and `B` factors, plus the shared `output_lora_zero` (`i32[max_rows]`) and
+/// `output_lora_tmp` (`f32[max_rows * max_rank]`) buffers.
+fn output_lora_runtime_bytes(m: &Model<'_>, has_lora_rows: bool, max_rows: usize) -> usize {
+    if !has_lora_rows || m.cfg.hadamard.is_some() { return 0; }
+    let Ok(base) = m.w.get("output.weight") else { return 0; };
+    let mut factors = 0usize;
+    let mut max_rank = 0usize;
+    for l in &m.loras {
+        if let Some(e) = l.entries.get("output.weight")
+            && e.n_expert == 1 && base.cols == e.in_dim && base.rows == e.out_dim
+        {
+            let a_elems: usize = e.a.iter().map(Vec::len).sum();
+            let b_elems: usize = e.b.iter().map(Vec::len).sum();
+            factors = factors
+                .saturating_add(a_elems.saturating_mul(std::mem::size_of::<f32>()))
+                .saturating_add(b_elems.saturating_mul(std::mem::size_of::<f32>()));
+            max_rank = max_rank.max(e.rank);
+        }
+    }
+    if max_rank == 0 { return 0; }
+    let zero_bytes = max_rows.saturating_mul(std::mem::size_of::<i32>());
+    let tmp_bytes = max_rows.saturating_mul(max_rank).saturating_mul(std::mem::size_of::<f32>());
+    factors.saturating_add(zero_bytes).saturating_add(tmp_bytes)
+}
+
+fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, has_lora_rows: bool, max_lora_rows: usize) -> usize {
     let c = &m.cfg;
     let mut layers: Vec<usize> = range.map(|il| c.phys_layer.get(il).copied().unwrap_or(il)).collect();
     layers.sort_unstable();
@@ -1067,9 +1157,10 @@ fn part_weight_bytes(m: &Model<'_>, range: std::ops::Range<usize>, last: bool, h
             add_weight(&mut total, m.w.get("output_norm.weight"));
         }
         if let Some(baked) = output_lora_baked_bytes(m, has_lora_rows) {
-            total += baked;
+            total = total.saturating_add(baked);
         } else {
             add_weight(&mut total, m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")));
+            total = total.saturating_add(output_lora_runtime_bytes(m, has_lora_rows, max_lora_rows));
         }
     }
     total
@@ -1314,7 +1405,8 @@ impl<'a> GpuModel<'a> {
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
-            let w = part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows());
+            let max_lora_rows = TMAX.max(if chunk > 0 && ns > STEP_ROWS { ns.min(128) } else { 0 });
+            let w = part_weight_bytes(m, range.clone(), last, gpu.has_lora_rows(), max_lora_rows);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
             if grow && room / per(kv0).max(1) < ns { kv0 = KV_MIN; }
@@ -1479,12 +1571,14 @@ impl<'a> GpuModel<'a> {
                 let df_attp = dc.n_head * ATT_SPLITS * (dc.head_dim + 2);
                 let mut dl_layers = Vec::with_capacity(dc.n_layer);
                 for il in 0..dc.n_layer {
-                    let df_lt = |s: &str, usage: crate::backend::WeightUse| {
+                    let df_other = |s: &str| {
                         let t = m.w.get(&format!("dflash.blk.{il}.{s}.weight"))?;
-                        if t.ty == GgmlType::F16 { gpu.upload_with_use(&t, usage) } else { gpu.upload_raw(&t) }
+                        upload_f32_operand(&*gpu, &arena, &t)
                     };
-                    let df_other = |s: &str| df_lt(s, crate::backend::WeightUse::Other);
-                    let df_mat = |s: &str| df_lt(s, crate::backend::WeightUse::Matrix);
+                    let df_mat = |s: &str| {
+                        let t = m.w.get(&format!("dflash.blk.{il}.{s}.weight"))?;
+                        gpu.upload_with_use(&t, crate::backend::WeightUse::Matrix)
+                    };
                     dl_layers.push(DFlashLayer {
                         attn_norm: df_other("attn_norm")?,
                         q: df_mat("attn_q")?,
@@ -1580,8 +1674,8 @@ impl<'a> GpuModel<'a> {
                 );
                 Some(DFlashGpu {
                     fc: up_mat("dflash.fc.weight")?,
-                    hidden_norm: up("dflash.hidden_norm.weight")?,
-                    norm: up("dflash.norm.weight")?,
+                    hidden_norm: upload_f32_operand(&*gpu, &arena, &m.w.get("dflash.hidden_norm.weight")?)?,
+                    norm: upload_f32_operand(&*gpu, &arena, &m.w.get("dflash.norm.weight")?)?,
                     layers: dl_layers,
                     feat: gpu.zeros::<f32>(TMAX * dc.target_layer_ids.len() * c.n_embd)?,
                     // hc_mix indexes its gate buffer per position (g[t*hc*n + c*n + i]), so it needs
@@ -1697,7 +1791,11 @@ impl<'a> GpuModel<'a> {
                     head_norm: if c.hc_n > 0 { None } else { Some(lt(il, "nextn.shared_head_norm.weight")?) },
                     hc_head: if c.hc_n > 0 { Some(hc_read(&format!("blk.{il}.nextn.hc_head_"))?) } else { None },
                     // A dense head never raises the worker's mailbox: a worker there would wait on it forever (#141).
-                    worker: if c.is_moe_layer(c.n_layer) { Some(CpuWorker::new(m, &*gpu, vec![c.n_layer])?) } else { None },
+                    // SAFETY: `m: &'a Model<'a>` is borrowed for `'a`, keeping `*m` alive and at a stable
+                    // address while `GpuModel<'a>` (and `MtpHead`) lives; `GpuModel::drop` (and `MtpHead`'s
+                    // field drop order) stops and joins the worker before backend teardown and before `'a`
+                    // ends, and any early error in `load_part` drops `mtp_head` before returning.
+                    worker: if c.is_moe_layer(c.n_layer) { Some(unsafe { CpuWorker::new(m, &*gpu, vec![c.n_layer])? }) } else { None },
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     eh: gpu.zeros::<f32>(TMAX * 2 * hcn * c.n_embd)?,
@@ -2059,7 +2157,10 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        // SAFETY: `m: &'a Model<'a>` is borrowed for `'a`, keeping `*m` alive and at a stable address
+        // while `GpuModel<'a>` lives; `GpuModel::drop` stops and joins `self.worker` before backend
+        // teardown and before `'a` ends, and any early error in `load_part` drops `worker` before returning.
+        let worker = if !moe_layers.is_empty() { Some(unsafe { CpuWorker::new(m, &*gpu, moe_layers)? }) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -2606,7 +2707,7 @@ impl<'a> GpuModel<'a> {
                 });
                 let cache = self.cache.as_mut().unwrap();
                 let budget = cache.slot_bytes_total().saturating_sub(short);
-                if cache.resize(self.m, g, budget)? { g.graph_clear()?; }
+                finish_cache_update(g, cache.resize(self.m, g, budget))?;
                 grow(self)?
             }
             Err(e) => return Err(e),
@@ -3990,7 +4091,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
+            res = self.layer(il, l, &self.x, 0, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -5181,6 +5282,8 @@ impl<'a> GpuModel<'a> {
 
     /// Enqueue the draft head (see `mtp_run`).
     fn mtp_forward(&self, hid: u64, nt: usize, head: bool, gq: i32, resume: bool, short_on: bool) -> anyhow::Result<()> {
+        // A fresh MTP forward starts clean; a resume preserves layers already applied.
+        if !resume { self.lora_applied.borrow_mut().clear(); }
         let (c, g, h) = (&self.m.cfg, &self.gpu, self.mtp.as_ref().unwrap());
         if let Some(eg) = &h.eagle {
             let ec = &eg.cfg;
@@ -5246,8 +5349,8 @@ impl<'a> GpuModel<'a> {
         // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
         // about half of a three-row call's time.
         let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
-        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
-        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, &h.x, 0, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        let res = self.layer(c.n_layer, &h.layer, &h.x, (nt - 1) * d, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
         if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
@@ -5295,7 +5398,8 @@ impl<'a> GpuModel<'a> {
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
     /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
     /// layer, one sequence): stop once the rows' K and V are in the cache.
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
+    fn layer(&self, il: usize, l: &Layer, x_buf: &Buf, x_off: usize, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
+        let x = x_buf.addr() + 4 * x_off as u64;
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -5705,7 +5809,7 @@ impl<'a> GpuModel<'a> {
                     let explicit_handoff = !fast && g.moe_explicit_handoff();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
-                    let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
+                    let mb = if fast { 0 } else { w.mb(il) };
                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);
@@ -5746,8 +5850,8 @@ impl<'a> GpuModel<'a> {
                         })?;
                     }
                     let route = || match bias {
-                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
-                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
+                        Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout().h(), step, nt, pid, hid, hmin),
+                        None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout().h(), step, nt, pid, c.router_sigmoid, hid, hmin),
                     };
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
@@ -5830,10 +5934,10 @@ impl<'a> GpuModel<'a> {
                         // them: the resident experts' down GEMV stays ahead of it and overlaps the CPU worker.
                         g.moe_gemv(md.ty, md.rows, md.cols, wd, sd, slots, kt, p("ge"), md.cols, 1, p("ye"), None, dq)?;
                         self.dense_prefetch_next(il, &**g, combine_mb, slots, kt, step)?;
-                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, combine_mb, w.layout.y, step, slots, md.rows, nt)?;
+                        g.moe_combine(fx, p("ye"), p("wh"), k, sh, sg, combine_mb, w.layout().y(), step, slots, md.rows, nt)?;
                     } else {
                         g.moe_down_combine(md.ty, md.rows, md.cols, wd, sd, slots, k, p("ge"), p("ye"), dq,
-                                            fx, p("wh"), sh, sg, combine_mb, w.layout.y, step, nt)?;
+                                            fx, p("wh"), sh, sg, combine_mb, w.layout().y(), step, nt)?;
                     }
                     if explicit_handoff {
                         // Submit GPU-resident gate/up/down/combine work to overlap with `CpuWorker`, then wait
@@ -5856,7 +5960,8 @@ impl<'a> GpuModel<'a> {
                     }
                     if self.lora_host_deltas {
                         let use_ge = dq == 0;
-                        self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, l.hc.is_some(), use_ge)?;
+                        let (res_buf, res_off) = if l.hc.is_some() { (&self.bufs["mo"], 0) } else { (x_buf, x_off) };
+                        self.apply_lora_gpu_down(il, nt, k, c.n_ff_exp, c.n_embd, res_buf, res_off, use_ge)?;
                     }
                     // Deferred into the next layer's hc_read, where it runs fused with the norm (`hc_defer`).
                     if l.hc.is_some() {
@@ -5930,7 +6035,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Advance the position and update expert statistics and placement after a token.
-    fn apply_lora_gpu_down(&self, il: usize, nt: usize, k: usize, ff: usize, ne: usize, hc: bool, use_ge: bool) -> anyhow::Result<()> {
+    fn apply_lora_gpu_down(&self, il: usize, nt: usize, k: usize, ff: usize, ne: usize, res_buf: &Buf, res_off: usize, use_ge: bool) -> anyhow::Result<()> {
         if !self.lora_applied.borrow_mut().insert(il) { return Ok(()); }
         let name = format!("blk.{il}.ffn_down_exps.weight");
         let mut adapters: Vec<(f32, f32, &crate::model::LoraEntry)> = Vec::new();
@@ -5976,8 +6081,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
-        let res_buf = if hc { &self.bufs["mo"] } else { &self.x };
-        let mut residual = self.gpu.get::<f32>(res_buf, 0, nt * ne)?;
+        let mut residual = self.gpu.get::<f32>(res_buf, res_off, nt * ne)?;
         for t in 0..nt {
             for j in 0..k {
                 let slot = t * k + j;
@@ -6008,7 +6112,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
-        self.gpu.put(&residual, res_buf, 0)?;
+        self.gpu.put(&residual, res_buf, res_off)?;
         Ok(())
     }
 
@@ -6053,9 +6157,7 @@ impl<'a> GpuModel<'a> {
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                if cache.adapt(self.m, &*self.gpu, self.adapt_swaps)? {
-                    self.gpu.graph_clear()?;
-                }
+                finish_cache_update(&*self.gpu, cache.adapt(self.m, &*self.gpu, self.adapt_swaps))?;
             }
         }
         Ok(())
@@ -6281,15 +6383,433 @@ mod tests {
         crate::testutil::make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let m = Model::load(&g).unwrap();
-        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false, true);
-        let head = super::part_weight_bytes(&m, 0..0, true, true);
-        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true, true);
+        let layers = super::part_weight_bytes(&m, 0..m.cfg.n_layer, false, true, super::TMAX);
+        let head = super::part_weight_bytes(&m, 0..0, true, true, super::TMAX);
+        let full = super::part_weight_bytes(&m, 0..m.cfg.n_layer, true, true, super::TMAX);
         assert!(layers > 0 && head > 0);
         assert_eq!(full, layers + head);
-        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true), 0);
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, super::TMAX), 0);
         // A range split in two adds up to the whole: no layer counted twice, none missed.
         let half = m.cfg.n_layer / 2;
-        assert_eq!(super::part_weight_bytes(&m, 0..half, false, true) + super::part_weight_bytes(&m, half..m.cfg.n_layer, true, true), full);
+        assert_eq!(
+            super::part_weight_bytes(&m, 0..half, false, true, super::TMAX)
+                + super::part_weight_bytes(&m, half..m.cfg.n_layer, true, true, super::TMAX),
+            full
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn part_weight_bytes_includes_runtime_output_lora_factors_and_scratch() {
+        let dir = std::env::temp_dir().join(format!("strata_out_lora_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        let out_t = m.w.get("output.weight").unwrap();
+        let (rows, cols) = (out_t.rows, out_t.cols);
+        let max_rows = 32usize;
+        let base_head = super::part_weight_bytes(&m, 0..0, true, true, max_rows);
+
+        // Attach two runtime output LoRA adapters with distinct ranks (4 and 12).
+        for rank in [4usize, 12] {
+            let mut entries = std::collections::HashMap::new();
+            entries.insert(
+                "output.weight".to_string(),
+                crate::model::LoraEntry {
+                    rank,
+                    in_dim: cols,
+                    out_dim: rows,
+                    n_expert: 1,
+                    a: vec![vec![0.0f32; rank * cols]],
+                    b: vec![vec![0.0f32; rows * rank]],
+                },
+            );
+            m.loras.push(crate::model::Lora { scale: 1.0, alpha: rank as f32, entries });
+        }
+        let expected_factors = ((4 * cols + rows * 4) + (12 * cols + rows * 12)) * 4;
+        let expected_scratch = max_rows * 4 + max_rows * 12 * 4;
+        let with_runtime_lora = super::part_weight_bytes(&m, 0..0, true, true, max_rows);
+        assert_eq!(with_runtime_lora, base_head + expected_factors + expected_scratch);
+        // Non-last part does not pay for output LoRA.
+        assert_eq!(super::part_weight_bytes(&m, 0..0, false, true, max_rows), 0);
+        // Without `has_lora_rows`, output.weight is baked to full F32 instead of runtime factors.
+        let with_baked_lora = super::part_weight_bytes(&m, 0..0, true, false, max_rows);
+        let norm_bytes = m.w.get("output_norm.weight").unwrap().data.len();
+        assert_eq!(with_baked_lora, norm_bytes + rows * cols * 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finish_cache_update_clears_graphs_on_change_and_on_error() {
+        use crate::backend::{Backend, Buf, GpuTensor};
+        use crate::quant::GgmlType;
+        struct CountClear(std::sync::atomic::AtomicUsize);
+        impl Backend for CountClear {
+            fn name(&self) -> &'static str { "count-clear" }
+            fn device(&self) -> String { "count-clear".into() }
+            fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
+            fn htod(&self, _: &[u8], _: &Buf, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn dtoh(&self, _: &Buf, _: usize, _: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+            fn dtod(&self, _: &Buf, _: usize, _: &Buf, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn memset(&self, _: &Buf) -> anyhow::Result<()> { Ok(()) }
+            fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+            fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+            fn graph_clear(&self) -> anyhow::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+                let v = vec![0u32; words.max(1)].into_boxed_slice();
+                Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
+            }
+            fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+            fn kv_rows(&self) -> bool { true }
+            fn int8_gemm(&self, _: GgmlType) -> bool { false }
+            fn graph(&self, _: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+            fn gemm(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemm_dense(&self, _: &GpuTensor, _: usize, _: u64, _: usize, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemv(&self, _: &GpuTensor, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn gemvn(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn gemvq(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_gemv(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: Option<(i64, i64)>, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn dequant(&self, _: &GpuTensor, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn quant_xq(&self, _: u64, _: usize, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_q(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn argmax_rows(&self, _: u64, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn l2_norm(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rope_pairs(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64, _: f32, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_rope_kv(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: f32, _: u64, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn add(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn swiglu(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn ssm_gates(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_silu(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn deltanet(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: bool, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn dflash2_conv(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_prefill_m(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32, _: u64, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn norm_gate(&self, _: u64, _: u64, _: u64, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn kv_store(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_decode_gq(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: i32, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn router_topk(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: usize, _: bool) -> anyhow::Result<()> { Ok(()) }
+            fn moe_route(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize, _: u64, _: bool, _: u64, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+        }
+        let gpu = CountClear(std::sync::atomic::AtomicUsize::new(0));
+        super::finish_cache_update(&gpu, Ok(false)).unwrap();
+        assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        super::finish_cache_update(&gpu, Ok(true)).unwrap();
+        assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(super::finish_cache_update(&gpu, Err(anyhow::anyhow!("swap failed"))).is_err());
+        assert_eq!(gpu.0.load(std::sync::atomic::Ordering::Relaxed), 2, "failed cache update must clear captured graphs");
+    }
+
+    #[test]
+    fn dflash_raw_f32_operands_reject_quantized_and_upload_bf16_as_f32() {
+        use crate::backend::{Backend, Buf, GpuTensor};
+        use crate::quant::GgmlType;
+        struct RecordUpload {
+            next: std::sync::atomic::AtomicU64,
+            mem: std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+        }
+        impl Backend for RecordUpload {
+            fn name(&self) -> &'static str { "metal" }
+            fn device(&self) -> String { "record".into() }
+            fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+                let len = bytes.max(1);
+                let addr = self.next.fetch_add((len as u64).next_multiple_of(256).max(256), std::sync::atomic::Ordering::Relaxed);
+                self.mem.lock().unwrap().insert(addr, vec![0u8; len]);
+                Ok(Buf::new(addr, len, ()))
+            }
+            fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+                let mut guard = self.mem.lock().unwrap();
+                guard.get_mut(&dst.addr()).unwrap()[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+                let guard = self.mem.lock().unwrap();
+                dst.copy_from_slice(&guard.get(&src.addr()).unwrap()[off..off + dst.len()]);
+                Ok(())
+            }
+            fn dtod(&self, _: &Buf, _: usize, _: &Buf, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn memset(&self, _: &Buf) -> anyhow::Result<()> { Ok(()) }
+            fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+            fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+            fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+                let v = vec![0u32; words.max(1)].into_boxed_slice();
+                Ok((Buf::new(0x2000, words.max(1) * 4, ()), Box::into_raw(v).cast::<u32>()))
+            }
+            fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+            fn kv_rows(&self) -> bool { true }
+            fn int8_gemm(&self, _: GgmlType) -> bool { false }
+            fn graph(&self, _: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+            fn gemm(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemm_dense(&self, _: &GpuTensor, _: usize, _: u64, _: usize, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemv(&self, _: &GpuTensor, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn gemvn(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn gemvq(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_gemv(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: Option<(i64, i64)>, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn dequant(&self, _: &GpuTensor, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn quant_xq(&self, _: u64, _: usize, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_q(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn argmax_rows(&self, _: u64, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn l2_norm(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rope_pairs(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64, _: f32, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_rope_kv(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: f32, _: u64, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn add(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn swiglu(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn ssm_gates(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_silu(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn deltanet(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: bool, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn dflash2_conv(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_prefill_m(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32, _: u64, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn norm_gate(&self, _: u64, _: u64, _: u64, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn kv_store(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_decode_gq(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: i32, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn router_topk(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: usize, _: bool) -> anyhow::Result<()> { Ok(()) }
+            fn moe_route(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize, _: u64, _: bool, _: u64, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+        }
+        let gpu = RecordUpload { next: std::sync::atomic::AtomicU64::new(0x1000), mem: Default::default() };
+        let arena = super::arena::WeightArena::new(&gpu);
+        let vals = [1.5f32, -2.25, 0.5, 4.0];
+        let bf16_bytes: Vec<u8> = vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+        let bf16_t = crate::weights::Tensor { ty: GgmlType::BF16, rows: 1, cols: 4, data: &bf16_bytes, scale: 1.0 };
+        let gt = super::upload_f32_operand(&gpu, &arena, &bf16_t).unwrap();
+        assert_eq!(gt.ty, GgmlType::F32, "BF16 raw operand must be uploaded as F32");
+        let got: Vec<f32> = gpu.mem.lock().unwrap().get(&gt.ptr).unwrap()
+            .chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got, vals);
+
+        let f16_bytes: Vec<u8> = vals.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+        let f16_t = crate::weights::Tensor { ty: GgmlType::F16, rows: 1, cols: 4, data: &f16_bytes, scale: 1.0 };
+        let gt16 = super::upload_f32_operand(&gpu, &arena, &f16_t).unwrap();
+        assert_eq!(gt16.ty, GgmlType::F32, "F16 raw operand must be uploaded as F32");
+        let got16: Vec<f32> = gpu.mem.lock().unwrap().get(&gt16.ptr).unwrap()
+            .chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got16, vals);
+
+        // Verify dflash_check accepts BF16 norms/conv_base and rejects quantized (Q8_0) norms/conv_base.
+        let dir = std::env::temp_dir().join(format!("strata_dflash_ty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
+        let (ne, hd, ff, k, grp) = (cfg.n_embd, cfg.head_dim, cfg.n_ff, 2usize, 4usize);
+        let (q, kv) = (cfg.n_head * hd, cfg.n_head_kv * hd);
+        let z_f32 = vec![0u8; 4 * ne.max(ff).max(q).max(2 * k * ne) * ne.max(ff).max(q)];
+        let z_bf16 = vec![0u8; 2 * 2 * k * ne];
+        let mut m = Model::load(&g).unwrap();
+        let dc = crate::config::DFlashConfig {
+            n_layer: 1,
+            block_size: 4,
+            mask_token_id: 0,
+            n_embd: ne,
+            n_ff: ff,
+            n_head: m.cfg.n_head,
+            n_head_kv: m.cfg.n_head_kv,
+            head_dim: hd,
+            n_rot: hd,
+            rope_base: 10000.0,
+            eps: 1e-6,
+            target_layer_ids: vec![0],
+            sliding_window: 0,
+            layer_swa: vec![false],
+            conv_kernel_size: k,
+            conv_group_size: grp,
+            selector_rank: 0,
+            selector_top_k: 0,
+            sample_from_anchor: false,
+            input_embedding_scale: 1.0,
+            output_multiplier: 1.0,
+        };
+        fn insert_tensor<'a>(w: &mut crate::weights::Weights<'a>, name: &str, ty: GgmlType, rows: usize, cols: usize, data: &'a [u8]) {
+            let need = rows * ty.row_bytes(cols as u64);
+            w.built.insert(name.into(), crate::weights::Tensor { ty, rows, cols, data: &data[..need], scale: 1.0 });
+        }
+        insert_tensor(&mut m.w, "dflash.fc.weight", GgmlType::F32, ne, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.hidden_norm.weight", GgmlType::BF16, 1, ne, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.norm.weight", GgmlType::BF16, 1, ne, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_norm.weight", GgmlType::BF16, 1, ne, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.ffn_norm.weight", GgmlType::BF16, 1, ne, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_q_norm.weight", GgmlType::BF16, 1, hd, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_k_norm.weight", GgmlType::BF16, 1, hd, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_q.weight", GgmlType::F32, q, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_k.weight", GgmlType::F32, kv, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_v.weight", GgmlType::F32, kv, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_output.weight", GgmlType::F32, ne, q, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.ffn_gate.weight", GgmlType::F32, ff, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.ffn_up.weight", GgmlType::F32, ff, ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.ffn_down.weight", GgmlType::F32, ne, ff, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_conv_proj.weight", GgmlType::F32, 2 * k * (ne / grp), ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.mlp_conv_proj.weight", GgmlType::F32, 2 * k * (ne / grp), ne, &z_f32);
+        insert_tensor(&mut m.w, "dflash.blk.0.attn_conv_base.weight", GgmlType::BF16, 2 * k, ne, &z_bf16);
+        insert_tensor(&mut m.w, "dflash.blk.0.mlp_conv_base.weight", GgmlType::BF16, 2 * k, ne, &z_bf16);
+        super::dflash_check(&m, &dc, "metal").unwrap();
+
+        // Quantized norm or conv_base must be rejected even though Q8_0 is a supported GPU matrix type.
+        for bad_name in ["dflash.hidden_norm.weight", "dflash.blk.0.attn_norm.weight", "dflash.blk.0.attn_conv_base.weight"] {
+            let orig = m.w.built[bad_name];
+            m.w.built.insert(bad_name.into(), crate::weights::Tensor { ty: GgmlType::Q8_0, ..orig });
+            let err = super::dflash_check(&m, &dc, "metal").unwrap_err().to_string();
+            assert!(err.contains(bad_name) && err.contains("Q8_0"), "{err}");
+            m.w.built.insert(bad_name.into(), orig);
+        }
+        drop(m);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apply_lora_gpu_down_updates_target_residual_buffer_and_offset() {
+        use crate::backend::{Backend, Buf, GpuTensor};
+        use crate::quant::GgmlType;
+        struct MemBackend {
+            next: std::sync::atomic::AtomicU64,
+            mem: std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+        }
+        impl Backend for MemBackend {
+            fn name(&self) -> &'static str { "metal" }
+            fn device(&self) -> String { "mem-stub".into() }
+            fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+                let len = bytes.max(1);
+                let addr = self.next.fetch_add((len as u64).next_multiple_of(4096).max(4096), std::sync::atomic::Ordering::Relaxed);
+                self.mem.lock().unwrap().insert(addr, vec![0u8; len]);
+                Ok(Buf::new(addr, len, ()))
+            }
+            fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+                let mut guard = self.mem.lock().unwrap();
+                guard.get_mut(&dst.addr()).unwrap()[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
+                let guard = self.mem.lock().unwrap();
+                dst.copy_from_slice(&guard.get(&src.addr()).unwrap()[off..off + dst.len()]);
+                Ok(())
+            }
+            fn dtod(&self, a: &Buf, ao: usize, c: &Buf, co: usize, n: usize) -> anyhow::Result<()> {
+                let mut guard = self.mem.lock().unwrap();
+                let tmp = guard.get(&a.addr()).unwrap()[ao..ao + n].to_vec();
+                guard.get_mut(&c.addr()).unwrap()[co..co + n].copy_from_slice(&tmp);
+                Ok(())
+            }
+            fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+                if let Some(buf) = self.mem.lock().unwrap().get_mut(&dst.addr()) { buf.fill(0); }
+                Ok(())
+            }
+            fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+            fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+            fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+                let len = words.max(1);
+                let mut v = vec![0u32; len].into_boxed_slice();
+                let ptr = v.as_mut_ptr();
+                Ok((Buf::new(0x2000, len * 4, v), ptr))
+            }
+            fn kv_words(&self, n: usize, hd: usize) -> usize { n * hd }
+            fn kv_rows(&self) -> bool { true }
+            fn int8_gemm(&self, _: GgmlType) -> bool { false }
+            fn graph(&self, _: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+            fn gemm(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemm_dense(&self, _: &GpuTensor, _: usize, _: u64, _: usize, _: u64, _: usize, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn gemv(&self, _: &GpuTensor, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn gemvn(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn gemvq(&self, _: &GpuTensor, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_gemv(&self, _: GgmlType, _: usize, _: usize, _: u64, _: usize, _: u64, _: usize, _: u64, _: usize, _: usize, _: u64, _: Option<(i64, i64)>, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn dequant(&self, _: &GpuTensor, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn quant_xq(&self, _: u64, _: usize, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_q(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn argmax_rows(&self, _: u64, _: usize, _: usize, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn l2_norm(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn rope_pairs(&self, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64, _: f32, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn rms_norm_rope_kv(&self, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: f32, _: u64, _: u64, _: u64) -> anyhow::Result<()> { Ok(()) }
+            fn add(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn swiglu(&self, _: u64, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn ssm_gates(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_silu(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn deltanet(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: bool, _: usize, _: usize, _: f32, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn conv_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn dflash2_conv(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_prefill_m(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: usize, _: f32, _: u64, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine_seq(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn norm_gate(&self, _: u64, _: u64, _: u64, _: usize, _: usize, _: f32) -> anyhow::Result<()> { Ok(()) }
+            fn kv_store(&self, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn attn_decode_gq(&self, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: usize, _: f32, _: i32, _: usize, _: u64, _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn router_topk(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: usize, _: bool) -> anyhow::Result<()> { Ok(()) }
+            fn moe_route(&self, _: u64, _: usize, _: usize, _: f32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: usize, _: usize, _: u64, _: usize, _: u64, _: bool, _: u64, _: i32) -> anyhow::Result<()> { Ok(()) }
+            fn moe_combine(&self, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: u64, _: usize, _: u64, _: u64, _: usize, _: usize) -> anyhow::Result<()> { Ok(()) }
+        }
+        let dir = std::env::temp_dir().join(format!("strata_mtp_lora_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_moe.gguf");
+        crate::testutil::make_qwen3moe(&path);
+        let g = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&g).unwrap();
+        let norm = m.w.get("blk.0.attn_norm.weight").unwrap();
+        m.w.built.insert("blk.0.attn_q_norm.weight".into(), norm);
+        m.w.built.insert("blk.0.attn_k_norm.weight".into(), norm);
+        let (k, ff, ne) = (m.cfg.n_expert_used, m.cfg.n_ff_exp, m.cfg.n_embd);
+        let mut entries = std::collections::HashMap::new();
+        entries.insert(
+            "blk.0.ffn_down_exps.weight".to_string(),
+            crate::model::LoraEntry {
+                rank: 1,
+                in_dim: ff,
+                out_dim: ne,
+                n_expert: 1,
+                a: vec![vec![1.0f32; ff]],
+                b: vec![vec![2.0f32; ne]],
+            },
+        );
+        m.loras.push(crate::model::Lora { scale: 1.0, alpha: 1.0, entries });
+        let bk = Box::new(MemBackend { next: std::sync::atomic::AtomicU64::new(0x1_0000), mem: Default::default() });
+        let gm = GpuModel::load(&m, bk, 16, 0, 0, 0).unwrap();
+        assert!(gm.lora_host_deltas);
+
+        gm.gpu.put(&vec![0i32; k], &gm.slots, 0).unwrap();
+        gm.gpu.put(&vec![0i32; k], &gm.ids, 0).unwrap();
+        gm.gpu.put(&vec![1.0f32; k], &gm.bufs["wts"], 0).unwrap();
+        gm.gpu.put(&vec![1.0f32; k * ff], &gm.bufs["ge"], 0).unwrap();
+        gm.gpu.put(&vec![99.0f32; super::TMAX * ne], &gm.x, 0).unwrap();
+
+        // Simulate MTP's `h.x` buffer with 3 rows, updating only row 2 (`res_off = 2 * ne`).
+        let mtp_x = gm.gpu.zeros::<f32>(3 * ne).unwrap();
+        let mut init = vec![10.0f32; ne];
+        init.extend(vec![20.0f32; ne]);
+        init.extend(vec![30.0f32; ne]);
+        gm.gpu.put(&init, &mtp_x, 0).unwrap();
+
+        let expected_delta = (k * ff) as f32 * 2.0;
+        gm.apply_lora_gpu_down(0, 1, k, ff, ne, &mtp_x, 2 * ne, true).unwrap();
+
+        let main_x = gm.gpu.get::<f32>(&gm.x, 0, ne).unwrap();
+        assert!(main_x.iter().all(|&v| v == 99.0), "target self.x must not be modified");
+        let after = gm.gpu.get::<f32>(&mtp_x, 0, 3 * ne).unwrap();
+        assert!(after[..ne].iter().all(|&v| v == 10.0), "row 0 unchanged");
+        assert!(after[ne..2 * ne].iter().all(|&v| v == 20.0), "row 1 unchanged");
+        assert!(after[2 * ne..].iter().all(|&v| (v - (30.0 + expected_delta)).abs() < 1e-4), "row 2 updated: {:?}", &after[2 * ne..]);
+
+        // Re-invoking without clearing `lora_applied` (resume) must not double-apply.
+        gm.apply_lora_gpu_down(0, 1, k, ff, ne, &mtp_x, 2 * ne, true).unwrap();
+        let after_resume = gm.gpu.get::<f32>(&mtp_x, 2 * ne, ne).unwrap();
+        assert!(after_resume.iter().all(|&v| (v - (30.0 + expected_delta)).abs() < 1e-4));
+
+        // Clearing `lora_applied` (fresh forward) applies the delta again.
+        gm.lora_applied.borrow_mut().clear();
+        gm.apply_lora_gpu_down(0, 1, k, ff, ne, &mtp_x, 2 * ne, true).unwrap();
+        let after_fresh = gm.gpu.get::<f32>(&mtp_x, 2 * ne, ne).unwrap();
+        assert!(after_fresh.iter().all(|&v| (v - (30.0 + 2.0 * expected_delta)).abs() < 1e-4));
+
+        drop(gm);
         std::fs::remove_dir_all(&dir).ok();
     }
 
