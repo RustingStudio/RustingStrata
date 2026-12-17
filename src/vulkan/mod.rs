@@ -1347,6 +1347,7 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            if !st.batch { self.0.barrier(cb, false); }
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.

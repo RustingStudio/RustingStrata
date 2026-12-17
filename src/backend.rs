@@ -908,6 +908,10 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }

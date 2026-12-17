@@ -1345,8 +1345,11 @@ impl GpuModel<'_> {
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
                     // (into the section group s - STAGE_GROUPS used, done by step s - 1). A step waits only for the copies of the
                     // step two before it (`beside`), so each copy has two steps of GEMMs to hide behind.
-                    // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
-                    let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
+                    // Without overlap (Vulkan without a transfer queue) or while dense layer streaming owns the copy
+                    // queue, keep one chunk and copy on the main queue so expert staging does not contend with
+                    // `dense_stream`'s transfer-queue state.
+                    let use_beside = self.stream.is_none() && g.beside_overlaps();
+                    let ns = if use_beside { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
                         .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
@@ -1437,7 +1440,7 @@ impl GpuModel<'_> {
                         }
                         let mut gate_flags = MOE_GATE_X;
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
-                            g.beside(&mut || {
+                            let mut run_step = || {
                                 if gu[0].1 > 0 {
                                     g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
                                     gate_flags |= SAME_X;
@@ -1450,9 +1453,14 @@ impl GpuModel<'_> {
                                 }
                                 if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
                                 Ok(())
-                            })?;
+                            };
+                            if use_beside {
+                                g.beside(&mut run_step)?;
+                            } else {
+                                run_step()?;
+                            }
                         }
-                        g.beside_join()?;
+                        if use_beside { g.beside_join()?; }
                         let gpu_time = if let Some(timer) = timer.as_mut() {
                             timer.stop()?;
                             None
@@ -1464,8 +1472,12 @@ impl GpuModel<'_> {
                     })?;
                     if let Some((o, cpu_time)) = cpu_out {
                         let dst = l.ye + (t * k * ne - o.len());
-                        g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
-                        g.copy_join()?;
+                        if use_beside {
+                            g.copy_independent(&mut || g.put(&o, &pf.slab, dst))?;
+                            g.copy_join()?;
+                        } else {
+                            g.put(&o, &pf.slab, dst)?;
+                        }
                         if let Some(timer) = timer {
                             pending_timing = Some((timer, cpu_time));
                         } else if let Some(gpu_time) = gpu_time {

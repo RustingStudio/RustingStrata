@@ -2265,6 +2265,7 @@ impl Backend for Gpu {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
 
     fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }

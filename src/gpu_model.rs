@@ -2014,8 +2014,7 @@ impl<'a> GpuModel<'a> {
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         if dense_stream.is_some() && c.is_moe() {
-            ensure!(cache.as_ref().is_some_and(|cache| !cache.mapped() && cache.fully_resident()),
-                "MoE layer streaming currently requires every expert to be resident in the GPU cache; CPU expert miss recovery is not supported");
+            Self::check_moe_stream_cache(&*gpu, cache.as_ref())?;
         }
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
@@ -2055,7 +2054,9 @@ impl<'a> GpuModel<'a> {
         }
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
-        let dense_pf = match dense_prefetch_mib(&*gpu, c) {
+        // Next-layer dense weight prefetch reads layer `il + 1`'s weight pointers directly, which alias
+        // reusable staging slots while dense layer streaming is active.
+        let dense_pf = match if dense_stream.is_none() { dense_prefetch_mib(&*gpu, c) } else { 0 } {
             0 => None,
             mib => {
                 let table = gpu.zeros::<u64>(2 * DENSE_PF_MAX * layers.len().max(1))?;
@@ -2209,10 +2210,20 @@ impl<'a> GpuModel<'a> {
     /// - `sync`: waits before reusing slot 0 and after each upload.
     /// - `async` (1 or 2 slots): enforces slot consumed-before-overwrite and upload-ready-before-compute
     ///   using GPU-side event/semaphore waits without per-layer global CPU-GPU sync.
+    pub(super) fn check_moe_stream_cache(gpu: &dyn Backend, cache: Option<&ExpertCache>) -> anyhow::Result<()> {
+        ensure!(
+            cache.is_some_and(|cache| !cache.mapped() && (cache.fully_resident() || gpu.moe_stream_partial_cache_supported())),
+            "MoE layer streaming on {} currently requires every expert to be resident in the GPU cache; CPU expert miss recovery is not supported",
+            gpu.name()
+        );
+        Ok(())
+    }
+
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
-        ensure!(!self.m.cfg.is_moe() || self.cache.as_ref().is_some_and(|cache| !cache.mapped() && cache.fully_resident()),
-            "MoE layer streaming requires every expert to remain resident in the GPU cache");
+        if self.m.cfg.is_moe() {
+            Self::check_moe_stream_cache(&*self.gpu, self.cache.as_ref())?;
+        }
         if il < ds.resident_layers { return Ok(()); }
         ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
         ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");
