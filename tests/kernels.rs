@@ -1097,6 +1097,45 @@ fn elementwise_ops_match_cpu() {
         let got = down::<f32>(gpu, &dg);
         assert!(rel_l2(&got, &want) < 1e-6);
         report("swiglu", &got, &want);
+        // geglu: 3 rows of n = 300 with row strides 2n (a fused gate/up row) and a separate up buffer
+        {
+            let (n, rows) = (300usize, 3usize);
+            let y: Vec<f32> = xs(rows * 2 * n).iter().map(|v| v * 6.0).collect();
+            let dy = up(gpu, &y);
+            gpu.geglu(dy.addr(), 2 * n, dy.addr() + 4 * n as u64, 2 * n, n, rows).unwrap();
+            let got = down::<f32>(gpu, &dy);
+            let gelu = |x: f32| 0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044715 * x * x)).tanh());
+            let mut want = y.clone();
+            for r in 0..rows { for i in 0..n { want[r * 2 * n + i] = gelu(y[r * 2 * n + i]) * y[r * 2 * n + n + i]; } }
+            assert!(rel_l2(&got, &want) < 1e-5, "geglu {bk}: {}", rel_l2(&got, &want));
+            report("geglu", &got, &want);
+        }
+        // gather_mul, wsum, add_scale
+        {
+            let (k, n) = (8usize, 300usize);
+            let ids: Vec<i32> = vec![5, 0, 127, 3, 64, 9, 100, 42];
+            let table: Vec<f32> = xs(128).iter().map(|v| v + 1.5).collect();
+            let w: Vec<f32> = xs(k).iter().map(|v| v.abs() + 0.1).collect();
+            let (di, dt, dw) = (up(gpu, &ids), up(gpu, &table), up(gpu, &w));
+            gpu.gather_mul(dw.addr(), di.addr(), dt.addr(), k).unwrap();
+            let got = down::<f32>(gpu, &dw);
+            let want: Vec<f32> = (0..k).map(|j| w[j] * table[ids[j] as usize]).collect();
+            assert!(rel_l2(&got, &want) < 1e-6, "gather_mul {bk}");
+            let ye: Vec<f32> = xs(k * n);
+            let (dye, dy) = (up(gpu, &ye), up(gpu, &vec![0f32; n]));
+            gpu.wsum(dy.addr(), dye.addr(), dw.addr(), k, n).unwrap();
+            let got = down::<f32>(gpu, &dy);
+            let wm: Vec<f32> = (0..k).map(|j| w[j] * table[ids[j] as usize]).collect();
+            let want: Vec<f32> = (0..n).map(|i| (0..k).map(|j| wm[j] * ye[j * n + i]).sum()).collect();
+            assert!(rel_l2(&got, &want) < 1e-5, "wsum {bk}: {}", rel_l2(&got, &want));
+            let (x, y) = (xs(n), xs(n + 3)[3..].to_vec());
+            let dx = up(gpu, &x);
+            let dy2 = up(gpu, &y);
+            gpu.add_scale(dx.addr(), dy2.addr(), n, 0.37).unwrap();
+            let got = down::<f32>(gpu, &dx);
+            let want: Vec<f32> = x.iter().zip(&y).map(|(a, b)| (a + b) * 0.37).collect();
+            assert!(rel_l2(&got, &want) < 1e-6, "add_scale {bk}");
+        }
         // situ: 3 rows of 2 * 200 floats, the gates of each row replaced; a zero linear beta leaves the up as it is.
         // Row scales: none (1), or one per row.
         for (lb, sc) in [(25.0f32, None), (0.0, None), (25.0, Some([0.5f32, 2.0, 1.5]))] {
