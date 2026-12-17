@@ -2013,6 +2013,10 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        if dense_stream.is_some() && c.is_moe() {
+            ensure!(cache.as_ref().is_some_and(|cache| !cache.mapped() && cache.fully_resident()),
+                "MoE layer streaming currently requires every expert to be resident in the GPU cache; CPU expert miss recovery is not supported");
+        }
         // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
         // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
         // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
@@ -2207,6 +2211,8 @@ impl<'a> GpuModel<'a> {
     ///   using GPU-side event/semaphore waits without per-layer global CPU-GPU sync.
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
+        ensure!(!self.m.cfg.is_moe() || self.cache.as_ref().is_some_and(|cache| !cache.mapped() && cache.fully_resident()),
+            "MoE layer streaming requires every expert to remain resident in the GPU cache");
         if il < ds.resident_layers { return Ok(()); }
         ensure!(!self.gpu.capturing(), "dense layer streaming cannot run during GPU graph capture");
         ensure!(!self.gpu.beside_active(), "dense layer streaming cannot run while an async side queue is active");

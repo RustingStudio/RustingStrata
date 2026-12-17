@@ -666,8 +666,8 @@ pub(crate) fn validate_resident_layers(m: &Model<'_>, resident_layers: usize) ->
         c.n_layer
     );
     ensure!(
-        !c.is_moe() && c.n_expert == 0 && c.n_expert_used == 0 && c.n_ff_exp == 0 && c.n_ff_shexp == 0,
-        "dense layer streaming supports dense models only (MoE models use expert caching)"
+        c.is_moe() || (c.n_expert_used == 0 && c.n_ff_exp == 0 && c.n_ff_shexp == 0),
+        "layer streaming: inconsistent expert metadata"
     );
     Ok(())
 }
@@ -757,7 +757,12 @@ pub(super) fn stream_layer_tensors(c: &ModelConfig, il: usize) -> Vec<&'static s
             names.push("attn_sinks.weight");
         }
     }
-    names.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+    if c.is_moe_layer(il) {
+        names.push("ffn_gate_inp.weight");
+        if c.arch == "minicpm5_moe" { names.push("exp_probs_b.bias"); }
+    } else {
+        names.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+    }
     names
 }
 
@@ -831,6 +836,9 @@ fn verify_no_unexpected_layer_tensors(
     for name in m.w.g.tensors.keys() {
         let Some(suffix) = name.strip_prefix(&prefix) else { continue };
         let base = suffix.strip_suffix(".scale").unwrap_or(suffix);
+        if m.cfg.is_moe_layer(il) && ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].contains(&base) {
+            continue;
+        }
         ensure!(
             allowed.contains(base),
             "dense layer streaming: unexpected tensor {name} in layer {il}"
@@ -844,7 +852,13 @@ pub(super) fn stream_layer_layout(
     il: usize,
     gpu_name: &str,
 ) -> anyhow::Result<(Vec<PackedStreamSpec>, usize)> {
-    let names = stream_layer_tensors(&m.cfg, il);
+    let mut names = stream_layer_tensors(&m.cfg, il);
+    if m.cfg.is_moe_layer(il) && m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
+        names.extend(["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]);
+        if m.w.layer(il, "ffn_gate_inp_shexp.weight").is_ok() {
+            names.push("ffn_gate_inp_shexp.weight");
+        }
+    }
     verify_no_unexpected_layer_tensors(m, il, &names)?;
     let mut end = 0usize;
     let mut specs = Vec::with_capacity(names.len());
@@ -1303,6 +1317,7 @@ mod tests {
         populate: bool,
         extra_stream_tensor: Option<String>,
         loop_second_layer: bool,
+        moe: bool,
     }
 
     impl Default for Qwen35Opts {
@@ -1325,6 +1340,7 @@ mod tests {
                 populate: true,
                 extra_stream_tensor: None,
                 loop_second_layer: false,
+                moe: false,
             }
         }
     }
@@ -1485,9 +1501,20 @@ mod tests {
             }
             push_t(format!("blk.{il}.attn_norm.weight"), &[e], norm_ty, true, false);
             push_t(format!("blk.{il}.post_attention_norm.weight"), &[e], norm_ty, true, false);
-            push_t(format!("blk.{il}.ffn_gate.weight"), &[e, f], w_ty, false, true);
-            push_t(format!("blk.{il}.ffn_up.weight"), &[e, f], w_ty, false, true);
-            push_t(format!("blk.{il}.ffn_down.weight"), &[f, e], w_ty, false, true);
+            if opts.moe {
+                push_t(format!("blk.{il}.ffn_gate_inp.weight"), &[e, 2], GgmlType::F32, false, false);
+                push_t(format!("blk.{il}.ffn_gate_inp_shexp.weight"), &[e, 1], GgmlType::F32, false, false);
+                for name in ["gate", "up"] {
+                    push_t(format!("blk.{il}.ffn_{name}_exps.weight"), &[e, f, 2], w_ty, false, false);
+                    push_t(format!("blk.{il}.ffn_{name}_shexp.weight"), &[e, f], w_ty, false, false);
+                }
+                push_t(format!("blk.{il}.ffn_down_exps.weight"), &[f, e, 2], w_ty, false, false);
+                push_t(format!("blk.{il}.ffn_down_shexp.weight"), &[f, e], w_ty, false, false);
+            } else {
+                push_t(format!("blk.{il}.ffn_gate.weight"), &[e, f], w_ty, false, true);
+                push_t(format!("blk.{il}.ffn_up.weight"), &[e, f], w_ty, false, true);
+                push_t(format!("blk.{il}.ffn_down.weight"), &[f, e], w_ty, false, true);
+            }
             let is_attn = (il + 1) % 4 == 0 || (opts.layers < 4 && il + 1 == opts.layers);
             if is_attn {
                 push_t(format!("blk.{il}.attn_q.weight"), &[e, (2 * q) as u64], w_ty, false, true);
@@ -1543,11 +1570,17 @@ mod tests {
                 kv_count += 1;
             }};
         }
-        let arch = if opts.loop_second_layer { "sensenova_loop" } else { "qwen35" };
+        let arch = if opts.loop_second_layer { "sensenova_loop" } else if opts.moe { "qwen35moe" } else { "qwen35" };
         mkv!("general.architecture", kv_str, arch);
         mkv!(&format!("{arch}.block_count"), kv_u32, opts.layers as u32);
         mkv!(&format!("{arch}.embedding_length"), kv_u32, opts.embed as u32);
         mkv!(&format!("{arch}.feed_forward_length"), kv_u32, opts.ff as u32);
+        if opts.moe {
+            mkv!(&format!("{arch}.expert_count"), kv_u32, 2);
+            mkv!(&format!("{arch}.expert_used_count"), kv_u32, 1);
+            mkv!(&format!("{arch}.expert_feed_forward_length"), kv_u32, opts.ff as u32);
+            mkv!(&format!("{arch}.expert_shared_feed_forward_length"), kv_u32, opts.ff as u32);
+        }
         mkv!(&format!("{arch}.attention.head_count"), kv_u32, opts.nh as u32);
         mkv!(&format!("{arch}.attention.head_count_kv"), kv_u32, opts.nkv as u32);
         mkv!(&format!("{arch}.attention.key_length"), kv_u32, opts.hd as u32);
@@ -1566,7 +1599,7 @@ mod tests {
             mkv!("sensenova_loop.loop.start", kv_u32, 0);
             mkv!("sensenova_loop.loop.end", kv_u32, 1);
             mkv!("sensenova_loop.loop.count", kv_u32, opts.layers as u32);
-        } else {
+        } else if !opts.moe {
             mkv!("prism.hadamard.version", kv_u32, if opts.separate_head { 1 } else { 2 });
             mkv!("prism.hadamard.tied_output", kv_bool, !opts.separate_head);
             mkv!("prism.hadamard.transform", kv_str, "normalized-sylvester-walsh-hadamard");
@@ -2223,6 +2256,7 @@ mod tests {
                 populate: false,
                 extra_stream_tensor: None,
                 loop_second_layer: false,
+                moe: false,
             },
         );
         let g2 = Gguf::open_with_moe_options(&p2, MoeOptions { defer_preload: true, ..Default::default() }).unwrap();
@@ -2289,6 +2323,7 @@ mod tests {
                 populate: false,
                 extra_stream_tensor: None,
                 loop_second_layer: false,
+                moe: false,
             },
         );
         let g9 = Gguf::open_with_moe_options(&p9, MoeOptions { defer_preload: true, ..Default::default() }).unwrap();
@@ -2366,15 +2401,18 @@ mod tests {
     fn unsupported_configurations_are_rejected() {
         let dir = TempDir::new("rejections");
 
-        // 1. MoE rejection
+        // 1. Qwen3 MoE may stream, but unexpected layer tensors must still be rejected.
         let p_moe = dir.path().join("moe.gguf");
         crate::testutil::make_qwen3moe(&p_moe);
         let g_moe = Gguf::open(&p_moe).unwrap();
         let m_moe = Model::load(&g_moe).unwrap();
         let mock = MockGpu::new("cuda", 512 << 20, 1024 << 20);
-        let err = GpuModel::load_with_resident_layers(&m_moe, Box::new(MockHandle(mock.clone())), 64, 16, 0, 0, 0, None)
-            .err().unwrap().to_string();
-        assert!(err.contains("dense models only"), "{err}");
+        assert!(validate_resident_layers(&m_moe, 0).is_ok());
+        let names = stream_layer_tensors(&m_moe.cfg, 0);
+        assert!(names.contains(&"ffn_gate_inp.weight"));
+        assert!(!names.contains(&"ffn_gate_exps.weight"));
+        let err = stream_layer_layout(&m_moe, 0, "vulkan").err().unwrap().to_string();
+        assert!(err.contains("unexpected tensor"), "{err}");
 
         // 2. Looped physical layers rejection when streaming (< n_layer)
         let p_loop = dir.path().join("loop.gguf");
@@ -2977,6 +3015,33 @@ mod tests {
             .filter(|&name| wanted.as_ref().is_none_or(|list| list.iter().any(|w| w == name)))
             .filter(|&name| open_live_gpu(name).is_some())
             .collect()
+    }
+
+    #[test]
+    fn gpu_parity_qwen35moe_shared_expert() {
+        let Some(bk) = open_live_gpu("vulkan") else { return };
+        let dir = TempDir::new("gpu_qwen35moe");
+        let path = dir.path().join("moe.gguf");
+        write_qwen35_gguf(&path, &Qwen35Opts { moe: true, ..Default::default() });
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.cfg.is_moe() && m.cfg.n_ff_shexp > 0);
+        let mut resident = GpuModel::load(&m, bk, 64, 4, 0, 0).unwrap();
+        assert!(resident.cache.as_ref().unwrap().fully_resident());
+        resident.short = 2;
+        let prompt = [1u32, 3, 5, 2, 4, 6];
+        let pf = resident.prefill(&prompt).unwrap();
+        let step = resident.step(7).unwrap();
+        for cfg in [WeightStreamConfig::sync(), WeightStreamConfig::async_double()] {
+            let bk = open_live_gpu("vulkan").unwrap();
+            let mut streamed = GpuModel::load_with_stream_config(&m, bk, 64, 4, 0, 0, 2, cfg, None).unwrap();
+            streamed.short = 2;
+            let actual_pf = streamed.prefill(&prompt).unwrap();
+            let actual_step = streamed.step(7).unwrap();
+            compare_logits("qwen35moe shared expert prefill", &actual_pf, &pf, 1e-5, 1e-4);
+            compare_logits("qwen35moe shared expert decode", &actual_step, &step, 1e-5, 1e-4);
+            assert!(streamed.stream_stats().unwrap().htod_transfers > 0);
+        }
     }
 
     #[test]
