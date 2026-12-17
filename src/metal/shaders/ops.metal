@@ -296,9 +296,9 @@ kernel void rope_pairs(
 {
     device float* x = (device float*)a.x_ptr;
     float pos = float(((const device int*)a.step_ptr)[0] + int(t));
-    uint half_ = min(a.n_rot, a.stride) >> 1u;
+    uint half_ = a.n_rot >> 1u;
     uint hi = min(a.hi, half_);
-    for (uint i = a.lo + tid; i < hi; i += 64u) {
+    for (uint i = a.lo + tid; i < hi && half_ + i < a.stride; i += 64u) {
         float sn, cs;
         rope_cs(pos, float2(a.ts_hi, a.ts_lo), i, sn, cs);
         for (uint hd = 0u; hd < a.per; ++hd) {
@@ -540,16 +540,16 @@ inline uint f32_total_key(float x) {
     return bits ^ (-(bits >> 31u) | 0x80000000u);
 }
 
-inline void take_max(thread uint& bk, thread int& bi, uint vk, int vi, int n) {
+inline void take_max(thread uint& bk, thread uint& bi, uint vk, uint vi, uint n) {
     if (vi < n && (bi == n || vk > bk || (vk == bk && vi < bi))) {
         bk = vk; bi = vi;
     }
 }
 
-inline void argmax_reduce(thread uint& bk, thread int& bi, int n) {
+inline void argmax_reduce(thread uint& bk, thread uint& bi, uint n) {
     for (uint o = 16u; o > 0u; o >>= 1u) {
         uint ov = simd_shuffle_xor(bk, o);
-        int oi = simd_shuffle_xor(bi, o);
+        uint oi = simd_shuffle_xor(bi, o);
         take_max(bk, bi, ov, oi, n);
     }
 }
@@ -565,34 +565,34 @@ kernel void argmax_rows_op(
     uint r = FC_FINAL ? tgid.x : tgid.y;
     uint64_t xo = uint64_t(r) * uint64_t(a.n);
     const device float* x = (const device float*)a.x_ptr + xo;
-    device int* part = (device int*)a.part_ptr;
+    device uint* part = (device uint*)a.part_ptr;
     device int* o = (device int*)a.o_ptr;
 
-    int n = int(a.n);
-    int bi = n;
+    uint n = a.n;
+    uint bi = n;
     uint bk = 0u;
 
     if (FC_FINAL) {
         if (tid < PARTS) {
             uint64_t pi = 2ul * (uint64_t(r) * PARTS + tid);
-            bk = as_type<uint>(part[pi]);
+            bk = part[pi];
             bi = part[pi + 1ul];
         }
     } else {
         uint i = tgid.x * 256u + tid;
         if (i < a.n) {
             bk = f32_total_key(x[i]);
-            bi = int(i);
+            bi = i;
             for (i += 256u * PARTS; i < a.n; i += 256u * PARTS) {
                 uint vk = f32_total_key(x[i]);
-                if (vk > bk) { bk = vk; bi = int(i); }
+                if (vk > bk) { bk = vk; bi = i; }
             }
         }
     }
 
     argmax_reduce(bk, bi, n);
     threadgroup uint sv[8];
-    threadgroup int si[8];
+    threadgroup uint si[8];
     if (lane == 0u) { sv[w] = bk; si[w] = bi; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (w == 0u) {
@@ -601,10 +601,10 @@ kernel void argmax_rows_op(
         argmax_reduce(bk, bi, n);
         if (lane == 0u) {
             if (FC_FINAL) {
-                o[r] = bi;
+                o[r] = int(bi);
             } else {
                 uint64_t pi = 2ul * (uint64_t(r) * PARTS + tgid.x);
-                part[pi] = as_type<int>(bk);
+                part[pi] = bk;
                 part[pi + 1ul] = bi;
             }
         }
