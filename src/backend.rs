@@ -717,8 +717,8 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
-    /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
-    /// sweep for unsupported KV layouts or backends without a gather implementation.
+    /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth (HIP, Vulkan). False keeps the
+    /// tile sweep at every depth: CUDA compiles the kernel (`KERNELS`) but has no launch for it yet.
     fn has_qsa_gather(&self) -> bool { false }
     /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
     fn qsa_gather_min(&self) -> Option<usize> {

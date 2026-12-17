@@ -22,6 +22,7 @@ shared float ss[4 * 16 * BK];      // scores of each subgroup; at the start the 
 shared float16_t ps[4 * 16 * PP];  // softmax weights of each subgroup
 shared float rs[4 * 16];           // per row: the rescale factor, at the end the sum l
 shared float rm[4 * 16];           // per row: the final max
+shared uint qsk[2][4];             // QSA: per subgroup, the key block's mask bits ORed over its rows (by block parity)
 // Q staging, reused for the inverse WHT output (warp, row, dim); one column without a turbo cache, so the 48 KB of
 // shared memory NVIDIA's Vulkan driver allows still hold the other tiles.
 const uint TQ_D = (TQ_K || TQ_V) ? HD : 1u;
@@ -126,8 +127,27 @@ void main() {
     float m[2] = {ninf, ninf}, ms[2];
     precise float l[2] = {0.0, 0.0};
     uint sb = w * 16 * BK, pb = w * 16 * PP, rb = w * 16;
-    for (uint k0 = 0; k0 <= last; k0 += BK) {
+    bool qsa = uint64_t(p.qm) != 0;
+    for (uint k0 = 0, it = 0; k0 <= last; k0 += BK, it++) {
+        // QSA: a key block no query row of the tile selected adds exactly nothing (its weights are 0, the rescale 1),
+        // so the whole workgroup skips it: deep in a long prompt most blocks are. Each subgroup ORs its rows' 8 mask
+        // bits of the block, the barrier below publishes them, and every invocation reads the same OR. The flags
+        // alternate by block parity: the next write to a slot comes after the next barrier, past every read of it.
+        // Only blocks of earlier chunks: the chunk's own keys are nearly all selected, and checking them cost 3% at
+        // position 0.
+        bool chk = qsa && k0 + BK <= pos0;
+        if (chk) {
+            uint b = 0u;
+            if (tid < BQ && q0 + tid < p.t) b = (p.qm.v[(p.q_off + q0 + tid) * p.mw + (k0 >> 7)] >> ((k0 >> 2) & 31u)) & 0xffu;
+            b = subgroupOr(b);
+            if (subgroupElect()) qsk[it & 1u][gl_SubgroupID] = b;
+        }
         barrier();
+        if (chk) {
+            uint a = 0u;
+            for (uint i = 0u; i < gl_NumSubgroups; i++) a |= qsk[it & 1u][i];
+            if (a == 0u) continue;
+        }
         // All of a thread's loads, then its stores, so the loads overlap (#279) for HD <= 128; at HD > 128 load/store per
         // iteration to avoid holding 64 VGPRs for kl[N]/vl[N].
         const uint N = BK * HD / 8 / 128;
