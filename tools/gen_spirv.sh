@@ -10,3 +10,8 @@ for f in *.comp; do glslc --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f
 for n in attn_merge ink_clip kv_store norm_gate qsa_pool quant_q8 quant_xq rms_norm rope_neox situ_q vit_rope; do
     glslc --target-env=vulkan1.3 -O -DNO_FP64 -o "$out/${n}_nofp64.spv" "$n.comp"
 done
+
+# Kernels built again with -DNO_FP16 for devices without shaderFloat16.
+for n in attn_decode attn_decode_llama attn_prefill_dp attn_prefill_llama attn_prefill_tile attn_sel dequant gemm_f_dp gemm_f_mm gemv_f ink_attn ink_attn_prefill ink_clip kv_store moe_gemv_f rms_norm; do
+    glslc --target-env=vulkan1.3 -O -DNO_FP16 -o "$out/${n}_nofp16.spv" "$n.comp"
+done

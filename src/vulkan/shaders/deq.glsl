@@ -42,7 +42,11 @@ void load_tables() {}  // the tables come from the buffer
 uint u8_(U8 w, uint o) { return uint(w.v[o]); }
 uint ld16(U8 w, uint o) { return uint(U16(uint64_t(w)).v[o >> 1]); }  // 2-aligned only (every quant field is)
 uint ld32(U8 w, uint o) { return ld16(w, o) | ld16(w, o + 2) << 16; }
+#ifdef NO_FP16
+float h2f(uint h) { return unpackHalf2x16(h).x; }
+#else
 float h2f(uint h) { return float(uint16BitsToFloat16(uint16_t(h))); }
+#endif
 float ldh(U8 w, uint o) { return h2f(ld16(w, o)); }
 float f8_e4m3_to_f32(uint x) {
     uint ax = x & 0x7Fu;
