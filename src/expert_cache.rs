@@ -69,6 +69,7 @@ fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as 
 /// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
 /// something to say.
 fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+    let _strict = crate::backend::strict_margin();
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     loop {
         let r = specs.iter().map(|&(slot_bytes, k)| {
