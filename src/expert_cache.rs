@@ -816,7 +816,7 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -839,6 +839,7 @@ mod tests {
     /// A backend that only records what `map_experts` asks of it: `pin` says how each `pin_host` call answers, and
     /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
     struct StubPin {
+        copy: Option<Box<dyn Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync>>,
         pin: Box<dyn Fn(usize) -> anyhow::Result<bool> + Send + Sync>,
         under: Vec<(usize, usize, u64)>,
         pinned: std::sync::Mutex<Vec<(usize, usize)>>,
@@ -846,15 +847,22 @@ mod tests {
     }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { copy: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
+    }
+    pub(crate) fn copy_stub(copy: impl Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync + 'static) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(copy));
+        Box::new(stub)
     }
     impl Backend for StubPin {
         fn name(&self) -> &'static str { "stub-pin" }
         fn device(&self) -> String { "stub pin".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
         fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }
