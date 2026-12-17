@@ -1876,6 +1876,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -1883,7 +1884,6 @@ mod tests {
         for layers in [0, 0, 10, 4, 0] { stats.record(layers); }
         assert_eq!((stats.gathered, stats.chunks), (2, 5));
     }
-
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -2587,6 +2587,7 @@ mod tests {
         let host_off = stub_cvec_host(2, 64, 1.0, false);
         let host_other = stub_cvec_host(2, 64, 2.0, true);
 
+
         {
             let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
             gm.short = 1;
@@ -2717,4 +2718,5 @@ mod tests {
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
     }
+
 }
