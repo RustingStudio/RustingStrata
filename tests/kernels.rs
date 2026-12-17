@@ -1624,7 +1624,7 @@ fn moe_mailbox_round_trip() {
         let (dlog, dtable, dh, dye, dsh, dsg, dx) = (up(gpu, &logits), up(gpu, &table), up(gpu, &h), up(gpu, &ye), up(gpu, &sh), up(gpu, &sg), up(gpu, &x0));
         let (dids, slots) = (gpu.zeros::<i32>(k * t).unwrap(), gpu.zeros::<i32>(k * t).unwrap());
         let (dwts, wh) = (gpu.zeros::<f32>(k * t).unwrap(), gpu.zeros::<f32>(k * t).unwrap());
-        let (mb, host) = gpu.host_mailbox(lay.stride).unwrap();
+        let (mb, host) = gpu.host_mailbox(lay.stride()).unwrap();
         let step = gpu.zeros::<i32>(2).unwrap();
         let hp = host as usize;
         let at = move |o: usize| (hp + 4 * o) as *mut u32;
@@ -1642,10 +1642,10 @@ fn moe_mailbox_round_trip() {
                     assert_eq!(rd(IDS + 2 * k * t + j) as i32, table[ids[j] as usize]);
                     if (rd(IDS + 2 * k * t + j) as i32) < 0 {
                         let wj = f32::from_bits(rd(IDS + k * t + j));
-                        for i in 0..n { y[i] += wj * f32::from_bits(rd(lay.h + tk * n + i)); }
+                        for i in 0..n { y[i] += wj * f32::from_bits(rd(lay.h() + tk * n + i)); }
                     }
                 }
-                for i in 0..n { unsafe { at(lay.y + tk * n + i).write_volatile(y[i].to_bits()) } }
+                for i in 0..n { unsafe { at(lay.y() + tk * n + i).write_volatile(y[i].to_bits()) } }
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { at(DONE).write_volatile(seq) };
@@ -1657,14 +1657,14 @@ fn moe_mailbox_round_trip() {
         let sig_seq = std::sync::atomic::AtomicU32::new(0);
         let sig_val = std::sync::Mutex::new(None);
         let ops = |step: &rusting_strata::backend::Buf, s: u32| {
-            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
+            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h(), step.addr(), t, 0, false, 0, 0)?;
             if explicit {
                 let sig = gpu.kick_signal()?;
                 *sig_val.lock().unwrap() = sig;
                 sig_seq.store(s, std::sync::atomic::Ordering::Release);
             }
             let combine_mb = if explicit { 0 } else { mb.addr() };
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y, step.addr(), slots.addr(), n, t)?;
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y(), step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1722,8 +1722,8 @@ fn moe_mailbox_round_trip() {
         {
             let before = unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) };
             gpu.put(&[0i32, 6], &step, 0).unwrap();
-            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), 0, n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+            gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), 0, n, lay.h(), step.addr(), t, 0, false, 0, 0).unwrap();
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y(), step.addr(), slots.addr(), n, t).unwrap();
             gpu.sync().unwrap();
             let (gi, gs) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots));
             for j in 0..k * t { assert_eq!((gi[j], gs[j]), (ids[j], table[ids[j] as usize]), "null-mailbox routing {j}"); }
@@ -1736,8 +1736,8 @@ fn moe_mailbox_round_trip() {
             gpu.put(&[0i32, 5], &step, 0).unwrap();
             let t0 = std::time::Instant::now();
             let r = (|| {
-                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h(), step.addr(), t, 0, false, 0, 0)?;
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y(), step.addr(), slots.addr(), n, t)?;
                 gpu.add(dx.addr(), dx.addr(), n)?;
                 gpu.sync()
             })();
@@ -4418,5 +4418,31 @@ fn metal_codex_review_regressions() {
         let bf = down::<u8>(gq, &dq_fused);
         let bs = down::<u8>(gq, &dq_sep);
         assert_eq!(bf, bs, "norm_gate_q with non-32-aligned head width (48x2=96) must match standalone quant_xq");
+
+        // 9. Batched norm_gate_q fallback and batched argmax_rows must preserve internal producer->consumer barriers.
+        let do_bat = up(gq, &x);
+        let dq_bat = gq.zeros::<u8>(xq_bytes).unwrap();
+        let arg_in = up(gq, &[1.0f32, 9.0, 2.0, 3.0]);
+        let arg_out = gq.zeros::<i32>(1).unwrap();
+        gq.batch(&mut || {
+            let ret = gq.norm_gate_q(do_bat.addr(), dw.addr(), dz.addr(), n, heads, 1e-6, dq_bat.addr())?;
+            assert_eq!(ret, dq_bat.addr());
+            gq.argmax_rows(arg_in.addr(), 4, 1, arg_out.addr())?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(down::<u8>(gq, &dq_bat), bs, "batched norm_gate_q fallback must match reference");
+        assert_eq!(down::<i32>(gq, &arg_out), vec![1], "batched argmax_rows must preserve stage barrier");
+    }
+
+    // 10. Empty physical matrix (rows = 0) indirect gemv_rows must NOT bypass phys_rows bound.
+    {
+        let cols = 32usize;
+        let empty_buf = g.alloc(4).unwrap();
+        let wt_empty = rusting_strata::backend::GpuTensor::new(GgmlType::F32, 0, cols, empty_buf);
+        let dx = up(g, &vec![1.0f32; cols]);
+        let dids = up(g, &[0i32, 1i32]);
+        let dy = up(g, &[42.0f32, 42.0f32]);
+        g.gemv_rows(&wt_empty, dx.addr(), dids.addr(), 2, dy.addr()).unwrap();
+        assert_eq!(down::<f32>(g, &dy), vec![0.0, 0.0], "empty physical matrix indirect gemv_rows must emit 0.0");
     }
 }
