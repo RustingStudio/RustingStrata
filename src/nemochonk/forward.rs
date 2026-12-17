@@ -88,6 +88,19 @@ fn load<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
     Ok(m)
 }
 
+static HITS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+static PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WO_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static R2_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static M_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static M_UP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
+fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
+
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
     let v = |n: &str| vec_f32(g, &format!("blk.{il}.hc_{what}_{n}.weight"));
     Ok(Hc { read: v("read")?, write: v("write")?, mix: v("mix")? })
@@ -325,6 +338,9 @@ impl<'a> NemoModel<'a> {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
+            eprintln!("  gdp proj {:.0} tail {:.0} wo {:.0} ms", PROJ_NS.swap(0, Relaxed) as f64 / 1e6, TAIL_NS.swap(0, Relaxed) as f64 / 1e6, WO_NS.swap(0, Relaxed) as f64 / 1e6);
+            eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms", R2_NS.swap(0, Relaxed) as f64 / 1e6, M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6);
+            eprintln!("  recurrent cores {:.1} ms, attention {:.1} ms, experts in VRAM {} of {}", CORE_NS.swap(0, Relaxed) as f64 / 1e6, ATT_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed));
         }
         logits
     }
@@ -344,54 +360,69 @@ impl<'a> NemoModel<'a> {
         let channels = h * (d + r * (d + dv));
         let xs = rows_of(curs);
         let nt = curs.len();
+        let t_proj = std::time::Instant::now();
         let mut p = proj(&[q, k, v, alpha, beta, gate], &xs).into_iter();
         let (qp, kp, vp, al, be, gt) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+        PROJ_NS.fetch_add(t_proj.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let scale = 1.0 / (d as f32).sqrt();
-        let mut outs = Vec::with_capacity(nt);
-        let mut hist = std::mem::take(&mut rec.conv);
+        let t_core = std::time::Instant::now();
+        // Conv input: the three rows before this chunk, then the chunk's q, k and v.
+        let mut inp = std::mem::take(&mut rec.conv);
+        inp.reserve(nt * channels);
         for t in 0..nt {
-            let mut cur_in = Vec::with_capacity(channels);
-            cur_in.extend_from_slice(&qp[t * h * d..(t + 1) * h * d]);
-            cur_in.extend_from_slice(&kp[t * h * d * r..(t + 1) * h * d * r]);
-            cur_in.extend_from_slice(&vp[t * h * dv * r..(t + 1) * h * dv * r]);
-            // out[c] = sum_j w[c][j] * input[t - 3 + j]; the oldest three inputs are the history.
-            let mixed: Vec<f32> = (0..channels).map(|c| {
-                let w = &conv[c * 4..c * 4 + 4];
-                silu(w[0] * hist[c] + w[1] * hist[channels + c] + w[2] * hist[2 * channels + c] + w[3] * cur_in[c])
-            }).collect();
-            hist.drain(..channels);
-            hist.extend_from_slice(&cur_in);
-            let b = &be[t * h * r..(t + 1) * h * r];
-            let mut out = vec![0f32; h * dv];
-            rec.state.par_chunks_mut(dv * d).zip(out.par_chunks_mut(dv)).enumerate().for_each(|(hd, (s, o))| {
-                let mut qh = mixed[hd * d..(hd + 1) * d].to_vec();
-                l2_norm(&mut qh, 1e-6);
-                let mut g = softplus(al[t * h + hd] + dt_b[hd]) * a[hd];
-                if let Some(m) = cfg.decay_min { g = g.clamp(m, 0.0); }
-                for step in 0..r {
-                    let mut kh = mixed[h * d + step * h * d + hd * d..][..d].to_vec();
-                    l2_norm(&mut kh, 1e-6);
-                    let vh = &mixed[h * d * (1 + r) + step * h * dv + hd * dv..][..dv];
-                    let bt = sigmoid(b[step * h + hd]);
-                    // The decay is applied on the first update only.
-                    if step == 0 {
-                        let e = g.exp();
-                        for x in s.iter_mut() { *x *= e; }
-                    }
-                    for j in 0..dv {
-                        let row = &mut s[j * d..(j + 1) * d];
-                        let delta = (vh[j] - dot(row, &kh)) * bt;
-                        for (x, kk) in row.iter_mut().zip(&kh) { *x += delta * kk; }
-                    }
-                    // The state is read on the last update.
-                    if step == r - 1 {
-                        for j in 0..dv { o[j] = dot(&s[j * d..(j + 1) * d], &qh) * scale; }
-                    }
-                }
-            });
-            outs.push(out);
+            inp.extend_from_slice(&qp[t * h * d..(t + 1) * h * d]);
+            inp.extend_from_slice(&kp[t * h * d * r..(t + 1) * h * d * r]);
+            inp.extend_from_slice(&vp[t * h * dv * r..(t + 1) * h * dv * r]);
         }
-        rec.conv = hist;
+        // out[c] = sum_j w[c][j] * input[t - 3 + j], then silu.
+        let mut mixed = vec![0f32; nt * channels];
+        mixed.par_chunks_mut(channels).enumerate().for_each(|(t, m)| {
+            for (c, m) in m.iter_mut().enumerate() {
+                let w = &conv[c * 4..c * 4 + 4];
+                *m = silu(w[0] * inp[t * channels + c] + w[1] * inp[(t + 1) * channels + c] + w[2] * inp[(t + 2) * channels + c] + w[3] * inp[(t + 3) * channels + c]);
+            }
+        });
+        rec.conv = inp[nt * channels..].to_vec();
+        // Per token and head: the normalized q and k of each update, the decay and the update strengths.
+        let mut qn = vec![0f32; nt * h * d];
+        qn.par_chunks_mut(d).enumerate().for_each(|(i, x)| {
+            let (t, hd) = (i / h, i % h);
+            x.copy_from_slice(&mixed[t * channels + hd * d..][..d]);
+            l2_norm(x, 1e-6);
+        });
+        let mut kn = vec![0f32; nt * r * h * d];
+        kn.par_chunks_mut(d).enumerate().for_each(|(i, x)| {
+            let (t, step, hd) = (i / (r * h), i / h % r, i % h);
+            x.copy_from_slice(&mixed[t * channels + h * d + step * h * d + hd * d..][..d]);
+            l2_norm(x, 1e-6);
+        });
+        let gs: Vec<f32> = (0..nt * h).map(|i| {
+            let g = softplus(al[i] + dt_b[i % h]) * a[i % h];
+            cfg.decay_min.map_or(g, |m| g.clamp(m, 0.0)).exp()
+        }).collect();
+        let bs: Vec<f32> = be.iter().map(|&x| sigmoid(x)).collect();
+        // Every row of a head's state evolves on its own, so a task takes one row through all the tokens: the row stays
+        // in cache, and a head's 64 rows run on different threads.
+        let rows: Vec<Vec<f32>> = rec.state.par_chunks_mut(d).enumerate().map(|(idx, row)| {
+            let (hd, j) = (idx / dv, idx % dv);
+            let mut res = vec![0f32; nt];
+            for t in 0..nt {
+                // The decay is applied on the first update only.
+                let e = gs[t * h + hd];
+                for x in row.iter_mut() { *x *= e; }
+                for step in 0..r {
+                    let kh = &kn[((t * r + step) * h + hd) * d..][..d];
+                    let vv = mixed[t * channels + h * d * (1 + r) + step * h * dv + hd * dv + j];
+                    let delta = (vv - dot(row, kh)) * bs[(t * r + step) * h + hd];
+                    for (x, kk) in row.iter_mut().zip(kh) { *x += delta * kk; }
+                }
+                // The state is read after the last update.
+                res[t] = dot(row, &qn[(t * h + hd) * d..][..d]) * scale;
+            }
+            res
+        }).collect();
+        let outs: Vec<Vec<f32>> = (0..nt).map(|t| rows.iter().map(|r| r[t]).collect()).collect();
+        CORE_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if self.dumping() {
             // llama.cpp's `attn_output` holds the read of every update ([128, heads, 3 * tokens]); only the last update of
             // a token carries the output, and `new_state` pads the value width to 128.
@@ -404,6 +435,7 @@ impl<'a> NemoModel<'a> {
             for hd in 0..h { st[hd * d * d..][..dv * d].copy_from_slice(&rec.state[hd * dv * d..(hd + 1) * dv * d]); }
             self.tr("new_state", il as i32, &st);
         }
+        let t_tail = std::time::Instant::now();
         // Gate, per-head RMS norm over the value width, then the output projection.
         let mut act: Vec<Vec<f32>> = outs;
         for (t, out) in act.iter_mut().enumerate() {
@@ -417,7 +449,10 @@ impl<'a> NemoModel<'a> {
             }
             if self.dumping() { self.tr("dbg_normed", il as i32, out); }
         }
+        TAIL_NS.fetch_add(t_tail.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_wo = std::time::Instant::now();
         let y = matvec_rows(o, &rows_of(&act));
+        WO_NS.fetch_add(t_wo.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
     }
 
@@ -448,6 +483,7 @@ impl<'a> NemoModel<'a> {
         let wscale = 1.0 / ((id * ih) as f32).sqrt();
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
+        let t_core = std::time::Instant::now();
         // The keys each query attends, ascending (None: all that precede it).
         let picks: Vec<Option<Vec<u32>>> = (0..nt).map(|t| {
             let valid = p0 + t + 1;
@@ -479,6 +515,29 @@ impl<'a> NemoModel<'a> {
         let mut att = vec![0f32; nt * nh * hd];
         att.par_chunks_mut(nh * hd).enumerate().for_each(|(t, out)| {
             let keys: Vec<u32> = picks[t].clone().unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
+            let n = keys.len();
+            if nt >= 4 {
+                // A chunk has a task for every token; the heads share the keys, so each K and V row is read once for all of them.
+                let mut sc = vec![0f32; nh * n];
+                for (i, &k) in keys.iter().enumerate() {
+                    let kr = &kc[k as usize * hd..(k as usize + 1) * hd];
+                    for h in 0..nh { sc[h * n + i] = dot(&qp[(t * nh + h) * hd..(t * nh + h + 1) * hd], kr) * scale; }
+                }
+                for p in sc.chunks_exact_mut(n) {
+                    let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                    let mut z = 0f32;
+                    for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                    for s in p.iter_mut() { *s /= z; }
+                }
+                for (i, &k) in keys.iter().enumerate() {
+                    let vr = &vc[k as usize * hd..(k as usize + 1) * hd];
+                    for h in 0..nh {
+                        let w = sc[h * n + i];
+                        for (x, vv) in out[h * hd..(h + 1) * hd].iter_mut().zip(vr) { *x += w * vv; }
+                    }
+                }
+                return;
+            }
             out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
                 let qh = &qp[(t * nh + h) * hd..(t * nh + h + 1) * hd];
                 let mut p: Vec<f32> = keys.iter().map(|&k| dot(qh, &kc[k as usize * hd..(k as usize + 1) * hd]) * scale).collect();
@@ -491,8 +550,80 @@ impl<'a> NemoModel<'a> {
                 }
             });
         });
+        ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let y = matvec_rows(o, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
         y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
+    }
+
+    /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), in groups that
+    /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU.
+    /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_chunk(&self, by_e: &std::collections::BTreeMap<usize, Vec<(usize, usize)>>, sels: &[Vec<(usize, f32)>], lat: &[f32],
+                         sh_act: &[f32], up_exps: &Mat, down_exps: &Mat, down_sh: &Mat) -> (Vec<Vec<f32>>, Vec<f32>) {
+        let cfg = &self.cfg;
+        let (ne, nl, nt, k) = (cfg.n_expert, cfg.latent, sels.len(), cfg.n_used);
+        let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
+            let (up, down) = (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false));
+            // An expert with only one matrix in VRAM streams both: the call needs them on one device.
+            let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+            if both { (e, uses, up, down) } else { (e, uses, up_exps.expert_host(e, ne).staged(), down_exps.expert_host(e, ne).staged()) }
+        }).collect();
+        let resident = exs.iter().filter(|x| x.2.gpu != Some(crate::deepseek::mat::dev::STAGED)).count();
+        HITS[0].fetch_add(resident as u64, std::sync::atomic::Ordering::Relaxed);
+        HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let budget = 192usize << 20;
+        let mut sums = vec![vec![0f32; nl]; nt];
+        let mut i = 0;
+        while i < exs.len() {
+            let (mut j, mut bytes) = (i, 0usize);
+            while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
+                if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
+                j += 1;
+            }
+            let g = &exs[i..j];
+            let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
+            let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
+            let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
+            let t_r2 = std::time::Instant::now();
+            let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
+            R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            match got {
+                Some(y) => {
+                    if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
+                        // The same group on the CPU, to compare the GPU kernel with.
+                        let mut want = vec![0f32; nt * nl];
+                        for x in g {
+                            let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                            let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                            let mut h = matvec_rows(&up, &xs);
+                            h.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                            let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
+                            for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
+                        }
+                        let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
+                        let den: f32 = want.iter().map(|a| a * a).sum();
+                        eprintln!("CHECK group of {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
+                    }
+                    for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
+                }
+                None => {
+                    let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
+                        let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                        let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                        let mut y = matvec_rows(&up, &xs);
+                        y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                        matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+                    }).collect();
+                    for (x, dy) in g.iter().zip(&outs) {
+                        for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
+                    }
+                }
+            }
+            i = j;
+        }
+        let shared = matvec_rows(down_sh, &sh_act.chunks_exact(down_sh.cols).collect::<Vec<_>>());
+        (sums, shared)
     }
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
@@ -502,10 +633,12 @@ impl<'a> NemoModel<'a> {
         let (ne, nl, nt) = (cfg.n_expert, cfg.latent, curs.len());
         let rs = rows_of(routed);
         // The router, the latent projection and the shared expert's up read inputs that are all ready: one round trip.
+        let t_m = std::time::Instant::now();
         let cs = rows_of(curs);
         let mut p = proj_x(&[(gate_inp, &rs), (lat_down, &rs), (up_sh, &cs)]).into_iter();
         let (logits, lat, mut sh_act) = (p.next().unwrap(), p.next().unwrap(), p.nth(0).unwrap());
         sh_act.iter_mut().for_each(|v| *v = relu_sqr(*v));
+        M_PROJ_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if self.dumping() && nt == 1 { self.tr("ffn_moe_logits", il as i32, &logits); }
         // Per token: the experts with the best sigmoid score plus bias, weighted by the plain score.
         let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|lg| {
@@ -530,54 +663,67 @@ impl<'a> NemoModel<'a> {
         for (t, sel) in sels.iter().enumerate() {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
         }
-        // Where each expert runs: the ones in VRAM on the GPU (one round trip for the ups, one for the downs), the
-        // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
-        // and never evicts.
-        let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
-            .map(|(&e, uses)| (e, uses, up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))).collect();
-        let resident = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu.is_some() && x.3.gpu.is_some();
-        let gather = |uses: &Vec<(usize, usize)>| -> Vec<f32> { uses.iter().flat_map(|&(t, _)| lat[t * nl..(t + 1) * nl].iter().copied()).collect() };
-        // The shared expert's down rides in the round trip of the routed downs.
-        let gpu_side = || -> (Vec<Vec<f32>>, Vec<f32>) {
-            let g: Vec<_> = exs.iter().filter(|x| resident(x)).collect();
-            let x: Vec<f32> = g.iter().flat_map(|x| gather(x.1)).collect();
-            let mut y = if g.is_empty() { vec![] } else { matvec_rows_many(&g.iter().map(|x| (x.2, x.1.len())).collect::<Vec<_>>(), &x) };
-            y.iter_mut().for_each(|v| *v = relu_sqr(*v));
-            y.extend_from_slice(&sh_act);
-            let mut jobs: Vec<(Mat, usize)> = g.iter().map(|x| (x.3, x.1.len())).collect();
-            jobs.push((*down_sh, nt));
-            let d = matvec_rows_many(&jobs, &y);
-            let mut at = 0;
-            let outs = g.iter().map(|x| { at += x.1.len() * nl; d[at - x.1.len() * nl..at].to_vec() }).collect();
-            (outs, d[at..].to_vec())
-        };
-        let cpu_side = || -> Vec<Vec<f32>> {
-            let c: Vec<_> = exs.iter().filter(|x| !resident(x)).collect();
-            c.par_iter().map(|x| {
-                let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                // An expert with only one matrix in VRAM runs wholly on the CPU: its GPU half would cost a round trip.
-                let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
-                let mut y = matvec_rows(&up, &xs);
+        let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
+            self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh)
+        } else {
+            // Where each expert runs: the ones in VRAM on the GPU (one round trip for the ups, one for the downs), the
+            // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
+            // and never evicts.
+            let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
+                .map(|(&e, uses)| (e, uses, up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))).collect();
+            let resident = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu.is_some() && x.3.gpu.is_some();
+            HITS[0].fetch_add(exs.iter().filter(|x| resident(x)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+            HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let gather = |uses: &Vec<(usize, usize)>| -> Vec<f32> { uses.iter().flat_map(|&(t, _)| lat[t * nl..(t + 1) * nl].iter().copied()).collect() };
+            // The shared expert's down rides in the round trip of the routed downs.
+            let gpu_side = || -> (Vec<Vec<f32>>, Vec<f32>) {
+                let g: Vec<_> = exs.iter().filter(|x| resident(x)).collect();
+                let x: Vec<f32> = g.iter().flat_map(|x| gather(x.1)).collect();
+                let mut y = if g.is_empty() { vec![] } else { matvec_rows_many(&g.iter().map(|x| (x.2, x.1.len())).collect::<Vec<_>>(), &x) };
                 y.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
-            }).collect()
-        };
-        let ((mut a, shared), mut b) = rayon::join(gpu_side, cpu_side);
-        let (mut a, mut b) = (a.drain(..), b.drain(..));
-        let res: Vec<Vec<f32>> = exs.iter().map(|x| if resident(x) { a.next().unwrap() } else { b.next().unwrap() }).collect();
-        let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
-        for (x, dy) in exs.iter().zip(&res) {
-            for (&(t, k), d) in x.1.iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
-        }
+                y.extend_from_slice(&sh_act);
+                let mut jobs: Vec<(Mat, usize)> = g.iter().map(|x| (x.3, x.1.len())).collect();
+                jobs.push((*down_sh, nt));
+                let d = matvec_rows_many(&jobs, &y);
+                let mut at = 0;
+                let outs = g.iter().map(|x| { at += x.1.len() * nl; d[at - x.1.len() * nl..at].to_vec() }).collect();
+                (outs, d[at..].to_vec())
+            };
+            let cpu_side = || -> Vec<Vec<f32>> {
+                let c: Vec<_> = exs.iter().filter(|x| !resident(x)).collect();
+                c.par_iter().map(|x| {
+                    let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                    // An expert with only one matrix in VRAM runs wholly on the CPU: its GPU half would cost a round trip.
+                    let (up, down) = (Mat { gpu: None, ..x.2 }, Mat { gpu: None, ..x.3 });
+                    let mut y = matvec_rows(&up, &xs);
+                    y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                    matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+                }).collect()
+            };
+            let ((mut a, shared), mut b) = rayon::join(gpu_side, cpu_side);
+            let (mut a, mut b) = (a.drain(..), b.drain(..));
+            let res: Vec<Vec<f32>> = exs.iter().map(|x| if resident(x) { a.next().unwrap() } else { b.next().unwrap() }).collect();
+            let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
+            for (x, dy) in exs.iter().zip(&res) {
+                for (&(t, k), d) in x.1.iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
+            }
         // The experts of a token are summed in its selection order.
-        let mut latent: Vec<Vec<f32>> = (0..nt).map(|t| {
+        let sums: Vec<Vec<f32>> = (0..nt).map(|t| {
             let mut sum = vec![0f32; nl];
             for (d, &(_, w)) in ds[t].iter().zip(&sels[t]) { for j in 0..nl { sum[j] += w * d[j]; } }
+            sum
+        }).collect();
+        (sums, shared)
+        };
+        let mut latent: Vec<Vec<f32>> = sums.iter().map(|sum| {
             let mut out = vec![0f32; nl];
-            rms_norm_w(&sum, routed_norm, cfg.eps, &mut out);
+            rms_norm_w(sum, routed_norm, cfg.eps, &mut out);
             out
         }).collect();
+        let t_m = std::time::Instant::now();
         let up = matvec_rows(lat_up, &rows_of(&latent));
+        M_UP_NS.fetch_add(t_m.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         latent.clear();
         up.chunks_exact(lat_up.rows).zip(shared.chunks_exact(down_sh.rows)).map(|(u, s)| u.iter().zip(s).map(|(a, b)| a + b).collect()).collect()
     }
