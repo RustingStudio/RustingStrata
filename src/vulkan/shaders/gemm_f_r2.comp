@@ -21,7 +21,11 @@ const uint PW = 33; // 32 words (64 f16 halves) + 1 pad word for zero LDS bank c
 shared uint xh[XM * PW];
 shared uint wh[64 * PW];
 
+#ifdef NO_FP16
+uint h2(float a, float b) { return packHalf2x16(vec2(a, b)); }
+#else
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+#endif
 
 void ldw_part(U8 wt, uint n0, uint kb, uint r, uint j, out uint wv[4]) {
     uint sb = kb >> 2u, part = kb & 3u;
@@ -92,12 +96,21 @@ void main() {
 
             if (ty * 4u < sub_cnt) {
                 [[dont_unroll]] for (uint k = 0u; k < BK / 2u; k++) {
+#ifdef NO_FP16
+                    vec2 xv[4], wf[4];
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) xv[i] = unpackHalf2x16(xh[(ty * 4u + i) * PW + k]);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) wf[j] = unpackHalf2x16(wh[(tx + 16u * j) * PW + k]);
+                    [[unroll]] for (uint i = 0u; i < 4u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            acc[i][j] = fma(xv[i].y, wf[j].y, fma(xv[i].x, wf[j].x, acc[i][j]));
+#else
                     f16vec2 xv[4], wf[4];
                     [[unroll]] for (uint i = 0u; i < 4u; i++) xv[i] = unpackFloat2x16(xh[(ty * 4u + i) * PW + k]);
                     [[unroll]] for (uint j = 0u; j < 4u; j++) wf[j] = unpackFloat2x16(wh[(tx + 16u * j) * PW + k]);
                     [[unroll]] for (uint i = 0u; i < 4u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++)
                             acc[i][j] = fma(float(xv[i].y), float(wf[j].y), fma(float(xv[i].x), float(wf[j].x), acc[i][j]));
+#endif
                 }
             }
             if (kb + 1u < p.nk) barrier();

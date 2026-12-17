@@ -147,13 +147,13 @@ float tq_ldkv(U16 c, uint off, uint hd, uint bits) {
     uint we = off % hd;
     if (bits == 3u) {
         uint r = off / hd * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
-        float norm = float(uint16BitsToHalf(c.v[(r + 3u * hd / 8u) / 2u + (we >> 7u)]));
+        float norm = U16_TO_F32(c.v[(r + 3u * hd / 8u) / 2u + (we >> 7u)]);
         uint m = (uint(U8(uint64_t(c)).v[r + we / 4u]) >> (2u * (we & 3u))) & 3u;
         uint s = (uint(U8(uint64_t(c)).v[r + hd / 4u + we / 8u]) >> (we & 7u)) & 1u;
         return rh(tq_centroid(3u, int(m | (s << 2u))) * norm);
     }
     uint r = off / hd * (hd / 2u + hd / 16u);
-    float norm = float(uint16BitsToHalf(c.v[(r + hd / 2u) / 2u + (we >> 7u)]));
+    float norm = U16_TO_F32(c.v[(r + hd / 2u) / 2u + (we >> 7u)]);
     uint b = uint(U8(uint64_t(c)).v[r + we / 2u]);
     int q = int((we & 1u) == 0u ? b & 15u : b >> 4);
     return rh(tq_centroid(bits, q) * norm);
@@ -164,17 +164,17 @@ uint tq_ldkv2(U16 c, uint off, uint hd, uint bits) {
         uint r = off / hd * (3u * hd / 8u + 2u * ((hd + 127u) / 128u));
         uint lo = f2h(tq_ldkv(c, off, hd, bits));
         uint a1 = (off + 1u) % hd;
-        float n1 = float(uint16BitsToHalf(c.v[(r + 3u * hd / 8u) / 2u + (a1 >> 7u)]));
+        float n1 = U16_TO_F32(c.v[(r + 3u * hd / 8u) / 2u + (a1 >> 7u)]);
         uint m1 = (uint(U8(uint64_t(c)).v[r + a1 / 4u]) >> (2u * (a1 & 3u))) & 3u;
         uint s1 = (uint(U8(uint64_t(c)).v[r + hd / 4u + a1 / 8u]) >> (a1 & 7u)) & 1u;
         return lo | (f2h(tq_centroid(3u, int(m1 | (s1 << 2u))) * n1) << 16);
     }
     uint r = off / hd * (hd / 2u + hd / 16u);
-    float n0 = float(uint16BitsToHalf(c.v[(r + hd / 2u) / 2u + (a0 >> 7u)]));
+    float n0 = U16_TO_F32(c.v[(r + hd / 2u) / 2u + (a0 >> 7u)]);
     uint b = uint(U8(uint64_t(c)).v[r + a0 / 2u]);
     uint lo = f2h(tq_centroid(bits, int(b & 15u)) * n0);
     uint a1 = (off + 1u) % hd;
-    float n1 = float(uint16BitsToHalf(c.v[(r + hd / 2u) / 2u + (a1 >> 7u)]));
+    float n1 = U16_TO_F32(c.v[(r + hd / 2u) / 2u + (a1 >> 7u)]);
     return lo | (f2h(tq_centroid(bits, int(b >> 4)) * n1) << 16);
 }
 uvec2 tq_ldkv4(U16 c, uint off, uint hd, uint bits) {

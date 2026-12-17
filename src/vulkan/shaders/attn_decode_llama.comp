@@ -8,7 +8,7 @@ layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 part; I32 step; I32
 const uint NTH = 6, R = (HD + 255) / 256;
 shared float sq[HD], ss[32];
 
-float hf(uint16_t b) { return float(uint16BitsToHalf(b)); }
+float hf(uint16_t b) { return U16_TO_F32(b); }
 
 void main() {
     uint t = gl_WorkGroupID.x % p.nt, h = gl_WorkGroupID.x / p.nt, sy = gl_WorkGroupID.y, ns = gl_NumWorkGroups.y;

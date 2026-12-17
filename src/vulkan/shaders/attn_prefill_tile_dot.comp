@@ -24,7 +24,15 @@ layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step
 shared uint sk8[2048];
 shared float sc8[256];
 shared float sm8[256];
+#ifdef NO_FP16
+shared uint16_t sv[8192];
+#define F32_TO_SH(x) uint16_t(packHalf2x16(vec2((x), 0.0)))
+#define SH_TO_F32(v) unpackHalf2x16(uint(v)).x
+#else
 shared float16_t sv[8192];
+#define F32_TO_SH(x) float16_t(x)
+#define SH_TO_F32(v) float(v)
+#endif
 uint tq_idx(uint j, uint lane, uint mode) {
     if (mode >= 4u && mode < 7) return PER == 2u ? 2u * lane + (j & 1u) : (j >> 2u) * 128u + 4u * lane + (j & 3u);
     return lane + 32u * j;
@@ -93,7 +101,7 @@ void kload(uint wr, uint k, uint kvh, uint lane, bool ok) {
         // at both HDs.
         uint cb = (k * p.nkv + kvh) * (HD / 2 + HD / 16);
         if (lane < GRP) sk8[wr * GRP + lane] = ok ? U32(uint64_t(p.kc)).v[cb / 4 + lane] : 0u;
-        if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(cb + HD / 2) / 2 + lane])) : 0.0;
+        if (lane < PER) sc8[wr * PER + lane] = ok ? U16_TO_F32(p.kc.v[(cb + HD / 2) / 2 + lane]) : 0.0;
         return;
     }
     if (KV_MODE == 3u) {
@@ -104,8 +112,8 @@ void kload(uint wr, uint k, uint kvh, uint lane, bool ok) {
         sk8[wr * GRP + lane] = ok ? expand2(uint(U8(uint64_t(p.kc)).v[rb2 + lane])) : 0u;
         if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? expand2(uint(U8(uint64_t(p.kc)).v[rb2 + 32 + lane])) : 0u;
         if (lane < PER) {
-            sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(rb2 + HD / 4) / 2 + lane])) : 0.0;
-            sm8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(rb2 + HD / 4 + HD / 16) / 2 + lane])) : 0.0;
+            sc8[wr * PER + lane] = ok ? U16_TO_F32(p.kc.v[(rb2 + HD / 4) / 2 + lane]) : 0.0;
+            sm8[wr * PER + lane] = ok ? U16_TO_F32(p.kc.v[(rb2 + HD / 4 + HD / 16) / 2 + lane]) : 0.0;
         }
         return;
     }
@@ -115,7 +123,7 @@ void kload(uint wr, uint k, uint kvh, uint lane, bool ok) {
         uint rb0 = (k * p.nkv + kvh) * ((HD / 32) * 22);  // q5 row: (HD/32) blocks of 22 B
         sk8[wr * GRP + lane] = ok ? q5_word(p.kc, rb0, lane) : 0u;
         if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? q5_word(p.kc, rb0, 32 + lane) : 0u;
-        if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[rb0 / 2 + 11 * lane])) : 0.0;
+        if (lane < PER) sc8[wr * PER + lane] = ok ? U16_TO_F32(p.kc.v[rb0 / 2 + 11 * lane]) : 0.0;
         return;
     }
     // q8: lane reads the four int8 codes of dims 4l..4l+3 as one coalesced uint32 straight from the cache
@@ -123,7 +131,7 @@ void kload(uint wr, uint k, uint kvh, uint lane, bool ok) {
     uint cb = (k * p.nkv + kvh) * (HD + HD / 16);  // q8 row: HD int8 codes then HD/32 f16 scales
     sk8[wr * GRP + lane] = ok ? U32(uint64_t(p.kc)).v[(cb + 4 * lane) / 4] : 0u;
     if (HD == 256u) sk8[wr * GRP + 32 + lane] = ok ? U32(uint64_t(p.kc)).v[(cb + 128 + 4 * lane) / 4] : 0u;
-    if (lane < PER) sc8[wr * PER + lane] = ok ? float(uint16BitsToHalf(p.kc.v[(cb + HD) / 2 + lane])) : 0.0;
+    if (lane < PER) sc8[wr * PER + lane] = ok ? U16_TO_F32(p.kc.v[(cb + HD) / 2 + lane]) : 0.0;
 }
 // One key's score for this lane: the mode's exact dot algebra over the tile's words, one early-return path per
 // K mode. cA/cB are qpack's per-group Q-code sums; the correction terms are the formats' exact biases (q4: +8
@@ -196,7 +204,7 @@ void main() {
             uint r = i / HD, c = i % HD, k = k0 + r;
             bool ok = k <= last_max;
             uint off = ok ? k * kvd + kvo + c : 0;
-            sv[i] = ok ? float16_t(ldkv_v(p.vc, off, HD)) : float16_t(0.0);
+            sv[i] = ok ? F32_TO_SH(ldkv_v(p.vc, off, HD)) : F32_TO_SH(0.0);
         }
         barrier();
         if (live) for (uint r = 0; r < BK; r++) {
@@ -207,7 +215,7 @@ void main() {
             float mn = first ? s : max(m, s), c = first ? 0.0 : expf_(m - mn), e = expf_(s - mn);
             l = first ? e : fma(l, c, e);
             first = false;
-            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, float(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
+            [[unroll]] for (uint j = 0; j < PER; j++) acc[j] = fma(e, SH_TO_F32(sv[r * HD + tq_idx(j, lane, VKV_MODE)]), acc[j] * c);
             m = mn;
         }
     }
