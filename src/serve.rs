@@ -1516,6 +1516,7 @@ mod messages_tests {
             assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
             assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
             assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+            assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "low");
         }
 
         // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
@@ -1530,6 +1531,7 @@ mod messages_tests {
                 assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
                 assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
                 assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+                assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "NemoChonk with server default {srv}");
             }
         }
 

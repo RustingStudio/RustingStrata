@@ -22,6 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | greedy only | text only, no tools |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -31,7 +32,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, NemoChonk Nano and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -174,6 +175,29 @@ rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 
 Quality: same top token as llama.cpp at 45, 46, 44 and 46 of 48 steps after prompts of 2k, 3.8k, 16k and 32k tokens.
 Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
+
+## NemoChonk Nano 95B-A7B (IQ2_M, 35 GB)
+
+A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
+experts. The loader follows llama.cpp PR 35028.
+
+```bash
+rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
+```
+
+- Text only. There is no vision, no MTP head and no tool calling: a request with `tools` or a `tool` message is
+  refused.
+- Decoding is greedy. The text between `[THINK]` and `[/THINK]` arrives as `reasoning_content`, the rest as `content`.
+- `reasoning_effort` takes `low`, `high` or `max` (the chat template's levels). Any other value, and no value, is
+  `low`; `--think` in `chat` asks for `high`. Thinking cannot be switched off.
+- The model card says it was trained on sequences of 2048 tokens. Longer prompts run, but their quality is not
+  measured here.
+- The projections run on the GPU. The experts that do not fit in VRAM stay on the CPU.
+- The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
+  every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
+  an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
+  cache and the thinking.
+- Vulkan was run; CUDA and HIP were not.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 
@@ -322,6 +346,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 
 | Name | What it does |
 |---|---|
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 256 |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |

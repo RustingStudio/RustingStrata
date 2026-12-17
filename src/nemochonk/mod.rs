@@ -4,6 +4,7 @@
 //! indexer; a dense squared-ReLU FFN or a latent MoE (512 experts in a 768-wide latent space, sigmoid routing, one
 //! shared expert).
 //! CPU forward that mirrors llama.cpp PR #35028 `src/models/nemochonk.cpp`.
+pub mod chat;
 pub mod forward;
 
 use crate::gguf::Gguf;
