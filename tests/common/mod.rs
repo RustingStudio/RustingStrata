@@ -124,8 +124,10 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
 #[cfg(target_os = "macos")]
 fn is_metal_init_skip(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
-        let s = c.to_string();
-        s == "Metal init" || s.starts_with("Metal init:")
+        let s = c.to_string().to_ascii_lowercase();
+        s.contains("no metal device")
+            || s.contains("mtlcreatesystemdefaultdevice")
+            || s.contains("does not report unified memory")
     })
 }
 
