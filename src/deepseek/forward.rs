@@ -3,6 +3,7 @@
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
 use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
+use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
 use crate::gguf::Gguf;
 use anyhow::Result;
@@ -106,6 +107,7 @@ pub struct DsModel<'a> {
     pub trace: bool,
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: std::cell::Cell<f32>,
+    host: host::Workspace,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -165,7 +167,7 @@ impl<'a> DsModel<'a> {
         let mut m = DsModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
-            cpu_share: std::cell::Cell::new(0.5), gkv, card,
+            cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -379,10 +381,37 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "attention", qr.len() / ql, nh * hd);
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
         if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
+        let cfg = &self.cfg;
+        let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none();
+        let fast = optimize && host::enabled("STRATA_DS_PREFILL_HOST");
         let l = &self.layers[il];
+        let nr = l.rope.n_dims;
+        let cs = if fast { host::coefficients(&l.rope, p0, nt) } else { vec![] };
+        if fast && !self.gkv.is_empty() {
+            let d = self.card[il];
+            let groups: Vec<_> = (0..cfg.o_groups).map(|g| l.wo_a.group(g, cfg.o_groups)).collect();
+            if let Some((idx, ns, cnt)) = self.key_lists(il, p0, nt) {
+                let g = &mut self.gkv[d];
+                let result = self.host.project(d, &**g as *const Gkv as usize, g.sent, &g.rows,
+                    &idx, ns, &cnt, &qr, l.wq_b, &groups, nh, hd, g.w, g.vd, nr, &cs);
+                if host::enabled("STRATA_DS_PROF") {
+                    eprintln!("DS_HOST_PREFILL {p0} {il} {nt} {}", result.is_some() as u8);
+                }
+                if let Some(oa) = result {
+                    g.sent = g.rows.len() / g.w;
+                    shape(p0, il, "wo_a", nt, nh * hd / cfg.o_groups);
+                    shape(p0, il, "wo_b", nt, l.wo_b.cols);
+                    return rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+                }
+            }
+        }
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
-        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
-            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+        if fast {
+            host::rotate(&mut q, nh, hd, nr, &cs, false);
+        } else {
+            for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
+                for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+            }
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
         let gpu = self.attn_gpu(il, p0, &q);
@@ -397,7 +426,7 @@ impl<'a> DsModel<'a> {
         if let Some(y) = gpu {
             out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
                 o.copy_from_slice(&y[i * (y.len() / (nt * nh))..][..hd]);
-                l.rope.apply(o, p0 + i / nh, true);
+                if !fast { l.rope.apply(o, p0 + i / nh, true); }
             });
         } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
             let (t, h) = (i / nh, i % nh);
@@ -413,14 +442,22 @@ impl<'a> DsModel<'a> {
             for (s, k) in sc.iter().zip(&keys) {
                 for j in 0..hd { o[j] += s / z * k[j]; }
             }
-            l.rope.apply(o, pos, true);
+            if !fast { l.rope.apply(o, pos, true); }
         }); }
+        if fast { host::rotate(&mut out, nh, hd, nr, &cs, true); }
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
         let gsz = nh * hd / og;
         let subs: Vec<_> = (0..og).map(|g| l.wo_a.group(g, og)).collect();
         let oa = if nt == 1 {
             matvec_many(&subs, &out, gsz)
+        } else if fast {
+            let mut x = vec![0.; out.len()];
+            host::transpose(&out, &mut x, nt, og, gsz);
+            let y = matvec_rows_many(&subs.iter().map(|m| (*m, nt)).collect::<Vec<_>>(), &x);
+            let mut oa = vec![0.; y.len()];
+            host::transpose(&y, &mut oa, og, nt, subs[0].rows);
+            oa
         } else {
             // Group g reads its slice of every token's heads; the outputs come back group-major.
             let x: Vec<f32> = (0..og).flat_map(|g| out.chunks_exact(nh * hd).flat_map(move |o| o[g * gsz..(g + 1) * gsz].iter().copied())).collect();

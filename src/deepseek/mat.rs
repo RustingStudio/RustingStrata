@@ -1277,10 +1277,15 @@ pub(crate) mod dev {
         /// W x[t] for every row of `xs` (one matrix, several activations). Uses the tensor-core GEMM when there are
         /// enough rows and the GEMV otherwise; staged weights are uploaded once for the whole batch.
         pub fn rows(&self, m: &Mat, xs: &[&[f32]]) -> Option<Vec<f32>> {
+            if xs.is_empty() { return Some(vec![]); }
+            self.rows_with(m, xs, |be, b, at, n| be.get(b, at, n).ok())
+        }
+        pub(in crate::deepseek) fn rows_with<R>(&self, m: &Mat, xs: &[&[f32]],
+            read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
             let i = m.gpu?;
             let d = if i == STAGED { 0 } else { gpu_of(i) };
             let p = &self.parts[d];
-            if xs.is_empty() { return Some(vec![]); }
+            if xs.is_empty() { return None; }
             if xs.iter().any(|x| x.len() != m.cols) { return None; }
             let n = xs.len();
             let mut flat = Vec::with_capacity(n * m.cols);
@@ -1301,14 +1306,14 @@ pub(crate) mod dev {
                     p.be.gemm_dense(w, n, p.x.addr(), m.cols, p.y.addr(), m.rows, 0).ok()?;
                 }
                 trip();
-                p.be.get(&p.y, 0, n * m.rows).ok()?
+                read(&*p.be, &p.y, 0, n * m.rows)?
             } else {
                 let xb = p.be.zeros::<f32>(n * m.cols).ok()?;
                 let yb = p.be.zeros::<f32>(n * m.rows).ok()?;
                 p.be.put(&flat, &xb, 0).ok()?;
                 p.be.gemm_dense(w, n, xb.addr(), m.cols, yb.addr(), m.rows, 0).ok()?;
                 trip();
-                p.be.get(&yb, 0, n * m.rows).ok()?
+                read(&*p.be, &yb, 0, n * m.rows)?
             };
             drop(owned);
             Some(y)
@@ -1560,6 +1565,11 @@ pub(crate) mod dev {
         }
         /// `mla_attn` on GPU `d`, its key rows kept there.
         pub fn mla_attn_on(&mut self, d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
+            self.mla_with(d, key, new, q, kc, sel, cnt, nh, hd, vd, |be, b, at, n| be.get(b, at, n).ok())
+        }
+        pub(in crate::deepseek) fn mla_with<R>(&mut self, d: usize, key: usize, new: usize, q: &[f32],
+            kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize,
+            read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
             let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
             let be = &self.parts[d].be;
             let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));
@@ -1570,7 +1580,7 @@ pub(crate) mod dev {
             let a = |i: usize| b.addr() + o[i] as u64;
             be.mla_attn(a(0), kaddr, if idx.is_empty() { 0 } else { a(1) }, a(2), a(3), nt, nh, hd, vd, sel.map_or(0, |s| s.1), *cnt.iter().max()? as usize, 0, 0, 1.0).ok()?;
             trip();
-            be.get(&b, o[3] / 4, nt * nh * vd).ok()
+            read(&**be, &b, o[3] / 4, nt * nh * vd)
         }
         /// DeepSeek-V4.1 attention of one decode token on GPU `d` in one round trip: q = wq_b qr, roped into the
         /// padded query rows of `mla_attn_on` (`cs`: cos, sin of each rope pair at the token's position; times

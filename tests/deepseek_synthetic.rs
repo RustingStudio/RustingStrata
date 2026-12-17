@@ -210,7 +210,8 @@ fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
     for q8 in [false, true] {
         build(&path, q8);
         let g = Gguf::open(&path).unwrap();
-        let run = |group: &str| {
+        let run = |group: &str, host: &str| {
+            let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
             let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", group);
             let mut m = DsModel::new(&g).unwrap();
             assert!(mat::dev_info().is_none());
@@ -225,9 +226,12 @@ fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
             assert!(result.iter().all(|v| v.is_finite()));
             result.into_iter().map(f32::to_bits).collect::<Vec<_>>()
         };
-        let single = run("1");
+        let single = run("1", "0");
+        for group in ["1", "2", "4", "8"] {
+            assert_eq!(run(group, "1"), single, "host q8={q8}, group={group}");
+        }
         for group in ["2", "4", "8"] {
-            assert_eq!(run(group), single, "q8={q8}, group={group}");
+            assert_eq!(run(group, "0"), single, "q8={q8}, group={group}");
         }
     }
     mat::dev_free();
