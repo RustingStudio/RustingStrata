@@ -214,6 +214,34 @@ Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply
 109-114 tok/s, decode 34 ms/token (29 tok/s). llama.cpp was not run here. A user report has it well ahead on an RTX
 4070 SUPER.
 
+### Run the decode on the card (experimental)
+
+By default Gemma 4 computes the norms, rope, attention, router and KV cache on the host and sends the matrix
+products to the card one call at a time. `STRATA_G4_RESIDENT=1` runs the whole token on the card instead: a chain of
+backend operations with one readback of the logits. The prompt goes through the same path one token at a time.
+
+```bash
+STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --ctx 8192
+```
+
+The first version needs every weight of the layers that run in VRAM: there is no expert pool yet, so the 26B file
+(about 16 GB of weights) does not run in full on a 16 GB card. `STRATA_G4_LAYERS=N` runs only the first N layers, on
+both this path and the host path, to test on a smaller card; the output is then not the model's.
+
+- Backends: Vulkan and HIP were run on an RX 9070 XT. The CUDA kernels (`geglu`, `gather_mul`, `wsum`, `add_scale`
+  in `kernels.cu`) were written but not run on an NVIDIA card; `cargo test --lib cuda::tests::nvrtc` compiles the full `kernels.cu` for sm_70, sm_75 and sm_80 with NVRTC 12.9.
+- `--ctx` sizes the KV cache of every layer, which is allocated whole in f16. Without `--ctx` the resident path
+  reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run with an error.
+- `--vram-margin` is honoured; the default here is 3072 MB.
+- Not supported, and rejected at load: the E models (per-layer embeddings, shared KV layers) and a `rope_freqs`
+  tensor that is not 1 for the first pairs and huge afterwards.
+- Measured on Vulkan, decode only: 1 layer 2.0 ms, 6 layers 3.4 ms, 12 layers 5.1 ms, 18 layers 6.7 ms, which is about
+  0.28 ms per layer plus 1.7 ms fixed (embedding upload, output matvec, softcap, 1 MB readback). The per-matvec GPU
+  path takes 9.2 ms for 6 layers.
+- Accuracy over 6 layers and 27 tokens, hidden-state relative L2 against the host forward: 2-3% on both the resident
+  path and the per-matvec GPU path (activation quantization, 5% on the expert sum). The two GPU paths agree with each
+  other to the same digits at every layer checked, including the first full-attention layer.
+
 ## Kolibri 1.1 (Q4_K_M, 43.4 GB)
 
 The file is [Aleph-Alpha/Kolibri-1.1-GGUF](https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF).
@@ -676,6 +704,10 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |
 | `STRATA_G4_PROF` | `1` prints the prefill and decode times of Gemma 4 |
+| `STRATA_G4_RESIDENT` | `1` runs the Gemma 4 decode on the card ([details](#run-the-decode-on-the-card-experimental)) |
+| `STRATA_G4_LAYERS` | Gemma 4 runs only the first N layers, on the host and the resident path. For tests on a card that cannot hold the model |
+| `STRATA_G4_DUMP` | Directory: Gemma 4 appends the per-layer hidden states (`attn_out`, `ffn_mlp`, `ffn_moe`, `l_out`, ...) there as raw f32. Forces a prompt chunk of 1; the resident path syncs after each point |
+| `STRATA_G4_LOGITS_DUMP` | File: Gemma 4 appends every logit row it returns as raw f32 |
 | `STRATA_DS_PROF` | `1` prints prefill timings |
 | `STRATA_DS_CPU_SHARE` | Share of the missed experts that the CPU takes. 0 sends every expert to the GPU |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts` |
