@@ -98,6 +98,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
+    ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -1688,6 +1689,7 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])

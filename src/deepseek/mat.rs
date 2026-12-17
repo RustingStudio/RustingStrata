@@ -1250,6 +1250,63 @@ pub(crate) mod dev {
             drop(owned);
             Some(y)
         }
+        /// NemoChonk's routed experts of a prompt chunk: expert i is `ups[i]`, the squared ReLU (clamped at `lim`) and
+        /// `downs[i]`, applied to the token rows `pairs[i]` = (token, slot, weight) of `x`. Returns, per token, the
+        /// weighted sum of the down rows of its slots `0..k` that these experts cover. Staged experts are copied up
+        /// into one buffer for the call, so the caller bounds how many it passes. None when a matrix is on another GPU
+        /// or the chunk does not fit the scratch buffers.
+        pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            use crate::backend::GEMM_BM;
+            let d = self.part_of(ups.first()?)?;
+            if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
+            let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
+            let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
+            let sides = [ups, downs];
+            let (owned, ptrs) = self.weights(p, &sides)?;
+            // GEMM tiles [weights, first pair | pairs << 32] of the ups, then of the downs.
+            let (mut tiles, mut xrow) = (vec![], vec![]);
+            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
+            let mut shape = [(GgmlType::F32, 0, 0); 2];
+            for (side, mats) in sides.iter().enumerate() {
+                let mut m0 = 0;
+                for (i, (m, ps)) in mats.iter().zip(pairs).enumerate() {
+                    if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
+                    shape[side] = (m.ty, m.rows, m.cols);
+                    for at in (0..ps.len()).step_by(GEMM_BM) {
+                        tiles.extend([ptrs[side * n + i], (m0 + at) as u64 | (GEMM_BM.min(ps.len() - at) as u64) << 32]);
+                    }
+                    m0 += ps.len();
+                }
+            }
+            for ps in pairs {
+                for &(t, j, w) in ps {
+                    (wts[t * k + j], inv[t * k + j]) = (w, xrow.len() as i32);
+                    xrow.push(t as i32);
+                }
+            }
+            let (n_tiles, ints) = (tiles.len() / 4, 2 * tiles.len());
+            if np == 0 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
+            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
+            let xd = xb.as_ref().unwrap_or(&p.x);
+            // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
+            let b = p.be.alloc(4 * (nt * nl + np * (nf + nl))).ok()?;
+            let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
+            let (act, down) = (nt * nl, nt * nl + np * nf);
+            p.be.put(x, xd, 0).ok()?;
+            p.be.put(&tiles, &p.y, 0).ok()?;
+            p.be.put(&xrow, &p.y, ints).ok()?;
+            p.be.put(&wts, &p.y, ints + np).ok()?;
+            p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
+            let [(ut, ur, uc), (dt, dr, dc)] = shape;
+            p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
+            p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
+            p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
+            p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            trip();
+            let y = p.be.get(&b, 0, nt * nl).ok()?;
+            drop(owned);
+            Some(y)
+        }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.
@@ -1707,6 +1764,10 @@ pub fn situ_chunk(gus: &[Mat], downs: &[Mat], gs: &[f32], pairs: &[Vec<(usize, u
 /// `Dev::swiglu_chunk` on the open GPU path (None without one).
 pub fn swiglu_chunk(gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().swiglu_chunk(gates, ups, downs, pairs, x, k, lim))
+}
+/// `Dev::relu2_chunk` on the open GPU path (None without one).
+pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim))
 }
 pub fn situ_experts(gus: &[Mat], downs: &[Mat], gs: &[f32], x: &[f32], beta: f32, lb: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().situ_experts(gus, downs, gs, x, beta, lb))
