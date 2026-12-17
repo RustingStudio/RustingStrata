@@ -944,6 +944,12 @@ pub struct GpuModel<'a> {
     pub cache_ram: usize,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    /// Resolved K/V cache mode identifiers (`STRATA_KV_K`/`STRATA_KV_V`, e.g. `("q4", "turbo4")`): part of the cache
+    /// compatibility identity so a q4 and a turbo4 state never share a fingerprint merely because their row widths match.
+    pub kv_kind: (String, String),
+    /// Whether any `parked` state was saved to disk since the last successful write; `save_prompt_cache` skips a
+    /// no-op rewrite when this is false.
+    pub prompt_cache_dirty: bool,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -1158,6 +1164,15 @@ fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool
         }
     }
     (win, true)
+
+/// The resolved K/V cache mode identifiers from `STRATA_KV_K`/`STRATA_KV_V` (set by `set_kv_env_for` before load),
+/// falling back to f16/f16 when unset. Part of the prompt-cache compatibility identity: q4 and turbo4 can share a row
+/// width but are not interchangeable state.
+fn kv_kind() -> (String, String) {
+    let k = std::env::var("STRATA_KV_K").unwrap_or_else(|_| "f16".to_string());
+    let v = std::env::var("STRATA_KV_V").unwrap_or_else(|_| "f16".to_string());
+    (k, v)
+
 }
 
 impl<'a> GpuModel<'a> {
@@ -2103,7 +2118,8 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], branches: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(),
+                      kv_kind: kv_kind(), prompt_cache_dirty: false })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -3616,6 +3632,7 @@ impl<'a> GpuModel<'a> {
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         self.trim_branches();
+        self.prompt_cache_dirty = true;
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
         while total > self.cache_ram {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
@@ -3668,38 +3685,82 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn prompt_cache_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.m.cfg.n_layer.hash(&mut h);
-        self.m.cfg.n_embd.hash(&mut h);
-        self.m.cfg.n_vocab.hash(&mut h);
-        self.m.cfg.n_head.hash(&mut h);
-        self.m.cfg.n_head_kv.hash(&mut h);
-        self.m.cfg.head_dim.hash(&mut h);
-        self.m.cfg.ssm_d_inner.hash(&mut h);
-        self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
-        #[cfg(feature = "cvec")]
-        if let Some(cv) = &self.cvec { cv.digest.hash(&mut h); }
+    /// Stable, versioned cache identity: format version, model architecture and config, resolved K/V modes,
+    /// context/chunk, MTP draft length, part layout and row widths. Hashed with FNV-1a (stable across Rust releases,
+    /// unlike `DefaultHasher`). A width match alone (q4 vs turbo4) is not compatibility.
+    fn prompt_cache_identity(&self) -> Vec<u8> {
+        let c = &self.m.cfg;
+        let mut b = Vec::new();
+        b.extend_from_slice(&2u32.to_le_bytes()); // format version
+        b.extend_from_slice(&(c.arch.len() as u32).to_le_bytes());
+        b.extend_from_slice(c.arch.as_bytes()); // arch string
+        b.extend_from_slice(&(c.n_layer as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_embd as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_head as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_head_kv as u32).to_le_bytes());
+        b.extend_from_slice(&(c.head_dim as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_vocab as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_rot as u32).to_le_bytes());
+        b.extend_from_slice(&(c.ssm_d_inner as u32).to_le_bytes());
+        b.extend_from_slice(&(c.ssm_d_state as u32).to_le_bytes());
+        b.extend_from_slice(&(c.n_nextn as u32).to_le_bytes());
+        b.extend_from_slice(&(self.kv_kind.0.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.kv_kind.0.as_bytes());
+        b.extend_from_slice(&(self.kv_kind.1.len() as u32).to_le_bytes());
+        b.extend_from_slice(self.kv_kind.1.as_bytes());
+        b.extend_from_slice(&(self.ctx as u32).to_le_bytes());
+        // Adapter identity: scale, alpha, entry names, rank and dims (structural; content hash deferred).
+        b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
+        for lora in &self.m.loras {
+            b.extend_from_slice(&lora.scale.to_le_bytes());
+            b.extend_from_slice(&lora.alpha.to_le_bytes());
+            b.extend_from_slice(&(lora.entries.len() as u32).to_le_bytes());
+            let mut names: Vec<&String> = lora.entries.keys().collect();
+            names.sort();
+            for name in names {
+                b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                b.extend_from_slice(name.as_bytes());
+                let e = &lora.entries[name];
+                b.extend_from_slice(&(e.rank as u32).to_le_bytes());
+                b.extend_from_slice(&(e.in_dim as u32).to_le_bytes());
+                b.extend_from_slice(&(e.out_dim as u32).to_le_bytes());
+                b.extend_from_slice(&(e.n_expert as u32).to_le_bytes());
+            }
+        }
+
         let mut p = Some(self);
         while let Some(q) = p {
-            q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for (b, r) in q.kv_bufs() { (b.len() / r).hash(&mut h); }
+            b.extend_from_slice(&(q.layers.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(q.kv_bufs().len() as u32).to_le_bytes());
+            for (buf, rows) in q.kv_bufs() {
+                b.extend_from_slice(&((buf.len() / rows) as u32).to_le_bytes());
+            }
             p = q.next.as_deref();
         }
-        h.finish()
+        b
     }
 
-    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
-    pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
+    fn prompt_cache_fingerprint(&self) -> u64 {
+        crate::gguf::fnv1a64(&self.prompt_cache_identity())
+    }
+
+    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path`, skipping a no-op rewrite when nothing
+    /// changed since the last save.
+    pub fn save_prompt_cache(&mut self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        let entries: Vec<&Parked> = self.parked.iter().take(4).collect();
-        self.write_states(path, &entries)
+        if !self.prompt_cache_dirty {
+            crate::detail!("prompt cache: nothing changed since the last save, skipping rewrite");
+            return Ok(());
+        }
+        let result = self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>());
+        if result.is_ok() { self.prompt_cache_dirty = false; }
+        result
+
     }
 
-    /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
+    /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory
+    /// fsynced), in the format `read_states` reads. Version 2 records the `sys` flag per entry.
     fn write_states(&self, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
@@ -3712,7 +3773,8 @@ impl<'a> GpuModel<'a> {
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         let ver = if self.has_cvec() { 2u32 } else { 1u32 };
         w.write_all(b"STRATAPC")?;
-        w.write_all(&ver.to_le_bytes())?;
+        w.write_all(&2u32.to_le_bytes())?; // format version 2
+
         w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
@@ -3724,6 +3786,7 @@ impl<'a> GpuModel<'a> {
             for &id in &pk.ids {
                 w.write_all(&id.to_le_bytes())?;
             }
+            w.write_all(&(pk.sys as u32).to_le_bytes())?; // system-prompt marker
             w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
             for part in &pk.parts {
                 w.write_all(&part.ple_prev[0].to_le_bytes())?;
@@ -3741,8 +3804,15 @@ impl<'a> GpuModel<'a> {
             }
         }
         w.flush()?;
-        drop(w);
+        w.into_inner()?.sync_all()?;
+        drop(std::fs::File::open(&tmp)?);
         std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let df = std::fs::File::open(parent)?;
+                df.sync_all()?;
+            }
+        }
         Ok(())
     }
 
@@ -3799,7 +3869,11 @@ impl<'a> GpuModel<'a> {
         let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1 || ver == 2, "unsupported prompt cache version {ver}");
+        if ver != 2 {
+            // v1 predates the stable identity and the `sys` flag; reject it and leave the file untouched.
+            bail!("prompt cache version {ver} is not compatible (expected 2)");
+        }
+
         r.read_exact(&mut u8b)?;
         let fp = u64::from_le_bytes(u8b);
         let expected_fp = self.prompt_cache_fingerprint();
@@ -3829,6 +3903,8 @@ impl<'a> GpuModel<'a> {
                 r.read_exact(&mut u4)?;
                 ids.push(u32::from_le_bytes(u4));
             }
+            r.read_exact(&mut u4)?; // version 2: sys flag byte (stored as u32 for alignment)
+            let sys = u32::from_le_bytes(u4) != 0;
             r.read_exact(&mut u4)?;
             let n_parts = u32::from_le_bytes(u4) as usize;
             ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
@@ -3862,7 +3938,8 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false, cvec });
+            loaded.push(Parked { ids, owner, parts, sys, cvec });
+
         }
         Ok(loaded)
     }
