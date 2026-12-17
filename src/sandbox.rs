@@ -117,13 +117,17 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
     if c.parent().is_none() { return bad("the disk root cannot be a project folder"); }
     let env_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .and_then(|h| std::fs::canonicalize(h).ok());
-    // On Unix, prefer the OS passwd database (`getpwuid_r(getuid())->pw_dir`) for the system-directory
-    // denylist bypass so a forged `HOME=/etc` cannot grant access to system folders.
+    // On Unix, use only the OS passwd database (`getpwuid_r(getuid())->pw_dir`) for the system-directory
+    // denylist exemption so a forged `HOME=/etc` can never grant access to system folders (even if
+    // `getpwuid_r` fails or is unavailable on the target).
     #[cfg(unix)]
     let pw_home = unix_pw_dir().and_then(|h| std::fs::canonicalize(h).ok());
     #[cfg(not(unix))]
     let pw_home: Option<PathBuf> = None;
-    let trusted_home = pw_home.as_ref().or(env_home.as_ref());
+    #[cfg(unix)]
+    let trusted_home = pw_home.as_ref();
+    #[cfg(not(unix))]
+    let trusted_home = env_home.as_ref();
     for h in [pw_home.as_ref(), env_home.as_ref()].into_iter().flatten() {
         if h.starts_with(&c) { return bad("the home folder, or a folder that holds it, cannot be a project folder"); }
         if c.strip_prefix(h).ok().and_then(|r| r.components().next()).is_some_and(|p| p.as_os_str().to_string_lossy().starts_with('.')) {
@@ -139,9 +143,17 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
             return bad("a shared temporary folder cannot be a project folder; use a subfolder");
         }
     }
-    // A trusted home under /var (some systems) or a proper subdirectory of the trusted macOS per-user temp dir
-    // (`confstr(_CS_DARWIN_USER_TEMP_DIR)`, under `/private/var/folders/...`) is allowed; the rest of the system
-    // folders (and the temp root itself, or anything controlled by `TMPDIR`/`HOME`) are not for projects.
+    // A trusted home under /var (some systems), a proper subdirectory of `/tmp` (`/private/tmp` on macOS),
+    // or a proper subdirectory of the trusted macOS per-user temp dir (`confstr(_CS_DARWIN_USER_TEMP_DIR)`,
+    // under `/private/var/folders/...`) is allowed; the rest of the system folders, their ancestors, and
+    // anything controlled by `TMPDIR`/`HOME` are not for projects.
+    #[cfg(unix)]
+    let unix_tmp = std::fs::canonicalize("/tmp")
+        .ok()
+        .filter(|t| t.as_path() == Path::new("/tmp") || t.as_path() == Path::new("/private/tmp"));
+    #[cfg(not(unix))]
+    let unix_tmp: Option<PathBuf> = None;
+    let in_tmp_sub = unix_tmp.as_ref().is_some_and(|t| c != *t && c.starts_with(t));
     #[cfg(target_os = "macos")]
     let macos_tmp = macos_user_temp_dir();
     #[cfg(not(target_os = "macos"))]
@@ -149,11 +161,23 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
     let in_macos_tmp_sub = macos_tmp.as_ref().is_some_and(|t| c != *t && c.starts_with(t));
     if cfg!(unix)
         && !trusted_home.is_some_and(|h| c.starts_with(h))
+        && !in_tmp_sub
         && !in_macos_tmp_sub
     {
-        for s in ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/root", "/opt", "/run", "/nix"] {
+        const UNIX_SYS: &[&str] = &[
+            "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+            "/var", "/root", "/opt", "/run", "/nix",
+        ];
+        #[cfg(target_os = "macos")]
+        const EXTRA_SYS: &[&str] = &["/private", "/System", "/Library", "/Applications"];
+        #[cfg(not(target_os = "macos"))]
+        const EXTRA_SYS: &[&str] = &[];
+        let blocked = |s: &Path| c.starts_with(s) || s.starts_with(&c);
+        for s in UNIX_SYS.iter().chain(EXTRA_SYS.iter()).copied() {
             let s = Path::new(s);
-            if c.starts_with(s) || std::fs::canonicalize(s).is_ok_and(|s| c.starts_with(s)) { return bad("a system folder cannot be a project folder"); }
+            if blocked(s) || std::fs::canonicalize(s).is_ok_and(|s| blocked(&s)) {
+                return bad("a system folder cannot be a project folder");
+            }
         }
     }
     let store = std::fs::canonicalize(root).or_else(|_| std::path::absolute(root)).unwrap_or_else(|_| root.to_path_buf());
@@ -164,15 +188,7 @@ pub fn real_folder(root: &Path, f: &str) -> R<PathBuf> {
 /// Trusted Unix home directory from `getpwuid_r(getuid())->pw_dir`, never reading `HOME`.
 #[cfg(unix)]
 fn unix_pw_dir() -> Option<PathBuf> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::ffi::{CStr, OsString, c_char, c_int};
         use std::os::unix::ffi::OsStringExt;
@@ -189,7 +205,7 @@ fn unix_pw_dir() -> Option<PathBuf> {
             pw_shell: *mut c_char,
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         #[repr(C)]
         struct Passwd {
             pw_name: *mut c_char,
@@ -202,8 +218,6 @@ fn unix_pw_dir() -> Option<PathBuf> {
             pw_dir: *mut c_char,
             pw_shell: *mut c_char,
             pw_expire: std::ffi::c_long,
-            #[cfg(target_os = "freebsd")]
-            pw_fields: c_int,
         }
 
         const ERANGE: c_int = 34;
@@ -245,15 +259,7 @@ fn unix_pw_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(OsString::from_vec(bytes.to_vec())));
         }
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux"
-    )))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -903,6 +909,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             return;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(unix_pw_dir().is_some(), "getpwuid_r should resolve current user home directory");
         let exe = std::env::current_exe().unwrap();
         for evil in ["/etc", "/usr"] {
@@ -925,6 +932,27 @@ mod tests {
         if std::env::var_os("STRATA_SANDBOX_TMPDIR_CHILD").is_some() {
             assert!(real_folder(&root, "/etc").is_err(), "TMPDIR=/etc must not allow /etc");
             assert!(real_folder(&root, "/var").is_err(), "TMPDIR=/var must not allow /var");
+            if Path::new("/var/log").is_dir() {
+                assert!(real_folder(&root, "/var/log").is_err(), "TMPDIR=/var must not allow /var/log");
+            }
+            for base in ["/etc", "/var"] {
+                if let Ok(rd) = std::fs::read_dir(base) {
+                    let mut checked = 0usize;
+                    for entry in rd.flatten() {
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            let p = entry.path();
+                            assert!(
+                                real_folder(&root, &p.to_string_lossy()).is_err(),
+                                "TMPDIR={base} must not allow system subfolder {}",
+                                p.display()
+                            );
+                            checked += 1;
+                            if checked >= 3 { break; }
+                        }
+                    }
+                    assert!(checked > 0, "expected at least one subdirectory under {base}");
+                }
+            }
             let _ = std::fs::remove_dir_all(&root);
             return;
         }
@@ -948,6 +976,31 @@ mod tests {
             assert!(status.success(), "child test failed with TMPDIR={evil}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_folder_macos_system_roots_and_temp_subdirs() {
+        let root = std::env::current_dir().unwrap().join(format!("target/strata-sbx-macos-{}", std::process::id()));
+        let tmp_sub = PathBuf::from("/tmp").join(format!("strata-sbx-macos-tmp-{}", std::process::id()));
+        let user_tmp = macos_user_temp_dir().expect("macOS user temp dir");
+        let user_tmp_sub = user_tmp.join(format!("strata-sbx-macos-utmp-{}", std::process::id()));
+        for d in [&root, &tmp_sub, &user_tmp_sub] { std::fs::create_dir_all(d).unwrap(); }
+        for f in ["/private", "/private/etc", "/private/var", "/private/tmp", "/System", "/Library", "/Applications"] {
+            assert!(real_folder(&root, f).is_err(), "macOS system path {f} must be refused");
+        }
+        for f in ["/System/Library", "/Library/Logs", "/private/var/log"] {
+            if Path::new(f).is_dir() {
+                assert!(real_folder(&root, f).is_err(), "macOS system subdir {f} must be refused");
+            }
+        }
+        assert!(real_folder(&root, &user_tmp.to_string_lossy()).is_err(), "macOS user temp root itself must be refused");
+        let tmp_sub_canon = std::fs::canonicalize(&tmp_sub).unwrap();
+        assert_eq!(real_folder(&root, &tmp_sub.to_string_lossy()).ok().as_ref(), Some(&tmp_sub_canon));
+        assert_eq!(real_folder(&root, &tmp_sub_canon.to_string_lossy()).ok().as_ref(), Some(&tmp_sub_canon));
+        let user_tmp_sub_canon = std::fs::canonicalize(&user_tmp_sub).unwrap();
+        assert_eq!(real_folder(&root, &user_tmp_sub.to_string_lossy()).ok().as_ref(), Some(&user_tmp_sub_canon));
+        for d in [&root, &tmp_sub, &user_tmp_sub] { let _ = std::fs::remove_dir_all(d); }
     }
 
     #[test]

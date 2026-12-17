@@ -292,6 +292,10 @@ impl CpuWorker {
         );
         let (host, dev) = (host as usize, mem.addr());
         anyhow::ensure!(
+            host != 0 && host % 16 == 0,
+            "CpuWorker: mailbox host pointer {host:#x} must be non-null and 16-byte aligned"
+        );
+        anyhow::ensure!(
             host.checked_add(total_bytes).is_some(),
             "CpuWorker: mailbox host address range overflow"
         );
@@ -299,7 +303,15 @@ impl CpuWorker {
             dev.checked_add(total_bytes as u64).is_some(),
             "CpuWorker: mailbox device address range overflow"
         );
-        let moe_sync = gpu.moe_sync_for(dev, mem.len());
+        struct DetachOnDrop(Option<Arc<dyn MoeSync>>);
+        impl Drop for DetachOnDrop {
+            fn drop(&mut self) {
+                if let Some(sync) = &self.0 {
+                    sync.detach();
+                }
+            }
+        }
+        let mut moe_sync_guard = DetachOnDrop(gpu.moe_sync_for(dev, mem.len()));
 
         let (tx, rx) = mpsc::channel::<(u32, u64, Vec<usize>)>();
         let (stop, busy_ns, latest_gen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -312,7 +324,7 @@ impl CpuWorker {
         let route_signal = Arc::new(Mutex::new(None));
         let wait_error = Arc::new(Mutex::new(None));
         let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
-        let sync_w = moe_sync.clone();
+        let sync_w = moe_sync_guard.0.clone();
         let lay = layout;
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
@@ -476,6 +488,7 @@ impl CpuWorker {
             }
         }))?;
         let timeout = if gpu.moe_explicit_handoff() { wait_timeout() } else { Duration::MAX };
+        let moe_sync = moe_sync_guard.0.take();
         Ok(CpuWorker {
             _mem: mem, host, dev, layout, seq: 0, timeout, ev_gen: 0, layers, tx: Some(tx), moe_sync, latest_gen, stop, busy_ns,
             route_seq, route_pending: AtomicBool::new(false), route_signal, wait_error, thread: Some(thread),

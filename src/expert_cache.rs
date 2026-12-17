@@ -320,6 +320,8 @@ pub struct ExpertCache {
     pub swaps: usize,
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
+    /// Host `(ptr, len)` ranges registered via `gpu.pin_host` in `map_experts`, released by `unpin_mapped`.
+    mapped_ranges: Vec<(usize, usize)>,
     arena: bool,
     addressing: ExpertAddressing,
     /// Set when a device table sync fails after VRAM slot weights were modified, so host/device tables
@@ -352,7 +354,7 @@ fn profile_path(m: &Model) -> PathBuf {
 /// None (the pools are used) when the model does not fit RAM (registered pages cannot be reclaimed, so nothing else
 /// can use the room), the backend registers no host memory, or a tensor is not readable in place. A registration
 /// that fails partway, or a tensor lookup after all of them, releases what it took.
-fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>], fits_ram: bool) -> anyhow::Result<Option<Vec<[u64; 3]>>> {
+fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>], fits_ram: bool) -> anyhow::Result<Option<(Vec<[u64; 3]>, Vec<(usize, usize)>)>> {
     if !fits_ram {
         crate::say!("expert pages: the model does not fit in RAM, and its expert pages could not be reclaimed once the GPU holds them; the experts go to device memory (STRATA_MAP_EXPERTS)");
         return Ok(None);
@@ -408,8 +410,22 @@ fn map_experts(m: &Model, gpu: &dyn Backend, layers: &[Option<(usize, [Mat; 3])>
             }
         }
     }
+    let pinned_ranges: Vec<(usize, usize)> = ranges.iter().map(|&(_, start, len)| (start, len)).collect();
     crate::say!("expert pages: {} MB of the model file mapped for the GPU in {:.1} s, every expert is read in place (STRATA_MAP_EXPERTS)", bytes >> 20, t0.elapsed().as_secs_f64());
-    Ok(Some(out))
+    Ok(Some((out, pinned_ranges)))
+}
+
+struct MappedRangesGuard<'g> {
+    gpu: &'g dyn Backend,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Drop for MappedRangesGuard<'_> {
+    fn drop(&mut self) {
+        for (start, len) in self.ranges.drain(..) {
+            self.gpu.unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) });
+        }
+    }
 }
 
 /// Whether the experts are read in place: `STRATA_MAP_EXPERTS=1`, unless a LoRA rewrites the weights after the load
@@ -478,6 +494,7 @@ impl ExpertCache {
         let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
 
         let host = m.map(gpu, &layers)?;
+        let mut mapped_guard = MappedRangesGuard { gpu, ranges: Vec::new() };
         let mapped = host.is_some();
         if mapped { pool_specs.clear(); }
         let addressing = if requested_addr == ExpertAddressing::Indirect {
@@ -527,8 +544,10 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
+        let mapped_ranges = std::mem::take(&mut mapped_guard.ranges);
+        drop(mapped_guard);
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
+            mapped_ranges, arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -806,6 +825,19 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// Release any host ranges registered with `gpu` (`map_experts` or `keep_evicted`).
+    /// Call before `gpu` drops and while the mapped model file is still alive.
+    pub fn unpin_mapped(&mut self, gpu: &dyn Backend) {
+        for (start, len) in self.mapped_ranges.drain(..) {
+            gpu.unpin_host(unsafe { std::slice::from_raw_parts(start as *const u8, len) });
+        }
+        if let Some(ev) = self.evict.as_mut() {
+            if ev.pinned {
+                gpu.unpin_host(&ev.buf);
+                ev.pinned = false;
+            }
+        }
+    }
     /// The end of the highest pool that holds a slot (the pools lie in index order in the arena; one that is not back
     /// to its `home` leaves a gap before the next).
     fn pools_end(&self) -> u64 {
@@ -1684,6 +1716,12 @@ pub(crate) mod tests {
             if ok { self.pinned.lock().unwrap().push((addr, len)); }
             Ok(ok)
         }
+        fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> {
+            self.pin_host(data)
+        }
+        fn unpin_host(&self, data: &[u8]) {
+            self.unpin_host_at(data.as_ptr() as usize, data.len());
+        }
         fn unpin_host_at(&self, addr: usize, len: usize) {
             let mut u = self.unpinned.lock().unwrap();
             *u += self.pinned.lock().unwrap().iter().filter(|&&r| r == (addr, len)).count();
@@ -1769,11 +1807,18 @@ pub(crate) mod tests {
         assert_eq!(big.left_pinned(), 0, "nothing is registered when the fit check fails");
 
         let ok = StubPin::new(|_| Ok(true), under.clone());
-        let addr = map_experts(&m, &ok, &layers, true).unwrap().expect("every tensor is readable in place");
+        let (addr, pinned_ranges) = map_experts(&m, &ok, &layers, true).unwrap().expect("every tensor is readable in place");
         let lx = layers.iter().position(Option::is_some).unwrap();
         let w = m.w.layer(lx, MATS[0]).unwrap();
         assert_eq!(addr[lx][0], ok.host_ptr(w.data).unwrap());
-        assert_eq!(ok.left_pinned(), ok.pinned.lock().unwrap().len(), "a mapped file stays registered");
+        assert_eq!(pinned_ranges.len(), ok.pinned.lock().unwrap().len());
+        assert_eq!(ok.left_pinned(), pinned_ranges.len(), "a mapped file stays registered");
+        let mut mapped_cache = fake(0, m.cfg.n_expert, 0, None);
+        mapped_cache.mapped = true;
+        mapped_cache.mapped_ranges = pinned_ranges;
+        mapped_cache.unpin_mapped(&ok);
+        assert_eq!(ok.left_pinned(), 0, "unpin_mapped releases every pinned expert range");
+        assert!(mapped_cache.mapped_ranges.is_empty());
 
         // A register that fails partway releases what it took: the second range fails here.
         let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -1914,7 +1959,7 @@ pub(crate) mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, mapped_ranges: Vec::new(), arena: false,
             addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default() };
         for il in 0..layers {
             for e in 0..resident {
@@ -1949,7 +1994,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, mapped_ranges: Vec::new(), evict: None, arena: false,
             addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(),
         };
         assert!(c.mapped());
@@ -2340,5 +2385,19 @@ pub(crate) mod tests {
         assert_eq!(cache.counts, saved_counts, "keep_decode counts must be restored on settle error");
         assert!(cache.prompt.iter().all(|&x| x == 0.0), "prompt counts must be cleared on settle error");
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn unpin_mapped_releases_evicted_host_cache_pin() {
+        let stub = StubPin::new(|_| Ok(true), Vec::new());
+        let mut c = fake(1, 4, 2, None);
+        c.arena = true;
+        assert!(c.keep_evicted(&stub, 4096));
+        assert_eq!(stub.left_pinned(), 1, "keep_evicted pinned the host buffer");
+        c.unpin_mapped(&stub);
+        assert_eq!(stub.left_pinned(), 0, "unpin_mapped must release the pinned host cache buffer");
+        // Idempotent second call must not double-unpin.
+        c.unpin_mapped(&stub);
+        assert_eq!(stub.left_pinned(), 0);
     }
 }
