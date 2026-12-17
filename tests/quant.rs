@@ -173,6 +173,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
     assert!(!GgmlType::NVFP4.float_x() && GgmlType::F8E4M3.float_x());
     assert!(GgmlType::NVFP4.gpu("vulkan") && GgmlType::NVFP4.gpu("cuda"));
     assert!(GgmlType::F8E4M3.gpu("vulkan") && GgmlType::F8E4M3.gpu("cuda"));
+    assert!(GgmlType::MXFP4.gpu("vulkan") && !GgmlType::MXFP4.gpu("cuda") && !GgmlType::MXFP4.gpu("hip"));
 
     assert_eq!(ue4m3(0), 0.0);
     assert_eq!(ue4m3(0x7F), 0.0);

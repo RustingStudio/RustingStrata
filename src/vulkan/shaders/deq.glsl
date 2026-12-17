@@ -302,6 +302,12 @@ void qi8(U8 w, uint b, uint sub, out int q[8], out float d, out float m) {
         U32 u = U32(uint64_t(w) + p + 4 + 8 * s);
         uvec2 v = uvec2(u.v[0], u.v[1]);
         [[unroll]] for (uint i = 0; i < 8; i++) q[i] = fp4_lut(((i < 4 ? v.x : v.y) >> (8 * (i & 3) + sh)) & 15);
+    } else if (T == 39) {  // MXFP4, 8 blocks of 17: an E8M0 scale, then 16 code bytes; byte 1 + j holds values j, 16 + j
+        // Blocks start at any byte, so the codes are read bytewise. The scale is halved for the doubled E2M1 values
+        // (unpack_mxfp4): 2^(e - 128), with e 0 and 1 as the subnormals 2^-128 and 2^-127.
+        uint p = b + 17 * ib, r = l * 8, o = p + 1 + (r & 15), sh = r < 16 ? 0 : 4, e = u8_(w, p);
+        d = uintBitsToFloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = fp4_lut((u8_(w, o + i) >> sh) & 15);
     } else {  // IQ4_XS (23), IQ4_NL (20, 8 blocks of 18)
         uint r = l * 8, o;
         iq4_at(w, b, sub, o, d);
