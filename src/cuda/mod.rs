@@ -542,22 +542,14 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
 
 // Keep the extra kernel out of the common CUDA/HIP name list. The actual
 // backend parts are checked again at dispatch, before building any key lists.
-fn chain_requested(flag: Option<&str>, devices: Option<&str>) -> bool {
-    if flag != Some("1") { return false; }
-    let mut ids = devices.unwrap_or("").split(',').filter_map(|d| d.trim().parse::<usize>().ok());
-    let Some(first) = ids.next() else { return false };
-    ids.any(|id| id != first)
-}
+fn chain_requested(flag: Option<&str>) -> bool { flag == Some("1") }
 
 #[test]
-fn prefill_chain_requires_opt_in_and_a_split() {
+fn prefill_chain_requires_explicit_opt_in() {
     for flag in [None, Some("0"), Some("true")] {
-        assert!(!chain_requested(flag, Some("0,1")));
+        assert!(!chain_requested(flag));
     }
-    for ids in [None, Some(""), Some("0"), Some("1,1"), Some("0,invalid")] {
-        assert!(!chain_requested(Some("1"), ids));
-    }
-    assert!(chain_requested(Some("1"), Some("0, 2")));
+    assert!(chain_requested(Some("1")));
     assert!(!kernel_names_with(false, true).iter().any(|n| n == "ds_transpose"));
 }
 
@@ -927,8 +919,7 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
-        let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref(),
-            std::env::var("STRATA_DS_DEVICES").ok().as_deref());
+        let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));

@@ -45,7 +45,28 @@ impl Plan {
 }
 
 fn supported(parts: usize, all_capable: bool) -> bool {
-    parts > 1 && all_capable
+    parts != 0 && all_capable
+}
+
+// All sections contain a multiple of NT words. Keep the original contiguous
+// layout if it fits. Otherwise borrow the idle input buffer for the three
+// read-only tables, under the same Dev lock through the final readback.
+fn layout(bytes: [usize; 5], capacity: usize, input: usize) -> (usize, bool, [usize; 3]) {
+    let [a, b, idx, cnt, cs] = bytes;
+    let tables = idx + cnt + cs;
+    let separate = a + b + tables > capacity && tables <= input;
+    let start = if separate { 0 } else { a + b };
+    (a + b + if separate { 0 } else { tables }, separate, [start, start + idx, start + idx + cnt])
+}
+
+// No previous call holds a scratch view. Retire its allocation first so
+// a grow never needs room for the old and new allocations together.
+fn reserve(scr: &mut Buf, need: usize, alloc: impl FnOnce(usize) -> Option<Buf>) -> Option<()> {
+    if scr.len() < need {
+        *scr = Buf::new(0, 0, ());
+        *scr = alloc(need)?;
+    }
+    Some(())
 }
 
 impl Dev {
@@ -66,19 +87,29 @@ impl Dev {
         let p = &self.parts[d];
         let (owned, ts) = self.tensors(p, &[&[q], groups, &[out]])?;
         let be = &p.be;
-        let (buf, offsets) = sections(p, &plan.bytes)?;
-        let addr = |i: usize| buf.addr() + offsets[i] as u64;
-        let (a, b) = (addr(0), addr(1));
+        let mut scr = p.scr.lock().unwrap();
+        let (need, separate, offsets) = layout(plan.bytes, scr.len(), p.x.len());
+        let replacing = scr.len() != 0;
+        reserve(&mut scr, need, |n| {
+            // A stream-ordered free must reach the allocator before the VRAM margin check.
+            if replacing { be.sync_freed().ok()?; }
+            be.alloc(n).ok()
+        })?;
+        let buf = scr.clone();
+        drop(scr);
+        let (a, b) = (buf.addr(), buf.addr() + plan.bytes[0] as u64);
+        let aux = if separate { &p.x } else { &buf };
+        let [indices, counts, coeff] = offsets.map(|off| aux.addr() + off as u64);
         let og = groups.len();
         be.put(qr, &buf, 0).ok()?;
-        be.put(idx, &buf, offsets[2] / 4).ok()?;
-        be.put(cnt, &buf, offsets[3] / 4).ok()?;
-        be.put(cs, &buf, offsets[4] / 4).ok()?;
+        be.put(idx, aux, offsets[0] / 4).ok()?;
+        be.put(cnt, aux, offsets[1] / 4).ok()?;
+        be.put(cs, aux, offsets[2] / 4).ok()?;
         be.gemm_dense(&ts[0], NT, a, q.cols, b, q.rows, 0).ok()?;
-        be.ds_rope(b, hd, a, w, plan.rows, nh, hd, w, nr, addr(4), false,
+        be.ds_rope(b, hd, a, w, plan.rows, nh, hd, w, nr, coeff, false,
             1.0 / (hd as f32).sqrt(), vd).ok()?;
-        be.mla_attn(a, k, addr(2), addr(3), b, NT, nh, w, vd, ns, plan.nmax, 0, 0, 1.0).ok()?;
-        be.ds_rope(b, vd, a, hd, plan.rows, nh, hd, hd, nr, addr(4), true, 1.0, 0).ok()?;
+        be.mla_attn(a, k, indices, counts, b, NT, nh, w, vd, ns, plan.nmax, 0, 0, 1.0).ok()?;
+        be.ds_rope(b, vd, a, hd, plan.rows, nh, hd, hd, nr, coeff, true, 1.0, 0).ok()?;
         be.ds_transpose(a, b, NT, og, plan.width).ok()?;
         for g in 0..og {
             let (x, y) = plan.group_offsets(g);
@@ -98,11 +129,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefill_chain_rejects_single_and_unsupported_devices() {
+    fn prefill_chain_accepts_one_or_more_capable_devices() {
         assert!(!supported(0, true));
-        assert!(!supported(1, true));
+        assert!(supported(1, true));
+        assert!(!supported(1, false));
         assert!(!supported(4, false));
         assert!(supported(2, true));
+    }
+
+    #[test]
+    fn scratch_growth_drops_old_owner_even_if_allocation_fails() {
+        use std::sync::Arc;
+        for fail in [false, true] {
+            let owner = Arc::new(());
+            let previous = Arc::downgrade(&owner);
+            let mut buf = Buf::new(1, 64, owner);
+            reserve(&mut buf, 64, |_| panic!("unnecessary allocation")).unwrap();
+            assert!(previous.upgrade().is_some());
+            let result = reserve(&mut buf, 80, |n| {
+                assert!(previous.upgrade().is_none());
+                (!fail).then(|| Buf::new(2, n, ()))
+            });
+            assert_eq!(result.is_none(), fail);
+            assert_eq!(buf.len(), if fail { 0 } else { 80 });
+            reserve(&mut buf, 80, |n| Some(Buf::new(2, n, ()))).unwrap();
+            assert_eq!(buf.len(), 80);
+        }
+    }
+
+    #[test]
+    fn scratch_table_bits_at_both_key_strides() {
+        let warm = [511*64*576*4usize, 511*640*4, 511*4, 511*64*512*4]
+            .map(|n| n.next_multiple_of(16)).iter().sum();
+        for stride in [385, 641] {
+            let sizes = [72 << 20, 64 << 20, NT * stride * 4, NT * 4, NT * 64 * 4];
+            let total = sizes.iter().sum::<usize>();
+            let tables = total - sizes[0] - sizes[1];
+            let (need, separate, offsets) = layout(sizes, warm, 4 * SCRATCH);
+            assert_eq!(separate, stride == 641);
+            assert!(need <= warm);
+            assert_eq!(layout(sizes, warm, tables - 1).0, total);
+            assert!(!layout(sizes, total, tables).1);
+            assert_eq!(layout(sizes, 0, tables).0, sizes[0] + sizes[1]);
+            let base = if separate { 0 } else { sizes[0] + sizes[1] };
+            let mut payload = vec![0u32; tables / 4];
+            let mut reference = Vec::new();
+            for (i, bits) in [u32::MAX, 0x80000000, 0x7fc01234].into_iter().enumerate() {
+                let start = (offsets[i] - base) / 4;
+                let n = sizes[i+2] / 4;
+                payload[start..start+n].fill(bits);
+                reference.extend(std::iter::repeat_n(bits, n));
+            }
+            assert!(payload == reference);
+        }
     }
 
     #[test]

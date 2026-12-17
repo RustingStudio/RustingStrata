@@ -358,6 +358,35 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
 }
 
 #[test]
+fn grouped_prefill_chain_cpu_fallback_is_bitwise_at_both_key_strides() {
+    use common::EnvVar;
+    let lock = common::gpu_lock();
+    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
+    let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "512");
+    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "4");
+    mat::dev_free();
+    let path = std::env::temp_dir().join(format!("strata_stride_{}.gguf", std::process::id()));
+    build(&path, false);
+    let g = Gguf::open(&path).unwrap();
+    // Sink + 128 raw + one compressed row per pair gives 385 then 641.
+    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
+    let run = |flag: &str| {
+        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", flag);
+        let mut m = DsModel::new(&g).unwrap();
+        assert!(mat::dev_info().is_none());
+        m.cfg.window = 128;
+        let mut logits = m.prefill(&ids);
+        logits.extend(m.step(PROMPT[0]));
+        assert_eq!(logits.len(), 2 * N_VOCAB);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    assert_eq!(run("0"), run("1"));
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn grouped_prefill_step_shapes() {
     // Use the real forward on a small CPU model. Isolate the process-wide device
     // and environment, and compare by token position, not by execution order.
