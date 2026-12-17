@@ -1,0 +1,548 @@
+//! NemoChonk forward, mirroring llama.cpp PR #35028 `src/models/nemochonk.cpp`. Trace names are its callback names
+//! (`STRATA_DS_DUMP=dir` writes `l_out-N.f32` and friends in llama.cpp's layout, so they diff against
+//! `llama-eval-callback` dumps). The pass is layer-major over a chunk of tokens: a weight row is read once for all of
+//! them, and a routed expert once for every token that picked it.
+//! ponytail: CPU only; the K/V and indexer caches are f32 values rounded to f16, like llama.cpp's f16 cache.
+use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
+use crate::deepseek::mat::{Mat, matvec_rows, vec_f32};
+use crate::deepseek::ops::rms_norm_w;
+use crate::gguf::Gguf;
+use crate::hy4::forward::{host_mat, sigmoid, silu};
+use anyhow::Result;
+use half::f16;
+use rayon::prelude::*;
+
+/// Weights of one residual-stream read and write.
+struct Hc {
+    read: Vec<f32>,
+    write: Vec<f32>,
+    /// `mix[out * 3 + in]`.
+    mix: Vec<f32>,
+}
+
+enum Mixer<'a> {
+    Gdp { q: Mat<'a>, k: Mat<'a>, v: Mat<'a>, o: Mat<'a>, gate: Mat<'a>, alpha: Mat<'a>, beta: Mat<'a>,
+          /// `conv[channel * 4 + tap]`.
+          conv: Vec<f32>, a: Vec<f32>, dt_b: Vec<f32>, norm: Vec<f32> },
+    Attn { q: Mat<'a>, k: Mat<'a>, v: Mat<'a>, o: Mat<'a>,
+           idx_k: Mat<'a>, idx_q: Mat<'a>, idx_w: Mat<'a>,
+           q_norm: (Vec<f32>, Vec<f32>), k_norm: (Vec<f32>, Vec<f32>) },
+}
+
+enum Ffn<'a> {
+    Dense { up: Mat<'a>, down: Mat<'a> },
+    Moe { read_route: Vec<f32>, pre_norm: Vec<f32>, gate_inp: Mat<'a>, bias: Vec<f32>, lat_down: Mat<'a>, lat_up: Mat<'a>,
+          routed_norm: Vec<f32>, up_exps: Mat<'a>, down_exps: Mat<'a>, up_sh: Mat<'a>, down_sh: Mat<'a> },
+}
+
+struct Layer<'a> {
+    attn_norm: Vec<f32>,
+    hc_attn: Hc,
+    mixer: Mixer<'a>,
+    /// FFN norm and stream weights; None on a layer without an FFN.
+    ffn: Option<(Vec<f32>, Hc, Ffn<'a>)>,
+}
+
+/// Recurrent state of one layer: the last three inputs of the conv, and the delta-net state per head.
+#[derive(Default, Clone)]
+struct Rec {
+    conv: Vec<f32>,
+    state: Vec<f32>,
+}
+
+/// K, V and indexer keys of an attention layer, one row per position.
+#[derive(Default, Clone)]
+struct Kv {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    idx: Vec<f32>,
+}
+
+pub struct NemoModel<'a> {
+    pub cfg: NemoConfig,
+    tok_embd: Mat<'a>,
+    out_norm: Vec<f32>,
+    out_w: Mat<'a>,
+    head_read: Vec<f32>,
+    layers: Vec<Layer<'a>>,
+    rec: Vec<Rec>,
+    kv: Vec<Kv>,
+    pub toks: Vec<u32>,
+    pub trace: bool,
+}
+
+fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
+    let v = |n: &str| vec_f32(g, &format!("blk.{il}.hc_{what}_{n}.weight"));
+    Ok(Hc { read: v("read")?, write: v("write")?, mix: v("mix")? })
+}
+
+fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    for (((o, x), w), b) in out.iter_mut().zip(x).zip(w).zip(b) { *o = (x - mean) * inv * w + b; }
+}
+
+/// `x / sqrt(sum x^2 + eps)`, as llama.cpp's `build_gdn_l2_norm`.
+fn l2_norm(x: &mut [f32], eps: f32) {
+    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+    for v in x { *v *= inv; }
+}
+
+fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+
+fn relu_sqr(x: f32) -> f32 {
+    let y = (RELU_CLAMP * (x / RELU_CLAMP).tanh()).max(0.0);
+    y * y
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| a * b).sum() }
+
+fn rows_of(v: &[Vec<f32>]) -> Vec<&[f32]> { v.iter().map(|x| x.as_slice()).collect() }
+
+fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
+
+impl<'a> NemoModel<'a> {
+    pub fn new(g: &'a Gguf) -> Result<Self> {
+        let cfg = NemoConfig::from_gguf(g)?;
+        // Every matrix stays on the host: the GPU stage is not written yet.
+        let m = |il: usize, n: &str| host_mat(g, &format!("blk.{il}.{n}.weight"));
+        let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let mixer = if cfg.recurrent(il) {
+                Mixer::Gdp {
+                    q: m(il, "attn_q")?, k: m(il, "attn_k")?, v: m(il, "attn_v")?, o: m(il, "attn_output")?, gate: m(il, "attn_gate")?,
+                    alpha: m(il, "ssm_alpha")?, beta: m(il, "ssm_beta")?,
+                    conv: v(il, "ssm_conv1d.weight")?, a: v(il, "ssm_a.weight")?, dt_b: v(il, "ssm_dt.bias")?, norm: v(il, "ssm_norm.weight")?,
+                }
+            } else {
+                Mixer::Attn {
+                    q: m(il, "attn_q")?, k: m(il, "attn_k")?, v: m(il, "attn_v")?, o: m(il, "attn_output")?,
+                    idx_k: m(il, "indexer.attn_k")?, idx_q: m(il, "indexer.attn_q_b")?, idx_w: m(il, "indexer.proj")?,
+                    q_norm: (v(il, "indexer.q_norm.weight")?, v(il, "indexer.q_norm.bias")?),
+                    k_norm: (v(il, "indexer.k_norm.weight")?, v(il, "indexer.k_norm.bias")?),
+                }
+            };
+            let ffn = if cfg.n_ff_exp[il] > 0 {
+                let exps = |n: &str| -> Result<Mat<'a>> {
+                    let mat = m(il, n)?;
+                    let t = &g.tensors[&format!("blk.{il}.{n}.weight")];
+                    Ok(Mat { cpu: true, rows: t.dims[1..].iter().product::<u64>() as usize, ..mat })
+                };
+                Some((v(il, "ffn_norm.weight")?, hc(g, il, "ffn")?, Ffn::Moe {
+                    read_route: v(il, "hc_moe_read.weight")?, pre_norm: v(il, "ffn_pre_exp_norm.weight")?,
+                    gate_inp: m(il, "ffn_gate_inp")?, bias: v(il, "exp_probs_b.bias")?,
+                    lat_down: m(il, "ffn_latent_down")?, lat_up: m(il, "ffn_latent_up")?, routed_norm: v(il, "ffn_routed_norm.weight")?,
+                    up_exps: exps("ffn_up_exps")?, down_exps: exps("ffn_down_exps")?,
+                    up_sh: m(il, "ffn_up_shexp")?, down_sh: m(il, "ffn_down_shexp")?,
+                }))
+            } else if cfg.n_ff[il] > 0 {
+                Some((v(il, "ffn_norm.weight")?, hc(g, il, "ffn")?, Ffn::Dense { up: m(il, "ffn_up")?, down: m(il, "ffn_down")? }))
+            } else {
+                None
+            };
+            layers.push(Layer { attn_norm: v(il, "attn_norm.weight")?, hc_attn: hc(g, il, "attn")?, mixer, ffn });
+        }
+        let channels = cfg.n_group * (cfg.d_state + HOUSEHOLDER * (cfg.d_state + cfg.d_value));
+        let rec = (0..cfg.n_layer).map(|il| if cfg.recurrent(il) {
+            Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
+        } else { Rec::default() }).collect();
+        Ok(NemoModel {
+            tok_embd: host_mat(g, "token_embd.weight")?,
+            out_norm: vec_f32(g, "output_norm.weight")?,
+            out_w: host_mat(g, "output.weight")?,
+            head_read: vec_f32(g, "hc_head_read.weight")?,
+            kv: vec![Kv::default(); cfg.n_layer],
+            rec,
+            layers,
+            cfg,
+            toks: vec![],
+            trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+        })
+    }
+
+    pub fn reset(&mut self) {
+        for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }
+        for k in &mut self.kv { *k = Kv::default(); }
+        self.toks.clear();
+    }
+
+    /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
+    fn tr(&self, name: &str, il: i32, v: &[f32]) {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+            use std::io::Write;
+            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
+        }
+        if self.trace {
+            let n = v.len();
+            let f = |i: usize| format!("{:12.4}", v[i]);
+            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
+        }
+    }
+
+    fn dumping(&self) -> bool { self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() }
+
+    /// A block's input: the streams weighted by `w`, then RMS-normed with `norm`.
+    fn read(&self, xs: &[Vec<f32>], w: &[f32], norm: &[f32]) -> Vec<Vec<f32>> {
+        let n = self.cfg.n_embd;
+        xs.par_iter().map(|x| {
+            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|s| w[s] * x[s * n + e]).sum()).collect();
+            let mut out = vec![0f32; n];
+            rms_norm_w(&sum, norm, self.cfg.eps, &mut out);
+            out
+        }).collect()
+    }
+
+    /// A block's output goes back: the streams are mixed, and each gets `write[s]` times the update.
+    fn write(&self, xs: &mut [Vec<f32>], h: &Hc, upd: &[Vec<f32>]) {
+        let n = self.cfg.n_embd;
+        xs.par_iter_mut().zip(upd).for_each(|(x, u)| {
+            let old = x.clone();
+            for o in 0..3 {
+                for e in 0..n {
+                    x[o * n + e] = (0..3).map(|i| h.mix[o * 3 + i] * old[i * n + e]).sum::<f32>() + h.write[o] * u[e];
+                }
+            }
+        });
+    }
+
+    /// The streams of every token in llama.cpp's layout: token, embedding, stream.
+    fn streams_ref_layout(&self, xs: &[Vec<f32>]) -> Vec<f32> {
+        let n = self.cfg.n_embd;
+        xs.iter().flat_map(|x| (0..n).flat_map(move |e| (0..3).map(move |s| x[s * n + e]))).collect()
+    }
+
+    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+
+    /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
+    /// `STRATA_NEMO_CHUNK` tokens (default 256; a tensor dump takes the prompt whole).
+    pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 256 });
+        let mut done = 0;
+        while done < toks.len() {
+            let n = (toks.len() - done).min(chunk.max(1));
+            let last = done + n == toks.len();
+            let out = self.forward(&toks[done..done + n], last);
+            done += n;
+            if last { return out; }
+            crate::term::prefilled(n);
+        }
+        vec![]
+    }
+
+    fn forward(&mut self, toks: &[u32], want: bool) -> Vec<f32> {
+        let t0 = std::time::Instant::now();
+        let (n, nt) = (self.cfg.n_embd, toks.len());
+        let p0 = self.toks.len();
+        self.toks.extend_from_slice(toks);
+        let dump = self.dumping();
+        // The embedding goes into all three streams.
+        let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
+            let mut emb = vec![0f32; n];
+            self.tok_embd.row_into(t as usize, &mut emb);
+            emb.repeat(3)
+        }).collect();
+        for il in 0..self.cfg.n_layer {
+            let l = &self.layers[il];
+            let curs = self.read(&xs, &l.hc_attn.read, &l.attn_norm);
+            // The router reads the streams as they are before the mixer, with its own weights.
+            let routed = match &l.ffn { Some((_, _, Ffn::Moe { read_route, pre_norm, .. })) => Some(self.read(&xs, read_route, pre_norm)), _ => None };
+            if dump { self.tr("attn_norm", il as i32, &curs.concat()); }
+            let upd = match &l.mixer {
+                Mixer::Gdp { .. } => {
+                    let mut rec = std::mem::take(&mut self.rec[il]);
+                    let upd = self.gdp(il, &curs, &mut rec);
+                    self.rec[il] = rec;
+                    upd
+                }
+                Mixer::Attn { .. } => {
+                    let mut kv = std::mem::take(&mut self.kv[il]);
+                    let upd = self.attention(il, &curs, p0, &mut kv);
+                    self.kv[il] = kv;
+                    upd
+                }
+            };
+            if dump { self.tr("dbg_mixer_out", il as i32, &upd.concat()); }
+            self.write(&mut xs, &l.hc_attn, &upd);
+            if dump { self.tr("dbg_streams_mid", il as i32, &self.streams_ref_layout(&xs)); }
+            if let Some((norm, h, ffn)) = &l.ffn {
+                let curs = self.read(&xs, &h.read, norm);
+                let upd = match ffn {
+                    Ffn::Dense { up, down } => self.dense(up, down, &curs),
+                    Ffn::Moe { .. } => self.moe(il, &curs, routed.as_ref().unwrap()),
+                };
+                if dump { self.tr("dbg_ffn_out", il as i32, &upd.concat()); }
+                self.write(&mut xs, h, &upd);
+            }
+            if dump { self.tr("l_out", il as i32, &self.streams_ref_layout(&xs)); }
+        }
+        let mut logits = vec![];
+        if want {
+            let last = &xs[nt - 1..];
+            let mut cur = self.read(last, &self.head_read, &self.out_norm).pop().unwrap();
+            self.tr("result_norm", -1, &cur);
+            logits = vec![0f32; self.out_w.rows];
+            self.out_w.matvec(&cur, &mut logits);
+            cur.clear();
+        }
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            eprintln!("PROF {nt} at {p0}: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        logits
+    }
+
+    fn dense(&self, up: &Mat, down: &Mat, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let mut y = matvec_rows(up, &rows_of(curs));
+        y.par_iter_mut().for_each(|v| *v = relu_sqr(*v));
+        let out = matvec_rows(down, &y.chunks_exact(up.rows).collect::<Vec<_>>());
+        out.chunks_exact(down.rows).map(|c| c.to_vec()).collect()
+    }
+
+    /// Recurrent layer: conv over time, three Householder updates of a delta-net state per token, gated output.
+    fn gdp(&self, il: usize, curs: &[Vec<f32>], rec: &mut Rec) -> Vec<Vec<f32>> {
+        let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &self.layers[il].mixer else { unreachable!() };
+        let cfg = &self.cfg;
+        let (h, d, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let channels = h * (d + r * (d + dv));
+        let xs = rows_of(curs);
+        let nt = curs.len();
+        let (qp, kp, vp) = (matvec_rows(q, &xs), matvec_rows(k, &xs), matvec_rows(v, &xs));
+        let (al, be, gt) = (matvec_rows(alpha, &xs), matvec_rows(beta, &xs), matvec_rows(gate, &xs));
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut outs = Vec::with_capacity(nt);
+        let mut hist = std::mem::take(&mut rec.conv);
+        for t in 0..nt {
+            let mut cur_in = Vec::with_capacity(channels);
+            cur_in.extend_from_slice(&qp[t * h * d..(t + 1) * h * d]);
+            cur_in.extend_from_slice(&kp[t * h * d * r..(t + 1) * h * d * r]);
+            cur_in.extend_from_slice(&vp[t * h * dv * r..(t + 1) * h * dv * r]);
+            // out[c] = sum_j w[c][j] * input[t - 3 + j]; the oldest three inputs are the history.
+            let mixed: Vec<f32> = (0..channels).map(|c| {
+                let w = &conv[c * 4..c * 4 + 4];
+                silu(w[0] * hist[c] + w[1] * hist[channels + c] + w[2] * hist[2 * channels + c] + w[3] * cur_in[c])
+            }).collect();
+            hist.drain(..channels);
+            hist.extend_from_slice(&cur_in);
+            let b = &be[t * h * r..(t + 1) * h * r];
+            let mut out = vec![0f32; h * dv];
+            rec.state.par_chunks_mut(dv * d).zip(out.par_chunks_mut(dv)).enumerate().for_each(|(hd, (s, o))| {
+                let mut qh = mixed[hd * d..(hd + 1) * d].to_vec();
+                l2_norm(&mut qh, 1e-6);
+                let mut g = softplus(al[t * h + hd] + dt_b[hd]) * a[hd];
+                if let Some(m) = cfg.decay_min { g = g.clamp(m, 0.0); }
+                for step in 0..r {
+                    let mut kh = mixed[h * d + step * h * d + hd * d..][..d].to_vec();
+                    l2_norm(&mut kh, 1e-6);
+                    let vh = &mixed[h * d * (1 + r) + step * h * dv + hd * dv..][..dv];
+                    let bt = sigmoid(b[step * h + hd]);
+                    // The decay is applied on the first update only.
+                    if step == 0 {
+                        let e = g.exp();
+                        for x in s.iter_mut() { *x *= e; }
+                    }
+                    for j in 0..dv {
+                        let row = &mut s[j * d..(j + 1) * d];
+                        let delta = (vh[j] - dot(row, &kh)) * bt;
+                        for (x, kk) in row.iter_mut().zip(&kh) { *x += delta * kk; }
+                    }
+                    // The state is read on the last update.
+                    if step == r - 1 {
+                        for j in 0..dv { o[j] = dot(&s[j * d..(j + 1) * d], &qh) * scale; }
+                    }
+                }
+            });
+            outs.push(out);
+        }
+        rec.conv = hist;
+        if self.dumping() {
+            // llama.cpp's `attn_output` holds the read of every update ([128, heads, 3 * tokens]); only the last update of
+            // a token carries the output, and `new_state` pads the value width to 128.
+            let mut o3 = vec![0f32; nt * r * h * d];
+            for (t, out) in outs.iter().enumerate() {
+                for hd in 0..h { o3[(((t * r + r - 1) * h) + hd) * d..][..dv].copy_from_slice(&out[hd * dv..(hd + 1) * dv]); }
+            }
+            self.tr("attn_output", il as i32, &o3);
+            let mut st = vec![0f32; h * d * d];
+            for hd in 0..h { st[hd * d * d..][..dv * d].copy_from_slice(&rec.state[hd * dv * d..(hd + 1) * dv * d]); }
+            self.tr("new_state", il as i32, &st);
+        }
+        // Gate, per-head RMS norm over the value width, then the output projection.
+        let mut act: Vec<Vec<f32>> = outs;
+        for (t, out) in act.iter_mut().enumerate() {
+            for (j, x) in out.iter_mut().enumerate() { *x *= silu(gt[t * h * dv + j]); }
+            if self.dumping() { self.tr("dbg_gated", il as i32, out); }
+            let mut tmp = vec![0f32; dv];
+            for (c, ch) in out.chunks_exact_mut(dv).enumerate() {
+                let ones = vec![1f32; dv];
+                rms_norm_w(ch, &ones, cfg.eps, &mut tmp);
+                for (j, x) in ch.iter_mut().enumerate() { *x = tmp[j] * norm[c * dv + j]; }
+            }
+            if self.dumping() { self.tr("dbg_normed", il as i32, out); }
+        }
+        let y = matvec_rows(o, &rows_of(&act));
+        y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
+    }
+
+    /// Attention layer: one K/V head, no positions, over the keys the indexer picks (all of them while the context is
+    /// no longer than `top_k`).
+    fn attention(&self, il: usize, curs: &[Vec<f32>], p0: usize, kv: &mut Kv) -> Vec<Vec<f32>> {
+        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layers[il].mixer else { unreachable!() };
+        let cfg = &self.cfg;
+        let (nh, hd, nt) = (cfg.n_head, cfg.head_dim, curs.len());
+        let (ih, id) = (cfg.idx_heads, cfg.idx_dim);
+        let xs = rows_of(curs);
+        let (qp, kp, vp) = (matvec_rows(q, &xs), matvec_rows(k, &xs), matvec_rows(v, &xs));
+        let ik = matvec_rows(idx_k, &xs);
+        let mut nk = vec![0f32; id];
+        for t in 0..nt {
+            layer_norm(&ik[t * id..(t + 1) * id], &k_norm.0, &k_norm.1, cfg.norm_eps, &mut nk);
+            kv.idx.extend(round_f16(&nk));
+            kv.k.extend(round_f16(&kp[t * hd..(t + 1) * hd]));
+            kv.v.extend(round_f16(&vp[t * hd..(t + 1) * hd]));
+        }
+        // The indexer is skipped while no query can see more than `top_k` keys.
+        let n_kv = p0 + nt;
+        let sel_on = n_kv > cfg.idx_top_k;
+        let (iq, iw) = if sel_on {
+            let normed: Vec<Vec<f32>> = curs.iter().map(|c| { let mut y = vec![0f32; c.len()]; layer_norm(c, &q_norm.0, &q_norm.1, cfg.norm_eps, &mut y); y }).collect();
+            (matvec_rows(idx_q, &rows_of(&normed)), matvec_rows(idx_w, &xs))
+        } else { (vec![], vec![]) };
+        let wscale = 1.0 / ((id * ih) as f32).sqrt();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
+        // The keys each query attends, ascending (None: all that precede it).
+        let picks: Vec<Option<Vec<u32>>> = (0..nt).map(|t| {
+            let valid = p0 + t + 1;
+            (sel_on && valid > cfg.idx_top_k).then(|| {
+                let qs = &iq[t * ih * id..(t + 1) * ih * id];
+                let ws = &iw[t * ih..(t + 1) * ih];
+                let mut scored: Vec<(f32, u32)> = (0..valid).into_par_iter().map(|p| {
+                    let key = &ic[p * id..(p + 1) * id];
+                    let s: f32 = (0..ih).map(|h| dot(&qs[h * id..(h + 1) * id], key).max(0.0) * ws[h] * wscale).sum();
+                    (s, p as u32)
+                }).collect();
+                scored.select_nth_unstable_by(cfg.idx_top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                scored.truncate(cfg.idx_top_k);
+                let mut p: Vec<u32> = scored.into_iter().map(|s| s.1).collect();
+                p.sort_unstable();
+                p
+            })
+        }).collect();
+        if self.dumping() && sel_on {
+            // llama.cpp's `indexer_top_k` layout: a row of `top_k` ids a token; -1 where a token has fewer keys.
+            let mut rows = vec![-1i32; nt * cfg.idx_top_k];
+            for (t, p) in picks.iter().enumerate() {
+                let all: Vec<u32>;
+                let p = match p { Some(p) => p, None => { all = (0..(p0 + t + 1) as u32).collect(); &all } };
+                for (d, &k) in rows[t * cfg.idx_top_k..].iter_mut().zip(p) { *d = k as i32; }
+            }
+            self.tr("indexer_top_k", il as i32, &rows.iter().map(|&x| f32::from_bits(x as u32)).collect::<Vec<_>>());
+        }
+        let mut att = vec![0f32; nt * nh * hd];
+        att.par_chunks_mut(nh * hd).enumerate().for_each(|(t, out)| {
+            let keys: Vec<u32> = picks[t].clone().unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
+            out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
+                let qh = &qp[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                let mut p: Vec<f32> = keys.iter().map(|&k| dot(qh, &kc[k as usize * hd..(k as usize + 1) * hd]) * scale).collect();
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let mut z = 0f32;
+                for s in p.iter_mut() { *s = (*s - mx).exp(); z += *s; }
+                for (s, &k) in p.iter().zip(&keys) {
+                    let w = s / z;
+                    for (x, vv) in o.iter_mut().zip(&vc[k as usize * hd..(k as usize + 1) * hd]) { *x += w * vv; }
+                }
+            });
+        });
+        let y = matvec_rows(o, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
+        y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
+    }
+
+    /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
+    fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, lat_up, routed_norm, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let cfg = &self.cfg;
+        let (ne, nl, nt) = (cfg.n_expert, cfg.latent, curs.len());
+        let rs = rows_of(routed);
+        let logits = matvec_rows(gate_inp, &rs);
+        let lat = matvec_rows(lat_down, &rs);
+        if self.dumping() && nt == 1 { self.tr("ffn_moe_logits", il as i32, &logits); }
+        // Per token: the experts with the best sigmoid score plus bias, weighted by the plain score.
+        let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|lg| {
+            let probs: Vec<f32> = lg.iter().map(|&x| sigmoid(x)).collect();
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])).then(a.cmp(&b)));
+            idx.truncate(cfg.n_used);
+            let mut w: Vec<f32> = idx.iter().map(|&e| probs[e]).collect();
+            if cfg.weights_norm {
+                let sum = w.iter().sum::<f32>().max(6.103515625e-5);
+                for x in &mut w { *x /= sum; }
+            }
+            for x in &mut w { *x *= cfg.weights_scale; }
+            idx.into_iter().zip(w).collect()
+        }).collect();
+        if self.dumping() {
+            // Expert ids as i32, like llama.cpp's `ffn_moe_topk`.
+            let ids: Vec<f32> = sels.iter().flat_map(|s| s.iter().map(|x| f32::from_bits(x.0 as u32))).collect();
+            self.tr("ffn_moe_topk", il as i32, &ids);
+        }
+        let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+        for (t, sel) in sels.iter().enumerate() {
+            for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
+        }
+        let jobs: Vec<(&usize, &Vec<(usize, usize)>)> = by_e.iter().collect();
+        let res: Vec<Vec<f32>> = jobs.par_iter().map(|&(&e, uses)| {
+            let xs: Vec<&[f32]> = uses.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+            let up = up_exps.expert_host(e, ne);
+            let mut y = matvec_rows(&up, &xs);
+            y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+            let down = down_exps.expert_host(e, ne);
+            matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+        }).collect();
+        let mut ds: Vec<Vec<&[f32]>> = sels.iter().map(|s| vec![&[][..]; s.len()]).collect();
+        for ((_, uses), dy) in jobs.iter().zip(&res) {
+            for (&(t, k), d) in uses.iter().zip(dy.chunks_exact(nl)) { ds[t][k] = d; }
+        }
+        // The experts of a token are summed in its selection order.
+        let mut latent: Vec<Vec<f32>> = (0..nt).map(|t| {
+            let mut sum = vec![0f32; nl];
+            for (d, &(_, w)) in ds[t].iter().zip(&sels[t]) { for j in 0..nl { sum[j] += w * d[j]; } }
+            let mut out = vec![0f32; nl];
+            rms_norm_w(&sum, routed_norm, cfg.eps, &mut out);
+            out
+        }).collect();
+        let up = matvec_rows(lat_up, &rows_of(&latent));
+        latent.clear();
+        let shared = self.dense(up_sh, down_sh, curs);
+        up.chunks_exact(lat_up.rows).zip(shared).map(|(u, s)| u.iter().zip(&s).map(|(a, b)| a + b).collect()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relu_clamp_squares_the_clamped_value() {
+        assert_eq!(relu_sqr(-3.0), 0.0);
+        assert!((relu_sqr(2.0) - (16.0f32 * (2.0f32 / 16.0).tanh()).powi(2)).abs() < 1e-6);
+        assert!(relu_sqr(1000.0) < 256.0 + 1e-3);
+    }
+
+    #[test]
+    fn l2_norm_matches_llama_cpp() {
+        let mut x = [3.0, 4.0];
+        l2_norm(&mut x, 0.0);
+        assert!((x[0] - 0.6).abs() < 1e-6 && (x[1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softplus_is_stable() {
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
+        assert_eq!(softplus(50.0), 50.0);
+        assert!(softplus(-50.0) > 0.0);
+    }
+}
