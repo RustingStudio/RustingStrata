@@ -108,6 +108,7 @@ pub struct DsModel<'a> {
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: std::cell::Cell<f32>,
     host: host::Workspace,
+    prefill_chain_enabled: bool,
 }
 
 fn act(gate: f32, up: f32, limit: f32) -> f32 {
@@ -168,6 +169,8 @@ impl<'a> DsModel<'a> {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(), cfg,
             cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
+            prefill_chain_enabled: on && host::enabled("STRATA_DS_PREFILL_CHAIN")
+                && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
             let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
@@ -381,8 +384,19 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "attention", qr.len() / ql, nh * hd);
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
         if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
-        let cfg = &self.cfg;
         let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none();
+        if self.prefill_chain_enabled && optimize && nt == 512 {
+            let result = self.prefill_chain(il, p0, &qr);
+            if host::enabled("STRATA_DS_PROF") {
+                eprintln!("DS_PREFILL_CHAIN {p0} {il} {nt} {}", result.is_some() as u8);
+            }
+            if let Some(y) = result {
+                shape(p0, il, "wo_a", nt, nh * hd / self.cfg.o_groups);
+                shape(p0, il, "wo_b", nt, self.layers[il].wo_b.cols);
+                return y;
+            }
+        }
+        let cfg = &self.cfg;
         let fast = optimize && host::enabled("STRATA_DS_PREFILL_HOST");
         let l = &self.layers[il];
         let nr = l.rope.n_dims;
@@ -490,6 +504,22 @@ impl<'a> DsModel<'a> {
         let n = g.rows.len() / w;
         let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
         g.sent = n;
+        Some(y)
+    }
+
+    fn prefill_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+        let (idx, ns, cnt) = self.key_lists(il, p0, 512)?;
+        let d = self.card[il];
+        let l = &self.layers[il];
+        let og = self.cfg.o_groups;
+        let groups: Vec<_> = (0..og).map(|i| l.wo_a.group(i, og)).collect();
+        let cs = host::coefficients(&l.rope, p0, 512);
+        let g = self.gkv.get_mut(d)?;
+        let y = super::mat::dev::get()?.lock().unwrap().prefill_chain(d,
+            &**g as *const Gkv as usize, g.sent, &g.rows, &idx, ns, &cnt, qr,
+            l.wq_b, &groups, l.wo_b, &cs, l.rope.n_dims, self.cfg.n_head,
+            self.cfg.head_dim, g.w, g.vd)?;
+        g.sent = g.rows.len() / g.w;
         Some(y)
     }
 

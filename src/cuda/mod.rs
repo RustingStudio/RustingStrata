@@ -540,6 +540,27 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     (cc >= (6, 1) && cc < (7, 0)) || (cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name)))
 }
 
+// Keep the extra kernel out of the common CUDA/HIP name list. The actual
+// backend parts are checked again at dispatch, before building any key lists.
+fn chain_requested(flag: Option<&str>, devices: Option<&str>) -> bool {
+    if flag != Some("1") { return false; }
+    let mut ids = devices.unwrap_or("").split(',').filter_map(|d| d.trim().parse::<usize>().ok());
+    let Some(first) = ids.next() else { return false };
+    ids.any(|id| id != first)
+}
+
+#[test]
+fn prefill_chain_requires_opt_in_and_a_split() {
+    for flag in [None, Some("0"), Some("true")] {
+        assert!(!chain_requested(flag, Some("0,1")));
+    }
+    for ids in [None, Some(""), Some("0"), Some("1,1"), Some("0,invalid")] {
+        assert!(!chain_requested(Some("1"), ids));
+    }
+    assert!(chain_requested(Some("1"), Some("0, 2")));
+    assert!(!kernel_names_with(false, true).iter().any(|n| n == "ds_transpose"));
+}
+
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
@@ -906,6 +927,9 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
+        let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref(),
+            std::env::var("STRATA_DS_DEVICES").ok().as_deref());
+        let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
@@ -954,6 +978,9 @@ impl Gpu {
             fns.insert(n, f);
         }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        if chain {
+            fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -2268,6 +2295,13 @@ impl Backend for Gpu {
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
+        Ok(())
+    }
+    fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
+    fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
+        let n = outer.checked_mul(inner).and_then(|x| x.checked_mul(width)).unwrap_or(0);
+        anyhow::ensure!(n > 0 && n <= i32::MAX as usize, "ds_transpose: bad shape");
+        launch!(self, "ds_transpose", Self::grid(n), x, y, outer as i32, inner as i32, width as i32);
         Ok(())
     }
     fn ds_rope(&self, x: u64, xs: usize, y: u64, ys: usize, rows: usize, nh: usize, hd: usize, ow: usize, n_rot: usize, cs: u64, inverse: bool, scale: f32, sink: usize) -> anyhow::Result<()> {
