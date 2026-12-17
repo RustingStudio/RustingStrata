@@ -964,7 +964,7 @@ impl Engine {
         anyhow::ensure!(self.spec_type.eq_ignore_ascii_case("none"), "--resident-layers requires --spec-type none");
         anyhow::ensure!(self.prompt_cache.is_none(), "--resident-layers does not support --prompt-cache");
         let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-        anyhow::ensure!(k == "f16" && v == "f16", "--resident-layers requires f16 K and V caches (--kv f16; got K={k}, V={v})");
+        anyhow::ensure!(k == v && matches!(k.as_str(), "f16" | "q8" | "q4" | "q2"), "--resident-layers requires matching f16 K and V caches, or matching q8, q4, or q2 K and V for MoE (got K={k}, V={v})");
         Ok(())
     }
 
@@ -979,6 +979,13 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload, ple_rows: self.ple_rows(),
         })?;
+        if self.resident_layers.is_some() {
+            let (k, _) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            if matches!(k.as_str(), "q8" | "q4" | "q2") {
+                anyhow::ensure!(rusting_strata::config::ModelConfig::from_gguf(&g)?.is_moe(),
+                    "--resident-layers with --kv {k} currently supports MoE models in the main engine only");
+            }
+        }
         if let Some(res) = self.resident_layers
             && let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str())
             && rusting_strata::config::OWN_ARCHS.contains(&arch)
@@ -9227,6 +9234,9 @@ mod flag_tests {
             vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.json", "--gpu", "--mtp", "0", "--resident-layers", "12"],
             vec!["rustingstrata", "perplexity", "--model", "m.gguf", "--file", "in.txt", "--gpu", "--mtp", "0", "--resident-layers", "12"],
             vec!["rustingstrata", "serve", "--gpu", "--mtp", "0", "--resident-layers", "12"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q2"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q4"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--resident-layers", "12", "--kv", "q8"],
         ] {
             let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
             let engine = match &cmd {
@@ -9255,7 +9265,7 @@ mod flag_tests {
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--draft-model", "d.gguf"], "--draft-model"),
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--mtp-model", "m.gguf"], "--mtp-model"),
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--prompt-cache", "c.stratapc"], "--prompt-cache"),
-            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--kv", "q8"], "f16 K and V"),
+            (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--kv", "q5"], "f16 K and V"),
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--kv", "f16-q8"], "V=q8"),
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--k", "q8"], "K=q8"),
             (vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--resident-layers", "12", "--v", "q4"], "V=q4"),
@@ -9275,7 +9285,8 @@ mod flag_tests {
         let super::Cmd::Serve { engine, .. } = super::Cli::try_parse_from([
             "rustingstrata", "serve", "--gpu", "--resident-layers", "12",
         ]).unwrap().cmd.unwrap() else { unreachable!() };
-        assert!(engine.with(&serde_json::json!({"kv": "q8"})).unwrap().validate_streaming_cli().unwrap_err().to_string().contains("f16 K and V"));
+        engine.with(&serde_json::json!({"kv": "q8"})).unwrap().validate_streaming_cli().unwrap();
+        assert!(engine.with(&serde_json::json!({"kv": "q5"})).unwrap().validate_streaming_cli().unwrap_err().to_string().contains("f16 K and V"));
 
         // Architecture-level OWN_ARCHS rejection via open_model_with_defer
         let super::Cmd::Generate { mut engine, .. } = super::Cli::try_parse_from([
