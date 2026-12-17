@@ -55,6 +55,7 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_NO_COOP` | No cooperative matrices. |
 | `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Default 268435456 with cooperative matrices, 33554432 without and for Inkling 2. `0` turns slicing off. |
 | `STRATA_VK_DP_OLD` | The old per-query prefill attention fallback instead of the tiled one. |
+| `STRATA_VK_QSA_GATHER=N` | Experimental Vulkan-only Qwen4 (QSA) prefill opt-in: from prompt position N on, attention reads only each token's selected cells instead of sweeping every key up to the diagonal; unset or `0` keeps the tile sweep. Flat at depth: 7.5x less attention time per chunk at 61K on an RX 9070 XT; 2.9x faster prefill at 245K. Not with a turbo K/V cache. |
 | `STRATA_VK_NO_COND` | No conditional rendering. |
 | `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |
 | `STRATA_VK_NO_TQ` | No separate transfer queue for expert uploads. |
