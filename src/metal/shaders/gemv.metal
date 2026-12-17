@@ -30,7 +30,7 @@ inline float silu_exact(float x) {
 inline uint gemv_wrow(constant GemvArgs& a, uint lr, bool sec) {
     if (!sec && a.ids_ptr != 0ul) {
         int raw = ((const device int*)a.ids_ptr)[lr];
-        if (raw < 0 || (a.phys_rows > 0u && uint(raw) >= a.phys_rows)) return 0xffffffffu;
+        if (raw < 0 || uint(raw) >= a.phys_rows) return 0xffffffffu;
         return uint(raw);
     }
     return lr;

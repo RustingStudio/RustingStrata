@@ -3,7 +3,7 @@
 template <uint R>
 inline void topk_warp(
     const device float* p,
-    uint b,
+    uint64_t b,
     uint n,
     uint k,
     float extra_scale,
@@ -95,10 +95,11 @@ inline void router_topk_impl(
     device float* wts = (device float*)a.wts_ptr;
     int id;
     float w;
-    topk_warp<R>(p, t * a.n, a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
+    topk_warp<R>(p, uint64_t(t) * uint64_t(a.n), a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
     if (lane < a.k) {
-        ids[t * a.k + lane] = id;
-        wts[t * a.k + lane] = w;
+        uint64_t o = uint64_t(t) * uint64_t(a.k) + uint64_t(lane);
+        ids[o] = id;
+        wts[o] = w;
     }
 }
 
@@ -157,25 +158,25 @@ inline void moe_route_impl(
     const device int* step = (const device int*)a.step_ptr;
 
     bool mbx = (a.mb_ptr != 0ul);
-    uint kt = a.k * a.t_cnt;
+    uint64_t kt = uint64_t(a.k) * uint64_t(a.t_cnt);
     if (tid == 0u) atomic_store_explicit(&tg_miss, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint t = warp; t < a.t_cnt; t += 8u) {
         int id;
         float w;
-        topk_warp<R>(p, t * a.n, a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
+        topk_warp<R>(p, uint64_t(t) * uint64_t(a.n), a.n, a.k, a.extra_scale, lane, a.use_sigmoid, id, w);
         if (lane < a.k) {
-            uint o = t * a.k + lane;
+            uint64_t o = uint64_t(t) * uint64_t(a.k) + uint64_t(lane);
             int s = (id >= 0) ? table[id] : -1;
             ids[o] = id;
             wts[o] = w;
             slots[o] = s;
             wh[o] = (s >= 0) ? w : 0.0f;
             if (mbx) {
-                atomic_exchange_explicit(&mb_a[32u + o], uint(id), memory_order_relaxed);
-                atomic_exchange_explicit(&mb_a[32u + kt + o], as_type<uint>(w), memory_order_relaxed);
-                atomic_exchange_explicit(&mb_a[32u + 2u * kt + o], uint(s), memory_order_relaxed);
+                atomic_exchange_explicit(&mb_a[32ul + o], uint(id), memory_order_relaxed);
+                atomic_exchange_explicit(&mb_a[32ul + kt + o], as_type<uint>(w), memory_order_relaxed);
+                atomic_exchange_explicit(&mb_a[32ul + 2ul * kt + o], uint(s), memory_order_relaxed);
                 if (s < 0) atomic_fetch_or_explicit(&tg_miss, 1u, memory_order_relaxed);
             }
         }
@@ -185,9 +186,9 @@ inline void moe_route_impl(
 
     bool miss = (atomic_load_explicit(&tg_miss, memory_order_relaxed) != 0u);
     if (miss) {
-        uint total_h = a.nh * a.t_cnt;
-        for (uint i = tid; i < total_h; i += 256u) {
-            atomic_exchange_explicit(&mb_a[a.h_off + i], as_type<uint>(h[i]), memory_order_relaxed);
+        uint64_t total_h = uint64_t(a.nh) * uint64_t(a.t_cnt);
+        for (uint64_t i = uint64_t(tid); i < total_h; i += 256ul) {
+            atomic_exchange_explicit(&mb_a[uint64_t(a.h_off) + i], as_type<uint>(h[i]), memory_order_relaxed);
         }
     }
     if (tid == 0u) {
