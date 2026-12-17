@@ -1728,6 +1728,23 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
+        launch!(self, "gather_mul", cfg((1, 1), 32, 0), w, ids, table, k as i32);
+        Ok(())
+    }
+    fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
+        launch!(self, "wsum", Self::grid(n), y, ye, w, k as i32, n as i32);
+        Ok(())
+    }
+    fn add_scale(&self, x: u64, y: u64, n: usize, s: f32) -> anyhow::Result<()> {
+        launch!(self, "add_scale", Self::grid(n), x, y, n as i32, s);
+        Ok(())
+    }
+    fn geglu(&self, g: u64, gs: usize, u: u64, us: usize, n: usize, rows: usize) -> anyhow::Result<()> {
+        launch!(self, "geglu", cfg((n.div_ceil(256) as u32, rows as u32), 256, 0), g, u, gs as i32, us as i32, n as i32, rows as i32);
+        Ok(())
+    }
+
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
