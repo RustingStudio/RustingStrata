@@ -54,10 +54,25 @@ metal_handle!(/// Thread-safe `MTLSharedEvent` handle.
 metal_handle!(/// `MTLFence` handle exclusively owned by `CommandScheduler::state`.
     MetalFence, MTLFence);
 
+/// Explicit pinning guard for host pages borrowed via `MTLDevice::newBufferWithBytesNoCopy`.
+///
+/// # Safety Contract
+/// The host virtual memory span `[host_start, host_end)` MUST remain mapped and valid for the
+/// entire lifetime of this guard. On final `unpin_host()`, ownership of this guard moves together
+/// with the borrowed `MetalBuffer` into `RetiredAllocation`, where it is only dropped after
+/// `ResidencyManager::completed_watermark >= last_submission` and the allocation has been removed
+/// from `MTLResidencySet`.
+struct HostNoCopyGuard {
+    host_start: usize,
+    host_end: usize,
+}
+
 /// Shared buffer resources: `MTLBuffer` kept alive until all GPU submissions up to `last_submission` complete.
+/// For NoCopy host mappings, `pin_guard` tracks the borrowed host page span until GPU completion.
 struct RetiredAllocation {
     last_submission: u64,
     buf: MetalBuffer,
+    _pin_guard: Option<HostNoCopyGuard>,
 }
 
 #[derive(Clone)]
@@ -67,9 +82,32 @@ pub(crate) struct ActiveBuffer {
     pub(crate) host_ptr: usize,
 }
 
+/// Retained, bounds- and alignment-verified host `u32` view backed by a live `MTLBuffer`.
+/// Keeps the underlying `MTLBuffer` allocation alive across recorded graph replays.
+#[derive(Clone)]
+pub(crate) struct RetainedHostU32View {
+    _buf: Arc<MetalBuffer>,
+    host_ptr: usize,
+    word_count: usize,
+}
+
+impl RetainedHostU32View {
+    #[inline]
+    pub(crate) fn read_volatile(&self, word_idx: usize) -> anyhow::Result<u32> {
+        ensure!(
+            word_idx < self.word_count,
+            "metal: host u32 view index {word_idx} out of bounds (len {})",
+            self.word_count
+        );
+        debug_assert_eq!(self.host_ptr % std::mem::align_of::<u32>(), 0);
+        // SAFETY: Constructor verified `host_ptr` is non-null, 4-byte aligned, within the retained
+        // `_buf` shared memory allocation, and `word_idx < word_count`.
+        Ok(unsafe { (self.host_ptr as *const u32).add(word_idx).read_volatile() })
+    }
+}
+
 struct MappedRegion {
-    host_start: usize,
-    host_end: usize,
+    guard: HostNoCopyGuard,
     gpu_start: u64,
     buf: MetalBuffer,
     refs: usize,
@@ -86,10 +124,11 @@ struct ResidencyInner {
 }
 
 /// Manages `MTLResidencySet`, active buffer lookup, consecutive-watermark deferred reclamation,
-/// shared VRAM margin enforcement, and refcounted zero-copy `mmap` mappings.
+/// shared VRAM margin enforcement, cross-handle graph invalidation epochs, and refcounted zero-copy `mmap` mappings.
 pub(crate) struct ResidencyManager {
     device: MetalDevice,
     latest_submission: AtomicU64,
+    graph_epoch: Arc<AtomicU64>,
     margin: AtomicUsize,
     alloc_lock: Mutex<()>,
     host_io_lock: Mutex<()>,
@@ -125,6 +164,7 @@ impl ResidencyManager {
         Ok(Arc::new(Self {
             device: MetalDevice(device),
             latest_submission: AtomicU64::new(0),
+            graph_epoch: Arc::new(AtomicU64::new(0)),
             margin: AtomicUsize::new(0),
             alloc_lock: Mutex::new(()),
             host_io_lock: Mutex::new(()),
@@ -177,7 +217,14 @@ impl ResidencyManager {
         self.latest_submission.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    pub(crate) fn graph_epoch(&self) -> u64 {
+        self.graph_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_graph_epoch(&self) -> u64 {
+        self.graph_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub(crate) fn completed_watermark(&self) -> u64 {
         self.inner.lock().unwrap().completed_watermark
     }
@@ -298,6 +345,7 @@ impl ResidencyManager {
             inner.retired.push_back(RetiredAllocation {
                 last_submission: sub,
                 buf: MetalBuffer(buf.0.clone()),
+                _pin_guard: None,
             });
         }
     }
@@ -310,9 +358,12 @@ impl ResidencyManager {
                 break;
             }
             let item = inner.retired.pop_front().unwrap();
+            debug_assert!(item.last_submission <= done);
             let alloc_ref: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*item.buf.0);
             inner.residency_set.0.removeAllocation(alloc_ref);
             removed = true;
+            // `item` (including its `MetalBuffer` and optional `HostNoCopyGuard`) drops only after
+            // `item.last_submission <= completed_watermark` and removal from `MTLResidencySet`.
         }
         if removed {
             inner.residency_set.0.commit();
@@ -376,9 +427,9 @@ impl ResidencyManager {
         let mut overlap_indices: Vec<usize> = Vec::new();
         let mut covered: Vec<(usize, usize)> = Vec::new();
         for (idx, r) in inner.mapped.iter().enumerate() {
-            if r.host_start < end && start < r.host_end {
+            if r.guard.host_start < end && start < r.guard.host_end {
                 overlap_indices.push(idx);
-                covered.push((r.host_start.max(start), r.host_end.min(end)));
+                covered.push((r.guard.host_start.max(start), r.guard.host_end.min(end)));
             }
         }
         covered.sort_unstable_by_key(|&(s, _)| s);
@@ -427,8 +478,10 @@ impl ResidencyManager {
                     inner.residency_set.0.addAllocation(alloc_ref);
                     let gpu_start = buf.gpuAddress();
                     added.push(MappedRegion {
-                        host_start: cur,
-                        host_end: cur + chunk_len,
+                        guard: HostNoCopyGuard {
+                            host_start: cur,
+                            host_end: cur + chunk_len,
+                        },
                         gpu_start,
                         buf: MetalBuffer(buf),
                         refs: 1,
@@ -477,7 +530,7 @@ impl ResidencyManager {
         let mut removed_immediate = false;
         let mut released_any = false;
         while i < inner.mapped.len() {
-            if inner.mapped[i].host_start < end && start < inner.mapped[i].host_end {
+            if inner.mapped[i].guard.host_start < end && start < inner.mapped[i].guard.host_end {
                 inner.mapped[i].refs = inner.mapped[i].refs.saturating_sub(1);
                 if inner.mapped[i].refs == 0 {
                     let r = inner.mapped.swap_remove(i);
@@ -486,16 +539,24 @@ impl ResidencyManager {
                         let alloc_ref: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*r.buf.0);
                         inner.residency_set.0.removeAllocation(alloc_ref);
                         removed_immediate = true;
+                        // Safe to drop `r.buf` and `r.guard` here: no submission > completed_watermark
+                        // can reference this region.
                     } else {
                         inner.retired.push_back(RetiredAllocation {
                             last_submission: sub,
                             buf: r.buf,
+                            _pin_guard: Some(r.guard),
                         });
                     }
                     continue;
                 }
             }
             i += 1;
+        }
+        if released_any {
+            // Bump the shared graph epoch before releasing the residency lock so every handle
+            // immediately invalidates any cached graphs that may reference the unpinned mapping.
+            self.bump_graph_epoch();
         }
         if removed_immediate {
             inner.residency_set.0.commit();
@@ -514,12 +575,13 @@ impl ResidencyManager {
         inner
             .mapped
             .iter()
-            .find(|r| r.host_start <= ptr && end <= r.host_end)
-            .map(|r| r.gpu_start + (ptr - r.host_start) as u64)
+            .find(|r| r.guard.host_start <= ptr && end <= r.guard.host_end)
+            .map(|r| r.gpu_start + (ptr - r.guard.host_start) as u64)
     }
 
     pub(crate) fn drain_all(&self) {
         let mut inner = self.inner.lock().unwrap();
+        self.bump_graph_epoch();
         inner.retired.clear();
         inner.mapped.clear();
         inner.active.clear();
@@ -543,5 +605,32 @@ impl ResidencyManager {
     pub(crate) fn active_find_ref(&self, addr: u64, bytes: usize) -> anyhow::Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize)> {
         let (active, off) = self.find(addr, bytes)?;
         Ok((active.buf.0.clone(), off, active.host_ptr))
+    }
+
+    /// Resolve an active Metal buffer covering at least `min_words` `u32` values at device `addr`,
+    /// validating non-null 4-byte alignment and retaining the `MTLBuffer` owner.
+    pub(crate) fn retain_u32_view(&self, addr: u64, min_words: usize) -> anyhow::Result<RetainedHostU32View> {
+        let min_bytes = min_words
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| anyhow::anyhow!("metal: u32 view size overflow ({min_words} words)"))?;
+        let (active, off) = self.find(addr, min_bytes)?;
+        let host_ptr = active
+            .host_ptr
+            .checked_add(off)
+            .ok_or_else(|| anyhow::anyhow!("metal: host u32 view pointer overflow"))?;
+        ensure!(
+            host_ptr != 0 && host_ptr % std::mem::align_of::<u32>() == 0,
+            "metal: host u32 pointer {host_ptr:#x} for device addr {addr:#x} is null or not 4-byte aligned"
+        );
+        let word_count = (active.len - off) / std::mem::size_of::<u32>();
+        ensure!(
+            word_count >= min_words,
+            "metal: host u32 view has {word_count} words, need at least {min_words}"
+        );
+        Ok(RetainedHostU32View {
+            _buf: active.buf,
+            host_ptr,
+            word_count,
+        })
     }
 }
