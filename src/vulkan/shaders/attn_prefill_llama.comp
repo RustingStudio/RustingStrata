@@ -8,7 +8,7 @@ layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step
 const uint R = (HD + 127) / 128;
 shared float sq[HD], sc[32];
 
-float hf(uint16_t b) { return float(uint16BitsToHalf(b)); }
+float hf(uint16_t b) { return U16_TO_F32(b); }
 
 void main() {
     uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, w = WARP, lane = LANE;
