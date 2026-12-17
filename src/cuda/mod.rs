@@ -3032,6 +3032,7 @@ impl Backend for Gpu {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
 
     fn has_lora_rows(&self) -> bool { true }
     fn lora_rows(&self, a: u64, b: u64, rank: usize, n: usize, ne: usize, nexp: usize, x: u64, xq: u64, rows: usize,

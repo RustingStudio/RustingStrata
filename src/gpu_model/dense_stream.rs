@@ -1948,6 +1948,9 @@ mod tests {
         fn beside_active(&self) -> bool {
             self.0.in_copy.load(Ordering::Relaxed) || self.0.beside_forced.load(Ordering::Relaxed)
         }
+        fn moe_stream_partial_cache_supported(&self) -> bool {
+            matches!(self.0.name, "cuda" | "hip")
+        }
         fn main_mark(&self) -> anyhow::Result<usize> {
             let id = self.0.next_mark.fetch_add(1, Ordering::Relaxed);
             self.0.record(MockEvent::MainMark(id));
@@ -3015,6 +3018,59 @@ mod tests {
             .filter(|&name| wanted.as_ref().is_none_or(|list| list.iter().any(|w| w == name)))
             .filter(|&name| open_live_gpu(name).is_some())
             .collect()
+    }
+
+    #[test]
+    fn moe_partial_cache_streaming_gated_by_backend() {
+        let dir = TempDir::new("moe_partial_stream_gate");
+        let path = dir.path().join("moe.gguf");
+        write_qwen35_gguf(&path, &Qwen35Opts { moe: true, ..Default::default() });
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.cfg.is_moe());
+
+        // Build a full cache and a partial cache on the same tiny MoE model.
+        let full_probe = MockGpu::new("cuda", 512 << 20, 1024 << 20);
+        let full_gm = GpuModel::load_with_stream_config(
+            &m,
+            Box::new(MockHandle(full_probe.clone())),
+            64,
+            4,
+            0,
+            0,
+            2,
+            WeightStreamConfig::async_double(),
+            None,
+        )
+        .unwrap();
+        let full_cache = full_gm.cache.as_ref().unwrap();
+        assert!(full_cache.fully_resident());
+        assert!(full_gm.dense_pf.is_none(), "dense_pf must be disabled during layer streaming");
+        let partial_budget = full_cache.slot_bytes_total() / 2;
+
+        // Vulkan allows a fully resident expert cache, but must reject a partial cache under MoE streaming.
+        let vk_mock = MockGpu::new("vulkan", 512 << 20, 1024 << 20);
+        let vk_handle = MockHandle(vk_mock.clone());
+        assert!(!vk_handle.moe_stream_partial_cache_supported());
+        GpuModel::check_moe_stream_cache(&vk_handle, Some(full_cache)).unwrap();
+        let vk_partial = crate::expert_cache::ExpertCache::new(&m, &vk_handle, partial_budget, 0, 0..m.cfg.n_layer).unwrap();
+        assert!(!vk_partial.fully_resident() && !vk_partial.mapped());
+        let vk_err = GpuModel::check_moe_stream_cache(&vk_handle, Some(&vk_partial)).unwrap_err();
+        assert!(
+            vk_err.to_string().contains("MoE layer streaming on vulkan currently requires every expert"),
+            "unexpected Vulkan error: {vk_err:#}"
+        );
+
+        // CUDA and HIP allow partial expert caches under MoE layer streaming.
+        for backend in ["cuda", "hip"] {
+            let mock = MockGpu::new(backend, 512 << 20, 1024 << 20);
+            let handle = MockHandle(mock.clone());
+            assert!(handle.moe_stream_partial_cache_supported());
+            let partial = crate::expert_cache::ExpertCache::new(&m, &handle, partial_budget, 0, 0..m.cfg.n_layer).unwrap();
+            assert!(!partial.fully_resident(), "{backend}: expected partial expert cache");
+            assert!(!partial.mapped(), "{backend}: expected non-mapped expert cache");
+            GpuModel::check_moe_stream_cache(&handle, Some(&partial)).unwrap();
+        }
     }
 
     #[test]
