@@ -186,7 +186,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
-  With `STRATA_G4_RESIDENT=1` (see [MODELS.md](MODELS.md#run-the-decode-on-the-card-experimental)) Gemma 4 also allocates
+  With `STRATA_G4_RESIDENT=1` (see [MODELS.md](MODELS.md#run-the-whole-model-on-the-card-experimental)) Gemma 4 also allocates
   the KV cache of every layer for this many positions, and reserves 4096 without the flag.
 - `--vram-margin`: without the flag the expert slots leave 512 MB free and nothing else changes. With it, the margin is
   also a floor for every later allocation on the device (CUDA, HIP and Vulkan, every model, the vision encoder): an

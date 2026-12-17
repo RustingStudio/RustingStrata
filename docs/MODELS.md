@@ -153,33 +153,51 @@ Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply
 109-114 tok/s, decode 34 ms/token (29 tok/s). llama.cpp was not run here. A user report has it well ahead on an RTX
 4070 SUPER.
 
-### Run the decode on the card (experimental)
+### Run the whole model on the card (experimental)
 
 By default Gemma 4 computes the norms, rope, attention, router and KV cache on the host and sends the matrix
-products to the card one call at a time. `STRATA_G4_RESIDENT=1` runs the whole token on the card instead: a chain of
-backend operations with one readback of the logits. The prompt goes through the same path one token at a time.
+products to the card one call at a time. `STRATA_G4_RESIDENT=1` runs the token on the card instead: a chain of
+backend operations with one readback of the logits, for the decode and for the prompt. The 26B file does not fit in
+16 GB, so the routed experts live in the slot pool Qwen uses (`expert_cache`): as many as fit beside the other
+weights sit in VRAM and the card computes those. An expert that misses is computed by the CPU worker (the same worker
+loop Qwen uses) from the mapped file while the card runs the resident ones, and the layer adds its answer. The pool
+adapts to the routing during a run and writes its routing profile at exit, which the next start loads.
 
 ```bash
-STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --ctx 8192
+STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --ctx 8192
 ```
 
-The first version needs every weight of the layers that run in VRAM: there is no expert pool yet, so the 26B file
-(about 16 GB of weights) does not run in full on a 16 GB card. `STRATA_G4_LAYERS=N` runs only the first N layers, on
-both this path and the host path, to test on a smaller card; the output is then not the model's.
+- `--ctx` sizes the KV cache of every layer, which is allocated whole in f16, sliding layers included. Without
+  `--ctx` it reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run
+  with an error.
+- `--vram-margin` is honoured; the default here is 3072 MB. The prefill scratch and the KV cache are allocated first
+  and the slots take what is left above the margin, so a larger `STRATA_G4_CHUNK` or `--ctx` leaves fewer slots.
+- The prompt goes through the card in chunks of `STRATA_G4_CHUNK` tokens (default 256). `STRATA_G4_CHUNK=1` keeps it
+  on the one-token path and allocates no prefill scratch.
+- Rejected at load: the E models (per-layer embeddings, shared KV layers) and a `rope_freqs` tensor that is not 1
+  for the first pairs and huge afterwards. Only device 0 is used. `--pin` is not applied to the Gemma worker.
+- Backends: Vulkan and HIP were run on an RX 9070 XT. The new CUDA kernels compile with NVRTC 12.9 for sm_70, sm_75
+  and sm_80 (`cargo test --lib cuda::tests::nvrtc`) and were never run on an NVIDIA card. `serve` was not tried.
 
-- Backends: Vulkan and HIP were run on an RX 9070 XT. The CUDA kernels (`geglu`, `gather_mul`, `wsum`, `add_scale`
-  in `kernels.cu`) were written but not run on an NVIDIA card; `cargo test --lib cuda::tests::nvrtc` compiles the full `kernels.cu` for sm_70, sm_75 and sm_80 with NVRTC 12.9.
-- `--ctx` sizes the KV cache of every layer, which is allocated whole in f16. Without `--ctx` the resident path
-  reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run with an error.
-- `--vram-margin` is honoured; the default here is 3072 MB.
-- Not supported, and rejected at load: the E models (per-layer embeddings, shared KV layers) and a `rope_freqs`
-  tensor that is not 1 for the first pairs and huge afterwards.
-- Measured on Vulkan, decode only: 1 layer 2.0 ms, 6 layers 3.4 ms, 12 layers 5.1 ms, 18 layers 6.7 ms, which is about
-  0.28 ms per layer plus 1.7 ms fixed (embedding upload, output matvec, softcap, 1 MB readback). The per-matvec GPU
-  path takes 9.2 ms for 6 layers.
-- Accuracy over 6 layers and 27 tokens, hidden-state relative L2 against the host forward: 2-3% on both the resident
-  path and the per-matvec GPU path (activation quantization, 5% on the expert sum). The two GPU paths agree with each
-  other to the same digits at every layer checked, including the first full-attention layer.
+Measured on an RX 9070 XT (16 GB) with `--vram-margin 512` and the UD-Q4_K_M file, on Vulkan and HIP:
+
+| | Resident | Before |
+|---|---|---|
+| Decode, 128 tokens | 11.4-11.7 ms/token | 32.6 ms (HIP), 37.6 ms (Vulkan), at margin 3072 |
+| Prefill, 2388 tokens | 1572-1578 tok/s (HIP), 1737-1740 tok/s (Vulkan) | 104-107 tok/s one token at a time, 110-140 tok/s host chunks |
+| Expert picks served from VRAM | 99.5-99.8% | |
+
+Two runs per backend on the final code.
+
+The GPU paths follow the CPU forward closely at short contexts: 2-3% relative L2 per layer on the hidden state,
+from activation quantization. After a 2388-token prompt the logits drift on every backend. Over 48 steps against the
+CPU forward the mean relative L2 of the logits was 0.225 on HIP, 0.191 on Vulkan and 0.208 on HIP with WMMA off, and
+the top token agreed on 90%, 94% and 96% of the steps. One position's logits can differ by 0.06-0.34 relative L2
+depending on rounding.
+
+`STRATA_G4_LAYERS=N` runs only the first N layers, on the resident and the host path, to test on a card that cannot
+hold the model; the output is then not the model's. `STRATA_G4_DUMP` and `STRATA_G4_LOGITS_DUMP` write intermediate
+values for comparison with the host forward.
 
 ## Kolibri 1.1 (Q4_K_M, 43.4 GB)
 
@@ -352,9 +370,9 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 |---|---|
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
-| `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |
+| `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token. With `STRATA_G4_RESIDENT=1` it also sizes the prefill scratch on the card |
 | `STRATA_G4_PROF` | `1` prints the prefill and decode times of Gemma 4 |
-| `STRATA_G4_RESIDENT` | `1` runs the Gemma 4 decode on the card ([details](#run-the-decode-on-the-card-experimental)) |
+| `STRATA_G4_RESIDENT` | `1` runs Gemma 4 prefill and decode on the card with an expert pool ([details](#run-the-whole-model-on-the-card-experimental)) |
 | `STRATA_G4_LAYERS` | Gemma 4 runs only the first N layers, on the host and the resident path. For tests on a card that cannot hold the model |
 | `STRATA_G4_DUMP` | Directory: Gemma 4 appends the per-layer hidden states (`attn_out`, `ffn_mlp`, `ffn_moe`, `l_out`, ...) there as raw f32. Forces a prompt chunk of 1; the resident path syncs after each point |
 | `STRATA_G4_LOGITS_DUMP` | File: Gemma 4 appends every logit row it returns as raw f32 |
