@@ -358,43 +358,8 @@ impl<'a> Gemma4Model<'a> {
         };
         let on_cpu = || {
             let mut tp = std::time::Instant::now();
-            let k = cpu_sel.len();
-            if k == 0 { return vec![]; }
-            for (g, d, _) in &cpu_sel { g.prefetch_expert(0, 1); d.prefetch_expert(0, 1); }
-            use crate::cpu_moe::{int_dot, quantize_q8k};
-            let (Some(dgu), Some(ddn)) = (int_dot(cpu_sel[0].0.ty), int_dot(cpu_sel[0].1.ty)) else {
-                // An expert type with no integer kernel (BF16 experts of a UD-Q8_K_XL file): each expert through
-                // Mat::matvec, which takes every type.
-                return cpu_sel.iter().flat_map(|(g, d, _)| {
-                    let mut gu = vec![0f32; 2 * nf];
-                    g.matvec(&moe_in, &mut gu);
-                    let mut a = vec![0f32; nf];
-                    act(&gu, nf, &mut a);
-                    let mut o = vec![0f32; n];
-                    d.matvec(&a, &mut o);
-                    o
-                }).collect();
-            };
-            let xq = quantize_q8k(&moe_in);
-            let mut gu = vec![0f32; k * 2 * nf];
-            gu.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
-                let i = c * 16 + j;
-                let (m, r) = (&cpu_sel[i / (2 * nf)].0, i % (2 * nf));
-                let rb = m.data.len() / m.rows;
-                *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq);
-            });
-            let aq: Vec<_> = gu.chunks_exact(2 * nf).map(|g| {
-                let mut a = vec![0f32; nf];
-                act(g, nf, &mut a);
-                quantize_q8k(&a)
-            }).collect();
-            let mut dv = vec![0f32; k * n];
-            dv.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
-                let i = c * 16 + j;
-                let (m, r) = (&cpu_sel[i / n].1, i % n);
-                let rb = m.data.len() / m.rows;
-                *v = ddn(&m.data[r * rb..(r + 1) * rb], &aq[i / n]);
-            });
+            if cpu_sel.is_empty() { return vec![]; }
+            let dv = cpu_experts(&cpu_sel.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), &moe_in, nf, n);
             lap(5, &mut tp);
             dv
         };
@@ -518,6 +483,18 @@ impl<'a> Gemma4Model<'a> {
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
         let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
         let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        // Resident: the tokens before the last as batches on the card (`gpu_prefill.rs`); STRATA_G4_CHUNK=1 keeps
+        // them on the one-token path.
+        if chunk > 1 && !head.is_empty() && let Some(mut g) = self.gpu.take() {
+            let rows = |r: std::ops::Range<usize>| -> Vec<f32> {
+                head[r].iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect()
+            };
+            let r = g.prefill(self, head.len(), self.toks.len(), chunk, &rows);
+            self.gpu = Some(g);
+            r.unwrap_or_else(|e| panic!("resident prefill: {e:#}"));
+            self.toks.extend(head.iter().map(|c| c.0));
+            return match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) };
+        }
         let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
         for c in head.chunks(chunk) {
             if c.len() == 1 {
@@ -622,6 +599,49 @@ impl<'a> Gemma4Model<'a> {
         self.tr("result_output", -1, &logits);
         logits
     }
+}
+
+/// The outputs (`n` floats each, back to back) of the experts `sel` (gate_up, down) on `x`, on the CPU: integer dots
+/// on Q8_K activations where the types have them, as llama.cpp's CPU path.
+fn cpu_experts(sel: &[(Mat, Mat)], x: &[f32], nf: usize, n: usize) -> Vec<f32> {
+    let act = |g: &[f32], w: usize, o: &mut [f32]| for j in 0..w { o[j] = gelu(g[j]) * g[w + j]; };
+    let k = sel.len();
+    for (g, d) in sel { g.prefetch_expert(0, 1); d.prefetch_expert(0, 1); }
+    use crate::cpu_moe::{int_dot, quantize_q8k};
+    let (Some(dgu), Some(ddn)) = (int_dot(sel[0].0.ty), int_dot(sel[0].1.ty)) else {
+        // An expert type with no integer kernel (BF16 experts of a UD-Q8_K_XL file): each expert through
+        // Mat::matvec, which takes every type.
+        return sel.iter().flat_map(|(g, d)| {
+            let mut gu = vec![0f32; 2 * nf];
+            g.matvec(x, &mut gu);
+            let mut a = vec![0f32; nf];
+            act(&gu, nf, &mut a);
+            let mut o = vec![0f32; n];
+            d.matvec(&a, &mut o);
+            o
+        }).collect();
+    };
+    let xq = quantize_q8k(x);
+    let mut gu = vec![0f32; k * 2 * nf];
+    gu.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
+        let i = c * 16 + j;
+        let (m, r) = (&sel[i / (2 * nf)].0, i % (2 * nf));
+        let rb = m.data.len() / m.rows;
+        *v = dgu(&m.data[r * rb..(r + 1) * rb], &xq);
+    });
+    let aq: Vec<_> = gu.chunks_exact(2 * nf).map(|g| {
+        let mut a = vec![0f32; nf];
+        act(g, nf, &mut a);
+        quantize_q8k(&a)
+    }).collect();
+    let mut dv = vec![0f32; k * n];
+    dv.par_chunks_mut(16).enumerate().for_each(|(c, ys)| for (j, v) in ys.iter_mut().enumerate() {
+        let i = c * 16 + j;
+        let (m, r) = (&sel[i / n].1, i % n);
+        let rb = m.data.len() / m.rows;
+        *v = ddn(&m.data[r * rb..(r + 1) * rb], &aq[i / n]);
+    });
+    dv
 }
 
 /// softmax over all experts, top `k` by probability (ties to the lower index), weights = their probs normalised by the sum (clamped like ggml).
