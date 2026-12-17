@@ -109,6 +109,15 @@ fn complete<T>(dev: &dev::Dev, card: usize, result: Option<T>) -> Option<T> {
 }
 
 impl Workspace {
+    pub(super) fn is_empty(&self) -> bool {
+        self.result.capacity == 0 && self.input.capacity == 0
+    }
+
+    // Successful readbacks and the failure drain in complete() fence both slabs.
+    pub(super) fn finish(&mut self) {
+        if !self.is_empty() { *self = Self::default(); }
+    }
+
     pub(super) fn project(&mut self, d: usize, key: usize, sent: usize, kv: &[u16],
         idx: &[u32], ns: usize, cnt: &[i32], qr: &[f32], q: Mat, groups: &[Mat],
         nh: usize, hd: usize, w: usize, vd: usize, nr: usize, cs: &[f32]) -> Option<Vec<f32>> {
@@ -226,6 +235,34 @@ mod tests {
                 assert_eq!(b.len(), len);
             }
             assert!(slab.ordinary.is_empty());
+        }
+    }
+
+    #[test]
+    fn decode_workspace_matches_flag_off_after_each_prefill() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+        struct Mock(Vec<f32>, Arc<AtomicUsize>);
+        impl SharedHost for Mock { fn f32s(&mut self) -> &mut [f32] { &mut self.0 } }
+        impl Drop for Mock { fn drop(&mut self) { self.1.fetch_sub(1, SeqCst); } }
+        let pins = Arc::new(AtomicUsize::new(0));
+        let state = |ws: &Workspace| (
+            pins.load(SeqCst), ws.is_empty(), ws.result.ordinary.capacity(), ws.input.ordinary.capacity()
+        );
+        let mut ws = Workspace::default();
+        let off = state(&ws);
+        for pinned in [true, false, true] {
+            for slab in [&mut ws.result, &mut ws.input] {
+                slab.get_with(1024, || pinned.then(|| {
+                    pins.fetch_add(1, SeqCst);
+                    Box::new(Mock(vec![0.; 1024], pins.clone())) as Box<dyn SharedHost>
+                }));
+            }
+            assert_eq!(pins.load(SeqCst), if pinned { 2 } else { 0 });
+            assert!(!ws.is_empty());
+            ws.finish();
+            assert_eq!(state(&ws), off);
+            ws.finish();
+            assert_eq!(state(&ws), off);
         }
     }
 

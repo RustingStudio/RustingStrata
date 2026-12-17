@@ -760,10 +760,13 @@ impl<'a> DsModel<'a> {
         let mut order = vec![Vec::new(); count];
         let mut offset = 0;
         for batch in body.chunks(chunk.saturating_mul(group)) {
+            if batch.len() == 1 { self.host.finish(); }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
             if snapshot.is_some() { offset += batch.len().div_ceil(chunk) * self.cfg.n_layer; }
             crate::term::prefilled(batch.len());
         }
+        // No more multi-row attention. Release both DMA slabs before replay or decode.
+        self.host.finish();
         if let Some(saved) = snapshot {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
             super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
@@ -782,6 +785,7 @@ impl<'a> DsModel<'a> {
     fn forward<'b>(&mut self, toks: &[u32], chunk: usize, want: bool, features: &mut dyn Iterator<Item = &'b [f32]>, order: &mut [Vec<usize>]) -> Vec<f32> {
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
+        debug_assert!(nt != 1 || self.host.is_empty());
         self.toks.extend_from_slice(toks);
         let live = self.cfg.n_layer * (1 + self.cfg.window) + self.cache.iter().map(|c| c.comp.len()).sum::<usize>();
         if self.gkv.iter().any(|g| g.rows.len() / g.w > 2 * live + 4096) { self.gkv_build(); }
