@@ -501,7 +501,7 @@ impl Runner<'_> {
         let (logits, reused) = match self {
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
-            _ => { self.reset()?; (self.prefill(&ids)?, 0) }
+            _ => { self.reset()?; term::reused(0); (self.prefill(&ids)?, 0) }
         };
         live.prefill_cached(reused);
         detail!("prompt cache: {reused} of {} tokens reused, history {keep}", ids.len());
@@ -6901,7 +6901,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
                 s.stats.lock().unwrap().start_prefill(live_prompt_len);
-                let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
+                // Not for the Messages API (no such chunk there), nor `--parallel` (the counters are server-wide).
+                let progress = req.stream && req.return_progress && !anth && !matches!(r, Runner::Slot(_));
+                let run = || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
                         // The system prompt's length, when the prompt starts with it, for `prefill_image_body` to stash.
@@ -6911,7 +6913,13 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     None => r.chat(ids.clone(), &hist_ids,
                                    if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
-                }))?;
+                });
+                let (chat_ids, chat_logits, chat_cached) = if progress {
+                    let first = chunk(json!({"role": "assistant", "content": null}), None);
+                    serve::alive_progress(&w, live_prompt_len, first, run)
+                } else {
+                    serve::alive(&w, req.stream, run)
+                }?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 _live.prefill_cached(cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }

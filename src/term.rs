@@ -121,7 +121,7 @@ fn local_hms() -> (i32, i32, i32) {
 
 use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,26 @@ pub fn prefilled(n: usize) {
 
 /// The number of prompt tokens processed so far (`prefilled`'s counter), for live per-request progress.
 pub fn prefilled_count() -> usize { PREFILLED.load(Relaxed) }
+
+/// For `return_progress`: the tokens the running prompt took from the cache (`MAX`: not known yet), and
+/// `PREFILLED` at that moment. One prompt at a time only, so `serve` does not report progress under `--parallel`.
+static REUSED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static REUSED_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Forgets the previous prompt's cache count, before a new one starts.
+pub fn reuse_reset() { REUSED.store(usize::MAX, Release); }
+
+/// The running prompt takes `n` tokens from the cache; call before the rest runs.
+pub fn reused(n: usize) {
+    REUSED_BASE.store(PREFILLED.load(Relaxed), Relaxed);
+    REUSED.store(n, Release);
+}
+
+/// `(cached, read since)` of the running prompt, once its cache count is known.
+pub fn reuse_progress() -> Option<(usize, usize)> {
+    let cached = REUSED.load(Acquire);
+    (cached != usize::MAX).then(|| (cached, PREFILLED.load(Relaxed).saturating_sub(REUSED_BASE.load(Relaxed))))
+}
 
 
 /// Counts `n` reply tokens.
