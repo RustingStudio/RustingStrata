@@ -42,6 +42,9 @@ const FLINT_RE: [&str; 3] = [
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (Mistral Tekken, NemoChonk): case-aware words, digits in right-aligned groups of three.
+const TEKKEN_NUM3_RE: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     eos: Vec<u32>,
@@ -94,6 +97,7 @@ impl Tokenizer {
             "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
             "raon" => &[RAON_RE],
+            "tekken-num3" => &[TEKKEN_NUM3_RE],
             _ => bail!("unsupported pre-tokenizer '{pre}'"),
         };
         let strs = |k: &str| -> anyhow::Result<Vec<String>> {
@@ -108,7 +112,7 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(matches!(pre, "qwen4" | "tekken-num3")).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {
@@ -268,5 +272,81 @@ mod tests {
         let ids = |merges| BPE::builder().vocab_and_merges(vocab.clone(), merges).build().unwrap()
             .tokenize("abcab").unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(kept), ids(good));
+    }
+
+    /// Ids from llama.cpp `llama-tokenize --ids` (BOS first) for the NemoChonk-Nano GGUF, `tokenizer.ggml.pre = tekken-num3`.
+    /// Skipped when the GGUF is not on this machine.
+    #[test]
+    fn tekken_num3_matches_llama_cpp() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("models/NemoChonk-Nano-IQ2_M/NemoChonk-Nano-IQ2_M.gguf");
+        if !path.exists() { eprintln!("skipped: {} not found", path.display()); return; }
+        let tok = super::Tokenizer::from_gguf(&crate::gguf::Gguf::open(&path).unwrap()).unwrap();
+        let cases: &[(&str, &[u32])] = &[
+        ("Hello, world!", &[1, 21424, 1044, 7451, 1033]),
+        ("The capital of France is Paris, and the capital of Germany is", &[1, 2599, 9056, 1398, 10188, 1460, 13125, 1044, 1413, 1327, 9056, 1398, 26048, 1460]),
+        ("\u{dc}n\u{ef}c\u{f6}d\u{e9} 123456 tokens", &[1, 154964, 143135, 1792, 53480, 1032, 9768, 17635, 38761]),
+        ("[INST] What is the capital of France, and what is it known for? Answer briefly.[/INST]", &[1, 3, 8217, 1460, 1327, 9056, 1398, 10188, 1044, 1413, 4387, 1460, 1732, 10540, 1476, 1063, 7639, 77022, 1046, 4]),
+        ("", &[1]),
+        ("a", &[1, 1097]),
+        (" ", &[1, 1032]),
+        ("  ", &[1, 1256]),
+        ("\n", &[1, 1010]),
+        ("\n\n", &[1, 1266]),
+        ("\t", &[1, 1009]),
+        ("  leading spaces", &[1, 1032, 15784, 32052]),
+        ("trailing spaces   ", &[1, 12611, 13896, 32052, 1284]),
+        ("line one\nline two\r\nline three\n\n\nend\n", &[1, 2585, 2906, 1010, 2585, 4195, 1013, 1010, 2585, 6755, 2733, 1459, 1010]),
+        ("\ttabbed\t\tcode\n", &[1, 1009, 18742, 6135, 1009, 1009, 4643, 1010]),
+        ("fn main() {\n    println!(\"Hello, {}\", 42);\n}\n", &[1, 22748, 4271, 1622, 1503, 1284, 45772, 50484, 21424, 1044, 75301, 1032, 4100, 1462, 1869]),
+        ("def f(x):\n    return x**2 + 3.14159\n", &[1, 2884, 1302, 3978, 3620, 1284, 1919, 1875, 1468, 1050, 1677, 1032, 1051, 1046, 1963, 19286, 1010]),
+        ("#include <stdio.h>\nint main(){return 0;}", &[1, 4728, 1453, 23938, 3776, 1505, 1615, 4271, 55425, 2928, 1032, 1048, 109079]),
+        ("SELECT * FROM t WHERE id=1234567;", &[1, 15791, 1549, 14720, 1265, 17976, 2407, 1061, 1049, 16557, 28299, 1059]),
+        ("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}\u{4e16}\u{754c}\u{3001}\u{5143}\u{6c17}\u{3067}\u{3059}\u{304b}\u{ff1f}", &[1, 158785, 41869, 261647, 49443, 239207, 2410]),
+        ("\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}, \u{43c}\u{438}\u{440}! \u{41a}\u{430}\u{43a} \u{434}\u{435}\u{43b}\u{430}?", &[1, 18705, 3118, 1891, 1044, 41964, 1033, 32465, 87173, 1063]),
+        ("\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}\u{3002}\u{4eca}\u{5929}\u{5929}\u{6c14}\u{5f88}\u{597d}\u{3002}", &[1, 93159, 1756, 41869, 1362, 45530, 233466, 77635, 1362]),
+        ("\u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645}", &[1, 5761, 1799, 19734, 83585, 9059]),
+        ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}", &[1, 89016, 144134]),
+        ("\u{c548}\u{b155}\u{d558}\u{c138}\u{c694} \u{c138}\u{acc4}", &[1, 238129, 66976]),
+        ("Gr\u{fc}\u{df}e aus M\u{fc}nchen, se\u{f1}or, caf\u{e9}, na\u{ef}ve, \u{153}uvre", &[1, 6356, 1554, 10700, 3870, 43904, 1044, 64288, 1044, 37862, 1044, 191875, 1651, 1044, 30036]),
+        ("\u{1f600} emoji \u{1f680}\u{1f525} test \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}", &[1, 86012, 1128, 119172, 14809, 1154, 1128, 105736, 1165, 3273, 71301, 1168, 2898, 84930, 1169, 2898, 84930, 1167, 2898, 84930, 1166]),
+        ("CamelCaseWord HTTPServer getXMLHttpRequest ALLCAPS lowercase", &[1, 34248, 1314, 11723, 23209, 25318, 11559, 2210, 31743, 9070, 5089, 8644, 20674, 145048, 113811]),
+        ("don't I'm we've they'll it's YOU'RE", &[1, 24576, 3218, 1408, 6466, 1793, 11117, 3374, 9420, 1732, 2083, 71725, 1039, 3075]),
+        ("1 12 123 1234 12345 123456 1234567 12345678", &[1, 1049, 1032, 1690, 1032, 9768, 1032, 1049, 16557, 1032, 1690, 20500, 1032, 9768, 17635, 1032, 1049, 16557, 28299, 1032, 1690, 20500, 26331]),
+        ("x1y22z333w4444", &[1, 1120, 1049, 1121, 2251, 1122, 4129, 1119, 1052, 18010]),
+        ("3.14159265358979, 1,234,567.89", &[1, 1051, 1046, 1963, 19286, 23535, 33377, 14628, 1044, 1032, 1049, 1044, 16557, 1044, 28299, 1046, 5784]),
+        ("0000000 00 0", &[1, 1048, 1860, 1860, 1032, 1372, 1032, 1048]),
+        ("[INST]Hi[/INST]", &[1, 3, 25415, 4]),
+        ("[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]", &[1, 17, 8683, 1907, 30469, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 25415, 4]),
+        ("text before [THINK]reasoning here[/THINK] answer after", &[1, 1910, 5906, 1032, 34, 69242, 1322, 5816, 35, 5873, 4750]),
+        ("[INST] [INST][/INST] [/INST]x", &[1, 3, 1032, 3, 4, 1032, 4, 1120]),
+        ("<s>hello</s> <unk> <pad>", &[1, 1, 35909, 2, 1032, 0, 1032, 11]),
+        ("[TOOL_CALLS][{\"name\": \"f\"}]", &[1, 9, 1091, 3745, 2061, 1557, 1418, 1102, 171811]),
+        ("URL: https://example.com/path?a=1&b=2#frag", &[1, 9470, 1058, 6836, 2487, 14296, 2368, 150070, 139595, 1061, 1049, 172931, 1061, 1050, 200054, 3587]),
+        ("a--b__c==d /* comment */ // x", &[1, 1097, 1423, 1098, 2075, 1099, 1998, 1100, 6928, 9295, 8405, 1923, 1875]),
+        ("  \n  \n x", &[1, 154087, 1875]),
+        ("word   \n\nnext", &[1, 3362, 152062, 6661]),
+        ("\u{65e5}\u{672c}\u{8a9e} mixed with English 123 and \u{663}\u{664}\u{665} digits \u{bd} \u{b2}\u{b3}", &[1, 238579, 30734, 1724, 12938, 1032, 9768, 1413, 1032, 11081, 141839, 40222, 1032, 3445, 1032, 115474]),
+        ("x\u{b2}y\u{b3} \u{4e00}\u{4e8c}\u{4e09} \u{2460}\u{2461}\u{2462}", &[1, 1120, 2983, 1121, 3385, 9350, 4215, 5520, 1032, 50058, 56623, 76056]),
+        ("\u{a0}nbsp\u{2003}emspace\u{200b}zwsp", &[1, 11551, 13313, 1313, 1131, 1375, 18453, 2186, 12574, 2354]),
+        ("e\u{301} combining a\u{308}", &[1, 1101, 6872, 68765, 1263, 138784]),
+        ("\u{0}\u{1}\u{1f} ctrl", &[1, 1000, 1001, 1031, 80002]),
+        ("....!!!???;;;:::", &[1, 3485, 24415, 65059, 214556, 91700]),
+        ("'quoted' \"double\" `tick`", &[1, 1039, 27884, 1321, 1039, 1418, 11505, 1034, 2250, 127278, 1096]),
+        ("The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. ", &[1, 2599, 15327, 47938, 142486, 148678, 2584, 1327, 58479, 17234, 1046, 1879, 15327, 47938, 142486, 148678, 2584, 1327, 58479, 17234, 1046, 1879, 15327, 47938, 142486, 148678, 2584, 1327, 58479, 17234, 1046, 1879, 15327, 47938, 142486, 148678, 2584, 1327, 58479, 17234, 1046, 1879, 15327, 47938, 142486, 148678, 2584, 1327, 58479, 17234, 1046, 1032]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(&tok.encode_special(text, true).unwrap(), want, "text {text:?}");
+            // The ids without BOS decode back to the text (no special tokens in the plain cases).
+            if !text.contains(['[', '<']) && !text.contains('\u{0}') {
+                assert_eq!(&tok.decode(&want[1..]).unwrap(), text, "round trip {text:?}");
+            }
+        }
+        let dir = std::path::Path::new("/tmp/claude/nemochonk");
+        if let (Ok(prompt), Ok(ids)) = (std::fs::read_to_string(dir.join("long-prompt.txt")), std::fs::read_to_string(dir.join("out-long/tokens.txt"))) {
+            let want: Vec<u32> = ids.lines().filter_map(|l| l.trim().parse().ok()).collect();
+            assert_eq!(tok.encode_special(&prompt, true).unwrap(), want, "long prompt");
+        }
+        assert_eq!(tok.eos_ids().first(), Some(&2));
     }
 }
