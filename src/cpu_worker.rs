@@ -287,20 +287,99 @@ impl CpuWorker {
     }
 
     /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
-    /// combine can run again.
+    /// combine can run again. Fails cleanly if the worker stops or exceeds the bounded wait timeout.
     pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
-        let at = |o: usize| unsafe { (self.host as *mut u32).add(il * self.layout.stride + o) };
-        while unsafe { at(DONE).read_volatile() } != self.seq {
-            anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
-            std::thread::sleep(Duration::from_micros(50));
-        }
-        unsafe { at(VERDICT).write_volatile(0) };
-        fence(Ordering::SeqCst);
-        Ok(())
+        wait_done_with_timeout(
+            self.host as *mut u32,
+            &self.layout,
+            il,
+            self.seq,
+            wait_timeout(),
+            || self.thread.as_ref().is_some_and(|t| t.is_finished()),
+        )
+    }
+
+    /// Wait for layer `il` of the current request and, if any token had a CPU-missed expert (`slot == -1`),
+    /// copy each token's CPU output (`nt * n` floats, zeroed for tokens without misses) into `out`.
+    /// Reuses `route_words` and `out` to avoid per-layer heap allocations.
+    pub fn read_missed_y(&self, il: usize, nt: usize, route_words: &mut Vec<u32>, out: &mut Vec<f32>) -> anyhow::Result<bool> {
+        self.wait_done(il)?;
+        Ok(read_missed_y_from_host(self.host as *const u32, &self.layout, il, nt, route_words, out))
     }
 
     /// Total time the worker spent computing experts.
     pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
+}
+
+fn wait_done_with_timeout(
+    host: *mut u32,
+    layout: &Mailbox,
+    il: usize,
+    seq: u32,
+    timeout: Duration,
+    worker_stopped: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    let at = |o: usize| unsafe { host.add(il * layout.stride + o) };
+    let t0 = Instant::now();
+    while unsafe { at(DONE).read_volatile() } != seq {
+        anyhow::ensure!(!worker_stopped(), "the CPU expert worker stopped");
+        let elapsed = t0.elapsed();
+        anyhow::ensure!(
+            elapsed < timeout,
+            "CPU expert worker timed out at layer {il} (seq {seq}) after {elapsed:?}"
+        );
+        if elapsed < Duration::from_micros(500) {
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+    unsafe { at(VERDICT).write_volatile(0) };
+    fence(Ordering::SeqCst);
+    Ok(())
+}
+
+fn read_missed_y_from_host(
+    host: *const u32,
+    layout: &Mailbox,
+    il: usize,
+    nt: usize,
+    route_words: &mut Vec<u32>,
+    out: &mut Vec<f32>,
+) -> bool {
+    let b = il * layout.stride;
+    let (k, kt, n) = (layout.k, layout.k * nt, layout.n);
+    route_words.resize((3 * kt).next_multiple_of(4), 0);
+    unsafe { read_wc(host.add(b + IDS), route_words) };
+    if !(0..kt).any(|j| route_words[2 * kt + j] as i32 == -1) {
+        return false;
+    }
+    out.resize(nt * n, 0.0);
+    for t in 0..nt {
+        let dst = &mut out[t * n..(t + 1) * n];
+        if !(t * k..(t + 1) * k).any(|j| route_words[2 * kt + j] as i32 == -1) {
+            dst.fill(0.0);
+            continue;
+        }
+        let src = unsafe { host.add(b + layout.y + t * n) };
+        if n.is_multiple_of(4) {
+            let dst_words = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, n) };
+            unsafe { read_wc(src, dst_words) };
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(src as *const f32, dst.as_mut_ptr(), n) };
+        }
+    }
+    true
+}
+
+fn wait_timeout() -> Duration {
+    const DEFAULT_MS: u64 = 30_000;
+    let ms = std::env::var("STRATA_CPU_WAIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MS);
+    Duration::from_millis(ms)
 }
 
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
@@ -505,5 +584,73 @@ mod tests {
         assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
         assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
         assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
+    }
+
+    #[test]
+    fn bounded_wait_done_times_out_cleanly() {
+        let layout = Mailbox::new(2, 4);
+        let mut buf = vec![0u32; layout.stride * 2];
+        buf[layout.stride + VERDICT] = 2;
+        let err = wait_done_with_timeout(
+            buf.as_mut_ptr(),
+            &layout,
+            1,
+            42,
+            Duration::from_millis(5),
+            || false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out at layer 1 (seq 42)"), "unexpected error: {err:#}");
+        // Verdict must not be cleared when the wait failed.
+        assert_eq!(buf[layout.stride + VERDICT], 2);
+
+        // Once DONE matches seq, wait_done succeeds and resets VERDICT to 0.
+        buf[layout.stride + DONE] = 42;
+        wait_done_with_timeout(
+            buf.as_mut_ptr(),
+            &layout,
+            1,
+            42,
+            Duration::from_millis(50),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(buf[layout.stride + VERDICT], 0);
+    }
+
+    #[test]
+    fn read_missed_y_reuses_buffers_and_zeroes_non_missed_tokens() {
+        #[repr(align(16))]
+        struct Aligned([u32; 512]);
+        let layout = Mailbox::new(2, 4);
+        assert!(layout.stride <= 512);
+        let mut mem = Aligned([0u32; 512]);
+
+        // 2 tokens, k = 2 (kt = 4): token 0 has all hits (slots 1, 2), token 1 has a CPU miss (slot -1).
+        let w = words(&[(10, 0.5, 1), (11, 0.5, 2), (12, 0.6, -1), (13, 0.4, 3)]);
+        mem.0[IDS..IDS + w.len()].copy_from_slice(&w);
+        for i in 0..4 {
+            mem.0[layout.y + i] = 999.0f32.to_bits(); // stale data for non-missed token 0 must be zeroed
+            mem.0[layout.y + 4 + i] = ((i + 1) as f32).to_bits();
+        }
+
+        let mut route_words = Vec::new();
+        let mut out = Vec::new();
+        assert!(read_missed_y_from_host(mem.0.as_ptr(), &layout, 0, 2, &mut route_words, &mut out));
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+
+        let cap_route = route_words.capacity();
+        let cap_out = out.capacity();
+        let ptr_route = route_words.as_ptr();
+        let ptr_out = out.as_ptr();
+
+        // Second call with no misses returns false without reallocating either scratch buffer.
+        let hits = words(&[(10, 0.5, 1), (11, 0.5, 2), (12, 0.6, 0), (13, 0.4, 3)]);
+        mem.0[IDS..IDS + hits.len()].copy_from_slice(&hits);
+        assert!(!read_missed_y_from_host(mem.0.as_ptr(), &layout, 0, 2, &mut route_words, &mut out));
+        assert_eq!(route_words.capacity(), cap_route);
+        assert_eq!(out.capacity(), cap_out);
+        assert_eq!(route_words.as_ptr(), ptr_route);
+        assert_eq!(out.as_ptr(), ptr_out);
     }
 }
