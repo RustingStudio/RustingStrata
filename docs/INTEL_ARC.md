@@ -7,7 +7,7 @@ arithmetic (see the PR text).
 | | Before | With this change |
 |---|---|---|
 | Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
-| Decode | 9 tok/s | ~31 tok/s |
+| Decode | 9 tok/s | ~39 tok/s |
 
 ## What differs on Intel
 

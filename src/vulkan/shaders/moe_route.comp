@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #pragma use_vulkan_memory_model
 #extension GL_KHR_memory_scope_semantics : require
 layout(local_size_x = 256) in;
@@ -12,22 +13,43 @@ layout(push_constant) uniform P { F32 p; I32 table; I32 ids; F32 wts; I32 slots;
 // missed) copied to the host-mapped mailbox, T stored in word 1, word 8 zeroed and the request flag (word 0) raised to step[1].
 // A null mb skips every mailbox store (`Backend::moe_mailbox_optional`: every expert is resident, nothing can miss).
 shared bool miss;
+shared float tk_v[256], tk_m[8], tk_s;
+void route_store(uint t, uint lane, int id, float w, uint kt, bool mbx) {
+    if (lane < p.k) {
+        uint o = t * p.k + lane;
+        int s = p.table.v[id];
+        p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
+        if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }
+        if (s < 0 && mbx) miss = true;
+    }
+}
 void main() {
     uint lane = LANE, kt = p.k * p.T;
     bool mbx = uint64_t(p.mb) != 0;
     if (gl_LocalInvocationID.x == 0) miss = false;
     barrier();
+    if (FAST_SUM && !W64 && p.T == 1 && p.n <= 256 && p.sigmoid == 0) {
+        // One token, softmax: subgroup 0 alone, each lane holding its R values (lane + 32 r) in registers, so the softmax and
+        // the pick need no workgroup barrier. The sum runs r = 0 .. R - 1 per lane, then warp_sum, as before; max is exact.
+        if (WARP == 0) {
+            float v[R], m = -1.0 / 0.0;
+            [[unroll]] for (uint r = 0; r < R; r++) { uint i = lane + 32 * r; v[r] = i < p.n ? p.p.v[i] : -1.0 / 0.0; m = max(m, v[r]); }
+            m = subgroupMax(m);
+            float s = 0.0;
+            [[unroll]] for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) { v[r] = expf_(v[r] - m); s += v[r]; }
+            s = warp_sum(s);
+            [[unroll]] for (uint r = 0; r < R; r++) if (lane + 32 * r < p.n) v[r] = fdiv(v[r], s);
+            int id;
+            float w;
+            topk_pick(v, p.n, p.k, p.extra_scale, lane, id, w);
+            route_store(0, lane, id, w, kt, mbx);
+        }
+    } else
     for (uint t = WARP; t < p.T; t += ((gl_WorkGroupSize.x + 31u) / 32u)) {
         int id;
         float w;
         topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
-        if (lane < p.k) {
-            uint o = t * p.k + lane;
-            int s = p.table.v[id];
-            p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
-            if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }
-            if (s < 0 && mbx) miss = true;
-        }
+        route_store(t, lane, id, w, kt, mbx);
     }
     barrier();
     if (!mbx) return;
