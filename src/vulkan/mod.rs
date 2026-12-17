@@ -97,6 +97,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
+    ("geglu", include_bytes!("spv/geglu.spv")),
+    ("gather_mul", include_bytes!("spv/gather_mul.spv")),
+    ("wsum", include_bytes!("spv/wsum.spv")),
+    ("add_scale", include_bytes!("spv/add_scale.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -1688,6 +1692,18 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
+        self.run("gather_mul", &[], [1, 1, 1], &[&w, &ids, &table, &(k as u32)])
+    }
+    fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
+        self.run("wsum", &[], [n.div_ceil(256), 1, 1], &[&y, &ye, &w, &(k as u32), &(n as u32)])
+    }
+    fn add_scale(&self, x: u64, y: u64, n: usize, s: f32) -> anyhow::Result<()> {
+        self.run("add_scale", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32), &s])
+    }
+    fn geglu(&self, g: u64, gs: usize, u: u64, us: usize, n: usize, rows: usize) -> anyhow::Result<()> {
+        self.run("geglu", &[], [n.div_ceil(256), rows, 1], &[&g, &u, &(gs as u32), &(us as u32), &(n as u32), &(rows as u32)])
+    }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
