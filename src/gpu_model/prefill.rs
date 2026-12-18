@@ -2159,7 +2159,12 @@ mod tests {
         let add_hc = |add: &mut dyn FnMut(&str, &[u64]), p: &str| {
             let d = (hc_n * 64) as u64;
             add(&format!("{p}norm.weight"), &[d]);
-            add(&format!("{p}down.weight"), &[d, 16]);
+            // Per-layer blocks carry the fused down+inject tensor (PR #472 requires the injection weights).
+            if p.contains(".hc_attn_") || p.contains(".hc_ffn_") {
+                add(&format!("{p}down_inject.weight"), &[d, 16 + hc_n as u64]);
+            } else {
+                add(&format!("{p}down.weight"), &[d, 16]);
+            }
             add(&format!("{p}up.weight"), &[16, d]);
         };
 
