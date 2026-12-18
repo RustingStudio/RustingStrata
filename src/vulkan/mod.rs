@@ -175,6 +175,9 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 
+// Allocation and initial fill must cover the same last word, even for a one-byte buffer.
+fn buffer_size(bytes: usize) -> u64 { bytes.max(1).next_multiple_of(4) as u64 }
+
 /// Zero `size` bytes (a multiple of 4) of `buf` from `off`, one vkCmdFillBuffer per GiB. The expert arena of
 /// --chunk dynamic is one buffer above maxBufferSize, and its prefill slab passes 4 GiB (16384 tokens of Qwen4-35B-A3B:
 /// 4240 MB). On RADV (Mesa 26.3.2) one fill of more than 4 GiB left the bytes past 4 GiB as they were: old expert
@@ -714,7 +717,7 @@ impl Inner {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
-        let size = bytes.max(1).next_multiple_of(4) as u64;
+        let size = buffer_size(bytes);
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
         if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
@@ -1116,7 +1119,7 @@ impl Vk {
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
-            fill_zero(&self.0.dev, cb, buf, 0, (bytes & !3) as u64);
+            fill_zero(&self.0.dev, cb, buf, 0, buffer_size(bytes));
             self.0.barrier(cb, false);
         }
         drop(st);
@@ -2093,6 +2096,13 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_size_covers_partial_words() {
+        for n in 0..=4 { assert_eq!(buffer_size(n), 4); }
+        for n in 5..=8 { assert_eq!(buffer_size(n), 8); }
+        assert_eq!(buffer_size((1usize << 32) + 1), (1u64 << 32) + 4);
+    }
 
     #[test]
     fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
