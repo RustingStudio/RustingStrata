@@ -1467,9 +1467,14 @@ fn moe_mailbox_round_trip() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { at(DONE).write_volatile(seq) };
         };
+        // Match the model's handoff policy. A polling combine cannot reliably see
+        // the worker's writes on non-coherent integrated Vulkan devices.
+        let explicit = gpu.moe_explicit_handoff();
         let ops = |step: &rusting_strata::backend::Buf| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+            if explicit { gpu.kick()?; }
+            let combine_mb = if explicit { 0 } else { mb.addr() };
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1482,6 +1487,14 @@ fn moe_mailbox_round_trip() {
                 s.spawn(|| answer(seq as u32));
                 ops(&step).unwrap();
             });
+            if explicit {
+                assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
+                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y + i).read_volatile() })).collect();
+                let y = up(gpu, &cpu);
+                gpu.add(dx.addr(), y.addr(), n * t).unwrap();
+                gpu.sync().unwrap();
+                assert!(!gpu.stalled());
+            }
             let got = down::<f32>(gpu, &dx);
             let (gi, gs, gw) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots), down::<f32>(gpu, &wh));
             for j in 0..k * t {
