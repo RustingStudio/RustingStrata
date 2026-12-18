@@ -363,8 +363,18 @@ impl<'a> DsModel<'a> {
         if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
         let l = &self.layers[il];
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
-        for (t, qt) in q.chunks_exact_mut(nh * hd).enumerate() {
-            for h in qt.chunks_exact_mut(hd) { l.rope.apply(h, p0 + t, false); }
+        let rope = l.rope;
+        let angles = (nt > 1).then(|| rope.angles(p0, nt));
+        let rotate = |h: &mut [f32], t, inverse| match &angles {
+            Some(a) => rope.apply_angles(h, a, t, inverse),
+            None => rope.apply(h, p0 + t, inverse),
+        };
+        if nt > 1 {
+            q.par_chunks_exact_mut(nh * hd).enumerate().for_each(|(t, qt)| {
+                for h in qt.chunks_exact_mut(hd) { rotate(h, t, false); }
+            });
+        } else {
+            for h in q.chunks_exact_mut(hd) { rotate(h, 0, false); }
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
         let gpu = self.attn_gpu(il, p0, &q);
@@ -379,7 +389,7 @@ impl<'a> DsModel<'a> {
         if let Some(y) = gpu {
             out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
                 o.copy_from_slice(&y[i * (y.len() / (nt * nh))..][..hd]);
-                l.rope.apply(o, p0 + i / nh, true);
+                rotate(o, i / nh, true);
             });
         } else { out.par_chunks_mut(hd).enumerate().for_each(|(i, o)| {
             let (t, h) = (i / nh, i % nh);
@@ -395,7 +405,7 @@ impl<'a> DsModel<'a> {
             for (s, k) in sc.iter().zip(&keys) {
                 for j in 0..hd { o[j] += s / z * k[j]; }
             }
-            l.rope.apply(o, pos, true);
+            rotate(o, t, true);
         }); }
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
