@@ -3229,6 +3229,16 @@ extern "C" __global__ void swiglu_clamp(float* g, const float* u, int n, float l
     if (i < n) g[i] = silu(fminf(g[i], lim)) * fminf(fmaxf(u[i], -lim), lim);
 }
 
+#if !STRATA_HIP && defined(STRATA_DS_PREFILL_CHAIN)
+// Swap token and output-group axes, preserving every payload bit.
+extern "C" __global__ void ds_transpose(const u32* x, u32* y, int outer, int inner, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= outer * inner * width) return;
+    int row = i / width;
+    y[i] = x[((row % outer) * inner + row / outer) * width + i % width];
+}
+#endif
+
 // DeepSeek-V4.1 query/output rows for `mla_attn`: row r of x (hd floats, xs apart) times `scale` into row r of y
 // (ow floats, ys apart), its last n_rot dims rotated in adjacent pairs by cs (cos, sin of each pair; `inverse`
 // de-ropes), dims hd..ow zero but dim sink + r % nh, which is 1 (sink 0: no sink dims).
@@ -3243,6 +3253,20 @@ extern "C" __global__ void ds_rope(const float* x, int xs, float* y, int ys, int
     else if (j < off) v = xr[j] * scale;
     else {
         int p = (j - off) / 2;
+#if !STRATA_HIP && defined(STRATA_DS_PREFILL_CHAIN)
+        // Prefill uses host Rope::cs per token. Match the separate CPU products
+        // and add/subtract before scaling. Decode keeps its original expression.
+        if (rows > nh) {
+            const float* pair = cs + (r / nh) * n_rot + 2 * p;
+            float a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
+            float sign = inverse ? -1.f : 1.f;
+            float val = (j - off) % 2 == 0
+                ? __fsub_rn(__fmul_rn(a, pair[0]), __fmul_rn(__fmul_rn(sign, b), pair[1]))
+                : __fadd_rn(__fmul_rn(__fmul_rn(a, pair[1]), sign), __fmul_rn(b, pair[0]));
+            y[(size_t)r * ys + j] = __fmul_rn(val, scale);
+            return;
+        }
+#endif
         float c = cs[2 * p], s = inverse ? -cs[2 * p + 1] : cs[2 * p + 1], a = xr[off + 2 * p], b = xr[off + 2 * p + 1];
         v = ((j - off) % 2 == 0 ? a * c - b * s : a * s + b * c) * scale;
     }

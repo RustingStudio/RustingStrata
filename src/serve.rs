@@ -588,19 +588,23 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
     out
 }
 
-/// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
-/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// Whether the GGUF at `p` is a supported model to load, not a file that only `--lora` (`general.type` "adapter"),
+/// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
+/// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
 /// A file whose header does not read stays listed, so loading it says why.
 fn loads(p: &Path) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
-    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
+    g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
+        && s("general.architecture").is_some_and(crate::config::is_supported_arch)
+        && crate::tokenizer::Tokenizer::supports_gguf(&g)
+        && !g.is_mtp_head()
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
 /// own cache already hold, so the page offers them without a second download. Hub repos appear as
-/// `hf/<org>/<repo>/<file>` from the snapshot that `refs/main` names (else the newest one); llama.cpp's cache as
-/// `llama.cpp/<file>`.
+/// `hf/<org>/<repo>/<file>` preferring `refs/main` and falling through newer snapshots so files downloaded across
+/// commits are all offered once each; llama.cpp's cache appears as `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
@@ -613,17 +617,42 @@ pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
 }
 
 /// The models of a Hugging Face hub cache folder (`cached_models`).
+/// Scans `refs/main` first when valid, then remaining snapshot directories newest-first by mtime, keeping
+/// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
+/// snapshots neither hide nor duplicate cached models (issue #473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
         let snaps = repo.join("snapshots");
-        let snap = std::fs::read_to_string(repo.join("refs/main")).ok().map(|h| snaps.join(h.trim())).filter(|p| p.is_dir())
-            .or_else(|| std::fs::read_dir(&snaps).ok()?.flatten().map(|e| e.path())
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()));
-        let Some(snap) = snap else { continue };
-        out.extend(list_models(&snap).into_iter().map(|(id, p, n)| (format!("hf/{}/{id}", name.replacen("--", "/", 1)), p, n)));
+        let main = std::fs::read_to_string(repo.join("refs/main")).ok()
+            .and_then(|h| {
+                let h = h.trim();
+                let mut cs = Path::new(h).components();
+                matches!((cs.next(), cs.next()), (Some(std::path::Component::Normal(_)), None)).then(|| snaps.join(h))
+            })
+            .filter(|p| p.is_dir());
+        let mut dirs: Vec<_> = std::fs::read_dir(&snaps).into_iter().flatten().flatten()
+            .map(|e| e.path()).filter(|p| p.is_dir() && main.as_ref() != Some(p))
+            .collect();
+        dirs.sort_by(|a, b| {
+            let mt = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            mt(b).cmp(&mt(a)).then_with(|| b.file_name().cmp(&a.file_name()))
+        });
+        let prefix = name.replacen("--", "/", 1);
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        for snap in main.into_iter().chain(dirs) {
+            for (id, p, n) in list_models(&snap) {
+                if seen.insert(id.clone()) {
+                    found.push((format!("hf/{prefix}/{id}"), p, n));
+                }
+            }
+        }
+        found.sort();
+        out.extend(found);
     }
+    out.sort();
     out
 }
 
@@ -1516,6 +1545,7 @@ mod messages_tests {
             assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
             assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
             assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+            assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "low");
         }
 
         // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
@@ -1530,6 +1560,7 @@ mod messages_tests {
                 assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
                 assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
                 assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+                assert_eq!(crate::nemochonk::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "NemoChonk with server default {srv}");
             }
         }
 

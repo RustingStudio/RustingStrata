@@ -22,21 +22,27 @@ impl Json {
     /// Jinja's `tojson` as llama.cpp prints it: `", "` and `": "` separators, non-ASCII kept, floats as C `%g`.
     pub fn dump(&self) -> String {
         let mut s = String::new();
-        self.dump_to(&mut s);
+        self.write_json(&mut s, num);
         s
     }
-    fn dump_to(&self, s: &mut String) {
+    /// Reply arguments keep the parsed numbers at full precision, unlike the template's `%g`.
+    pub(crate) fn tool_args(&self) -> String {
+        let mut s = String::new();
+        self.write_json(&mut s, ToString::to_string);
+        s
+    }
+    fn write_json(&self, s: &mut String, number: fn(&serde_json::Number) -> String) {
         let key = |k: &str| serde_json::to_string(k).unwrap();
         match self {
             Json::Null => s.push_str("null"),
             Json::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
-            Json::Num(n) => s.push_str(&num(n)),
+            Json::Num(n) => s.push_str(&number(n)),
             Json::Str(x) => s.push_str(&key(x)),
             Json::Arr(a) => {
                 s.push('[');
                 for (i, v) in a.iter().enumerate() {
                     if i > 0 { s.push_str(", "); }
-                    v.dump_to(s);
+                    v.write_json(s, number);
                 }
                 s.push(']');
             }
@@ -46,7 +52,7 @@ impl Json {
                     if i > 0 { s.push_str(", "); }
                     s.push_str(&key(k));
                     s.push_str(": ");
-                    v.dump_to(s);
+                    v.write_json(s, number);
                 }
                 s.push('}');
             }
@@ -641,7 +647,7 @@ fn parse_minicpm5_call<'a>(text: &'a str, tools: &[Json]) -> Option<((String, St
     loop {
         rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix("</function>") {
-            return Some(((name.to_string(), Json::Obj(args).dump()), after));
+            return Some(((name.to_string(), Json::Obj(args).tool_args()), after));
         }
         let (key, raw) = rest.strip_prefix("<param name=\"")?.split_once("\">")?;
         if key.is_empty() || key.contains(['<', '>', '"', '\r', '\n']) { return None; }
@@ -1126,7 +1132,7 @@ pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(St
                 r = x;
                 args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
             }
-            calls.push((name.to_string(), Json::Obj(args).dump()));
+            calls.push((name.to_string(), Json::Obj(args).tool_args()));
         }
         Some((start, end, (text[..start].trim_end().to_string(), calls)))
     })
@@ -1141,7 +1147,7 @@ fn json_call_value(v: &Json) -> Option<(String, String)> {
         a => a.clone(),
     };
     let Json::Obj(_) = args else { return None };
-    Some((name.to_string(), args.dump()))
+    Some((name.to_string(), args.tool_args()))
 }
 
 fn parse_json_calls(text: &str, allow_trailing: bool) -> Option<(String, Vec<(String, String)>)> {
@@ -1238,7 +1244,7 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
         r = x;
         args.push((k.to_string(), xml_value(v, props.get(k))));
     }
-    Some((name.to_string(), Json::Obj(args).dump()))
+    Some((name.to_string(), Json::Obj(args).tool_args()))
 }
 
 fn xml_value(v: &str, prop: &Json) -> Json {
@@ -1260,7 +1266,7 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
         if let Some((v, x)) = xml_param_close(x, k, bare) {
-            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
+            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).tool_args());
             r = x;
             continue;
         }

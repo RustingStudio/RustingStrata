@@ -98,6 +98,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
+    ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
+    ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
+    ("nemo_read", include_bytes!("spv/nemo_read.spv")),
+    ("nemo_write", include_bytes!("spv/nemo_write.spv")),
+    ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
+    ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -175,6 +181,23 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 
+// Allocation and initial fill must cover the same last word, even for a one-byte buffer.
+fn buffer_size(bytes: usize) -> u64 { bytes.max(1).next_multiple_of(4) as u64 }
+
+/// Zero `size` bytes (a multiple of 4) of `buf` from `off`, one vkCmdFillBuffer per GiB. The expert arena of
+/// --chunk dynamic is one buffer above maxBufferSize, and its prefill slab passes 4 GiB (16384 tokens of Qwen4-35B-A3B:
+/// 4240 MB). On RADV (Mesa 26.3.2) one fill of more than 4 GiB left the bytes past 4 GiB as they were: old expert
+/// data, which the combine added into the zero-expected `mo` rows (NaN logits).
+fn fill_zero(dev: &ash::Device, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64) {
+    const PIECE: u64 = 1 << 30;
+    let mut at = 0;
+    while at < size {
+        let n = PIECE.min(size - at);
+        unsafe { dev.cmd_fill_buffer(cb, buf, off + at, n, 0) };
+        at += n;
+    }
+}
+
 /// A tuning flag the user can force: `NAME=1` / `NAME=0` overrides the value picked from the device, unset keeps it.
 fn tune_flag(name: &str, auto: bool) -> bool {
     match std::env::var(name).ok().as_deref() { Some("0") => false, Some(_) => true, None => auto }
@@ -213,6 +236,8 @@ struct Inner {
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
+    /// Whether compute pipelines may request an explicit subgroup size.
+    request_sg: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
@@ -398,6 +423,12 @@ impl Drop for Inner {
     }
 }
 
+// NVK can guarantee 32 lanes without allowing an explicit compute subgroup size.
+fn supported_subgroup(min: u32, max: u32, default: u32, request: bool) -> bool {
+    (request && (min..=max).contains(&32))
+        || (min == max && min == default && matches!(default, 32 | 64))
+}
+
 /// Why `pd` cannot run the kernels, if it cannot.
 fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> {
     let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -407,8 +438,8 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let p = p2.properties;
     if p.device_type == vk::PhysicalDeviceType::CPU { return Some("a CPU device".into()); }
     if p.api_version < vk::API_VERSION_1_3 { return Some("Vulkan 1.3 is needed".into()); }
-    if !((sg.min_subgroup_size..=sg.max_subgroup_size).contains(&32) && sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE))
-        && !(sg.min_subgroup_size == 64 && sg.max_subgroup_size == 64 && p11.subgroup_size == 64) {
+    if !supported_subgroup(sg.min_subgroup_size, sg.max_subgroup_size, p11.subgroup_size,
+        sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)) {
         return Some(format!("subgroup size 32 or fixed size 64 is needed (it has {}-{})", sg.min_subgroup_size, sg.max_subgroup_size));
     }
     let ops = vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE;
@@ -481,9 +512,17 @@ impl Vk {
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
-        let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).context("no compute queue")? as u32;
+        // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
+        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the first family
+        // with compute, the graphics one on AMD, as before.
+        let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let compute = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
+        let qf = qfp.iter().position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .filter(|_| std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
+            .or_else(|| qfp.iter().position(compute)).context("no compute queue")? as u32;
+        crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
         let has = |n: &std::ffi::CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
         let budget = has(ash::ext::memory_budget::NAME);
@@ -637,7 +676,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -730,7 +769,7 @@ impl Inner {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
-        let size = bytes.max(1).next_multiple_of(4) as u64;
+        let size = buffer_size(bytes);
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
         if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
@@ -993,7 +1032,10 @@ impl Inner {
         let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
-        let stage = if self.wave64 { stage } else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
+        let stage = if self.wave64 { stage } else {
+            let stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            if self.request_sg { stage.push_next(&mut sub) } else { stage }
+        };
         let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
             &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
                 .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
@@ -1139,7 +1181,7 @@ impl Vk {
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
-            unsafe { self.0.dev.cmd_fill_buffer(cb, buf, 0, vk::WHOLE_SIZE, 0) };
+            fill_zero(&self.0.dev, cb, buf, 0, buffer_size(bytes));
             self.0.barrier(cb, false);
         }
         drop(st);
@@ -1424,7 +1466,7 @@ impl Backend for Vk {
             ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
             if len >= 4 {
                 let cb = self.0.cb(&mut st)?;
-                unsafe { self.0.dev.cmd_fill_buffer(cb, b, o, (len - tail) as u64, 0) };
+                fill_zero(&self.0.dev, cb, b, o, (len - tail) as u64);
                 self.0.barrier(cb, false);
             }
         }
@@ -1790,6 +1832,27 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    }
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+    }
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
+    }
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
+        self.run("nemo_gdp", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
+                 &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
+    }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
@@ -2194,6 +2257,23 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_subgroup_without_size_requests() {
+        assert!(supported_subgroup(32, 32, 32, false));
+        assert!(supported_subgroup(64, 64, 64, false));
+        assert!(!supported_subgroup(32, 32, 64, false));
+        assert!(!supported_subgroup(16, 16, 16, false));
+        assert!(!supported_subgroup(16, 64, 32, false));
+        assert!(supported_subgroup(16, 64, 16, true));
+    }
+
+    #[test]
+    fn buffer_size_covers_partial_words() {
+        for n in 0..=4 { assert_eq!(buffer_size(n), 4); }
+        for n in 5..=8 { assert_eq!(buffer_size(n), 8); }
+        assert_eq!(buffer_size((1usize << 32) + 1), (1u64 << 32) + 4);
+    }
 
     #[test]
     fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {

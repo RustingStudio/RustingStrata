@@ -2,7 +2,7 @@
 //! layer that is its own compressor and indexer source), 8 routed experts, 2 used. The CPU reference forward gives
 //! the logits of every position; the GPU-offloaded forward must match them with every expert in VRAM, with a cache
 //! too small for the experts (eviction and staging), and with no expert budget at all.
-//! One #[test] function: the GPU is opened from the environment, so the configurations must not run in parallel.
+//! The tests serialize environment changes and device state with the same process-local mutex.
 mod common;
 use rusting_strata::deepseek::{DsConfig, forward::DsModel, mat};
 use rusting_strata::gguf::Gguf;
@@ -47,26 +47,26 @@ const N_FF: usize = 256;
 const N_VOCAB: usize = 64;
 pub const N_EXPERT: usize = 8;
 
-fn metadata() -> (Vec<u8>, u64) {
+fn metadata(wide: bool) -> (Vec<u8>, u64) {
     let mut kv = Vec::new();
     let mut n = 0u64;
     macro_rules! add { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, &format!("deepseek41.{}", $k), $v); n += 1; }; }
     kv_str(&mut kv, "general.architecture", "deepseek41");
     n += 1;
     add!(kv_u32, "block_count", 2);
-    add!(kv_u32, "context_length", 256);
+    add!(kv_u32, "context_length", 8192);
     add!(kv_u32_arr, "attention.compress_ratios", &[0, 2]);
     add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
     add!(kv_u32_arr, "attention.indexer.source_layers", &[1]);
     add!(kv_u32, "embedding_length", N_EMBD as u32);
-    add!(kv_u32, "attention.head_count", 4);
-    add!(kv_u32, "attention.key_length", 32);
-    add!(kv_u32, "rope.dimension_count", 16);
-    add!(kv_u32, "attention.q_lora_rank", 32);
-    add!(kv_u32, "attention.output_group_count", 2);
-    add!(kv_u32, "attention.output_lora_rank", 16);
+    add!(kv_u32, "attention.head_count", if wide { 64 } else { 4 });
+    add!(kv_u32, "attention.key_length", if wide { 512 } else { 32 });
+    add!(kv_u32, "rope.dimension_count", if wide { 64 } else { 16 });
+    add!(kv_u32, "attention.q_lora_rank", if wide { 128 } else { 32 });
+    add!(kv_u32, "attention.output_group_count", if wide { 8 } else { 2 });
+    add!(kv_u32, "attention.output_lora_rank", if wide { 64 } else { 16 });
     add!(kv_f32, "attention.layer_norm_rms_epsilon", 1e-6);
-    add!(kv_u32, "attention.sliding_window", 4);
+    add!(kv_u32, "attention.sliding_window", if wide { 128 } else { 4 });
     add!(kv_u32, "hyper_connection.count", 4);
     add!(kv_f32, "hyper_connection.epsilon", 1e-6);
     add!(kv_u32, "hyper_connection.sinkhorn_iterations", 20);
@@ -102,8 +102,8 @@ fn metadata() -> (Vec<u8>, u64) {
 }
 
 /// Write the GGUF: every tensor F32 except the routed experts, which are Q8_0 when `q8`.
-fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
-    let (kv, n_kv) = metadata();
+fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, wide: bool) {
+    let (kv, n_kv) = metadata(wide);
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3u32.to_le_bytes());
@@ -148,13 +148,15 @@ fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
 
 /// The model's file: the metadata alone fixes the tensor table (`DsConfig::expected_tensors`), so a first file with
 /// only `token_embd` (and the Engram table) gives the config that lists the rest.
-pub fn build(path: &std::path::Path, q8: bool) {
+pub fn build(path: &std::path::Path, q8: bool) { build_model(path, q8, false); }
+
+fn build_model(path: &std::path::Path, q8: bool, wide: bool) {
     // The Engram table too: a file with Engram metadata and no table does not open.
-    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false);
+    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false, wide);
     let cfg = DsConfig::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     let mut tensors = cfg.expected_tensors();
     for i in 0..cfg.n_layer { tensors.push((format!("blk.{i}.exp_probs_b_vl.bias"), vec![N_EXPERT as u64])); }
-    write(path, &tensors, q8);
+    write(path, &tensors, q8, wide);
     let g = Gguf::open(path).unwrap();
     DsConfig::from_gguf(&g).unwrap().validate(&g).unwrap();
 }
@@ -187,7 +189,7 @@ fn rel_l2(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
 }
 
 fn set(k: &str, v: Option<&str>) {
-    // SAFETY: the only test of this binary; nothing else reads the environment meanwhile.
+    // SAFETY: both tests hold the same mutex while reading or setting these variables.
     unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
 }
 
@@ -199,7 +201,48 @@ fn sizes(g: &Gguf) -> (usize, usize) {
 }
 
 #[test]
+fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
+    use common::EnvVar;
+    use rusting_strata::deepseek::forward::IMAGE;
+    let lock = common::gpu_lock();
+    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
+    let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "3");
+    mat::dev_free();
+    let path = std::env::temp_dir().join(format!("strata_ds_group_{}.gguf", std::process::id()));
+    for q8 in [false, true] {
+        build(&path, q8);
+        let g = Gguf::open(&path).unwrap();
+        let run = |group: &str, host: &str| {
+            let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
+            let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", group);
+            let mut m = DsModel::new(&g).unwrap();
+            assert!(mat::dev_info().is_none());
+            // Four full chunks, a short tail and the final logit step. Continue at a nonzero
+            // position with an image-only chunk, then check the cache on the next decode.
+            let mut result = m.prefill(&PROMPT[..15]);
+            let ids = [IMAGE, IMAGE, IMAGE, 9, IMAGE, 5, 2, IMAGE];
+            let rows: Vec<_> = (1..=5).map(|i| vec![0.03 * i as f32; N_EMBD]).collect();
+            result.extend(m.prefill_images(&ids, &rows).unwrap());
+            result.extend(m.step(PROMPT[15]));
+            assert_eq!(result.len(), 3 * N_VOCAB);
+            assert!(result.iter().all(|v| v.is_finite()));
+            result.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let single = run("1", "0");
+        for group in ["1", "2", "4", "8"] {
+            assert_eq!(run(group, "1"), single, "host q8={q8}, group={group}");
+        }
+        for group in ["2", "4", "8"] {
+            assert_eq!(run(group, "0"), single, "q8={q8}, group={group}");
+        }
+    }
+    mat::dev_free();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn synthetic_gpu_offload_matches_cpu_reference() {
+    let _gpu = common::gpu_lock();
     let dir = std::env::temp_dir().join(format!("strata_ds_synth_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for q8 in [false, true] {
@@ -242,7 +285,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         drop(m);
         set("STRATA_CPU_REF", None);
 
-        let _gpu = common::gpu_lock();
+        if std::env::var("STRATA_TEST_BACKENDS").as_deref() == Ok("cpu") { continue; }
         let (plain, ex) = sizes(&g);
         // F32 everywhere: only the summation order differs, so the logits match to 1e-3. Q8_0 experts: the reference
         // is exact f32; the GPU quantises the activation to its own blocks and CPU-computed misses to Q8_K, so the
@@ -327,4 +370,126 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         set("STRATA_DS_GPU_EXPERTS", None);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grouped_prefill_chain_cpu_fallback_is_bitwise_at_both_key_strides() {
+    use common::EnvVar;
+    let lock = common::gpu_lock();
+    let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
+    let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "512");
+    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "4");
+    mat::dev_free();
+    let path = std::env::temp_dir().join(format!("strata_stride_{}.gguf", std::process::id()));
+    build(&path, false);
+    let g = Gguf::open(&path).unwrap();
+    // Sink + 128 raw + one compressed row per pair gives 385 then 641.
+    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
+    let run = |flag: &str| {
+        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", flag);
+        let mut m = DsModel::new(&g).unwrap();
+        assert!(mat::dev_info().is_none());
+        m.cfg.window = 128;
+        let mut logits = m.prefill(&ids);
+        logits.extend(m.step(PROMPT[0]));
+        assert_eq!(logits.len(), 2 * N_VOCAB);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    assert_eq!(run("0"), run("1"));
+    drop(g);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn grouped_prefill_step_shapes() {
+    // Use the real forward on a small CPU model. Isolate the process-wide device
+    // and environment, and compare by token position, not by execution order.
+    if std::env::var_os("DS_SHAPE_CHILD").is_some() {
+        let path = std::env::temp_dir().join(format!("strata_steps_{}.gguf", std::process::id()));
+        build(&path, false);
+        let g = Gguf::open(&path).unwrap();
+        let mut m = DsModel::new(&g).unwrap();
+        assert!(mat::dev_info().is_none());
+        let ids: Vec<_> = PROMPT.iter().copied().cycle().take(4097).collect();
+        let logits = m.prefill(&ids);
+        assert_eq!(logits.len(), N_VOCAB);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        std::fs::remove_file(path).unwrap();
+        return;
+    }
+    let run = |group: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "grouped_prefill_step_shapes", "--nocapture"])
+            .env("DS_SHAPE_CHILD", "1").env("STRATA_DS_GPU", "0")
+            .env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PREFILL_GROUP", group)
+            .env("STRATA_DS_SHAPES", "1").env("STRATA_DS_PROF", "1")
+            .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_FORCE_TOPK").env_remove("STRATA_DS_TRACE")
+            .output().unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        eprintln!("GROUP {group}\n{log}");
+        assert!(out.status.success());
+        let mut shapes: Vec<_> = log.lines().filter(|s| s.starts_with("DS_SHAPE ")).map(str::to_owned).collect();
+        shapes.sort();
+        assert!(shapes.iter().any(|s| s.contains(" head 1 ")));
+        assert!(shapes.iter().any(|s| s.contains(" compressor 512 ")));
+        assert_eq!(shapes.iter().filter(|s| s.contains(" attention 512 ")).count(), 16);
+        assert_eq!(log.matches(&format!("\n{} tok at ", 512 * group.parse::<usize>().unwrap())).count(), 8 / group.parse::<usize>().unwrap());
+        shapes
+    };
+    let baseline = run("1");
+    let four = run("4");
+    let eight = run("8");
+    assert_eq!(baseline, four);
+    assert_eq!(baseline, eight);
+}
+
+/// Two handles on one CUDA card. Require real 512-row launches so a fallback cannot pass by comparing
+/// the baseline with itself. Run with cargo test --release --test deepseek_synthetic cuda_full_chunks -- --ignored
+#[test]
+#[ignore = "requires CUDA and compiles two variants of the kernels"]
+fn cuda_full_chunks() {
+    let lock = common::gpu_lock();
+    if std::env::var_os("DS_CUDA_CHUNK_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cuda_full_chunks", "--ignored", "--nocapture"])
+            .env("DS_CUDA_CHUNK_CHILD", "1").env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", "cuda")
+            .env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PROF", "1")
+            .env("STRATA_DS_CPU_SHARE", "0").env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT")
+            .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_TRACE").output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        for (prefix, count) in [("DS_HOST_PREFILL ", 4), ("DS_PREFILL_CHAIN ", 4)] {
+            let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(" 512 1")).count();
+            assert_eq!(hits, count, "{log}");
+        }
+        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 12, "{log}");
+        return;
+    }
+    use common::EnvVar;
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ds_cuda_{}.gguf", std::process::id()));
+    build_model(&path, false, true);
+    let g = Gguf::open(&path).unwrap();
+    let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2)
+        .map(|(_, t)| g.bytes(t).len()).sum();
+    let _room = EnvVar::set(&lock, "STRATA_DS_ROOM_GB", &format!("{}", (l0 + 4096) as f64 / 1e9));
+    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "1");
+    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
+    let run = |host, chain| {
+        let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
+        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", chain);
+        let mut m = DsModel::new(&g).unwrap();
+        assert_eq!(m.attn_cards(), [0, 1]);
+        let mut logits = m.prefill(&ids);
+        logits.extend(m.step(17));
+        drop(m);
+        mat::dev_free();
+        assert!(logits.iter().all(|v| v.is_finite()));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let baseline = run("0", "0");
+    assert_eq!(run("1", "0"), baseline);
+    assert_eq!(run("0", "1"), baseline);
+    drop(g);
+    std::fs::remove_file(path).unwrap();
 }

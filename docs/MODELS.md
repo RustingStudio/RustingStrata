@@ -22,6 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | greedy only | text only, no tools |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -31,7 +32,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, NemoChonk Nano and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 
@@ -174,6 +175,61 @@ rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 
 Quality: same top token as llama.cpp at 45, 46, 44 and 46 of 48 steps after prompts of 2k, 3.8k, 16k and 32k tokens.
 Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
+
+## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB)
+
+A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
+experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4, which has no Vulkan kernels yet,
+so only the IQ2_M and Q4_K_M files were run.
+
+```bash
+rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
+```
+
+- Text only. There is no vision, no MTP head and no tool calling: a request with `tools` or a `tool` message is
+  refused.
+- Decoding is greedy. The text between `[THINK]` and `[/THINK]` arrives as `reasoning_content`, the rest as `content`.
+- `reasoning_effort` takes `low`, `high` or `max` (the chat template's levels). Any other value, and no value, is
+  `low`; `--think` in `chat` asks for `high`. Thinking cannot be switched off.
+- The model card says it was trained on sequences of 2048 tokens. Longer prompts run, but their quality is not
+  measured here.
+- The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
+  every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
+  an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
+  cache and the thinking.
+- Vulkan was run; CUDA and HIP were not.
+
+How it runs on the GPU:
+
+- A prompt chunk (48 tokens or more) runs the projections and all routed experts on the GPU, the experts that are not
+  in VRAM streamed up in groups. The recurrent core and the attention of a chunk run on the CPU.
+- A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
+  round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
+  and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
+  a longer context reads the caches back and decodes through the host path.
+- The expert cache follows the text: the most used expert that missed takes the slots of a less used one, at most one
+  a layer a token. With a 14 GB budget a decode token had 57% of its experts in VRAM, against 24% without it.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
+| `STRATA_NEMO_CHUNK` | `256` | Prompt chunk in tokens |
+| `STRATA_NEMO_GPU_MOE_MIN` | `48` | Chunks of at least this many tokens run their experts on the GPU |
+| `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
+| `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
+| `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
+| `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
+
+Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, a prompt of 512 tokens and 256 generated: with an 11 GB
+expert budget prefill is 47 tokens/s and decode 19.3 tokens/s; with 14 GB prefill is 52 and decode 21. The prompt is
+the slow part: the experts of a chunk stream through PCIe once a chunk. These are RustingStrata numbers only; the
+model has not been measured against llama.cpp yet.
+
+Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
+random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
+projection-only one included, because the GPU GEMVs quantize their activations to 8 bits. `STRATA_NEMO_CHECK_GDP=1` and
+`STRATA_NEMO_CHECK_DEV=1` run each recurrent layer, and each decode token, on the host path as well and print the
+difference; `tests/nemochonk_dev.rs` checks the stream, K/V and attention kernels against host code.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 
@@ -322,6 +378,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 
 | Name | What it does |
 |---|---|
+| `STRATA_NEMO_CHUNK` | Prompt chunk in tokens for NemoChonk Nano, default 256 |
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token |
