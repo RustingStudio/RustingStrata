@@ -344,6 +344,10 @@ struct State {
     twait: u64,
     /// `tval` after the last `beside`: the compute submit after the next `beside` waits for it.
     tlag: u64,
+    /// `tval` after the last `copy_beside` or `copy_independent` (independent of `beside`'s lag-1 `tlag`).
+    copy_tval: u64,
+    /// `cval` value recorded by `copy_waits` / `copy_beside` for the next `copy_independent` transfer.
+    copy_bwait: u64,
     pipes: HashMap<(&'static str, Vec<u32>), vk::Pipeline>,
     fence: vk::Fence,
     staging: (vk::Buffer, vk::DeviceMemory),
@@ -658,7 +662,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, copy_tval: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -733,6 +737,29 @@ impl Vk {
         self.sync()?;
         Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
     }
+}
+
+// Compute submission for handoff kicks, adapted from Andrey Svininykh's
+// https://github.com/RustingStudio/RustingStrata/pull/472 (6354065e).
+// Only submitted signals are safe to wait on during recovery.
+fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
+    let next = *value + 1;
+    submit(next)?;
+    *value = next;
+    Ok(())
+}
+
+#[test]
+fn failed_submit_preserves_last_waitable_signal() {
+    let mut value = 7;
+    let result = submit_signal(&mut value, |signal| {
+        assert_eq!(signal, 8);
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    });
+    assert!(result.is_err());
+    assert_eq!(value, 7);
+    submit_signal(&mut value, |signal| { assert_eq!(signal, 8); Ok(()) }).unwrap();
+    assert_eq!(value, 8);
 }
 
 impl Inner {
@@ -853,19 +880,33 @@ impl Inner {
         Ok(())
     }
 
+    /// Wait on the compute timeline semaphore without locking `State` (Vulkan `vkWaitSemaphores` is thread-safe).
+    fn wait_signal(&self, val: u64) -> anyhow::Result<()> {
+        if val == 0 { return Ok(()); }
+        unsafe {
+            self.dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[val]),
+                u64::MAX,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Submit the open command buffer, then `graph`; with `wait`, wait for all submitted work.
     fn submit(&self, st: &mut State, graph: Option<vk::CommandBuffer>, wait: bool) -> anyhow::Result<()> {
         self.enqueue_cb(st, graph)?;
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
-        st.cval += 1;
-        let (wv, sv, ws, ss, wst) = ([st.twait], [st.cval], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
-        let n = (st.twait > 0) as usize;
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(self.queue, &[si], fence) }?;
+        let wait_value = st.twait;
+        submit_signal(&mut st.cval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([wait_value], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
+            let n = (wait_value > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(self.queue, &[si], fence) }
+        })?;
         st.twait = 0;
         st.busy = true;
         if wait {
@@ -897,6 +938,10 @@ impl Inner {
                 }
                 st.tring.clear();
                 st.cstaged = false;
+                st.tlag = 0;
+                st.copy_tval = 0;
+                st.copy_bwait = 0;
+                st.bwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
                 let mut t = vec![0u64; 2 * names.len()];
@@ -944,16 +989,18 @@ impl Inner {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
         unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
-        st.tval += 1;
-        let (a, b, v) = (st.tstart, st.staged, st.tval);
-        st.tring.push_back((a, b, v));
         st.tbytes = 0;
-        let (wv, sv, ws, ss, wst) = ([st.bwait], [st.tval], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-        let cs = [c];
-        let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        let wait_value = st.bwait;
+        submit_signal(&mut st.tval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([wait_value], [signal], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
+            let n = (wait_value > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let cs = [c];
+            let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }
+        })?;
+        st.tring.push_back((st.tstart, st.staged, st.tval));
         st.busy = true;
         Ok(())
     }
@@ -1337,8 +1384,9 @@ impl Backend for Vk {
         let mut st = self.0.st();
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
-        // submit (a graph replay or a flush) carries it.
-        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() {
+        // submit (a graph replay or a flush) carries it. Inside `beside`/`copy_beside`/`copy_independent` with a
+        // transfer queue (`st.beside`), route even small copies through `tcur` so `tsem` orders them accurately.
+        if !src.is_empty() && src.len() <= 65536 && src.len() % 4 == 0 && st.rec.is_none() && !st.beside {
             let (b, o) = st.find(dst.addr() + off as u64, src.len())?;
             if o % 4 == 0 {
                 let cb = self.0.open_cb(&mut st)?;
@@ -1379,6 +1427,11 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            // Synchronize prior GPU reads/writes before reusing destination/staging buffers;
+            // architecturally inspired by `https://github.com/simplexai-labs/PolyStrata/pull/665`
+            // (commit `0d3c132e`, authored by Shoudi Zheng, submitted/rebased by `@oldwinter53`),
+            // with no PolyStrata source code reused.
+            if !st.batch { self.0.barrier(cb, false); }
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
@@ -1519,11 +1572,91 @@ impl Backend for Vk {
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
     }
+    // Timeline-semaphore completion signal for explicit Vulkan handoff: orders host mailbox reads
+    // after `moe_route` + its `COMPUTE_SHADER -> HOST_READ` barrier under the Vulkan memory model
+    // (conceptual reference: Khronos SYCL host/device interaction; Siju Samuel, arXiv:2612.10247).
+    fn kick_signal(&self) -> anyhow::Result<u64> {
+        let mut st = self.0.st();
+        if st.rec.is_some() || st.batch || st.beside { return Ok(0); }
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval)
+    }
+    fn signal_waiter(&self) -> Option<Arc<dyn Fn(u64) -> anyhow::Result<()> + Send + Sync>> {
+        let inner = Arc::clone(&self.0);
+        Some(Arc::new(move |val| inner.wait_signal(val)))
+    }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }
         let mut st = self.0.st();
-        st.twait = st.tval;
+        st.twait = st.twait.max(st.tval);
         st.tlag = 0;
+        Ok(())
+    }
+    fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() }
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        if self.0.tq.is_some() {
+            crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+        } else {
+            crate::backend::AsyncCopyCapability::SingleQueueGpuAsync
+        }
+    }
+    fn main_mark(&self) -> anyhow::Result<usize> {
+        if self.0.tq.is_none() { return Ok(0); }
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch, "main_mark inside a graph or batch");
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval as usize)
+    }
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        st.copy_bwait = st.copy_bwait.max(main_mark as u64);
+        Ok(())
+    }
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return f(); }
+        {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
+            self.0.submit(&mut st, None, false)?;
+            st.copy_bwait = st.copy_bwait.max(st.cval);
+        }
+        self.copy_independent(f)
+    }
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return f(); }
+        let (prev, prev_tval) = {
+            let mut st = self.0.st();
+            ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
+            st.bwait = std::mem::take(&mut st.copy_bwait);
+            (std::mem::replace(&mut st.beside, true), st.tval)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
+        }
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
+        let mut st = self.0.st();
+        let tsub = self.0.tsubmit(&mut st);
+        st.bwait = 0;
+        if st.tval > prev_tval {
+            st.copy_tval = st.copy_tval.max(st.tval);
+        }
+        r?;
+        tsub
+    }
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if self.0.tq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        let tv = std::mem::take(&mut st.copy_tval);
+        if tv > 0 {
+            // Submit any already-recorded compute first so only ops queued AFTER copy_join depend on `tv`.
+            self.0.submit(&mut st, None, false)?;
+            st.twait = st.twait.max(tv);
+        }
         Ok(())
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1564,6 +1697,7 @@ impl Backend for Vk {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
     /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
@@ -2059,7 +2193,15 @@ impl Backend for Vk {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
+        self.run("moe_route", topk_spec(n), [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])?;
+        if mb != 0 {
+            let mut st = self.0.st();
+            if st.rec.is_none() {
+                let cb = self.0.open_cb(&mut st)?;
+                self.0.barrier(cb, true);
+            }
+        }
+        Ok(())
     }
     fn moe_prefetch_supported(&self) -> bool { !self.0.gfx11 && !self.0.igpu }
     fn moe_combine(&self, x: u64, ye: u64, w: u64, k: usize, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, slots: u64, n: usize, t: usize) -> anyhow::Result<()> {

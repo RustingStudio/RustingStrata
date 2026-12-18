@@ -75,6 +75,8 @@ pub struct Gpu {
     beside: std::sync::atomic::AtomicBool,
     /// The mark of the last `beside`'s copies on `side`; the next `beside` makes the main queue wait on it.
     beside_lag: Mutex<Option<usize>>,
+    /// The mark of the last `copy_beside` or `copy_independent` on `side` (independent of `beside_lag`).
+    copy_mark: Mutex<Option<usize>>,
     /// The loaded kernels: `fns` point into it.
     module: ffi::Module,
     fns: HashMap<String, ffi::Func>,
@@ -596,7 +598,7 @@ impl Gpu {
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), copy_mark: Default::default(), module, fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, margin: Default::default(), freed: Default::default(), sms, mla_wmma, idx_wmma, am: am_buf, qsel,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
                  q8: Mutex::new((q8, None)), q8_gate: Mutex::new((q8_gate, None)) })
     }
@@ -647,6 +649,16 @@ impl Gpu {
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
     }
 
+    fn on_side(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
+        }
+        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let _off = Off(&self.beside, prev);
+        f()
+    }
+
     /// Record the point `stream` has reached in the next mark event, and return the slot it went to.
     ///
     /// The 64 events are a ring, so a mark held across 64 later marks refers to a later point by the time it is
@@ -666,13 +678,22 @@ impl Gpu {
         self.use_dev();
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
-        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging). Only bypass the ring when
+        // `src` lies wholly inside a registered range or wholly outside every one (a straddling slice can be rejected
+        // by hipMemcpyAsync; see PR #339).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        let pins = self.pinned.read().unwrap();
+        let (fully_in, touches) = (
+            pins.iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b),
+            pins.iter().any(|&(a, b, _, _)| s0 < b && a < s1),
+        );
+        if fully_in || (src.len() < RING_MIN && !touches) {
+            drop(pins);
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
         }
+        drop(pins);
         let mut g = self.staging.lock().unwrap();
         for (i, c) in src.chunks(RING).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
@@ -1408,15 +1429,8 @@ impl Backend for Gpu {
     /// only, so this step's copies hide behind the next step's kernels. Main's 64-slot mark ring is enough: the lag is
     /// waited on at the next `beside`, one mark later, and a wait on a wrapped slot over-synchronises, which is safe.
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let start = self.mark(self.stream)?;
-        self.wait_mark(self.side, start)?;
-        struct Off<'a>(&'a std::sync::atomic::AtomicBool, bool);
-        impl Drop for Off<'_> {
-            fn drop(&mut self) { self.0.store(self.1, std::sync::atomic::Ordering::Relaxed) }
-        }
-        let prev = self.beside.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let _off = Off(&self.beside, prev);
-        let r = f();
+        self.side_waits(self.main_mark()?)?;
+        let r = self.on_side(f);
         let m = self.mark(self.side)?;
         // Only the previous beside's copies: waiting on this one would put the kernels behind them.
         if let Some(p) = self.beside_lag.lock().unwrap().replace(m) { self.wait_mark(self.stream, p)?; }
@@ -1428,6 +1442,35 @@ impl Backend for Gpu {
         self.beside_lag.lock().unwrap().take();
         let m = self.mark(self.side)?;
         self.wait_mark(self.stream, m)
+    }
+
+    fn copy_beside_overlaps(&self) -> bool { true }
+
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
+    fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.side_waits(self.main_mark()?)?;
+        self.copy_independent(f)
+    }
+
+    fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let r = self.on_side(f);
+        let m = self.mark(self.side)?;
+        *self.copy_mark.lock().unwrap() = Some(m);
+        r
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        self.wait_mark(self.side, main_mark)
+    }
+
+    fn copy_join(&self) -> anyhow::Result<()> {
+        if let Some(m) = self.copy_mark.lock().unwrap().take() {
+            self.wait_mark(self.stream, m)?;
+        }
+        Ok(())
     }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
@@ -2222,6 +2265,7 @@ impl Backend for Gpu {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
     fn moe_prefetch_supported(&self) -> bool { false }
 
     fn dense_prefetch_supported(&self) -> bool { self.arch.starts_with("gfx12") }
