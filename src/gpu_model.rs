@@ -1986,7 +1986,7 @@ impl<'a> GpuModel<'a> {
         let (free1, total1) = gpu.mem_info()?;
         if let Some(b) = &stream_budget {
             let res = stream_resident.unwrap_or(c.n_layer);
-            dense_stream::check_vram_budget(free1, total1, b.post_load_reserve()?, ctx, chunk.min(ctx), res, c.n_layer, "loaded")?;
+            dense_stream::check_vram_budget(free1, total1, b.post_load_reserve(!saved.is_empty())?, ctx, chunk.min(ctx), res, c.n_layer, "loaded")?;
         }
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -2021,6 +2021,12 @@ impl<'a> GpuModel<'a> {
                 // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
                 None => {
                     let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
+                    // Keep the stream's outstanding state and scratch out of the automatic pool budget.
+                    // The regular placement path below already covers scratch with a floor or WDDM reserve.
+                    let free1 = match stream_budget.as_ref().filter(|_| dense_stream.is_some()) {
+                        Some(b) => free1.saturating_sub(b.pending_bytes(!saved.is_empty(), floor_on || wddm_reserve)?),
+                        None => free1,
+                    };
                     let slack = std::env::var("STRATA_WDDM_SLACK_MB")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
