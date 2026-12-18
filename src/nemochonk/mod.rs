@@ -3,7 +3,8 @@
 //! token) and attention layers (16 query heads, one K/V head, no positions) that attend the keys of a lightning
 //! indexer; a dense squared-ReLU FFN or a latent MoE (512 experts in a 768-wide latent space, sigmoid routing, one
 //! shared expert).
-//! CPU forward that mirrors llama.cpp PR #35028 `src/models/nemochonk.cpp`.
+//! The forward mirrors llama.cpp PR #35028 `src/models/nemochonk.cpp`: on the CPU for a prompt chunk (`forward.rs`), and for
+//! one decode token on the GPU with the streams, the recurrent and attention layers resident (`dev.rs`).
 pub mod chat;
 mod dev;
 pub mod forward;

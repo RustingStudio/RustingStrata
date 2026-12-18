@@ -2,7 +2,9 @@
 //! (`STRATA_DS_DUMP=dir` writes `l_out-N.f32` and friends in llama.cpp's layout, so they diff against
 //! `llama-eval-callback` dumps). The pass is layer-major over a chunk of tokens: a weight row is read once for all of
 //! them, and a routed expert once for every token that picked it.
-//! ponytail: CPU only; the K/V and indexer caches are f32 values rounded to f16, like llama.cpp's f16 cache.
+//! The host path runs the prompt chunks (the projections and the experts that fit in VRAM on the GPU, the recurrent core and
+//! the attention on the CPU); `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
+//! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
