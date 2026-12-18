@@ -212,12 +212,12 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
-pub(super) const QSA_POOL: usize = 4;
-pub(super) const QSA_D: usize = 128;
-pub(super) const QSA_H: usize = 4;
-pub(super) const QSA_RING: usize = 32 * QSA_D;
+const QSA_POOL: usize = 4;
+const QSA_D: usize = 128;
+const QSA_H: usize = 4;
+const QSA_RING: usize = 32 * QSA_D;
 /// Query rows per `qsa_select` launch in prefill (score rows).
-pub(super) const QSA_ROWS: usize = 64;
+const QSA_ROWS: usize = 64;
 /// CUDA, HIP and Vulkan can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
 /// backend without a compatible gather implementation stays on the masked/tile path. HIP retains its existing
 /// `STRATA_QSA_GATHER` policy and default. CUDA is experimental and opt-in through `STRATA_CUDA_QSA_GATHER`; unset
@@ -236,7 +236,7 @@ enum Ffn {
 }
 
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
-pub(super) const HC_CNT: usize = 64;
+const HC_CNT: usize = 64;
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }

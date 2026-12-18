@@ -3866,22 +3866,22 @@ mod tests {
             );
         }
 
-        let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
-        let budget = compute_budget_for_layout(&m, &mock, 64, 16, 0, WeightStreamConfig::async_double(), &layout).unwrap();
-        // Verify output_hc_* bytes are included in resident_weights (without output_norm.weight).
+        // Exercise the first streamed layer at both boundaries and the all-resident
+        // budget path. This fixture deliberately has no output_norm.weight.
         let expected_output_hc = (embed + d * hc_rank + hc_rank * d) * 4;
-        assert!(budget.resident_weights >= expected_output_hc);
-        let _gm = GpuModel::load_with_stream_config(
-            &m,
-            Box::new(mock),
-            64,
-            16,
-            0,
-            0,
-            1,
-            WeightStreamConfig::async_double(),
-            None,
-        )
-        .unwrap();
+        let cfg = WeightStreamConfig::async_double();
+        for res in 0..=m.cfg.n_layer {
+            let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
+            let budget = compute_budget(&m, &mock, 64, 16, res, 0, cfg).unwrap();
+            if res == 0 {
+                assert_eq!(budget.resident_weights, expected_output_hc);
+            }
+            assert_eq!(budget.lm_head, embed * vocab * 4);
+            assert_eq!(budget.staging == 0, res == m.cfg.n_layer);
+            let gm = GpuModel::load_with_stream_config(
+                &m, Box::new(mock), 64, 16, 0, 0, res, cfg, None,
+            ).unwrap();
+            assert_eq!(gm.stream_stats().is_some(), res < m.cfg.n_layer);
+        }
     }
 }
