@@ -1295,16 +1295,20 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 /// mem_info_vram_used`, every process's residency counted — the figure nvtop shows. The budget API cannot answer
 /// that: both its fields are process-relative, and once this process's own allocations dominate a heap they hide
 /// the device's occupancy entirely — `budget - usage` collapses to the heap's remainder whatever the device holds.
-/// None without a matching sysfs card; the budget query then stays as fallback. `root` is the sysfs directory
-/// scanned; tests point it at a fixture.
+/// None unless exactly one card matches: with two identical cards nothing portable says which one this device is,
+/// and the budget query is then the safer fallback. `root` is the sysfs directory scanned; tests point it at a fixture.
 fn drm_free(vendor: u32, device: u32, root: &std::path::Path) -> Option<usize> {
     let hex = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
     let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
-    std::fs::read_dir(root).ok()?.flatten().find_map(|e| {
+    let mut found = None;
+    for e in std::fs::read_dir(root).ok()?.flatten() {
         let dev = e.path().join("device");
-        if hex(dev.join("vendor")) != Some(vendor) || hex(dev.join("device")) != Some(device) { return None }
-        Some(dec(dev.join("mem_info_vram_total"))?.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
-    })
+        if hex(dev.join("vendor")) != Some(vendor) || hex(dev.join("device")) != Some(device) { continue }
+        let (Some(t), Some(u)) = (dec(dev.join("mem_info_vram_total")), dec(dev.join("mem_info_vram_used"))) else { continue };
+        if found.is_some() { return None }
+        found = Some(t.saturating_sub(u));
+    }
+    found
 }
 
 #[allow(unused_variables)]
@@ -1472,10 +1476,9 @@ impl Backend for Vk {
         let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
         let add_freed = if crate::backend::margin_floor() { self.0.freed.sum_at(std::time::Instant::now()) } else { 0 };
         // The iGPU's sysfs figure is the BIOS carve-out, not its free space (that is GTT), so it keeps the budget path.
-        let drv_free = if self.0.igpu { None } else { drm_free(self.0.pci.0, self.0.pci.1, std::path::Path::new("/sys/class/drm")) };
         let free = if !self.0.budget {
             total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
-        } else if let Some(f) = drv_free {
+        } else if let Some(f) = if self.0.igpu { None } else { drm_free(self.0.pci.0, self.0.pci.1, std::path::Path::new("/sys/class/drm")) } {
             f.saturating_add(add_freed)
         } else {
             let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -2251,6 +2254,14 @@ mod tests {
         assert_eq!(drm_free(0x1002, 0x66a0, &root), Some(34342961152 - 26446422016));
         assert_eq!(drm_free(0x1002, 0x4680, &root), None, "no card carries both IDs");
         assert_eq!(drm_free(0x9999, 0x66a0, &root), None, "no such card");
+        // A second card with the same IDs and counters: nothing says which one the device is — no guess.
+        let twin = root.join("card4").join("device");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(twin.join("device"), "0x66a0\n").unwrap();
+        std::fs::write(twin.join("mem_info_vram_total"), "34342961152\n").unwrap();
+        std::fs::write(twin.join("mem_info_vram_used"), "10000000000\n").unwrap();
+        assert_eq!(drm_free(0x1002, 0x66a0, &root), None, "two identical cards: ambiguous");
         let _ = std::fs::remove_dir_all(&root);
     }
 
