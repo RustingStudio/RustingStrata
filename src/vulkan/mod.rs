@@ -1295,15 +1295,21 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 /// mem_info_vram_used`, every process's residency counted — the figure nvtop shows. The budget API cannot answer
 /// that: both its fields are process-relative, and once this process's own allocations dominate a heap they hide
 /// the device's occupancy entirely — `budget - usage` collapses to the heap's remainder whatever the device holds.
-/// None unless exactly one card matches: with two identical cards nothing portable says which one this device is,
+/// None unless exactly one card matches: one card is several entries (`cardN`, `renderDn`, connectors) over the
+/// same PCI directory and counts once; two identical cards cannot be told apart (Vulkan exposes no PCI address),
 /// and the budget query is then the safer fallback. `root` is the sysfs directory scanned; tests point it at a fixture.
 fn drm_free(vendor: u32, device: u32, root: &std::path::Path) -> Option<usize> {
     let hex = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
     let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
     let mut found = None;
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
     for e in std::fs::read_dir(root).ok()?.flatten() {
         let dev = e.path().join("device");
         if hex(dev.join("vendor")) != Some(vendor) || hex(dev.join("device")) != Some(device) { continue }
+        if let Ok(pci) = std::fs::canonicalize(&dev) {
+            if seen.contains(&pci) { continue }
+            seen.push(pci);
+        }
         let (Some(t), Some(u)) = (dec(dev.join("mem_info_vram_total")), dec(dev.join("mem_info_vram_used"))) else { continue };
         if found.is_some() { return None }
         found = Some(t.saturating_sub(u));
@@ -2246,6 +2252,13 @@ mod tests {
         let matched = root.join("card2").join("device");
         std::fs::write(matched.join("mem_info_vram_total"), "34342961152\n").unwrap();
         std::fs::write(matched.join("mem_info_vram_used"), "26446422016\n").unwrap();
+        // The render node of the same card: its device/ is a symlink to the same PCI directory.
+        #[cfg(unix)]
+        {
+            let rn = root.join("renderD129").join("device");
+            std::fs::create_dir_all(rn.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(matched, rn).unwrap();
+        }
         // The same IDs on a card with no counters: found first or not, it must not spoil the match.
         let bare = root.join("card3").join("device");
         std::fs::create_dir_all(&bare).unwrap();
