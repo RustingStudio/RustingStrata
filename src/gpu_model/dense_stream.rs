@@ -1908,6 +1908,7 @@ mod tests {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum MockEvent {
+        Zero(u64, usize),
         PinHostRw { addr: usize, len: usize },
         UnpinHost { addr: usize, len: usize },
         CopyWaits(usize),
@@ -2071,7 +2072,8 @@ mod tests {
             anyhow::ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod oob");
             Ok(())
         }
-        fn memset(&self, _dst: &Buf) -> anyhow::Result<()> {
+        fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+            self.0.record(MockEvent::Zero(dst.addr(), dst.len()));
             Ok(())
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
@@ -3884,10 +3886,28 @@ mod tests {
             }
             assert_eq!(budget.lm_head, embed * vocab * 4);
             assert_eq!(budget.staging == 0, res == m.cfg.n_layer);
-            let gm = GpuModel::load_with_stream_config(
+            let probe = mock.0.clone();
+            let mut gm = GpuModel::load_with_stream_config(
                 &m, Box::new(mock), 64, 16, 0, 0, res, cfg, None,
             ).unwrap();
             assert_eq!(gm.stream_stats().is_some(), res < m.cfg.n_layer);
+            if res < m.cfg.n_layer {
+                let mo = gm.bufs["mo"].addr();
+                gm.stream.as_ref().unwrap().fault.set(Some(StreamFault::BetweenLayers(0)));
+                assert!(gm.stream_operation(|model| {
+                    // Model the point after combine, before the next HC read.
+                    model.hc_defer.set(true);
+                    model.hc_pend.set(mo);
+                    model.inject_stream_fault(StreamFault::BetweenLayers(0))
+                }).is_err());
+                probe.take_events();
+                gm.reset().unwrap();
+                assert_eq!(gm.hc_pend.get(), 0);
+                assert!(!gm.hc_defer.get());
+                let events = probe.take_events();
+                assert!(events.contains(&MockEvent::Zero(mo, gm.bufs["mo"].len())));
+                assert!(events.iter().any(|e| matches!(e, MockEvent::Zero(addr, n) if *addr != mo && *n == 4 * 16 * embed)));
+            }
         }
     }
 }

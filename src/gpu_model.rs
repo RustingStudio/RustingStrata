@@ -2440,6 +2440,13 @@ impl<'a> GpuModel<'a> {
             }
         }
         let r = self.reset_inner().and_then(|()| {
+            if self.m.cfg.hc_n > 0 && self.stream.as_ref().is_some_and(|s| s.health == StreamHealth::ResetRequired) {
+                // A failed forward may have skipped the deferred write that clears mo.
+                self.hc_pend.set(0);
+                self.hc_defer.set(false);
+                self.gpu.memset(&self.bufs["mo"])?;
+                if let Some(pf) = &self.pf { pf.clear_hc_output(&*self.gpu)?; }
+            }
             if self.stream.is_some() {
                 self.gpu.copy_join()?;
                 self.gpu.sync_freed()?;
