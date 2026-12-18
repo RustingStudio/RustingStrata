@@ -510,8 +510,15 @@ impl Vk {
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
-        let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).context("no compute queue")? as u32;
+        // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
+        // prefill dispatch there holds the compositor's frames back. STRATA_VK_GFX_QUEUE=1 takes the first family
+        // with compute, the graphics one on AMD, as before.
+        let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let compute = |q: &vk::QueueFamilyProperties| q.queue_flags.contains(vk::QueueFlags::COMPUTE);
+        let qf = qfp.iter().position(|q| compute(q) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .filter(|_| std::env::var_os("STRATA_VK_GFX_QUEUE").is_none())
+            .or_else(|| qfp.iter().position(compute)).context("no compute queue")? as u32;
+        crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
         let has = |n: &std::ffi::CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
         let budget = has(ash::ext::memory_budget::NAME);
