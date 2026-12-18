@@ -1020,7 +1020,7 @@ pub(crate) mod dev {
         }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
-        fn part_of(&self, m: &Mat) -> Option<usize> {
+        pub(crate) fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
             Some(if i == STAGED { 0 } else { gpu_of(i) })
         }
@@ -1259,6 +1259,7 @@ pub(crate) mod dev {
         /// or the chunk does not fit the scratch buffers.
         pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
             use crate::backend::GEMM_BM;
+            let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
             if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
@@ -1291,7 +1292,10 @@ pub(crate) mod dev {
             let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
-            let b = p.be.alloc(4 * (nt * nl + np * (nf + nl))).ok()?;
+            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses.
+            let need = 4 * (nt * nl + np * (nf + nl));
+            let (b, _) = sections(p, &[need])?;
+            p.be.put(&vec![0f32; need / 4], &b, 0).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
             p.be.put(x, xd, 0).ok()?;
@@ -1299,13 +1303,19 @@ pub(crate) mod dev {
             p.be.put(&xrow, &p.y, ints).ok()?;
             p.be.put(&wts, &p.y, ints + np).ok()?;
             p.be.put(&inv, &p.y, ints + np + nt * k).ok()?;
+            let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
             p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
             p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
             p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+            let t2 = std::time::Instant::now();
             trip();
             let y = p.be.get(&b, 0, nt * nl).ok()?;
+            let t3 = std::time::Instant::now();
+            RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             drop(owned);
             Some(y)
         }
@@ -1329,34 +1339,67 @@ pub(crate) mod dev {
             trip();
             Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
         }
-        /// One token through a NemoChonk recurrent layer in one round trip: the six projections `ms` = q, k, v, alpha, beta,
-        /// gate of `x` (the normed block input), the conv, the delta-net core with the gate and the norm, then the output
-        /// projection `o`. Returns `o`'s rows. None unless all seven matrices are in VRAM on the first GPU.
+        /// NemoChonk's MoE input of one token in one round trip: the router logits `gate` and the latent `lat` of `xr`, then the
+        /// shared expert on `xc` (its up `up_sh`, the clamped squared ReLU, its down `down_sh`). Returns (logits, latent, shared
+        /// down rows). None unless the four matrices are in VRAM on the first GPU.
+        pub fn nemo_moe_in(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: &[f32], xc: &[f32], lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ng, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if xr.len() + xc.len() > p.x.len() / 4 || ng + nl + nu + nd > p.y.len() / 4 { return None; }
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            p.be.put(xr, &p.x, 0).ok()?;
+            p.be.put(xc, &p.x, xr.len()).ok()?;
+            let (xa, ya) = (p.x.addr(), p.y.addr());
+            let y = |i: usize| ya + 4 * i as u64;
+            p.be.gemv(&ts[0], xa, y(0)).ok()?;
+            p.be.gemv(&ts[1], xa, y(ng)).ok()?;
+            p.be.gemv(&ts[2], xa + 4 * xr.len() as u64, y(ng + nl)).ok()?;
+            p.be.relu_sqr(y(ng + nl), nu, lim).ok()?;
+            p.be.gemv(&ts[3], y(ng + nl), y(ng + nl + nu)).ok()?;
+            trip();
+            let mut v = p.be.get(&p.y, 0, ng + nl + nu + nd).ok()?;
+            drop(owned);
+            let shared = v.split_off(ng + nl + nu)[..].to_vec();
+            v.truncate(ng + nl);
+            let latent = v.split_off(ng);
+            Some((v, latent, shared))
+        }
+        /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let (xa, ya) = (g.work.addr(), g.work.addr() + 4 * (x.len() + 2 * h * (dk + r * (dk + dv)) + h + r * h + h * dv + h * dv) as u64);
+            if (x.len() + 2 * h * (dk + r * (dk + dv)) + 2 * h * dv + h + r * h + o.rows) * 4 > g.work.len() { return None; }
+            p.be.put(x, &g.work, 0).ok()?;
+            self.nemo_gdp_dev(g, ms, o, xa, ya, x.len(), h, dk, dv, r, eps, conv_eps, dmin)?;
+            trip();
+            p.be.get(&g.work, (ya - xa) as usize / 4, o.rows).ok()
+        }
+        /// A NemoChonk recurrent layer, one token, queued without a readback: the six projections `ms` = q, k, v, alpha,
+        /// beta, gate of the `n_in` floats at device address `x`, the conv, the delta-net core with the gate and the norm,
+        /// then the output projection `o` into `y`. Scratch is the part of `g.work` after its first `n_in` floats. None
+        /// unless all seven matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all])?;
             let ch = h * (dk + r * (dk + dv));
-            // work: x, qkv, conv out, alpha, beta, gate, read, output.
-            let n_in = x.len();
-            let offs = [0, n_in, n_in + ch, n_in + 2 * ch, n_in + 2 * ch + h, n_in + 2 * ch + h + r * h, n_in + 2 * ch + h + r * h + h * dv];
+            // work: (x's place), qkv, conv out, alpha, beta, gate, read, (y's place).
+            let offs = [n_in, n_in + ch, n_in + 2 * ch, n_in + 2 * ch + h, n_in + 2 * ch + h + r * h, n_in + 2 * ch + h + r * h + h * dv];
             let at = |i: usize| g.work.addr() + 4 * offs[i] as u64;
-            let y_len = o.rows;
-            if offs[6] + h * dv + y_len > g.work.len() / 4 { return None; }
-            let (xa, qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6));
-            let ya = rd + 4 * (h * dv) as u64;
-            p.be.put(x, &g.work, 0).ok()?;
+            if offs[5] + h * dv > g.work.len() / 4 { return None; }
+            let (qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5));
             let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
-            for i in 0..6 { p.be.gemv(&ts[i], xa, outs[i]).ok()?; }
+            for i in 0..6 { p.be.gemv(&ts[i], x, outs[i]).ok()?; }
             p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
             p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            p.be.gemv(&ts[6], rd, ya).ok()?;
-            trip();
-            let y = p.be.get(&g.work, offs[6] + h * dv, y_len).ok()?;
+            p.be.gemv(&ts[6], rd, y).ok()?;
             drop(owned);
-            Some(y)
+            Some(())
         }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
@@ -1908,6 +1951,7 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 }
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
+pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];

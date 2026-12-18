@@ -5,6 +5,7 @@
 //! shared expert).
 //! CPU forward that mirrors llama.cpp PR #35028 `src/models/nemochonk.cpp`.
 pub mod chat;
+mod dev;
 pub mod forward;
 
 use crate::gguf::Gguf;
