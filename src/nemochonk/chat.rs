@@ -1,19 +1,21 @@
 //! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them.
-//! The model has no tool calling and no vision; a request with either is refused.
+//! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
 use super::forward::NemoModel;
-use crate::{chat::Msg, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
-use anyhow::{Result, bail, ensure};
+use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
+use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, Write};
 
 const THINK: &str = "[THINK]";
 const THINK_END: &str = "[/THINK]";
 const EOS_TEXT: &str = "</s>";
+const CALLS: &str = "[TOOL_CALLS]";
+const ARGS: &str = "[ARGS]";
 
 pub use crate::deepseek::chat::gpu_defaults;
 
-/// The levels the template knows. Anything else (including "none" and "medium") is what it falls back to: low.
+/// The levels the template knows; it raises on any other (`effort` maps the API's levels onto these).
 pub const EFFORTS: [&str; 3] = ["low", "high", "max"];
 
 /// The template's `reasoning_effort` (low, high or max; default high) for a request's thinking switch and effort: the
@@ -34,43 +36,96 @@ pub fn effort(think: Option<bool>, requested: Option<&str>) -> &'static str {
     }
 }
 
-/// What the GGUF's chat template renders (it has no generation prompt: the model answers after `[/INST]`). The
-/// template raises on a role other than user, assistant and a leading system message; so does this.
-pub fn render(msgs: &[Msg], effort: &str) -> Result<String> {
-    let effort = EFFORTS.iter().find(|&&e| e == effort).unwrap_or(&"low");
-    let mut s = String::from("<s>");
-    let rest = match msgs.first() {
-        Some(m) if m.role == "system" => { s += &format!("[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]", m.content); &msgs[1..] }
-        _ => msgs,
-    };
-    s += &settings(effort);
-    for m in msgs {
-        ensure!(m.calls.is_empty() && m.images.is_empty(), "tool calls and images are not supported for nemochonk");
+/// Jinja's `tojson` as llama.cpp and jinja2 print it for this template: `", "` and `": "`, non-ASCII kept, numbers
+/// as written (`Json::dump` prints floats as `%g`, which would change call arguments the model wrote).
+fn dump(j: &Json) -> String {
+    match j {
+        Json::Num(n) => n.to_string(),
+        Json::Arr(a) => format!("[{}]", a.iter().map(dump).collect::<Vec<_>>().join(", ")),
+        Json::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", serde_json::to_string(k).unwrap(), dump(v))).collect::<Vec<_>>().join(", ")),
+        j => j.dump(),
     }
-    for m in rest {
+}
+
+/// The GGUF's chat template as llama.cpp renders it (its Ministral 3 handler: a message's `reasoning_content` becomes a
+/// thinking block before its text), BOS included; it has no generation prompt: the reply follows `[/INST]` or
+/// `[/TOOL_RESULTS]` directly. An assistant message last is a start of the reply the model continues (llama.cpp's
+/// continuation: its thinking block, empty or not, then its text, no `</s>`; with reasoning and no text the thinking
+/// block stays open, so the model goes on reasoning). Content given as parts is joined without a separator, as the
+/// template loops over them. An effort the template does not know, a system message after the first and images are
+/// refused, as the template raises on them.
+// ponytail: the template's role-alternation check is not enforced.
+pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
+    ensure!(EFFORTS.contains(&effort), "reasoning_effort should be one of low, high, max, got {effort:?}");
+    let text = msg_text;
+    let think = |m: &Msg| m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
+    ensure!(msgs.iter().all(|m| m.images.is_empty()), "images are not supported for nemochonk");
+    let mut s = String::from("<s>");
+    let sys = msgs.first().filter(|m| m.role == "system");
+    if let Some(m) = sys { s += &format!("[SYSTEM_PROMPT]{}{}[/SYSTEM_PROMPT]", think(m), text(m)); }
+    if !tools.is_empty() { s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", dump(&Json::Arr(tools.to_vec()))); }
+    s += &settings(effort);
+    let rest = &msgs[sys.is_some() as usize..];
+    for (i, m) in rest.iter().enumerate() {
         match m.role.as_str() {
-            "user" => s += &format!("[INST]{}[/INST]", m.content),
-            "assistant" => s += &format!("{}{EOS_TEXT}", m.content),
-            role => bail!("expected text messages with user, assistant or initial system role, got {role:?}"),
+            "user" => s += &format!("[INST]{}[/INST]", text(m)),
+            "assistant" if i + 1 == rest.len() && m.calls.is_empty() => {
+                let r = m.reasoning.as_deref().unwrap_or("");
+                s += &if continues_thinking(msgs) { format!("{THINK}{r}") } else { format!("{THINK}{r}{THINK_END}{}", text(m)) };
+            }
+            "assistant" => {
+                ensure!(!text(m).is_empty() || m.reasoning.as_deref().is_some_and(|r| !r.is_empty()) || !m.calls.is_empty(),
+                    "an assistant message needs content, reasoning or tool calls");
+                s += &think(m);
+                s += &text(m);
+                for c in &m.calls { s += &format!("{CALLS}{}{ARGS}{}", c.name, dump(&c.args)); }
+                s += EOS_TEXT;
+            }
+            "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", text(m)),
+            role => bail!("expected user, assistant, tool or initial system messages, got {role:?}"),
         }
     }
     Ok(s)
 }
 
+/// The calls of a reply, one `name[ARGS]{json}` body each (the text after each `[TOOL_CALLS]` token): (name,
+/// arguments) each. None when a body has no `[ARGS]`, names a tool outside `tools` (all names allowed when empty), or
+/// its arguments are not a JSON object; only the first call when `parallel` is false.
+pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<Vec<(String, String)>> {
+    let known = |n: &str| tools.is_empty() || tools.iter().any(|t| t.get("function").get("name").as_str() == Some(n));
+    let calls: Option<Vec<_>> = bodies.iter().take(if parallel { usize::MAX } else { 1 }).map(|b| {
+        let (name, args) = b.split_once(ARGS)?;
+        let (name, args) = (name.trim(), args.trim());
+        (known(name) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
+    }).collect();
+    calls.filter(|c| !c.is_empty())
+}
+
+/// A message's text as the template sees it: its text parts joined without a separator, else its content.
+fn msg_text(m: &Msg) -> String { m.texts.as_ref().map_or_else(|| m.content.clone(), |t| t.concat()) }
+
+/// The prompt ends inside a thinking block: the last message is the assistant's, with reasoning and no text or calls
+/// (llama.cpp's reasoning continuation).
+pub fn continues_thinking(msgs: &[Msg]) -> bool {
+    msgs.last().is_some_and(|m| m.role == "assistant" && m.calls.is_empty() && m.reasoning.as_deref().is_some_and(|r| !r.is_empty()) && msg_text(m).is_empty())
+}
+
 fn settings(effort: &str) -> String { format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS]") }
 
-/// What a reply token belongs to: the reasoning (`[THINK]` as the reply's first token to `[/THINK]`) or the answer.
+/// What a reply token belongs to: the reasoning (`[THINK]` as the reply's first token to `[/THINK]`), the answer, or
+/// the tool calls (from the first `[TOOL_CALLS]` token on).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Part { Think, Text }
+pub enum Part { Think, Text, Call }
 
 /// Splits reply tokens into parts and text pieces, as llama.cpp's Ministral 3 parser: `[THINK]` as the first token
-/// opens the reasoning, `[/THINK]` closes it; other markers are text. The text of each part is decoded as a whole, so
-/// a piece never ends inside a character. The whitespace right after `[/THINK]` is dropped.
-struct Parts { marks: [Option<u32>; 2], part: Part, buf: Vec<u32>, shown: usize, first: bool, lead: bool }
+/// opens the reasoning, `[/THINK]` closes it, each `[TOOL_CALLS]` token starts a call (an empty piece of the call part;
+/// the call's text follows). Other markers are text. The text of each part is decoded as a whole, so a piece never
+/// ends inside a character. The whitespace right after `[/THINK]` is dropped.
+struct Parts { marks: [Option<u32>; 3], part: Part, buf: Vec<u32>, shown: usize, first: bool, lead: bool }
 
 impl Parts {
     fn new(tok: &Tokenizer) -> Self {
-        Parts { marks: [THINK, THINK_END].map(|t| tok.token_id(t)), part: Part::Text, buf: vec![], shown: 0, first: true, lead: false }
+        Parts { marks: [THINK, THINK_END, CALLS].map(|t| tok.token_id(t)), part: Part::Text, buf: vec![], shown: 0, first: true, lead: false }
     }
 
     /// Takes token `t`; false when `piece` asked to stop.
@@ -79,12 +134,13 @@ impl Parts {
         let to = match self.marks.iter().position(|&m| m == Some(t)) {
             Some(0) if first => Some(Part::Think),
             Some(1) if self.part == Part::Think => Some(Part::Text),
+            Some(2) => Some(Part::Call),
             _ => None,
         };
         if let Some(p) = to {
             (self.part, self.shown, self.lead) = (p, 0, p == Part::Text);
             self.buf.clear();
-            return true;
+            return p != Part::Call || piece(p, "");
         }
         self.buf.push(t);
         let s = tok.decode(&self.buf).unwrap_or_default();
@@ -98,41 +154,89 @@ impl Parts {
     }
 }
 
-/// What `decode` forces on top of sampling: `[/THINK]` once the reasoning has used `budget` tokens (0: no limit).
+/// What `decode` forces on top of sampling: the thinking budget (`[/THINK]` after `budget` reasoning tokens, 0: no
+/// limit), a tool call for `tool_choice` "required" or a named function (`[TOOL_CALLS]`, for a named one also its name
+/// and `[ARGS]`, right after the think block or at once without one, EOS held off until then, and the first call's
+/// arguments held to a JSON object, the function's parameter schema when named), and no tool call for "none"
+/// (`[TOOL_CALLS]` banned).
 #[derive(Default)]
 pub struct Steer {
     budget: usize,
     think_n: usize,
+    call: Option<Vec<u32>>,
+    args: Option<crate::grammar::Constraint>,
+    ban: Option<u32>,
     queue: std::collections::VecDeque<u32>,
-    think_end: Option<u32>,
+    /// [THINK], [/THINK], [ARGS]
+    ids: [Option<u32>; 3],
+    eos: Vec<u32>,
+    /// The prompt ends inside a thinking block (an assistant message last with reasoning and no text): the reply
+    /// starts in the reasoning.
+    pub think_open: bool,
 }
 
 impl Steer {
     pub fn new(tok: &Tokenizer, budget: usize) -> Self {
-        Steer { budget, think_end: tok.token_id(THINK_END), ..Default::default() }
+        Steer { budget, ids: [THINK, THINK_END, ARGS].map(|t| tok.token_id(t)), eos: tok.eos_ids(), ..Default::default() }
     }
 
-    /// `new` with the request's `thinking_budget`, else `budget`.
+    /// `new` with the request's `thinking_budget` (else `budget`) and `tool_choice`.
     pub fn for_request(tok: &Tokenizer, q: &crate::serve::ChatRequest, budget: usize) -> Result<Self> {
-        Ok(Steer::new(tok, q.thinking_budget.unwrap_or(budget)))
+        let mut s = Steer::new(tok, q.thinking_budget.unwrap_or(budget));
+        let calls = tok.token_id(CALLS);
+        if !q.tool_calls || q.tools.is_empty() { s.ban = calls; }
+        if !q.tool_calls || !q.tool_required || q.tools.is_empty() { return Ok(s); }
+        let mut call: Vec<u32> = calls.into_iter().collect();
+        let mut schema = None;
+        if let Some(name) = &q.tool_name {
+            let f = q.tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name.as_str()))
+                .with_context(|| format!("tool_choice names {name:?}, which is not among the tools"))?;
+            call.extend(tok.encode(name)?);
+            call.extend(s.ids[2]);
+            schema = Some(dump(f.get("parameters"))).filter(|p| p.contains("\"properties\""));
+        }
+        let rf = match schema {
+            Some(p) => format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {p}}}}}"#),
+            None => r#"{"type": "json_object"}"#.into(),
+        };
+        let g = crate::grammar::response_format(&serde_json::from_str(&rf)?)?.context("tool arguments grammar")?;
+        s.args = crate::grammar::Constraint::of(&[], Some(std::sync::Arc::new(g)), tok)?;
+        s.call = Some(call);
+        Ok(s)
     }
 
-    /// The token to force next, the reply now in `part`.
-    fn next(&mut self, part: Part) -> Option<u32> {
-        if self.budget > 0 && part == Part::Think && self.think_n >= self.budget && self.queue.is_empty() { self.queue.extend(self.think_end); }
+    /// The token to force at step `i` of the reply, now in `part`; bans what may not come next in `logits`.
+    fn next(&mut self, i: usize, part: Part, logits: &mut [f32]) -> Option<u32> {
+        if let Some(b) = self.ban { logits[b as usize] = f32::NEG_INFINITY; }
+        // A forced call starts the reply unless a think block comes first: the first token is [THINK] or the call's
+        // [TOOL_CALLS], whichever the sampler picks (`took` queues the rest of the call).
+        if i == 0 && !self.think_open && let Some(c) = &self.call && let Some(&first) = c.first() {
+            for (t, l) in logits.iter_mut().enumerate() { if t as u32 != first && Some(t as u32) != self.ids[0] { *l = f32::NEG_INFINITY; } }
+        }
+        if self.call.is_some() { for &e in &self.eos { logits[e as usize] = f32::NEG_INFINITY; } }
+        if self.budget > 0 && part == Part::Think && self.think_n >= self.budget && self.queue.is_empty() { self.queue.extend(self.ids[1]); }
         self.queue.pop_front()
     }
 
-    /// A token moved the reply from part `was` to `now`.
-    fn took(&mut self, was: Part, now: Part) {
+    /// Token `t` moved the reply from part `was` to `now`.
+    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
         if was == Part::Think && now == Part::Think { self.think_n += 1; }
+        if was == Part::Think && now == Part::Text && let Some(c) = self.call.take() { self.queue.extend(c); }
+        // the forced call's [TOOL_CALLS] opened the reply: its name and [ARGS] follow
+        if was == Part::Text && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
+        // the model calls by itself
+        if now == Part::Call { self.call = None; }
+        if now == Part::Call && Some(t) == self.ids[2] && let Some(a) = self.args.take() { smp.limit = Some(a); }
     }
 }
 
 /// A grammar (`response_format`) holds for the answer: the first token may open a think block, and then the grammar
 /// holds from its end on; any other first token is the grammar's. Decided on the token the sampler takes, not the argmax.
-fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer) {
-    if let (Some(c), Some(open), Some(close)) = (smp.limit.as_mut(), tok.token_id(THINK), tok.token_id(THINK_END)) { c.may_think(open, close); }
+/// `think_open`: the reply starts inside a think block, and the grammar holds from its end on.
+fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
+    if let (Some(c), Some(open), Some(close)) = (smp.limit.as_mut(), tok.token_id(THINK), tok.token_id(THINK_END)) {
+        if think_open { c.after_think(close) } else { c.may_think(open, close) }
+    }
 }
 
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
@@ -142,10 +246,11 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
-    think_or_grammar(smp, tok);
+    if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
+    think_or_grammar(smp, tok, steer.think_open);
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
-        let next = match steer.next(parts.part) {
+        let next = match steer.next(i, parts.part, &mut logits) {
             Some(t) => { smp.note(t as usize); t }
             None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
         };
@@ -154,7 +259,7 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         crate::term::decoded(1);
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false); }
-        steer.took(was, parts.part);
+        steer.took(next, was, parts.part, smp);
         if i + 1 < n { logits = m.step(next); }
     }
     (out, false)
@@ -202,7 +307,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         // so only the end token and the next user turn go in.
         let text = if m.toks.is_empty() {
             let msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).chain([Msg::new("user", line)]).collect();
-            render(&msgs, effort)?
+            render(&msgs, &[], effort)?
         } else {
             format!("{EOS_TEXT}[INST]{line}[/INST]")
         };
@@ -260,21 +365,23 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`; tools, tool messages and images are refused. The recurrent state and the
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
 /// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
 /// the model starts over.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize) -> Result<crate::serve::Own<'a>> {
-    use anyhow::Context;
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
+    // numbers the call ids of a request, so they differ across the turns of a conversation
+    let mut seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
-        ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for nemochonk");
-        let text = render(&q.messages, effort(q.think, q.reasoning_effort.as_deref()))?;
+        let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
+        steer.think_open = continues_thinking(&q.messages);
+        seq += 1;
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
@@ -286,23 +393,42 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
-        let mut reasoning = String::new();
+        let tools = q.tool_calls && !q.tools.is_empty();
+        let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
         let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+            }
+            // held back until the reply ends: the calls go out parsed
+            Part::Call => {
+                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                !q.stream || crate::serve::held(c, &mut alive)
             }
             Part::Text => {
                 let t = hold.push(s);
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
-        let done = if stopped || hold.stopped { "stop" } else { "length" };
+        let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+        // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
+        let mut tail = String::new();
+        if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
+        tail += hold.rest();
+        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+        let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
+            calls.iter().enumerate().map(|(k, (f, a))| {
+                let mut c = json!({"id": format!("call_{seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+                if stream { c["index"] = k.into(); }
+                c
+            }).collect()
+        };
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
-            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            if !tail.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": tail}), None)); }
+            if let Some(x) = &calls { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls_json(x, true)}), None)); }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage.clone();
             last["timings"] = timings;
@@ -310,7 +436,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
             let _ = write!(c, "data: [DONE]\n\n");
         } else {
-            let mut message = json!({"role": "assistant", "content": hold.text});
+            // the whitespace before a call is not part of the answer; a text-only reply stays as written
+            let content = if calls.is_some() { hold.text.trim_end() } else { hold.text.as_str() };
+            let mut message = json!({"role": "assistant", "content": if content.is_empty() && calls.is_some() { None } else { Some(content) }});
+            if let Some(x) = &calls { message["tool_calls"] = calls_json(x, false).into(); }
             if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
             let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
@@ -328,7 +457,7 @@ mod tests {
     #[test]
     fn template_matches_the_gguf() {
         let m = |r: &str, c: &str| Msg::new(r, c);
-        let r = |msgs: &[Msg], e: &str| render(msgs, e).unwrap();
+        let r = |msgs: &[Msg], e: &str| render(msgs, &[], e).unwrap();
         assert_eq!(r(&[m("user", "hi")], "low"),
             "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]");
         assert_eq!(r(&[m("system", "S"), m("user", "hi")], "low"),
@@ -338,12 +467,14 @@ mod tests {
         for e in ["low", "high", "max"] {
             assert_eq!(r(&[m("user", "hi")], e), format!("<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{e}\"}}[/MODEL_SETTINGS][INST]hi[/INST]"));
         }
-        // Any other level is "low", as in the template.
+        // The template raises on any other level (`effort` maps the API's levels first).
         for e in ["medium", "none", "xhigh", ""] {
-            assert_eq!(r(&[m("user", "hi")], e), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]hi[/INST]");
+            assert!(render(&[m("user", "hi")], &[], e).is_err(), "{e:?}");
         }
-        assert!(render(&[m("user", "a"), m("tool", "b")], "low").is_err());
-        assert!(render(&[m("user", "a"), m("system", "b")], "low").is_err());
+        assert!(render(&[m("user", "a"), m("system", "b")], &[], "low").is_err());
+        let mut img = m("user", "a");
+        img.images.push("x".into());
+        assert!(render(&[img], &[], "low").is_err());
     }
 
     #[test]
@@ -394,7 +525,7 @@ mod tests {
         }
         let Some(full) = tekken_full("fixture_tokenizes_as_the_full_vocabulary") else { return };
         let pieces = |tok: &Tokenizer, s: &str| tok.encode(s).unwrap().iter().map(|&t| tok.decode(&[t]).unwrap()).collect::<Vec<_>>();
-        let rendered = render(&[Msg::new("system", "S"), Msg::new("user", "q"), Msg::new("assistant", "a"), Msg::new("user", "q2")], "low").unwrap();
+        let rendered = render(&[Msg::new("system", "S"), Msg::new("user", "q"), Msg::new("assistant", "a"), Msg::new("user", "q2")], &[], "low").unwrap();
         for s in ["[THINK]Der Nutzer fragt: 2+2 😀[/THINK]\nDas ist 4.", "plain answer", "a [THINK]b", " a b c d e f", &rendered] {
             assert_eq!(pieces(&fix, s), pieces(&full, s), "{s:?}");
             assert_eq!(fix.encode(s).unwrap().iter().filter(|&&t| t < 1000).collect::<Vec<_>>(), full.encode(s).unwrap().iter().filter(|&&t| t < 1000).collect::<Vec<_>>());
@@ -423,23 +554,168 @@ mod tests {
         assert_eq!(split(&tok, "a [THINK]b"), [(Part::Text, "a [THINK]b".into())]);
     }
 
-    /// The budget: three reasoning tokens, then [/THINK] forced, and the answer goes on.
+    fn msgs(j: &str) -> Vec<Msg> {
+        match serde_json::from_str::<Json>(j).unwrap() { Json::Arr(a) => a.iter().map(|m| Msg::from_json(m).unwrap()).collect(), _ => unreachable!() }
+    }
+    fn tools(j: &str) -> Vec<Json> {
+        match serde_json::from_str::<Json>(j).unwrap() { Json::Arr(a) => a.iter().map(|t| crate::chat::tool_def(t).unwrap()).collect(), _ => unreachable!() }
+    }
+
+    /// The prompts of llama-server's `/apply-template` (`--jinja`, the GGUF's template, its Ministral 3 handler) for the
+    /// same messages, with the BOS it adds when it tokenizes.
     #[test]
-    fn thinking_budget() {
+    fn template_matches_llama_cpp() {
+        assert_eq!(render(&msgs(r#"[{"role":"user","content":"Hallo, wie geht's?"}]"#), &[], "high").unwrap(),
+            r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hallo, wie geht's?[/INST]"#);
+        let m = msgs(r#"[{"role":"system","content":"S"},{"role":"user","content":"q1"},{"role":"assistant","content":"a1","reasoning_content":"r1"},{"role":"user","content":"q2"},{"role":"assistant","content":"a2"},{"role":"user","content":"q3"}]"#);
+        assert_eq!(render(&m, &[], "max").unwrap(),
+            r#"<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]q1[/INST][THINK]r1[/THINK]a1</s>[INST]q2[/INST]a2</s>[INST]q3[/INST]"#);
+        let m = msgs(r#"[{"role":"user","content":"Wetter in Berlin?"},{"role":"assistant","content":"","reasoning_content":"need tool","tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Berlin\", \"days\": 2}"}}]},{"role":"tool","tool_call_id":"call_0","content":"sonnig, 5 Grad"},{"role":"assistant","content":"Sonnig, 5 Grad."},{"role":"user","content":"und morgen?"}]"#);
+        let t = tools(r#"[{"type":"function","function":{"name":"get_weather","description":"Weather <now> & 'later' für Städte","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City"},"days":{"type":"integer","minimum":1,"default":1}},"required":["city"]}}},{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}]"#);
+        assert_eq!(render(&m, &t, "high").unwrap(), r#"<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "description": "Weather <now> & 'later' für Städte", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City"}, "days": {"type": "integer", "minimum": 1, "default": 1}}, "required": ["city"]}}}, {"type": "function", "function": {"name": "ping", "description": "", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Wetter in Berlin?[/INST][THINK]need tool[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Berlin", "days": 2}</s>[TOOL_RESULTS]sonnig, 5 Grad[/TOOL_RESULTS]Sonnig, 5 Grad.</s>[INST]und morgen?[/INST]"#);
+        let m = msgs(r#"[{"role":"user","content":"a"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"x\":1,\"y\":[1.5,\"z\"]}"}},{"id":"c2","type":"function","function":{"name":"g","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"r1"},{"role":"tool","tool_call_id":"c2","content":"r2"}]"#);
+        let t = tools(r#"[{"type":"function","function":{"name":"f","description":"F","parameters":{"type":"object","properties":{"x":{"type":"number"}}}}},{"type":"function","function":{"name":"g","description":"G","parameters":{}}}]"#);
+        assert_eq!(render(&m, &t, "high").unwrap(), r#"<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "F", "parameters": {"type": "object", "properties": {"x": {"type": "number"}}}}}, {"type": "function", "function": {"name": "g", "description": "G", "parameters": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{"x": 1, "y": [1.5, "z"]}[TOOL_CALLS]g[ARGS]{}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]"#);
+        // an empty reasoning_content adds no thinking block
+        let m = msgs(r#"[{"role":"system","content":"Ä <x> & \"q\""},{"role":"user","content":"hi"},{"role":"assistant","content":"ok","reasoning_content":""},{"role":"user","content":"again"}]"#);
+        assert_eq!(render(&m, &[], "high").unwrap(), r#"<s>[SYSTEM_PROMPT]Ä <x> & "q"[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hi[/INST]ok</s>[INST]again[/INST]"#);
+        // an earlier answer with reasoning and no text keeps its thinking block (llama.cpp)
+        let m = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"","reasoning_content":"r"},{"role":"user","content":"q2"}]"#);
+        assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK]r[/THINK]</s>[INST]q2[/INST]"));
+        assert!(render(&msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":""},{"role":"user","content":"q2"}]"#), &[], "high").is_err());
+        // an assistant message last is continued: its reasoning alone stays open, with text the block is closed
+        let m = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"","reasoning_content":"r"}]"#);
+        assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK]r") && continues_thinking(&m));
+        let m = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"a","reasoning_content":"r"}]"#);
+        assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK]r[/THINK]a") && !continues_thinking(&m));
+        let m = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"a"}]"#);
+        assert!(render(&m, &[], "high").unwrap().ends_with("[INST]q[/INST][THINK][/THINK]a"));
+        // the calls of a Msg built in code
+        let mut a = Msg::new("assistant", "");
+        a.calls = vec![crate::chat::Call { name: "f".into(), args: serde_json::from_str("{}").unwrap() }];
+        assert!(render(&[Msg::new("user", "u"), a], &[], "high").unwrap().ends_with("[INST]u[/INST][TOOL_CALLS]f[ARGS]{}</s>"));
+    }
+
+    /// Content given as a list of parts: the template joins their texts without a separator (llama-server
+    /// `/apply-template` on the same messages); the prompt's tokens (its `/tokenize` of that prompt with the BOS: 80).
+    #[test]
+    fn parts_and_count() {
+        let body = r#"{"messages":[{"role":"system","content":[{"type":"text","text":"Sei kurz."},{"type":"text","text":" Antworte auf Deutsch."}]},{"role":"user","content":[{"type":"text","text":"Wie spät"},{"type":"text","text":" ist es?"}]}],"tools":[{"type":"function","function":{"name":"clock","description":"Uhrzeit","parameters":{"type":"object","properties":{"tz":{"type":"string"}}}}}]}"#;
+        let q = crate::serve::chat_request(body.as_bytes()).unwrap();
+        assert_eq!(render(&q.messages, &q.tools, "high").unwrap(), r#"<s>[SYSTEM_PROMPT]Sei kurz. Antworte auf Deutsch.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "clock", "description": "Uhrzeit", "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Wie spät ist es?[/INST]"#);
+        let m = msgs(r#"[{"role":"user","content":"a"},{"role":"assistant","content":[{"type":"text","text":"x"},{"type":"text","text":"y"}]},{"role":"user","content":"q"}]"#);
+        assert!(render(&m, &[], "high").unwrap().ends_with("[INST]a[/INST]xy</s>[INST]q[/INST]"));
         let tok = tekken();
-        let (think, end) = (tok.token_id(THINK).unwrap(), tok.token_id(THINK_END).unwrap());
-        let words = tok.encode(" a b c d e f").unwrap();
-        let script: Vec<u32> = [think].into_iter().chain(words.iter().copied()).collect();
-        let (mut steer, mut parts, mut out) = (Steer::new(&tok, 3), Parts::new(&tok), vec![]);
-        for &want in &script {
-            let t = steer.next(parts.part).unwrap_or(want);
+        assert_eq!(tok.encode(&render(&q.messages, &q.tools, "high").unwrap()).unwrap().len(), 80);
+    }
+
+    #[test]
+    fn tool_call_parts() {
+        let tok = tekken();
+        let r = split(&tok, r#"[THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "München"}[TOOL_CALLS]ping[ARGS]{}"#);
+        assert_eq!(r, [(Part::Think, "need weather".into()), (Part::Call, r#"get_weather[ARGS]{"city": "München"}"#.into()), (Part::Call, "ping[ARGS]{}".into())]);
+        let bodies: Vec<String> = r[1..].iter().map(|x| x.1.clone()).collect();
+        assert_eq!(parse_calls(&bodies, &[], true), Some(vec![("get_weather".into(), r#"{"city": "München"}"#.into()), ("ping".into(), "{}".into())]));
+        // [TOOL_CALLS] also ends the reasoning
+        assert_eq!(split(&tok, "[THINK]r[TOOL_CALLS]f[ARGS]{}"), [(Part::Think, "r".into()), (Part::Call, "f[ARGS]{}".into())]);
+    }
+
+    #[test]
+    fn tool_calls_parse() {
+        let b = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let tools = tools(r#"[{"type":"function","function":{"name":"get_weather","parameters":{}}},{"type":"function","function":{"name":"g","parameters":{}}}]"#);
+        assert_eq!(parse_calls(&b(&[r#"get_weather[ARGS]{"city": "Berlin"}"#]), &tools, true), Some(vec![("get_weather".into(), r#"{"city": "Berlin"}"#.into())]));
+        // a [TOOL_CALLS] inside a string is text: the calls are split at the token, not here
+        assert_eq!(parse_calls(&b(&[r#"get_weather[ARGS]{"city": "[TOOL_CALLS]x"} "#, "g[ARGS]{}"]), &tools, true),
+            Some(vec![("get_weather".into(), r#"{"city": "[TOOL_CALLS]x"}"#.into()), ("g".into(), "{}".into())]));
+        assert_eq!(parse_calls(&b(&["get_weather[ARGS]{}", "g[ARGS]{}"]), &tools, false), Some(vec![("get_weather".into(), "{}".into())]));
+        assert_eq!(parse_calls(&b(&[r#"get_weather[ARGS]{"x": "#]), &tools, true), None);
+        assert_eq!(parse_calls(&b(&["get_weather[ARGS][1, 2]"]), &tools, true), None);
+        assert_eq!(parse_calls(&b(&["unknown[ARGS]{}"]), &tools, true), None);
+        assert_eq!(parse_calls(&b(&["[ARGS]{}"]), &tools, true), None);
+        assert_eq!(parse_calls(&b(&["get_weather{}"]), &tools, true), None);
+        assert_eq!(parse_calls(&[], &tools, true), None);
+    }
+
+    /// `decode`'s forcing without a model: the "model" prefers `script[i]` at step i (logit 10, the rest 0).
+    fn steered(tok: &Tokenizer, steer: &mut Steer, smp: &mut Sampler, script: &[u32]) -> Vec<u32> {
+        let mut parts = Parts::new(tok);
+        if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
+        let mut out = vec![];
+        for (i, &want) in script.iter().enumerate() {
+            let mut logits = vec![0f32; tok.vocab_size()];
+            logits[want as usize] = 10.0;
+            let t = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap() as u32,
+            };
             out.push(t);
             let was = parts.part;
-            parts.push(&tok, t, &mut |_, _| true);
-            steer.took(was, parts.part);
+            parts.push(tok, t, &mut |_, _| true);
+            steer.took(t, was, parts.part, smp);
         }
+        out
+    }
+
+    #[test]
+    fn budget_and_tool_choice() {
+        let tok = tekken();
+        let id = |t: &str| tok.token_id(t).unwrap();
+        let (think, end, calls, args, eos) = (id(THINK), id(THINK_END), id(CALLS), id(ARGS), 2);
+        let words = tok.encode(" a b c d e f").unwrap();
+        // the budget: three reasoning tokens, then [/THINK] forced and the answer goes on
+        let script: Vec<u32> = [think].into_iter().chain(words.iter().copied()).collect();
+        let out = steered(&tok, &mut Steer::new(&tok, 3), &mut Sampler::greedy(), &script);
         assert_eq!(out[..5], [think, words[0], words[1], words[2], end]);
         assert_eq!(out[5..], script[5..]);
+        let req = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}}}}},{{"type":"function","function":{{"name":"ping","parameters":{{}}}}}}]{extra}}}"#).as_bytes()).unwrap();
+        // a named function: after the think block its call starts, EOS held off before
+        let q = req(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
+        let mut smp = Sampler::greedy();
+        let mut st = Steer::for_request(&tok, &q, 0).unwrap();
+        let script: Vec<u32> = [think, words[0], eos, end].into_iter().chain(std::iter::repeat_n(words[1], 8)).collect();
+        let out = steered(&tok, &mut st, &mut smp, &script);
+        let name = tok.encode("get_weather").unwrap();
+        assert_eq!(out[..2], [think, words[0]]);
+        assert_ne!(out[2], eos, "EOS before the forced call");
+        let at = out.iter().position(|&t| t == calls).expect("a call");
+        assert_eq!(out[at + 1..at + 1 + name.len()], name[..]);
+        assert_eq!(out[at + 1 + name.len()], args);
+        // the arguments follow the function's schema: the grammar is in place, and a word is not a JSON object
+        assert!(smp.limit.is_some());
+        let mut st = Steer::for_request(&tok, &q, 0).unwrap();
+        let mut smp = Sampler::greedy();
+        let script: Vec<u32> = [words[0]].into_iter().chain(std::iter::repeat_n(words[1], 3 + name.len())).collect();
+        let out = steered(&tok, &mut st, &mut smp, &script);
+        assert_eq!(out[0], calls, "no think block: the call starts at once");
+        assert_ne!(*out.last().unwrap(), words[1], "the grammar refuses a word as arguments");
+        assert!(tok.decode(&out[1 + name.len() + 1..]).unwrap().trim_start().starts_with("{"));
+        // "required": [TOOL_CALLS] forced, the name is the model's
+        let q = req(r#","tool_choice":"required""#);
+        let out = steered(&tok, &mut Steer::for_request(&tok, &q, 0).unwrap(), &mut Sampler::greedy(), &[words[0], words[1]]);
+        assert_eq!(out, [calls, words[1]]);
+        // "none": the model cannot start a call; "auto": it may
+        let q = req(r#","tool_choice":"none""#);
+        assert_ne!(steered(&tok, &mut Steer::for_request(&tok, &q, 0).unwrap(), &mut Sampler::greedy(), &[calls])[0], calls);
+        let q = req("");
+        assert_eq!(steered(&tok, &mut Steer::for_request(&tok, &q, 0).unwrap(), &mut Sampler::greedy(), &[calls])[0], calls);
+        // a sampler that does not take the argmax at step 0 (here a penalty on [THINK]) still starts the forced call,
+        // and the reply does not run on with EOS banned
+        let q = req(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
+        let mut smp = Sampler::greedy();
+        (smp.presence, smp.hist) = (20.0, vec![think as usize]);
+        let script: Vec<u32> = [think].into_iter().chain(std::iter::repeat_n(words[1], 3 + name.len())).collect();
+        let out = steered(&tok, &mut Steer::for_request(&tok, &q, 0).unwrap(), &mut smp, &script);
+        assert_eq!(out[0], calls, "the sampler's pick at step 0 is the call");
+        assert_eq!(out[1..1 + name.len()], name[..]);
+        assert_eq!(out[1 + name.len()], args);
+        // a continued reasoning: no call before the think block ends
+        let mut st = Steer::for_request(&tok, &q, 0).unwrap();
+        st.think_open = true;
+        let out = steered(&tok, &mut st, &mut Sampler::greedy(), &[words[0], words[1]]);
+        assert_eq!(out, [words[0], words[1]]);
+        // a name outside the tools is an error
+        assert!(Steer::for_request(&tok, &req(r#","tool_choice":{"type":"function","function":{"name":"nope"}}"#), 0).is_err());
     }
 
     /// A grammar is decided on the first token the sampler takes, not on the argmax: a penalty on the argmax makes
@@ -455,7 +731,7 @@ mod tests {
         (logits[think as usize], logits[word as usize]) = (10.0, 5.0);
         let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
         (smp.presence, smp.hist) = (20.0, vec![think as usize]);
-        think_or_grammar(&mut smp, &tok);
+        think_or_grammar(&mut smp, &tok, false);
         let t = smp.pick(&logits).unwrap() as u32;
         assert!(t != think && t != word, "the grammar refuses a word as the start of a JSON object");
         assert!(tok.decode(&[t]).unwrap().trim_start().starts_with('{'));
@@ -465,7 +741,7 @@ mod tests {
         (logits[think as usize], logits[word as usize]) = (9.0, 10.0);
         let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
         (smp.presence, smp.hist) = (20.0, vec![word as usize]);
-        think_or_grammar(&mut smp, &tok);
+        think_or_grammar(&mut smp, &tok, false);
         assert_eq!(smp.pick(&logits).unwrap() as u32, think);
         let c = smp.limit.as_ref().unwrap();
         assert!(c.waiting() && c.allows(word));
@@ -493,7 +769,7 @@ mod tests {
     #[test]
     fn rendered_prompt_tokenizes_with_one_bos() {
         let Some(tok) = tekken_full("rendered_prompt_tokenizes_with_one_bos") else { return };
-        let text = render(&[Msg::new("system", "You are helpful."), Msg::new("user", "Hi")], "low").unwrap();
+        let text = render(&[Msg::new("system", "You are helpful."), Msg::new("user", "Hi")], &[], "low").unwrap();
         assert_eq!(tok.encode(&text).unwrap(), [1, 17, 8683, 1907, 30469, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 25415, 4]);
     }
 }

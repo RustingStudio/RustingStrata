@@ -560,7 +560,8 @@ fn parses_request() {
     let r = read_request(&mut raw.as_bytes()).unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.host.as_str(), r.json), ("POST", "/v1/chat/completions", "x", true));
     let q = chat_request(&r.body).unwrap();
-    assert_eq!(q.messages, vec![Msg::new("user", "a\nb")]);
+    // the text parts are kept apart too, for the templates that join them differently
+    assert_eq!(q.messages, vec![Msg { texts: Some(vec!["a".into(), "b".into()]), ..Msg::new("user", "a\nb") }]);
     assert!(q.stream && q.think.is_none());
     assert_eq!(q.max_tokens, Some(7));
     assert_eq!((q.temperature, q.top_k, q.top_p, q.seed), (Some(0.7), None, Some(0.8), Some(5)));

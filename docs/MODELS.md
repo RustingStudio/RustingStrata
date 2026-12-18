@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, no tools |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -186,8 +186,14 @@ so only the IQ2_M and Q4_K_M files were run.
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 ```
 
-- Text only. There is no vision, no MTP head and no tool calling: a request with `tools` or a `tool` message is
-  refused.
+- Text only: there is no vision and no MTP head; a request with images is refused.
+- Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
+  `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
+  parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
+  start with a call (after the think block, if the model opens one); a named function also forces its name, and its
+  arguments are held to a JSON object by a grammar (to the function's `parameters` when they have `properties`).
+  `parallel_tool_calls: false` keeps the first call. Content given as a list of text parts is joined without a
+  separator, as the template does.
 - The engine's sampler applies (the GGUF's `general.sampling.*`, the flags, a request's sampling fields, `seed`,
   `logit_bias` and grammar); without a temperature decoding is greedy. The text between `[THINK]` and `[/THINK]`
   arrives as `reasoning_content`, the rest as `content`. `--thinking-budget` and a request's `thinking_budget` end

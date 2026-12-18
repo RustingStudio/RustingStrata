@@ -729,8 +729,15 @@ pub struct ChatRequest {
     /// Tool definitions as the template prints them (`chat::tool_def`).
     pub tools: Vec<Json>,
     /// Whether to look for tool calls in the reply (`tool_choice` other than "none"). "required" and a named
-    /// function are not enforced: the model may still answer in text.
+    /// function are enforced only by the families that read `tool_required` (NemoChonk Nano); the others may still
+    /// answer in text.
     pub tool_calls: bool,
+    /// `tool_choice` "required" or a named function, and that function's name: the families that enforce it make the
+    /// reply a tool call.
+    pub tool_required: bool,
+    pub tool_name: Option<String>,
+    /// `parallel_tool_calls` (default true); false keeps the first call of a reply (the families that read it).
+    pub parallel_tool_calls: bool,
     pub max_tokens: Option<usize>,
     pub stream: bool,
     pub include_usage: bool,
@@ -785,6 +792,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("function") => true,
         _ => bail!("tool_choice must be \"auto\", \"required\", \"none\" or a function"),
     };
+    let tool_required = v["tool_choice"].as_str() == Some("required") || v["tool_choice"].is_object();
+    let tool_name = v["tool_choice"]["function"]["name"].as_str().map(str::to_string);
     // Optional fields: absent or null means the default, anything else must be valid.
     let int = |k: &str, min: u64| match &v[k] {
         Value::Null => Ok(None),
@@ -848,7 +857,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    Ok(ChatRequest { messages, tools, tool_calls, tool_required, tool_name, parallel_tool_calls: v["parallel_tool_calls"].as_bool().unwrap_or(true), max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
