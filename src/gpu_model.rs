@@ -5591,6 +5591,9 @@ impl<'a> GpuModel<'a> {
                     if explicit_handoff {
                         // Submit GPU-resident gate/up/down/combine work to overlap with `CpuWorker`, then wait
                         // only for missed CPU expert results before accumulating into `fx`.
+                        // Phase separation is architecturally inspired by `Engine::moe()` / `Engine::moe_add()`
+                        // by `@VecSzn` in `https://github.com/simplexai-labs/PolyStrata` (commit `1be15a41`,
+                        // PR #357); no PolyStrata source code is reused.
                         g.kick()?;
                         let mut route_scratch = self.handoff_route_scratch.borrow_mut();
                         let mut cpu_y = self.handoff_cpu_y.borrow_mut();

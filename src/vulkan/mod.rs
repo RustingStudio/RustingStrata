@@ -1362,6 +1362,10 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            // Synchronize prior GPU reads/writes before reusing destination/staging buffers;
+            // architecturally inspired by `https://github.com/simplexai-labs/PolyStrata/pull/665`
+            // (commit `0d3c132e`, authored by Shoudi Zheng, submitted/rebased by `@oldwinter53`),
+            // with no PolyStrata source code reused.
             if !st.batch { self.0.barrier(cb, false); }
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };

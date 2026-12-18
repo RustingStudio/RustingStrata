@@ -313,6 +313,9 @@ impl CpuWorker {
     pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
 }
 
+// Bounded-wait failure contract is architecturally inspired by `window_wait.hpp` by `@Niko1221`
+// in `https://github.com/simplexai-labs/PolyStrata/commit/bba1a0e9` (fail cleanly rather than
+// clearing `VERDICT` or consuming stale data); implemented natively with no PolyStrata source reuse.
 fn wait_done_with_timeout(
     host: *mut u32,
     layout: &Mailbox,
