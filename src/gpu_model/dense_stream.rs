@@ -1059,6 +1059,11 @@ pub(super) fn build_dense_stream(
             );
             slots.push(StagingSlot::new(b));
         }
+        // alloc can enqueue zero fills on the compute queue. The first independent
+        // upload has no consumed mark yet, so finish those writes once at load.
+        if config.mode == WeightStreamMode::Async && capability.has_copy_queue_overlap() {
+            gpu.sync()?;
+        }
         // Verify all staging slots occupy strictly disjoint device address ranges.
         for i in 0..slots.len() {
             let a0 = slots[i].buf.addr();
@@ -2831,6 +2836,7 @@ mod tests {
             let slot0_lo = gm.stream.as_ref().unwrap().slots[0].buf.addr();
             let slot0_hi = slot0_lo + gm.stream.as_ref().unwrap().slots[0].buf.len() as u64;
             let load_events = mock.take_events();
+            assert!(load_events.contains(&MockEvent::Sync));
             assert!(
                 load_events.contains(&MockEvent::PinHostRw { addr: slab_addr, len: slab_len }),
                 "async mode on CUDA must pin page-aligned host slab"
@@ -2926,7 +2932,7 @@ mod tests {
             let slot1_lo = gm.stream.as_ref().unwrap().slots[1].buf.addr();
             let slot1_hi = slot1_lo + gm.stream.as_ref().unwrap().slots[1].buf.len() as u64;
             assert!(slot0_hi <= slot1_lo || slot1_hi <= slot0_lo);
-            mock.take_events();
+            assert!(mock.take_events().contains(&MockEvent::Sync), "finish slot initialization before independent DMA");
 
             // Single forward pass over 4 streamed layers: L0(s0), L1(s1), L2(s0), L3(s1).
             gm.step(1).unwrap();
