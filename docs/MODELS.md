@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | greedy only | text only, no tools |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, no tools |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -188,9 +188,14 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 
 - Text only. There is no vision, no MTP head and no tool calling: a request with `tools` or a `tool` message is
   refused.
-- Decoding is greedy. The text between `[THINK]` and `[/THINK]` arrives as `reasoning_content`, the rest as `content`.
-- `reasoning_effort` takes `low`, `high` or `max` (the chat template's levels). Any other value, and no value, is
-  `low`; `--think` in `chat` asks for `high`. Thinking cannot be switched off.
+- The engine's sampler applies (the GGUF's `general.sampling.*`, the flags, a request's sampling fields, `seed`,
+  `logit_bias` and grammar); without a temperature decoding is greedy. The text between `[THINK]` and `[/THINK]`
+  arrives as `reasoning_content`, the rest as `content`. `--thinking-budget` and a request's `thinking_budget` end
+  the reasoning with `[/THINK]` after that many tokens.
+- `reasoning_effort` takes the template's levels `low`, `high` and `max`; `none`, `off` and `minimal` give `low`,
+  `medium` gives `high`, `xhigh` gives `max`, a number from 0 to 1 picks by thirds. No value is `high`, the template's
+  default (`--reasoning-effort` sets another for `serve` and `chat`); `--think false` or `enable_thinking: false`
+  gives `low`. The template has no level without reasoning, so thinking cannot be switched off.
 - The model card says it was trained on sequences of 2048 tokens. Longer prompts run, but their quality is not
   measured here.
 - The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
