@@ -3332,3 +3332,35 @@ fn topk_rows_matches_host() {
         assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
     }
 }
+
+/// MXFP4 block scales at the edges of E8M0 against the CPU decode, every E2M1 code in both nibbles. Exponents 2 to 255
+/// are bit-identical (254 and 255 overflow to inf for the large codes, as on the CPU). For 0 and 1 the halved scale
+/// (2^-128, 2^-127) is an f32 subnormal: a device that flushes subnormals in shader arithmetic gives 0 for those
+/// blocks, one that keeps them gives the CPU value. Nothing else is accepted.
+#[test]
+fn mxfp4_scale_exponents_match_cpu() {
+    for (bk, gpu) in common::backends() {
+        if !GgmlType::MXFP4.gpu(bk) { continue; }
+        let gpu = &*gpu;
+        for e in [0u8, 1, 2, 127, 254, 255] {
+            // Two blocks: codes 0..15 low / 15..0 high, then the reverse, so each code sits in both nibbles.
+            let mut data = vec![0u8; 17 * 8];
+            for (i, b) in data.chunks_mut(17).enumerate() {
+                b[0] = e;
+                for j in 0..16 { let (lo, hi) = if i % 2 == 0 { (j, 15 - j) } else { (15 - j, j) }; b[1 + j] = lo as u8 | (hi as u8) << 4; }
+            }
+            let wb = gpu.alloc(data.len()).unwrap();
+            gpu.htod(&data, &wb, 0).unwrap();
+            let wt = GpuTensor::new(GgmlType::MXFP4, 1, 256, wb);
+            let out = gpu.zeros::<f32>(256).unwrap();
+            gpu.dequant(&wt, 1, out.addr()).unwrap();
+            let got: Vec<f32> = down(gpu, &out);
+            let mut want = vec![0f32; 256];
+            rusting_strata::quant::dequant_row(GgmlType::MXFP4, &data, &mut want);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let ok = g.to_bits() == w.to_bits() || e < 2 && *g == 0.0 && g.is_sign_negative() == w.is_sign_negative();
+                assert!(ok, "{bk} MXFP4 e={e} value {i}: GPU {g:e} ({:#x}), CPU {w:e} ({:#x})", g.to_bits(), w.to_bits());
+            }
+        }
+    }
+}
