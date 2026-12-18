@@ -4943,7 +4943,10 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        // A draft layer with a worker also kicks the route and waits on the host.
+        // Vulkan cannot submit that route while recording a graph.
+        let handoff = h.worker.is_some() && !fast && g.moe_explicit_handoff();
+        if !self.lora_host && !handoff { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
@@ -5463,8 +5466,7 @@ impl<'a> GpuModel<'a> {
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
                     // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
-                    // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
-                    // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
+                    // kernels skip every mailbox store and the combine never waits (R2).
                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
                     let explicit_handoff = !fast && g.moe_explicit_handoff();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),

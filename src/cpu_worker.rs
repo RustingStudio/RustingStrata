@@ -100,6 +100,7 @@ pub struct CpuWorker {
     pub dev: u64,
     pub layout: Mailbox,
     seq: u32,
+    timeout: Duration,
     layers: Vec<usize>,
     tx: Option<mpsc::Sender<u32>>,
     stop: Arc<AtomicBool>,
@@ -260,7 +261,7 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, timeout: wait_timeout(), layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -294,7 +295,7 @@ impl CpuWorker {
             &self.layout,
             il,
             self.seq,
-            wait_timeout(),
+            self.timeout,
             || self.thread.as_ref().is_some_and(|t| t.is_finished()),
         )
     }
@@ -303,6 +304,7 @@ impl CpuWorker {
     /// copy each token's CPU output (`nt * n` floats, zeroed for tokens without misses) into `out`.
     /// Reuses `route_words` and `out` to avoid per-layer heap allocations.
     pub fn read_missed_y(&self, il: usize, nt: usize, route_words: &mut Vec<u32>, out: &mut Vec<f32>) -> anyhow::Result<bool> {
+        anyhow::ensure!((1..=TMAX).contains(&nt) && self.layers.contains(&il), "invalid handoff layer {il} or token count {nt}");
         self.wait_done(il)?;
         Ok(read_missed_y_from_host(self.host as *const u32, &self.layout, il, nt, route_words, out))
     }
@@ -584,6 +586,17 @@ mod tests {
         assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
         assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
         assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
+    }
+
+    #[test]
+    fn stopped_worker_preserves_verdict_and_ignores_old_completion() {
+        let layout = Mailbox::new(2, 4);
+        let mut buf = vec![0u32; layout.stride];
+        buf[DONE] = 41;
+        buf[VERDICT] = 2;
+        let err = wait_done_with_timeout(buf.as_mut_ptr(), &layout, 0, 42, Duration::ZERO, || true).unwrap_err();
+        assert!(err.to_string().contains("worker stopped"));
+        assert_eq!(buf[VERDICT], 2);
     }
 
     #[test]
