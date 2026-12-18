@@ -509,6 +509,7 @@ pub struct DenseStreamBudget {
     pub(super) prefetch: usize,
     pub(super) resident_weights: usize,
     pub(super) lm_head: usize,
+    pub(super) required_experts: usize,
     pub(super) staging_slot: usize,
     pub(super) staging: usize,
     pub(super) packed_host: usize,
@@ -566,20 +567,26 @@ impl DenseStreamBudget {
             .context("dense stream total owned host RAM budget overflow")
     }
 
-    /// Estimated free VRAM required after initial model/state allocations (margin + lazy `save_state` recurrent + driver reserve).
-    pub(super) fn post_load_reserve(&self) -> anyhow::Result<usize> {
+    /// State and scratch still to be allocated, excluding reserves held by the caller.
+    pub(super) fn pending_bytes(&self, saved_allocated: bool, scratch_reserved: bool) -> anyhow::Result<usize> {
+        let saved = if saved_allocated { 0 } else { self.recurrent };
+        let scratch = if scratch_reserved { 0 } else { self.runtime_reserve };
+        saved.checked_add(scratch).context("dense stream runtime VRAM reserve overflow")
+    }
+
+    pub(super) fn post_load_reserve(&self, saved_allocated: bool) -> anyhow::Result<usize> {
         self.margin
-            .checked_add(self.recurrent)
-            .and_then(|n| n.checked_add(self.runtime_reserve))
+            .checked_add(self.pending_bytes(saved_allocated, false)?)
             .context("dense stream runtime VRAM reserve overflow")
     }
 
     /// Estimated free VRAM required before allocations begin for `resident_layers` + state + all staging buffers.
     pub fn required_vram(&self) -> anyhow::Result<usize> {
-        let mut total = self.post_load_reserve()?;
+        let mut total = self.post_load_reserve(false)?;
         for bytes in [
             self.resident_weights,
             self.lm_head,
+            self.required_experts,
             self.staging,
             self.kv,
             self.recurrent,
@@ -599,7 +606,7 @@ impl DenseStreamBudget {
             .estimated_pinned_host_bytes(backend_name)
             .unwrap_or(usize::MAX);
         crate::say!(
-            "dense stream VRAM estimate ({}/{} resident, mode {}, {}x staging, prefetch {}): weights+norm {}, LM head {}, staging {} ({} x {}), KV {}, recurrent {} (+{} saved), scratch {}, runtime reserve {}, margin {}; estimated required {:.1} MiB vs {:.1} MiB free / {:.1} MiB total",
+            "dense stream VRAM estimate ({}/{} resident, mode {}, {}x staging, prefetch {}): weights+norm {}, LM head {}, required expert slots {}, staging {} ({} x {}), KV {}, recurrent {} (+{} saved), scratch {}, runtime reserve {}, margin {}; estimated required {:.1} MiB vs {:.1} MiB free / {:.1} MiB total",
             self.resident_layers,
             self.n_layer,
             self.mode.as_str(),
@@ -607,6 +614,7 @@ impl DenseStreamBudget {
             self.prefetch,
             self.resident_weights,
             self.lm_head,
+            self.required_experts,
             self.staging,
             self.staging_buffers,
             self.staging_slot,
@@ -1365,6 +1373,12 @@ pub(super) fn compute_budget_for_layout(
         prefetch: config.prefetch,
         resident_weights,
         lm_head: head_layout.bytes,
+        // Only an active stream without CPU miss recovery requires every routed expert.
+        required_experts: if resident_layers < c.n_layer && c.is_moe() && !gpu.moe_stream_partial_cache_supported() {
+            crate::expert_cache::full_cache_bytes(m)?
+        } else {
+            0
+        },
         staging_slot,
         staging,
         packed_host,
@@ -3209,6 +3223,18 @@ mod tests {
         let vk_mock = MockGpu::new("vulkan", 512 << 20, 1024 << 20);
         let vk_handle = MockHandle(vk_mock.clone());
         assert!(!vk_handle.moe_stream_partial_cache_supported());
+        let budget = compute_budget(&m, &vk_handle, 64, 4, 2, 512, WeightStreamConfig::async_double()).unwrap();
+        assert_eq!(budget.required_experts, full_cache.slot_bytes_total());
+        let base = DenseStreamBudget { required_experts: 0, ..budget };
+        assert_eq!(budget.required_vram().unwrap(), base.required_vram().unwrap() + full_cache.slot_bytes_total());
+        let state = DenseStreamBudget { recurrent: 23, runtime_reserve: 10, ..budget };
+        assert_eq!(state.post_load_reserve(false).unwrap(), 512 + 23 + 10);
+        assert_eq!(state.post_load_reserve(true).unwrap(), 512 + 10);
+        assert_eq!(state.pending_bytes(false, false).unwrap(), 33);
+        assert_eq!(state.pending_bytes(false, true).unwrap(), 23);
+        assert_eq!(state.pending_bytes(true, true).unwrap(), 0);
+        let resident = compute_budget(&m, &vk_handle, 64, 4, m.cfg.n_layer, 512, WeightStreamConfig::sync()).unwrap();
+        assert_eq!(resident.required_experts, 0);
         GpuModel::check_moe_stream_cache(&vk_handle, Some(full_cache)).unwrap();
         let vk_partial = crate::expert_cache::ExpertCache::new(&m, &vk_handle, partial_budget, 0, 0..m.cfg.n_layer).unwrap();
         assert!(!vk_partial.fully_resident() && !vk_partial.mapped());
@@ -3223,6 +3249,8 @@ mod tests {
             let mock = MockGpu::new(backend, 512 << 20, 1024 << 20);
             let handle = MockHandle(mock.clone());
             assert!(handle.moe_stream_partial_cache_supported());
+            let budget = compute_budget(&m, &handle, 64, 4, 2, 512, WeightStreamConfig::async_double()).unwrap();
+            assert_eq!(budget.required_experts, 0);
             let partial = crate::expert_cache::ExpertCache::new(&m, &handle, partial_budget, 0, 0..m.cfg.n_layer).unwrap();
             assert!(!partial.fully_resident(), "{backend}: expected partial expert cache");
             assert!(!partial.mapped(), "{backend}: expected non-mapped expert cache");
