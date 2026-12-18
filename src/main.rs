@@ -5102,6 +5102,12 @@ impl CalibSettings {
         }
     }
 
+    // Match Engine::margin_spec without turning an omitted margin into an explicit allocation floor.
+    fn stream_margin_mb(&self) -> anyhow::Result<usize> {
+        if self.vram_margin.is_empty() { return Ok(512); }
+        Ok(vram_margins(&self.vram_margin, &self.device)?[0])
+    }
+
     fn dense_stream_active(&self) -> bool {
         self.dense_stream
             || self.resident_layers.is_some()
@@ -5719,7 +5725,7 @@ fn prepare_dense_stream_settings(s: &CalibSettings, g: &Gguf, arch: &str) -> any
             v
         } else {
             let (free0, _) = gpu.mem_info()?;
-            let margin_mb = vram_margins(&s.vram_margin, &s.device)?[0];
+            let margin_mb = s.stream_margin_mb()?;
             let margin = margin_mb << 20;
             let ram_margin_mb = extra_flag(&s.extra, "--ram-margin").and_then(|x| x.parse::<usize>().ok()).unwrap_or(512);
             let max_ram_mb = extra_flag(&s.extra, "--max-ram").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
@@ -10243,6 +10249,18 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+
+    #[test]
+    fn dense_stream_margin_defaults_only_when_omitted() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        assert_eq!(s.stream_margin_mb().unwrap(), 512);
+        s.vram_margin = vec!["0".into()];
+        assert_eq!(s.stream_margin_mb().unwrap(), 0);
+        s.vram_margin = vec!["0:400".into()];
+        assert_eq!(s.stream_margin_mb().unwrap(), 400);
+        s.vram_margin = vec!["1:400".into()];
+        assert!(s.stream_margin_mb().is_err());
     }
 
     #[test]
