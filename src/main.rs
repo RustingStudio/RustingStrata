@@ -3503,14 +3503,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     e.parallel = host.parallel;
                     let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
                     let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
-                    if let Some(o) = routed.iter().find(|o: &&Routed| same_file(&o.path, &path)) { anyhow::bail!("{}: [{}] and [{}] both load {}: one section per model file", file.display(), o.alias, r.alias, path.display()); }
                     say!("router: {} = {}", r.alias, path.display());
                     routed.push(Routed { alias: r.alias.clone(), path, engine: e, ctx_given: r.ctx_given, device_given: r.device_given, forced: r.forced.clone() });
                 }
                 if let Some(m) = &default_model {
-                    let p = default_model_path(m, &routed, file.parent().unwrap_or(Path::new("")), &dir)
+                    let p = default_target(m, &routed, file.parent().unwrap_or(Path::new("")), &dir)
                         .with_context(|| format!("{}: default-model = {m}", file.display()))?;
-                    say!("router: default-model = {}", p.display());
+                    say!("router: default-model = {}", p.path.display());
                     load = Some(p);
                 }
             }
@@ -3560,7 +3559,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
-            let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|p| !routed.iter().any(|r| same_file(&r.path, p))).cloned().collect::<Vec<PathBuf>>()));
+            let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
@@ -3764,9 +3763,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             // that names one loads it (`Serving::other`). Customer keys may not load models.
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
                             if who.as_ref().is_some_and(|w| w.admin) {
-                                let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
+                                let mut seen: Vec<String> = m.into_iter().collect();
                                 for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
-                                    let id = if offer.3.iter().any(|r| r.path == p) { id } else { stem(&p) };
+                                    let id = if p.section.is_some() { id } else {
+                                        let id = stem(&p.path);
+                                        if id == file { continue; }
+                                        id
+                                    };
                                     if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
                                 }
                             }
@@ -3824,7 +3827,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 slot_dir: host.slot_save_path, routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
-            let mut next = model.or(load).map(|p| (p, None));
+            let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
@@ -3835,20 +3838,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
             loop {
-                let (p, mut w) = match next.take() {
+                let (target, mut w) = match next.take() {
                     Some(x) => x,
                     None => match s.serve(None, &engine) {
                         // Another model replaces the one `--auto-unload` freed.
                         Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
                         Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
-                            let model = s.asleep.lock().unwrap().as_deref().map(|p| s.name(p));
+                            let model = s.asleep.lock().unwrap().as_ref().map(|t| s.name(t));
                             send_unload_reply(w, model.as_deref());
                             continue;
                         }
                         _ => return Ok(()),
                     },
                 };
+                let p = &target.path;
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
                 let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
                 let o = s.opts.lock().unwrap().take();
@@ -3856,7 +3860,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // a model without a section; this load's options from the page go on top. The page's projector choices stay.
                 let mut prep = Ok(());
                 if !s.routed.is_empty() {
-                    let r = s.routed_for(&p);
+                    let r = target.route(&s.routed);
                     let aux = std::mem::take(&mut engine.aux);
                     engine = r.map_or_else(|| s.base.clone(), |r| r.engine.clone());
                     engine.aux = aux;
@@ -3881,10 +3885,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     });
                 }
                 // The n-gram table the page chose for this model, else its --ple (a --router section's), else STRATA_PLE. Gguf::open and calibrate's runs read it.
-                let aux = if prep.is_ok() { engine.set_aux(&o, &p) } else { Ok(()) };
+                let aux = if prep.is_ok() { engine.set_aux(&o, p) } else { Ok(()) };
                 if prep.is_ok() && aux.is_ok() {
                     // SAFETY: as `set_kv_env_for` above, between loads.
-                    match engine.ple_for(&p).map(Path::as_os_str).or(ple0.as_deref()) {
+                    match engine.ple_for(p).map(Path::as_os_str).or(ple0.as_deref()) {
                         Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                         None => unsafe { std::env::remove_var("STRATA_PLE") },
                     }
@@ -3894,7 +3898,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == true && engine.gpu {
                     (engine.chunk, engine.mtp) = (None, None);
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                    s.stats.lock().unwrap().unload(Some(s.name(&p)));
+                    s.stats.lock().unwrap().unload(Some(s.name(&target)));
                     // A margin the page never set stays unset in the measurements too.
                     vram_margins(&engine.margin_spec(), &engine.device)
                         .map(|mb| if engine.margin_given() { mb } else { vec![] })
@@ -3903,28 +3907,28 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             if engine.split.is_some() {
                                 say!("note: --split is ignored by calibrate; measurements use the free-VRAM split");
                             }
-                            calibrate(&p, &engine, &mb)
+                            calibrate(p, &engine, &mb)
                         })
                 } else { Ok(()) };
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
                 let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
                     Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
-                        .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
-                    None => serve_model(&p, engine.clone(), &s, &mut w),
+                        .stack_size(8 << 20).build()?.install(|| serve_model(&target, engine.clone(), &s, &mut w)),
+                    None => serve_model(&target, engine.clone(), &s, &mut w),
                 });
                 match run {
                     Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None)); }
+                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(target); next = Some((q, None)); }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
                     Ok(Next::Idle) => {
                         say!("unloaded {} after {} s without a chat request", p.display(), s.idle.lock().unwrap().map_or(0, |d| d.as_secs()));
-                        s.sleep(p, engine.ctx);
+                        s.sleep(target, engine.ctx);
                     }
                     Ok(Next::Unload(w)) => {
-                        let name = s.name(&p);
-                        s.sleep(p, engine.ctx);
+                        let name = s.name(&target);
+                        s.sleep(target, engine.ctx);
                         say!("unloaded {name} on request");
                         send_unload_reply(w, Some(&name));
                     }
@@ -3936,7 +3940,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         say!("loading {}: {e:#}", p.display());
                         let (mut c, ..) = s.parked.lock().unwrap().take().unwrap();
                         s.waiting.fetch_sub(1, Relaxed);
-                        let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
+                        let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
                         match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
@@ -5491,10 +5495,36 @@ fn finish_openai_text(
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, path: PathBuf }
+struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, target: ModelTarget }
 
 /// A model of `serve --router`, its file found (`resolve_model`).
 struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, device_given: bool, forced: Vec<String> }
+
+/// A router section selects both a file and its settings. The section index stays valid across
+/// loads because the router is read once at startup. A bare path selects the first matching section.
+#[derive(Clone, Debug)]
+struct ModelTarget { path: PathBuf, section: Option<usize> }
+
+impl ModelTarget {
+    fn file(path: PathBuf) -> Self { Self { path, section: None } }
+    fn routed(i: usize, r: &Routed) -> Self { Self { path: r.path.clone(), section: Some(i) } }
+    fn by_alias(name: &str, routed: &[Routed]) -> Option<Self> {
+        routed.iter().position(|r| r.alias == name).map(|i| Self::routed(i, &routed[i]))
+    }
+    fn by_path(path: PathBuf, routed: &[Routed]) -> Self {
+        match routed.iter().enumerate().find(|(_, r)| same_file(&r.path, &path)) {
+            Some((i, r)) => Self::routed(i, r),
+            None => Self::file(path),
+        }
+    }
+    fn route<'a>(&self, routed: &'a [Routed]) -> Option<&'a Routed> { self.section.map(|i| &routed[i]) }
+    fn same(&self, other: &Self) -> bool {
+        match (self.section, other.section) {
+            (None, None) => same_file(&self.path, &other.path),
+            (a, b) => a == b,
+        }
+    }
+}
 
 /// What `serve` keeps across model loads.
 struct Serving {
@@ -5528,7 +5558,7 @@ struct Serving {
     idle: std::sync::Mutex<Option<Duration>>,
     /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
     /// fails), and the chat request that waits for a load (answered once the model has loaded).
-    asleep: std::sync::Mutex<Option<PathBuf>>,
+    asleep: std::sync::Mutex<Option<ModelTarget>>,
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
@@ -5540,14 +5570,14 @@ type Queued = (TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::H
 /// Why `Serving::serve` returned.
 enum Next {
     /// POST /api/load asked for this model; its connection waits for the outcome.
-    Load(PathBuf, TcpStream),
+    Load(ModelTarget, TcpStream),
     /// An authenticated POST /api/unload; the outer loop answers after `serve_model` drops the runner.
     Unload(TcpStream),
     /// `--auto-unload`: no chat request for that long. The caller frees the model.
     Idle,
     /// A chat request came for the model that `--auto-unload` freed, or named another model the server offers; it
     /// waits in `Serving::parked`.
-    Wake(PathBuf),
+    Wake(ModelTarget),
     /// The listener is gone, or SIGTERM came and the accepted requests are answered.
     Stop,
 }
@@ -5585,7 +5615,7 @@ impl Serving {
             };
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
-            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| l.path.as_path())).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
+            if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -5599,10 +5629,10 @@ impl Serving {
     }
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
     /// as a chat request loads it again.
-    fn sleep(&self, model: PathBuf, ctx: usize) {
+    fn sleep(&self, model: ModelTarget, ctx: usize) {
         let mut st = self.stats.lock().unwrap();
         st.unload(None);
-        (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model), true, ctx);
+        (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
         *self.asleep.lock().unwrap() = Some(model);
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
@@ -5616,22 +5646,19 @@ impl Serving {
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
     fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load(Relaxed) == 0 }
-    fn routed_for(&self, p: &Path) -> Option<&Routed> { self.routed.iter().find(|r| same_file(&r.path, p)) }
-    /// The engine `p` will load with: its `--router` section's, else `base` under `--router`, else the current `e`.
-    fn engine_for<'a>(&'a self, p: &Path, e: &'a Engine) -> &'a Engine {
-        if self.routed.is_empty() { e } else { self.routed_for(p).map_or(&self.base, |r| &r.engine) }
+    fn engine_for<'a>(&'a self, target: &ModelTarget, e: &'a Engine) -> &'a Engine {
+        if self.routed.is_empty() { e } else { target.route(&self.routed).map_or(&self.base, |r| &r.engine) }
     }
-    /// The model's name in `/v1/models` and the replies: its `--router` alias, else `--alias`, else the file name without
-    /// `.gguf`.
-    fn name(&self, p: &Path) -> String {
-        self.routed_for(p).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(p))
+    /// The model's name in the listing and replies.
+    fn name(&self, target: &ModelTarget) -> String {
+        target.route(&self.routed).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(&target.path))
     }
-    fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
+    fn models(&self) -> Vec<(String, ModelTarget, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
     /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
     /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
     /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
     /// model has is answered by the loaded model.
-    fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&Path>) -> Option<PathBuf> {
+    fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&ModelTarget>) -> Option<ModelTarget> {
         #[derive(serde::Deserialize)]
         struct Named { model: Option<String> }
         let Ok(r) = q else { return None };
@@ -5642,18 +5669,18 @@ impl Serving {
     /// The model named `want` that is not `loaded` (the loaded model's file and name), else None. A `--router`
     /// section's name comes first, even before the loaded model's file name; `models`, the offered models, are only
     /// read when no section has the name and the loaded model does not either.
-    fn other_model(want: &str, loaded: Option<(&Path, String)>, routed: &[Routed],
-                   models: impl FnOnce() -> Vec<(String, PathBuf, u64)>) -> Option<PathBuf> {
-        let not_loaded = |p: &Path| loaded.as_ref().is_none_or(|(l, _)| !same_file(p, l));
-        if let Some(r) = routed.iter().find(|r| r.alias == want) {
-            return not_loaded(&r.path).then(|| r.path.clone());
+    fn other_model(want: &str, loaded: Option<(&ModelTarget, String)>, routed: &[Routed],
+                   models: impl FnOnce() -> Vec<(String, ModelTarget, u64)>) -> Option<ModelTarget> {
+        let not_loaded = |t: &ModelTarget| loaded.as_ref().is_none_or(|(l, _)| !t.same(l));
+        if let Some(target) = ModelTarget::by_alias(want, routed) {
+            return not_loaded(&target).then_some(target);
         }
         // Before the folders are read: most requests name the loaded model.
         // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
         let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want);
-        if loaded.as_ref().is_some_and(|(p, name)| want == name || named(p)) { return None; }
+        if loaded.as_ref().is_some_and(|(p, name)| want == name || named(&p.path)) { return None; }
         // ponytail: two files with one name in different folders: the first of the list is meant.
-        models().into_iter().find(|(id, p, _)| named(p) || want == id).map(|m| m.1).filter(|p| not_loaded(p))
+        models().into_iter().find(|(id, t, _)| named(&t.path) || want == id).map(|m| m.1).filter(not_loaded)
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -5862,7 +5889,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, jinja, name, path } = l;
+        let Loaded { r, tok, tpl, jinja, name, target } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -5880,13 +5907,13 @@ impl Serving {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, jinja, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -6109,17 +6136,17 @@ fn model_name(file: &str) -> String {
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
 /// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
 /// their aliases.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, PathBuf, u64)> {
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, ModelTarget, u64)> {
     let mut v = serve::list_models(dir);
     for m in serve::cached_models() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
         if !v.iter().any(|x| same_file(&x.1, p)) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
     }
-    for r in routed.iter().rev() {
-        let n = match v.iter().position(|x| same_file(&x.1, &r.path)) { Some(i) => v.remove(i).2, None => std::fs::metadata(&r.path).map_or(0, |m| m.len()) };
-        v.insert(0, (r.alias.clone(), r.path.clone(), n));
-    }
-    v
+    // Hide folder/cache copies of routed files, but keep every section, including aliases of one file.
+    v.retain(|(_, p, _)| !routed.iter().any(|r| same_file(p, &r.path)));
+    routed.iter().enumerate().map(|(i, r)| {
+        (r.alias.clone(), ModelTarget::routed(i, r), std::fs::metadata(&r.path).map_or(0, |m| m.len()))
+    }).chain(v.into_iter().map(|(id, p, n)| (id, ModelTarget::file(p), n))).collect()
 }
 
 /// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
@@ -6177,16 +6204,17 @@ fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf
 
 /// `default-model` of a `--router` file: the model of the section named `m`, else `m` as `resolve_model` finds it (a path
 /// relative to `base`, the router file's folder, or a Hugging Face model, downloaded into `dir` if missing).
-fn default_model_path(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    match routed.iter().find(|r| r.alias == m) {
-        Some(r) => Ok(r.path.clone()),
-        None => resolve_model(m, base, dir),
+fn default_target(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow::Result<ModelTarget> {
+    match ModelTarget::by_alias(m, routed) {
+        Some(target) => Ok(target),
+        None => Ok(ModelTarget::by_path(resolve_model(m, base, dir)?, routed)),
     }
 }
 
-fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
+fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
+    let model = target.path.as_path();
     say!("loading {}", model.display());
-    let name = s.name(model);
+    let name = s.name(target);
     {
         let mut st = s.stats.lock().unwrap();
         st.unload(Some(name.clone()));
@@ -6248,7 +6276,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -6444,7 +6472,7 @@ fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
     own
 }
 
-enum Action { Load(PathBuf, TcpStream), Unload(TcpStream) }
+enum Action { Load(ModelTarget, TcpStream), Unload(TcpStream) }
 
 /// A parallel request arrived after a model transition was already claimed. Keep the first action and give this
 /// caller an explicit response instead of silently dropping its connection.
@@ -6523,14 +6551,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // Keep the remembered model selected, and tell the page whether it is actually asleep.
             let asleep = s.asleep.lock().unwrap().clone();
             let efforts = s.stats.lock().unwrap().efforts.clone();
-            let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| {
-                let unloaded = asleep.as_ref().is_some_and(|a| same_file(a, &p));
-                let image = match e.aux.iter().find(|(k, _)| same_file(k, &p)).and_then(|(_, a)| a.0.as_ref()) {
+            let models: Vec<_> = s.models().into_iter().map(|(id, target, n)| {
+                let p = &target.path;
+                let unloaded = asleep.as_ref().is_some_and(|a| a.same(&target));
+                let image = match e.aux.iter().find(|(k, _)| same_file(k, p)).and_then(|(_, a)| a.0.as_ref()) {
                     Some(m) => m.as_os_str() != "none",
-                    None => s.engine_for(&p, e).mmproj_for(&p).is_some(),
+                    None => s.engine_for(&target, e).mmproj_for(p).is_some(),
                 };
                 json!({"id": id, "bytes": n, "image": image,
-                    "loaded": l.as_ref().is_some_and(|l| same_file(&l.path, &p)) || unloaded, "unloaded": unloaded})
+                    "loaded": l.as_ref().is_some_and(|l| l.target.same(&target)) || unloaded, "unloaded": unloaded})
             }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
             let dynamic_on = match l.as_ref().map(|l| &l.r) {
@@ -6548,12 +6577,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
                 // projector it uses.
-                "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
-                "ple": l.as_ref().and_then(|l| e.aux.get(&l.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "mmproj": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.0.as_ref()).map_or(String::new(), |p| p.display().to_string()),
+                "ple": l.as_ref().and_then(|l| e.aux.get(&l.target.path)?.1.as_ref()).map_or(String::new(), |p| p.display().to_string()),
                 "threads": e.threads.unwrap_or(0),
-                "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.path)).map(|p| p.display().to_string()),
+                "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
-                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
+                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
         // Answered once the model has loaded (or failed to).
@@ -6567,14 +6596,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let path = v["path"].as_str().map(PathBuf::from);
             if let Some(p) = &path && let Err(err) = gguf_file(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             let target = match &path {
-                Some(p) => Some(s.routed_for(p).map_or_else(|| p.clone(), |r| r.path.clone())),
+                Some(p) => Some(ModelTarget::by_path(p.clone(), &s.routed)),
                 None => s.models().into_iter().find(|m| m.0 == id).map(|m| m.1),
             };
-            let base_e = target.as_deref().map_or(e, |p| s.engine_for(p, e));
+            let base_e = target.as_ref().map_or(e, |t| s.engine_for(t, e));
             if let Err(err) = base_e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             match target {
                 Some(p) => {
-                    if let Some(raw) = &path && s.routed_for(raw).is_none() && let Err(err) = s.add(raw) {
+                    if let Some(raw) = &path && p.section.is_none() && let Err(err) = s.add(raw) {
                         return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
                     }
                     // `calibrate: true` measures the model first; it travels with the options to the load loop.
@@ -6716,7 +6745,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
-                    let mmproj = e.mmproj_for(&l.path);
+                    let mmproj = e.mmproj_for(&l.target.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
                     let media = media_grids(mmproj, &images, false)?;
                     let input = ImageInput { grids: media.grids, embeddings: vec![], hashes: media.hashes };
@@ -6750,7 +6779,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
             req.think = think;
             if e.force_sampling { req.drop_sampling(); }
-            else if let Some(r) = s.routed_for(&l.path) { req.drop_sampling_of(&r.forced); }
+            else if let Some(r) = l.target.route(&s.routed) { req.drop_sampling_of(&r.forced); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str, drafts: &str| {
@@ -6822,7 +6851,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     hist_ids = h?;
                     return Ok((None, None, ids?));
                 }
-                let mmproj = e.mmproj_for(&l.path);
+                let mmproj = e.mmproj_for(&l.target.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
                 let media = media_grids(mmproj, &images, true)?;
                 let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
@@ -7339,21 +7368,51 @@ mod preset_tests {
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        assert_eq!(super::default_model_path("fast", &routed, &d, &d).unwrap(), d.join("a.gguf"));
-        assert_eq!(super::default_model_path("b.gguf", &routed, &d, &d).unwrap(), d.join("b.gguf"));
-        let err = super::default_model_path("missing.gguf", &routed, &d, &d).unwrap_err();
+        assert_eq!(super::default_target("fast", &routed, &d, &d).unwrap().path, d.join("a.gguf"));
+        assert_eq!(super::default_target("b.gguf", &routed, &d, &d).unwrap().path, d.join("b.gguf"));
+        let err = super::default_target("missing.gguf", &routed, &d, &d).unwrap_err();
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
-        let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
+        let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         // A relative or dot-segment router path to the same file must still deduplicate against `--models-dir`.
         let sub = d.join("cfg");
         std::fs::create_dir_all(&sub).unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed_dot = [super::Routed { alias: "fast".into(), path: sub.join("../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
+        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
         assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn router_switches_presets_on_the_same_file() {
+        let p = std::env::temp_dir().join(format!("strata-router-presets-{}.toml", std::process::id()));
+        std::fs::write(&p, "[precise]\nmodel = 'a.gguf'\ntemp = 0\n[creative]\nmodel = 'a.gguf'\ntemp = 0.9\ntop-p = 0.8\n").unwrap();
+        let (_, router) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let routed: Vec<_> = router.unwrap().entries.into_iter().map(|r| super::Routed {
+            alias: r.alias, path: r.model.into(), engine: r.engine, ctx_given: r.ctx_given, device_given: r.device_given, forced: r.forced,
+        }).collect();
+        let dir = p.parent().unwrap();
+        let first = super::ModelTarget::by_path("a.gguf".into(), &routed);
+        let second = super::default_target("creative", &routed, dir, dir).unwrap();
+        assert_eq!(first.path, second.path);
+        assert!(!first.same(&second));
+        let switch = |want, loaded: &super::ModelTarget| {
+            let name = loaded.route(&routed).unwrap().alias.clone();
+            super::Serving::other_model(want, Some((loaded, name)), &routed, || panic!("section lookup scanned the folders"))
+        };
+        let creative = switch("creative", &first).unwrap();
+        assert!(creative.same(&second));
+        let r = creative.route(&routed).unwrap();
+        assert_eq!(r.engine.temp, Some(0.9));
+        assert_eq!(r.forced, ["temp", "top_p"]);
+        assert!(switch("creative", &creative).is_none(), "a parked chat must not switch again after the load");
+        let precise = switch("precise", &creative).unwrap();
+        assert!(precise.same(&first));
+        let r = precise.route(&routed).unwrap();
+        assert_eq!(r.engine.temp, Some(0.0));
+        assert_eq!(r.forced, ["temp"]);
     }
     #[test]
     fn router_section_name_beats_even_the_loaded_filename() {
@@ -7365,9 +7424,10 @@ mod preset_tests {
             let mut routed = [route("legacy", file), route(alias, "new.gguf")];
             for _ in 0..2 {
                 let pick = |want, loaded: Option<&str>| {
-                    let current = loaded.map(|name| routed.iter().find(|r| r.alias == name).unwrap());
-                    super::Serving::other_model(want, current.map(|r| (r.path.as_path(), r.alias.clone())), &routed,
-                        || routed.iter().map(|r| (r.alias.clone(), r.path.clone(), 0)).collect())
+                    let current = loaded.map(|name| super::ModelTarget::by_alias(name, &routed).unwrap());
+                    super::Serving::other_model(want, current.as_ref().zip(loaded.map(String::from)), &routed,
+                        || routed.iter().enumerate().map(|(i, r)| (r.alias.clone(), super::ModelTarget::routed(i, r), 0)).collect())
+                        .map(|t| t.path)
                 };
                 assert_eq!(pick(alias, None), Some("new.gguf".into()));
                 assert_eq!(pick(alias, Some("legacy")), Some("new.gguf".into()));
@@ -7388,7 +7448,8 @@ mod preset_tests {
         std::fs::write(d.join("a.gguf"), b"GGUF").unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("cfg/../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
-        assert_eq!(super::Serving::other_model("fast", Some((&d.join("a.gguf"), "fast".into())), &routed, Vec::new), None);
+        let other = super::ModelTarget::by_path(d.join("a.gguf"), &routed);
+        assert!(super::Serving::other_model("fast", Some((&other, "fast".into())), &routed, Vec::new).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]

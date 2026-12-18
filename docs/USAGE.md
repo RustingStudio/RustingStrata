@@ -455,8 +455,10 @@ temp = 0.85
 - A chat request whose `model` is a section name loads that model with its flags; the models folder is offered too. The
   router's models come first in `/v1/models`, under their aliases.
 - `model` is a path relative to the router file's folder, or a Hugging Face `owner/repo/file.gguf` or `owner/repo:TAG`.
-  A file that is not on disk is downloaded into the models folder at startup, before the server listens. Two sections
-  cannot load the same file.
+  A file that is not on disk is downloaded into the models folder at startup, before the server listens.
+- Several sections can name the same file. For example, `[precise]` and `[creative]` can both set `model = "a.gguf"`
+  with different `temp` values. Switching section names reloads the model with the chosen settings. Loading by path
+  without a section name uses the first matching section in file order.
 - A section's flags replace the shared ones for that model; flags on the command line win over both. A sampling flag
   (`temp`, `top_k`, ...) set in the file or on the command line also wins over the same field of a chat request, for
   the file's models.

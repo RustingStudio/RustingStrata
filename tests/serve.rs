@@ -2155,9 +2155,8 @@ fn parses_vram_reserve() {
     }
 }
 
-/// `serve --router`: duplicate sections pointing to the same file via dot segments are refused, `/api/models`
-/// deduplicates routed models and reports each model's own `image` flag, and `/api/load` validates options against the
-/// target section's engine without registering a rejected `path`.
+/// `serve --router`: aliases of one file each keep their settings, while the folder copy stays hidden.
+/// `/api/load` validates against the selected section without registering a rejected `path`.
 #[test]
 fn serve_router_dedup_per_model_image_and_load_validation() {
     use std::io::{Read, Write};
@@ -2167,18 +2166,9 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     std::fs::create_dir_all(&cfg).unwrap();
     for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
 
-    // Duplicate-file check must catch `..` aliases for the same file on disk.
-    let dup = cfg.join("dup.toml");
-    std::fs::write(&dup, "[one]\nmodel = '../a.gguf'\n[two]\nmodel = '../cfg/../a.gguf'\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--router"]).arg(&dup).arg("--models-dir").arg(&dir).output().unwrap();
-    assert!(!out.status.success(), "duplicate router file should be refused");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("one section per model file"), "{stderr}");
-
     let router = cfg.join("router.toml");
     std::fs::write(&router, format!(
-        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
+        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[text]\nmodel = '../cfg/../a.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
         dir.join("mmproj-fake.gguf").display()
     )).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
@@ -2202,10 +2192,18 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
         assert!(st.contains("200"), "{st} {v}");
         let models = v["models"].as_array().unwrap();
         let got: Vec<(&str, bool)> = models.iter()
-            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
+            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "text" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
             .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))
             .collect();
-        assert_eq!(got, [("vision", true), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+        assert_eq!(got, [("vision", true), ("text", false), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+
+        let (_, list) = req("GET", "/v1/models", "");
+        let ids: Vec<_> = list["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        assert!(ids.starts_with(&["vision", "text", "big"]), "{ids:?}");
+
+        // Same GGUF as vision, but this section accepts two margins and gets as far as opening the file.
+        let (st, v) = req("POST", "/api/load", r#"{"model":"text","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("500"), "expected text to use its own two-device engine, got {st} {v}");
 
         // Loading `big` (`device = [0, 1]`) with a 2-device `vram_margin` must validate against `big`'s engine
         // (proceeding to the GGUF open -> 500, not 400 for 1 device).
