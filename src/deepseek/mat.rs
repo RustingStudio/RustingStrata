@@ -72,6 +72,8 @@ pub(crate) mod dev {
             self.freed.fetch_add(self.acct, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
+    pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -1304,6 +1306,55 @@ pub(crate) mod dev {
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             trip();
             let y = p.be.get(&b, 0, nt * nl).ok()?;
+            drop(owned);
+            Some(y)
+        }
+        /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
+        /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
+        pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize) -> Option<NemoGdp> {
+            let p = self.parts.first()?;
+            let up = |v: &[f32]| -> Option<Buf> { let b = p.be.alloc(4 * v.len()).ok()?; p.be.put(v, &b, 0).ok()?; Some(b) };
+            let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
+            Some(NemoGdp { conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
+        }
+        /// Replace the device conv state and delta-net state of `g` (host values are authoritative after a CPU forward).
+        pub fn nemo_gdp_set(&self, g: &NemoGdp, conv: &[f32], state: &[f32]) -> Option<()> {
+            let p = self.parts.first()?;
+            p.be.put(conv, &g.conv, 0).ok()?;
+            p.be.put(state, &g.state, 0).ok()
+        }
+        /// The device conv state and delta-net state of `g`.
+        pub fn nemo_gdp_get(&self, g: &NemoGdp, conv_len: usize, state_len: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+            let p = self.parts.first()?;
+            trip();
+            Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
+        }
+        /// One token through a NemoChonk recurrent layer in one round trip: the six projections `ms` = q, k, v, alpha, beta,
+        /// gate of `x` (the normed block input), the conv, the delta-net core with the gate and the norm, then the output
+        /// projection `o`. Returns `o`'s rows. None unless all seven matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let ch = h * (dk + r * (dk + dv));
+            // work: x, qkv, conv out, alpha, beta, gate, read, output.
+            let n_in = x.len();
+            let offs = [0, n_in, n_in + ch, n_in + 2 * ch, n_in + 2 * ch + h, n_in + 2 * ch + h + r * h, n_in + 2 * ch + h + r * h + h * dv];
+            let at = |i: usize| g.work.addr() + 4 * offs[i] as u64;
+            let y_len = o.rows;
+            if offs[6] + h * dv + y_len > g.work.len() / 4 { return None; }
+            let (xa, qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6));
+            let ya = rd + 4 * (h * dv) as u64;
+            p.be.put(x, &g.work, 0).ok()?;
+            let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
+            for i in 0..6 { p.be.gemv(&ts[i], xa, outs[i]).ok()?; }
+            p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
+            p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            p.be.gemv(&ts[6], rd, ya).ok()?;
+            trip();
+            let y = p.be.get(&g.work, offs[6] + h * dv, y_len).ok()?;
             drop(owned);
             Some(y)
         }

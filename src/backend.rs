@@ -468,6 +468,14 @@ pub trait Backend: Send {
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
+    /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
+    /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the
+    /// gated, normed read `o` (h * dv). `dmin`: clamp of the log decay.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp not implemented", self.name())
+    }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }

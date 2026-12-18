@@ -69,6 +69,11 @@ pub struct NemoModel<'a> {
     kv: Vec<Kv>,
     pub toks: Vec<u32>,
     pub trace: bool,
+    /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
+    /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
+    gdev: Vec<Option<crate::deepseek::mat::dev::NemoGdp>>,
+    /// Where the recurrent state is current: the host `rec` (after a CPU forward) or the device copies (after GPU tokens).
+    on_device: bool,
 }
 
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
@@ -201,11 +206,14 @@ impl<'a> NemoModel<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
+            gdev: vec![],
+            on_device: false,
         })
     }
 
     pub fn reset(&mut self) {
         for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }
+        self.on_device = false;
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
     }
@@ -257,6 +265,76 @@ impl<'a> NemoModel<'a> {
         xs.iter().flat_map(|x| (0..n).flat_map(move |e| (0..3).map(move |s| x[s * n + e]))).collect()
     }
 
+    /// Open the device copies of the recurrent layers on the first call. Empty (and the CPU path for good) without a
+    /// GPU, with `STRATA_NEMO_NOGDP` set, or when a recurrent layer's matrices are not all in VRAM.
+    fn open_gdev(&mut self) {
+        if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let d = d.lock().unwrap();
+        let cfg = &self.cfg;
+        let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
+        let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
+        let work = cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd;
+        let mut out = vec![];
+        for (il, l) in self.layers.iter().enumerate() {
+            let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
+            if [q, k, v, o, gate, alpha, beta].iter().any(|m| m.gpu.is_none() || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
+            match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work) {
+                Some(g) => out.push(Some(g)),
+                None => return,
+            }
+        }
+        self.gdev = out;
+    }
+
+    /// Make the host `rec` current (a CPU forward follows a run of GPU tokens).
+    fn rec_to_host(&mut self) {
+        if !self.on_device { return; }
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        for (il, g) in self.gdev.iter().enumerate() {
+            let Some(g) = g else { continue };
+            let (c, s) = d.nemo_gdp_get(g, self.rec[il].conv.len(), self.rec[il].state.len()).expect("nemochonk: read back a recurrent state");
+            self.rec[il].conv = c;
+            self.rec[il].state = s;
+        }
+        self.on_device = false;
+    }
+
+    /// Make the device copies current (GPU tokens follow a CPU forward).
+    fn rec_to_device(&mut self) {
+        if self.on_device { return; }
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        for (il, g) in self.gdev.iter().enumerate() {
+            let Some(g) = g else { continue };
+            d.nemo_gdp_set(g, &self.rec[il].conv, &self.rec[il].state).expect("nemochonk: upload a recurrent state");
+        }
+        self.on_device = true;
+    }
+
+    /// `gdp_gpu` next to the CPU `gdp` on a copy of the same state: prints the relative error of the layer's output and of
+    /// the state it leaves. Returns the GPU's output.
+    fn gdp_checked(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let (cl, sl) = (self.rec[il].conv.len(), self.rec[il].state.len());
+        let g = self.gdev[il].as_ref().unwrap();
+        let (c0, s0) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let mut rec = Rec { conv: c0, state: s0 };
+        let want = self.gdp(il, curs, &mut rec).pop().unwrap();
+        let got = self.gdp_gpu(il, &curs[0]);
+        let (c1, s1) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
+        eprintln!("CHECK gdp layer {il}: out {:.2e} state {:.2e} conv {:.2e}", rel(&got, &want), rel(&s1, &rec.state), rel(&c1, &rec.conv));
+        vec![got]
+    }
+
+    /// One token through recurrent layer `il` on the GPU, one round trip.
+    fn gdp_gpu(&self, il: usize, cur: &[f32]) -> Vec<f32> {
+        let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
+        let cfg = &self.cfg;
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        d.nemo_gdp_step(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, cur, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, 1e-6, cfg.decay_min)
+            .expect("nemochonk: recurrent layer on the GPU")
+    }
+
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
@@ -281,6 +359,10 @@ impl<'a> NemoModel<'a> {
         let p0 = self.toks.len();
         self.toks.extend_from_slice(toks);
         let dump = self.dumping();
+        // One token with no dump: the recurrent layers run on the GPU. Anything else reads the host state.
+        if nt == 1 && !dump { self.open_gdev(); }
+        let gpu_gdp = nt == 1 && !dump && !self.gdev.is_empty();
+        if gpu_gdp { self.rec_to_device(); } else { self.rec_to_host(); }
         // The embedding goes into all three streams.
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut emb = vec![0f32; n];
@@ -296,6 +378,8 @@ impl<'a> NemoModel<'a> {
             let routed = match &l.ffn { Some((_, _, Ffn::Moe { read_route, pre_norm, .. })) => Some(self.read(&xs, read_route, pre_norm)), _ => None };
             if dump { self.tr("attn_norm", il as i32, &curs.concat()); }
             let upd = match &l.mixer {
+                Mixer::Gdp { .. } if gpu_gdp && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_checked(il, &curs),
+                Mixer::Gdp { .. } if gpu_gdp => vec![self.gdp_gpu(il, &curs[0])],
                 Mixer::Gdp { .. } => {
                     let mut rec = std::mem::take(&mut self.rec[il]);
                     let upd = self.gdp(il, &curs, &mut rec);
