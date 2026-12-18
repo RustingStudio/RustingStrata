@@ -4160,3 +4160,59 @@ fn gemma_swa_prefill_shifted_matches_full_cache() {
         }
     }
 }
+
+/// A compacted sliding-window decode: the cache keeps only rows from `drop` on at row 0.., and attention gets the
+/// relative step `pos - drop` with the window. The output must match the full cache with the absolute step and the
+/// CPU window softmax, on both decode kernel entry points (`gq_min` 0 and `ATT_GQA_MIN`).
+#[test]
+fn gemma_swa_decode_compact_matches_full_cache() {
+    for (bk, gpu_box) in common::backends() {
+        let gpu: &dyn Backend = &*gpu_box;
+        eprintln!("backend {bk}");
+        let (nh, nkv, hd, win) = (16usize, 8usize, 256usize, 1024usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(pos, drop) in &[(1200usize, 128usize), (2300usize, 1152usize)] {
+            let nk = pos + 1;
+            let kb = xs(nk * nkv * hd + 3);
+            let vb = xs(nk * nkv * hd + 7);
+            let kf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; kb[i] * if c % 97 == 0 { 12.0 } else { 0.25 } }).collect();
+            let vf: Vec<f32> = (0..nk * nkv * hd).map(|i| { let c = i % hd; vb[i] * if c % 71 == 0 { 8.0 } else { 0.2 } }).collect();
+            let qb = xs(nh * hd + 5);
+            let q: Vec<f32> = (0..nh * hd).map(|i| { let c = i % hd; qb[i] * if c % 53 == 0 { 10.0 } else { 0.3 } }).collect();
+            let dq = up(gpu, &q);
+            let part = gpu.zeros::<f32>(nh * ATT_SPLITS * (hd + 2)).unwrap();
+            let k16: Vec<f32> = if gpu.kv_words(nk * nkv * hd, hd) == nk * nkv * hd { kf.iter().map(|&v| f16r(v)).collect() } else { kf.clone() };
+            let v16: Vec<f32> = if gpu.kv_words_v(nk * nkv * hd, hd) == nk * nkv * hd { vf.iter().map(|&v| f16r(v)).collect() } else { vf.clone() };
+            let first = (pos + 1).saturating_sub(win);
+            let want: Vec<f32> = (0..nh).flat_map(|h| {
+                let g = h / (nh / nkv);
+                let s: Vec<f32> = (first..=pos).map(|p| (0..hd).map(|d| q[h * hd + d] * k16[(p * nkv + g) * hd + d]).sum::<f32>() * scale).collect();
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = s.iter().map(|v| (v - mx).exp()).collect();
+                let l: f32 = e.iter().sum();
+                (0..hd).map(|d| (first..=pos).enumerate().map(|(j, p)| e[j] * v16[(p * nkv + g) * hd + d]).sum::<f32>() / l).collect::<Vec<f32>>()
+            }).collect();
+            // Full cache, absolute step.
+            let (dk, dv) = (gpu.zeros::<u16>(gpu.kv_words(nk * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(nk * nkv * hd, hd)).unwrap());
+            let store_step = up(gpu, &[0i32]);
+            gpu.kv_store(up(gpu, &kf).addr(), up(gpu, &vf).addr(), dk.addr(), dv.addr(), nkv * hd, nk, store_step.addr(), hd).unwrap();
+            // Compacted cache: rows drop ..= pos stored at row 0 ..
+            let rows = nk - drop;
+            let (ckc, cvc) = (gpu.zeros::<u16>(gpu.kv_words(rows * nkv * hd, hd)).unwrap(), gpu.zeros::<u16>(gpu.kv_words_v(rows * nkv * hd, hd)).unwrap());
+            gpu.kv_store(up(gpu, &kf[drop * nkv * hd..]).addr(), up(gpu, &vf[drop * nkv * hd..]).addr(), ckc.addr(), cvc.addr(), nkv * hd, rows, store_step.addr(), hd).unwrap();
+            for gq_min in [0i32, ATT_GQA_MIN] {
+                let full_step = up(gpu, &[pos as i32]);
+                let comp_step = up(gpu, &[(pos - drop) as i32]);
+                let (out_full, out_comp) = (gpu.zeros::<f32>(nh * hd).unwrap(), gpu.zeros::<f32>(nh * hd).unwrap());
+                gpu.attn_decode_gq(dq.addr(), dk.addr(), dv.addr(), 0, out_full.addr(), part.addr(), full_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                gpu.attn_decode_gq(dq.addr(), ckc.addr(), cvc.addr(), 0, out_comp.addr(), part.addr(), comp_step.addr(), nh, nkv, hd, scale, gq_min, 1, 0, win).unwrap();
+                let (full, comp) = (down::<f32>(gpu, &out_full), down::<f32>(gpu, &out_comp));
+                let (e_full, e_comp, e_diff) = (rel_l2(&full, &want), rel_l2(&comp, &want), rel_l2(&comp, &full));
+                eprintln!("{bk:8} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu {e_comp:.2e}, vs full {e_diff:.2e} (full vs cpu {e_full:.2e})");
+                assert!(e_full <= 1e-5, "{bk} full cache decode pos {pos} gq_min {gq_min}: vs cpu rel {e_full}");
+                assert!(e_comp <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs cpu rel {e_comp}");
+                assert!(e_diff <= 1e-5, "{bk} compact decode pos {pos} drop {drop} gq_min {gq_min}: vs full rel {e_diff}");
+            }
+        }
+    }
+}
