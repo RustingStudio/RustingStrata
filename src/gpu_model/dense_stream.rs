@@ -756,9 +756,11 @@ pub(super) fn stream_layer_tensors(c: &ModelConfig, il: usize) -> Vec<&'static s
             "hc_attn_norm.weight",
             "hc_attn_down.weight",
             "hc_attn_up.weight",
+            "hc_attn_inject.weight",
             "hc_ffn_norm.weight",
             "hc_ffn_down.weight",
             "hc_ffn_up.weight",
+            "hc_ffn_inject.weight",
         ]
     } else {
         vec!["attn_norm.weight", "post_attention_norm.weight"]
@@ -907,14 +909,6 @@ pub(super) fn stream_layer_layout(
     gpu_name: &str,
 ) -> anyhow::Result<(Vec<PackedStreamSpec>, usize)> {
     let mut names = stream_layer_tensors(&m.cfg, il);
-    if m.cfg.hc_n > 0 {
-        if m.w.layer(il, "hc_attn_inject.weight").is_ok() {
-            names.push("hc_attn_inject.weight");
-        }
-        if m.w.layer(il, "hc_ffn_inject.weight").is_ok() {
-            names.push("hc_ffn_inject.weight");
-        }
-    }
     if m.cfg.layers[il] != LayerKind::Delta
         && m.cfg.idx_top_k > 0
         && m.w.layer(il, "indexer.k_proj.weight").is_ok()
@@ -1171,11 +1165,10 @@ fn resident_weight_bytes(
     if c.hc_n > 0 {
         for s in ["norm", "down", "up", "inject"] {
             let name = format!("output_hc_{s}.weight");
-            let t = match m.w.get(&name) {
-                Ok(t) => t,
-                Err(_) if s == "inject" => continue,
-                Err(e) => return Err(e),
-            };
+            let t = if s == "inject" {
+                let Some(t) = super::optional_hc_inject(m, &name)? else { continue };
+                t
+            } else { m.w.get(&name)? };
             let (_, layout) = tensor_upload_layout(t, gpu_name, &name)?;
             total = total
                 .checked_add(layout.bytes)
@@ -1958,6 +1951,7 @@ mod tests {
         staging_uploads: Mutex<Vec<Vec<u8>>>,
         capturing: AtomicBool,
         beside_forced: AtomicBool,
+        fail_upload_addr: AtomicUsize,
         fail_sync: Mutex<Option<String>>,
         fail_copy_join: Mutex<Option<String>>,
         fail_sync_freed: Mutex<Option<String>>,
@@ -1999,6 +1993,7 @@ mod tests {
                 staging_uploads: Mutex::new(Vec::new()),
                 capturing: AtomicBool::new(false),
                 beside_forced: AtomicBool::new(false),
+                fail_upload_addr: AtomicUsize::new(0),
                 fail_sync: Mutex::new(None),
                 fail_copy_join: Mutex::new(None),
                 fail_sync_freed: Mutex::new(None),
@@ -2055,6 +2050,7 @@ mod tests {
         fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
             anyhow::ensure!(off + src.len() <= dst.len(), "htod out of bounds");
             let src_addr = src.as_ptr() as usize;
+            anyhow::ensure!(self.0.fail_upload_addr.load(Ordering::Relaxed) != src_addr, "injected upload failure");
             let src_pinned = self.0.is_range_pinned(src_addr, src.len());
             self.0.htod_calls.fetch_add(1, Ordering::Relaxed);
             self.0.htod_bytes.fetch_add(src.len() as u64, Ordering::Relaxed);
@@ -3892,6 +3888,14 @@ mod tests {
         assert_eq!(conv.scale, 1.0);
         let offset = conv.compute.offset;
         assert_eq!(&packed.host_slab[offset..offset + 4], &1.5f32.to_le_bytes());
+
+        let failing = MockGpu::new("cuda", 512 << 20, 512 << 20);
+        let inject = m.w.layer(0, "hc_attn_inject.weight").unwrap();
+        failing.fail_upload_addr.store(inject.data.as_ptr() as usize, Ordering::Relaxed);
+        let err = GpuModel::load_with_stream_config(
+            &m, Box::new(MockHandle(failing)), 64, 16, 0, 0, 1, WeightStreamConfig::async_double(), None,
+        ).err().expect("resident HC upload failure must propagate");
+        assert!(format!("{err:#}").contains("injected upload failure"));
 
         // Exercise the first streamed layer at both boundaries and the all-resident
         // budget path. This fixture deliberately has no output_norm.weight.
