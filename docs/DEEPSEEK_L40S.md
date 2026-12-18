@@ -33,6 +33,9 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 | `STRATA_DS_GPU_EXPERTS` | unset | The weight budget in GB, split between the GPUs in proportion to their free VRAM. |
 | `STRATA_DS_ROOM_GB` | automatic whole-layer split | GB of plain weights a GPU takes before the layers move on to the next GPU. |
 | `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
+| `STRATA_DS_PREFILL_CHAIN` | off | Set to `1` to keep attention projections, rotations and intermediate rows on CUDA for full 512-token chunks. The first run compiles an extra kernel. |
+| `STRATA_DS_PREFILL_HOST` | off | Set to `1` to reuse host buffers and parallelize layout copies. Applies to multi-token chunks that do not use the CUDA chain. |
+| `STRATA_DS_PREFILL_GROUP` | `1` | Try `2` or `4` to reuse a layer's weights across adjacent chunks. On GPU set `STRATA_DS_CPU_SHARE=0`. Split runs need a stable expert cache and can spend extra time restoring placement before decode. |
 | `STRATA_DS_CPU_SHARE` | adapts per layer | Share of the VRAM misses that the CPU computes, 0 to 1. Set it only to test a fixed split. |
 
 - Start with automatic placement. DeepSeek divides whole layers in proportion to the weight budgets.
@@ -47,8 +50,14 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 ## Check after start
 
 - The log has a `cuda device N: ...` line for each GPU.
-- `STRATA_DS_PROF=1` prints one line per forward pass: the time in `experts` and `attn`, `gpu-round-trips`,
-  `vram-expert-lookups hit` and `miss`, and `disk_read_MB`.
+- `STRATA_DS_PROF=1` reports `experts`, `attn`, `gpu-round-trips`, expert hits and misses, and disk reads per forward pass.
+  For multi-token chunks, `DS_ATTN` splits each layer's wall time into preparation, query projection and rotation,
+  the GPU call including key selection and copies, host work including inverse rotation, and output projections.
+  With `path=cpu-fallback`, the host time includes CPU attention after the GPU path failed.
+  On CUDA, `DS_MLA` names the kernel launched and gives the padded dimensions. The last prompt token runs separately,
+  so use `--pp 513` for one full 512-token chunk. With the optional paths enabled, `DS_PREFILL_CHAIN` and
+  `DS_HOST_PREFILL` report the starting position, layer, row count and success (`1` for success, `0` for fallback).
+  Successful calls skip the ordinary `DS_ATTN` breakdown. Turn profiling off for speed comparisons.
 - Compare cold and warm runs separately. Check whether disk reads fall after warmup and how many expert uploads each card still needs.
 - `gpu-round-trips` counts the host-device synchronizations per token. Each one waits for the GPU, so fewer is better.
   Compare device 0 alone with devices 0,1 using the same prompt length, context, thread count and GGUF.

@@ -30,6 +30,12 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    /// Share the original allocation directly, even for a view of another view.
+    pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
+        let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
+        Ok(Self { addr, len, _owner: self._owner.clone() })
+    }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
 }
@@ -170,6 +176,37 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -285,9 +322,15 @@ pub trait Backend: Send {
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Whether `copy_beside` puts its copies on a queue of their own, beside the ops queued after them.
     fn copy_beside_overlaps(&self) -> bool { false }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
     /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
-    /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Ops after this see the copies of the last `copy_beside` or `copy_independent` (GPU-side wait where
+    /// supported, without stalling the CPU).
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
@@ -472,11 +515,42 @@ pub trait Backend: Send {
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
+    /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
+    /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the
+    /// gated, normed read `o` (h * dv). `dmin`: clamp of the log decay.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp not implemented", self.name())
+    }
+    /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
+    /// (`n` floats each).
+    fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
+    fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv not implemented", self.name())
+    }
+    /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn not implemented", self.name())
+    }
+    /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
+    fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
     fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_rope not implemented", self.name()) }
+    /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
+    /// the first two axes of an [outer, inner, width] array of 32-bit words.
+    fn ds_prefill_chain(&self) -> bool { false }
+    fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: ds_transpose not implemented", self.name())
+    }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -869,6 +943,10 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
     /// Whether MoE CPU-miss recovery should use explicit host-layer handoff (`kick()` after `moe_route`,
     /// host `CpuWorker` wait + `put`/`add` of missed output, `mb = 0` in `moe_combine`) instead of in-shader
     /// `mb_wait` polling. Avoids uncached BAR incoherence on integrated Vulkan GPUs without coherent memory.
@@ -938,7 +1016,30 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{Buf, check_devices, check_margin, device_order};
+
+    #[test]
+    fn buffer_views_share_the_root_owner_and_respect_parent_bounds() {
+        use std::sync::Arc;
+
+        let root = Buf::new(0x1000, 1024, ());
+        let child = root.view(256, 512).unwrap();
+        let grandchild = child.view(128, 256).unwrap();
+        assert_eq!((grandchild.addr(), grandchild.len()), (0x1180, 256));
+        assert!(Arc::ptr_eq(&root._owner, &child._owner));
+        assert!(Arc::ptr_eq(&root._owner, &grandchild._owner));
+        assert!(child.view(513, 0).is_err());
+        assert!(child.view(256, 257).is_err());
+        assert!(child.view(usize::MAX, 1).is_err());
+        assert!(Buf::new(u64::MAX, 2, ()).view(1, 1).is_err());
+
+        let owner = Arc::downgrade(&root._owner);
+        drop(root);
+        drop(child);
+        assert!(owner.upgrade().is_some());
+        drop(grandchild);
+        assert!(owner.upgrade().is_none());
+    }
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]

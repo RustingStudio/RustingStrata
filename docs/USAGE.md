@@ -76,8 +76,8 @@ to the model); `none` loads no projector.
 
 `POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
 `"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk` (`"dynamic"` or a token count), `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
-`pretty` and `graph`.
+`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `resident_layers`, `weight_stream`,
+`status_interval`, `pretty` and `graph`.
 
 ### Tools (MCP)
 
@@ -183,6 +183,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
+| `--resident-layers N` | all layers | Dense GPU models: keep the first `N` layers resident in VRAM and stream the rest from host RAM. |
+| `--weight-stream MODE` | `sync` | Dense streaming transfer mode (`sync` or `async`). Requires `--resident-layers N`. |
 
 - `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
   context the model was trained on.
@@ -200,6 +202,14 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   the most likely next token at 5% of positions. The run ends with a `tail skip: N of M CPU expert picks dropped` line.
 - `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
   `--fixed-experts`. The idea is PolyStrata's route tail skip.
+- `--resident-layers` / `--weight-stream`: keeps dense layer computation on a single GPU (`--gpu`) while streaming
+  layers `N..n_layer` from host RAM through reusable VRAM staging buffers. `async` overlaps copy-queue H2D transfers
+  with GPU-side synchronization; requires fixed `--chunk`, `--parallel 1`, `--mtp 0`, and `f16` KV cache.
+  Experimental MoE support in the main GPU engine streams common layer weights, router and shared expert weights.
+  On Vulkan, all routed experts must remain resident in the GPU expert cache (partial expert caches and CPU expert
+  misses are rejected); CUDA and HIP allow partial expert caches with CPU miss recovery (mapped zero-copy caches are
+  still rejected). MoE streaming also accepts `--kv q8`, `--kv q4`, and `--kv q2` (matching K and V); dense models still require `f16` KV. Architectures
+  with separate inference engines are not supported by this option.
 
 ### K/V cache
 
@@ -285,7 +295,7 @@ overrides both. Decoding is greedy when the GGUF sets no `general.sampling.temp`
 `STRATA_VERBOSE=1` a line says so), and with `--temp 0`. A bare `serve` on a model whose GGUF sets `temp` (Qwen4's sets
 1.0, `top_k` 20 and `top_p` 0.95) samples at that temperature instead of greedily, and so skips the GPU's greedy decode
 step. The models with their own decoder (`gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`,
-`gigachat4`, `raon1`) stay greedy and ignore these settings; Inkling 2 uses them. The
+`gigachat4`, `raon1`, `nemochonk`) stay greedy and ignore these settings; Inkling 2 uses them. The
 penalties and DRY also need a temperature above 0. They count only the tokens of the reply, and not inside a tool
 call.
 

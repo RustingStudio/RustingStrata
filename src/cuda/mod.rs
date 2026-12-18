@@ -540,6 +540,19 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     (cc >= (6, 1) && cc < (7, 0)) || (cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name)))
 }
 
+// Keep the extra kernel out of the common CUDA/HIP name list. The actual
+// backend parts are checked again at dispatch, before building any key lists.
+fn chain_requested(flag: Option<&str>) -> bool { flag == Some("1") }
+
+#[test]
+fn prefill_chain_requires_explicit_opt_in() {
+    for flag in [None, Some("0"), Some("true")] {
+        assert!(!chain_requested(flag));
+    }
+    assert!(chain_requested(Some("1")));
+    assert!(!kernel_names_with(false, true).iter().any(|n| n == "ds_transpose"));
+}
+
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
@@ -906,6 +919,8 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
         let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
+        let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
+        let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
@@ -954,6 +969,9 @@ impl Gpu {
             fns.insert(n, f);
         }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        if chain {
+            fns.insert("ds_transpose".to_string(), module.load_function("ds_transpose").context("kernel ds_transpose")?);
+        }
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -1867,17 +1885,29 @@ impl Backend for Gpu {
 
     fn copy_beside_overlaps(&self) -> bool { true }
 
+    fn async_copy_capability(&self) -> crate::backend::AsyncCopyCapability {
+        crate::backend::AsyncCopyCapability::DedicatedCopyQueue
+    }
+
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.copy.join(&self.stream)?;
         self.copy_independent(f)
     }
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        self.in_copy.store(true, Relaxed);
+        struct Off<'a>(&'a AtomicBool, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
+        let prev = self.in_copy.swap(true, Relaxed);
+        let _off = Off(&self.in_copy, prev);
         let r = f();
-        self.in_copy.store(false, Relaxed);
         *self.copy_ev.lock().unwrap() = Some(self.copy.record_event(None)?);
         r
+    }
+
+    fn copy_waits(&self, main_mark: usize) -> anyhow::Result<()> {
+        self.wait_mark(&self.copy, main_mark)
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
@@ -2270,6 +2300,13 @@ impl Backend for Gpu {
         launch!(self, "swiglu_clamp", Self::grid(n), g, u, n as i32, lim);
         Ok(())
     }
+    fn ds_prefill_chain(&self) -> bool { self.fns.contains_key("ds_transpose") }
+    fn ds_transpose(&self, x: u64, y: u64, outer: usize, inner: usize, width: usize) -> anyhow::Result<()> {
+        let n = outer.checked_mul(inner).and_then(|x| x.checked_mul(width)).unwrap_or(0);
+        anyhow::ensure!(n > 0 && n <= i32::MAX as usize, "ds_transpose: bad shape");
+        launch!(self, "ds_transpose", Self::grid(n), x, y, outer as i32, inner as i32, width as i32);
+        Ok(())
+    }
     fn ds_rope(&self, x: u64, xs: usize, y: u64, ys: usize, rows: usize, nh: usize, hd: usize, ow: usize, n_rot: usize, cs: u64, inverse: bool, scale: f32, sink: usize) -> anyhow::Result<()> {
         anyhow::ensure!(n_rot <= hd && n_rot % 2 == 0 && hd <= xs && ow <= ys && (sink == 0 || sink + nh <= ow), "ds_rope: bad shape");
         launch!(self, "ds_rope", Self::grid(rows * ow), x, xs as i32, y, ys as i32, rows as i32, nh as i32, hd as i32, ow as i32, n_rot as i32, cs, inverse as i32, scale, sink as i32);
@@ -2557,6 +2594,10 @@ impl Backend for Gpu {
             launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
         }
         if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
+        if nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
+            let kernel = if tc { "mla_attn_tc" } else { "mla_attn" };
+            eprintln!("DS_MLA kernel={kernel} nt={nt} nh={nh} hd={hd} vd={vd} splits={nsp}");
+        }
         Ok(())
     }
 
@@ -2740,6 +2781,7 @@ impl Backend for Gpu {
     }
 
     fn moe_mailbox_optional(&self) -> bool { true }
+    fn moe_stream_partial_cache_supported(&self) -> bool { true }
 
     fn has_lora_rows(&self) -> bool { true }
     fn lora_rows(&self, a: u64, b: u64, rank: usize, n: usize, ne: usize, nexp: usize, x: u64, xq: u64, rows: usize,

@@ -16,6 +16,30 @@ pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_
 #[derive(Clone, Copy)]
 pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: usize, pub bytes: usize }
 
+// Both streaming preflight and pool allocation need exactly the same padded matrix offsets.
+fn slot_layout(m: &Model, il: usize) -> anyhow::Result<([Mat; 3], usize)> {
+    let mut off = 0usize;
+    let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
+    for (i, name) in MATS.iter().enumerate() {
+        let t = m.w.layer(il, name)?.expert(0, m.cfg.n_expert);
+        mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
+        off = off.checked_add(t.data.len()).and_then(|x| x.checked_next_multiple_of(16))
+            .ok_or_else(|| anyhow::anyhow!("expert slot size overflow"))?;
+    }
+    Ok((mats, off))
+}
+
+pub(crate) fn full_cache_bytes(m: &Model) -> anyhow::Result<usize> {
+    let c = &m.cfg;
+    let mut total = 0usize;
+    for il in (0..c.n_layer).filter(|&il| c.is_moe_layer(il)) {
+        let (_, stride) = slot_layout(m, il)?;
+        total = stride.checked_mul(c.n_expert).and_then(|bytes| total.checked_add(bytes))
+            .ok_or_else(|| anyhow::anyhow!("full expert cache size overflow"))?;
+    }
+    Ok(total)
+}
+
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
@@ -276,13 +300,7 @@ impl ExpertCache {
         let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
-            let mut off = 0;
-            let mut mats = [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 0 }; 3];
-            for (i, name) in MATS.iter().enumerate() {
-                let t = m.w.layer(il, name)?.expert(0, n);
-                mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
-                off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
-            }
+            let (mats, off) = slot_layout(m, il)?;
             let pid = pool_specs
                 .iter()
                 .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
@@ -816,7 +834,7 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -839,6 +857,7 @@ mod tests {
     /// A backend that only records what `map_experts` asks of it: `pin` says how each `pin_host` call answers, and
     /// `under` maps a host pointer to the device address `host_ptr` hands out (a `None` hides the range).
     struct StubPin {
+        copy: Option<Box<dyn Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync>>,
         pin: Box<dyn Fn(usize) -> anyhow::Result<bool> + Send + Sync>,
         under: Vec<(usize, usize, u64)>,
         pinned: std::sync::Mutex<Vec<(usize, usize)>>,
@@ -846,15 +865,22 @@ mod tests {
     }
     impl StubPin {
         fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
-            StubPin { pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
+            StubPin { copy: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }
         }
         fn left_pinned(&self) -> usize { self.pinned.lock().unwrap().len() - *self.unpinned.lock().unwrap() }
+    }
+    pub(crate) fn copy_stub(copy: impl Fn(&[u8], u64) -> anyhow::Result<()> + Send + Sync + 'static) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(copy));
+        Box::new(stub)
     }
     impl Backend for StubPin {
         fn name(&self) -> &'static str { "stub-pin" }
         fn device(&self) -> String { "stub pin".into() }
         fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(Buf::new(0x1000, bytes.max(1), ())) }
-        fn htod(&self, _src: &[u8], _dst: &Buf, _off: usize) -> anyhow::Result<()> { Ok(()) }
+        fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+            self.copy.as_ref().map_or(Ok(()), |copy| copy(src, dst.addr() + off as u64))
+        }
         fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
         fn dtod(&self, _a: &Buf, _b: usize, _c: &Buf, _d: usize, _e: usize) -> anyhow::Result<()> { Ok(()) }
         fn memset(&self, _dst: &Buf) -> anyhow::Result<()> { Ok(()) }

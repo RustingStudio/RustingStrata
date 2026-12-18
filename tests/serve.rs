@@ -205,6 +205,55 @@ fn parses_tool_calls() {
 }
 
 #[test]
+fn tool_call_numbers_keep_precision() {
+    // The prompt still uses llama.cpp's six significant digits.
+    assert_eq!(serde_json::from_str::<Json>(r#"{"lat":37.7749295}"#).unwrap().dump(), r#"{"lat": 37.7749}"#);
+    let tools: Vec<Json> = serde_json::from_str(r#"[{"function":{"name":"locate","parameters":{"properties":
+        {"lat":{"type":"number"},"data":{"type":"array"},"code":{"type":"string"}}}}}]"#).unwrap();
+    let data = r#"[-122.4194155, {"scale":1.23456789e-8}, 3, 18446744073709551615]"#;
+    let args = format!(r#"{{"lat":37.7749295,"data":{data},"code":"123"}}"#);
+    let json = |a: &str| format!(r#"<tool_call>{{"name":"locate","arguments":{a}}}</tool_call>"#);
+    let xml = format!("<tool_call>\n<function=locate>\n<parameter=lat>\n37.7749295\n</parameter>\n\
+        <parameter=data>\n{data}\n</parameter>\n<parameter=code>\n123\n</parameter>\n</function>\n</tool_call>");
+    let js = Template::Json { reasoning: true, hybrid: false };
+    for (tpl, text) in [(js, json(&args)), (js, json(&serde_json::to_string(&args).unwrap())),
+                        (Template::Xml, xml.clone()), (Template::Qwen4 { effort: None }, xml)] {
+        let (_, calls) = tpl.parse_calls(&text, &tools).unwrap();
+        let a: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(a["lat"].as_f64(), Some(37.7749295), "{tpl:?}");
+        assert_eq!(a["data"][0].as_f64(), Some(-122.4194155));
+        assert_eq!(a["data"][1]["scale"].as_f64(), Some(1.23456789e-8));
+        assert_eq!(a["data"][2].as_f64(), Some(3.0));
+        assert_eq!(a["data"][3].as_u64(), Some(u64::MAX));
+        assert_eq!(a["code"], "123");
+
+        assert_eq!(tpl.partial_calls(&text, &tools), calls);
+        // Only XML streams arguments before the call closes.
+        if matches!(tpl, Template::Json { .. }) { continue; }
+        let mut sent = String::new();
+        for (p, _) in text.char_indices() {
+            for (name, part) in tpl.partial_calls(&text[..p], &tools) {
+                assert_eq!(name, calls[0].0);
+                assert!(part.starts_with(&sent) && calls[0].1.starts_with(&part), "at {p}: {part}");
+                sent = part;
+            }
+        }
+        assert!(sent.contains("code"));
+    }
+}
+
+#[test]
+fn tool_call_numbers_in_named_parameters() {
+    let mini = r#"<function name="f"><param name="x">37.7749295</param></function>"#;
+    let ds = r#"<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="x" string="false">37.7749295</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    for (tpl, text) in [(Template::MiniCpm5, mini), (Template::Ds, ds)] {
+        let (_, calls) = tpl.parse_calls(text, &[]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args["x"].as_f64(), Some(37.7749295), "{tpl:?}");
+    }
+}
+
+#[test]
 fn parses_tool_calls_think_and_unclosed_tags() {
     // 1. Literal </think> (or </think:opensource>) inside a tool argument must not hide calls.
     let ds = "<think>plan</think>ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
@@ -675,10 +724,17 @@ fn lists_hub_cache_models_from_main_snapshot() {
     let d = std::env::temp_dir().join(format!("strata-hub-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let r = d.join("models--unsloth--Big-GGUF");
-    for f in ["snapshots/new/Q2/big-00001-of-00002.gguf", "snapshots/new/Q2/big-00002-of-00002.gguf", "snapshots/new/mmproj-BF16.gguf",
-        "snapshots/old/small.gguf", "snapshots/other.gguf"] {
+    for (f, sz) in [
+        ("snapshots/new/Q2/big-00001-of-00002.gguf", 2usize),
+        ("snapshots/new/Q2/big-00002-of-00002.gguf", 2),
+        ("snapshots/new/mmproj-BF16.gguf", 2),
+        ("snapshots/old/Q2/big-00001-of-00002.gguf", 9),
+        ("snapshots/old/Q2/big-00002-of-00002.gguf", 9),
+        ("snapshots/old/small.gguf", 2),
+        ("snapshots/other.gguf", 2),
+    ] {
         std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
-        std::fs::write(r.join(f), [0u8; 2]).unwrap();
+        std::fs::write(r.join(f), vec![0u8; sz]).unwrap();
     }
     std::fs::create_dir_all(r.join("refs")).unwrap();
     std::fs::write(r.join("refs/main"), "new").unwrap();
@@ -686,8 +742,149 @@ fn lists_hub_cache_models_from_main_snapshot() {
     std::fs::write(d.join("datasets--x--y/snapshots/a/d.gguf"), [0u8; 2]).unwrap();
     let l: Vec<_> = hub_models(&d).into_iter().map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_path_buf(), n)).collect();
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(l, [("hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
-        "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(), 4)]);
+    assert_eq!(l, [
+        ("hf/unsloth/Big-GGUF/Q2/big-00001-of-00002.gguf".into(),
+            "models--unsloth--Big-GGUF/snapshots/new/Q2/big-00001-of-00002.gguf".into(), 4),
+        ("hf/unsloth/Big-GGUF/small.gguf".into(),
+            "models--unsloth--Big-GGUF/snapshots/old/small.gguf".into(), 2),
+    ]);
+}
+
+/// Issue #473: unsupported architectures (e.g. speech-to-text, llama, mmproj) and unsupported
+/// tokenizer models/pre-tokenizers (`bpe`, unknown `pre`) must be omitted from the model list,
+/// while supported architectures and tokenizers remain listed.
+#[test]
+fn list_leaves_out_unsupported_architectures_and_tokenizers() {
+    let d = std::env::temp_dir().join(format!("strata-list-supported-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let write_gguf = |name: &str, kvs: &[(&str, &str)]| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend((kvs.len() as u64).to_le_bytes());
+        for (k, v) in kvs {
+            b.extend((k.len() as u64).to_le_bytes());
+            b.extend(k.as_bytes());
+            b.extend(8u32.to_le_bytes()); // string
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        std::fs::write(d.join(name), b).unwrap();
+    };
+
+    // Supported models that must remain listed:
+    write_gguf("qwen4.gguf", &[("general.type", "model"), ("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4")]);
+    write_gguf("gemma4.gguf", &[("general.architecture", "gemma4"), ("tokenizer.ggml.model", "gemma4")]);
+    write_gguf("deepseek.gguf", &[("general.architecture", "deepseek41"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]);
+    write_gguf("nemo.gguf", &[("general.architecture", "nemochonk"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "tekken-num3")]);
+
+    // Unsupported models / non-models that must be omitted:
+    write_gguf("cohere-transcribe.gguf", &[("general.architecture", "cohere_transcribe"), ("tokenizer.ggml.model", "bpe")]);
+    write_gguf("qwen3-bpe.gguf", &[("general.architecture", "qwen3"), ("tokenizer.ggml.model", "bpe")]);
+    write_gguf("qwen3-bad-pre.gguf", &[("general.architecture", "qwen3"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "llama-bpe")]);
+    write_gguf("llama3.gguf", &[("general.architecture", "llama"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]);
+    write_gguf("projector.gguf", &[("general.type", "mmproj"), ("general.architecture", "qwen3")]);
+    write_gguf("no-arch.gguf", &[("general.name", "misc")]);
+
+    let l: Vec<_> = list_models(&d).into_iter().map(|m| m.0).collect();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(l, ["deepseek.gguf", "gemma4.gguf", "nemo.gguf", "qwen4.gguf"]);
+}
+
+/// Issue #473: Hugging Face hub caches spread downloaded files across per-commit snapshots.
+/// If `refs/main` holds only a partial split shard or mmproj, complete models in other snapshots
+/// must still be listed (deduplicated once per relative model path, with `refs/main` winning).
+#[test]
+fn hub_models_recovers_complete_models_across_snapshots_and_deduplicates() {
+    let d = std::env::temp_dir().join(format!("strata-hub-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+
+    // Repo 1 (issue #473 `nokeepai` layout): refs/main has only shard 2/2, another snapshot has
+    // only shard 1/2, and two older snapshots each hold the complete 2-shard model.
+    let r1 = d.join("models--nokeepai--Qwen4-35B-A3B-Unbound-GGUF");
+    for (f, sz) in [
+        ("snapshots/snap_part2/Q8_0/model-00002-of-00002.gguf", 2usize),
+        ("snapshots/snap_part1/Q8_0/model-00001-of-00002.gguf", 2),
+        ("snapshots/snap_complete_a/Q8_0/model-00001-of-00002.gguf", 3),
+        ("snapshots/snap_complete_a/Q8_0/model-00002-of-00002.gguf", 4),
+        ("snapshots/snap_complete_b/Q8_0/model-00001-of-00002.gguf", 5),
+        ("snapshots/snap_complete_b/Q8_0/model-00002-of-00002.gguf", 6),
+    ] {
+        std::fs::create_dir_all(r1.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r1.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r1.join("refs")).unwrap();
+    std::fs::write(r1.join("refs/main"), "snap_part2\n").unwrap();
+
+    // Repo 2 (`unsloth` layout): refs/main holds Q4_K_M + Q4_K_XL, older snapshot holds a duplicate
+    // Q4_K_XL (refs/main must win) plus a distinct Q4_0 quant (must also be included).
+    let r2 = d.join("models--unsloth--Qwen3.8-27B-GGUF");
+    for (f, sz) in [
+        ("snapshots/rev_main/Q4_K_M.gguf", 10usize),
+        ("snapshots/rev_main/Q4_K_XL.gguf", 20),
+        ("snapshots/rev_old/Q4_K_XL.gguf", 99),
+        ("snapshots/rev_old/Q4_0.gguf", 30),
+    ] {
+        std::fs::create_dir_all(r2.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r2.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r2.join("refs")).unwrap();
+    std::fs::write(r2.join("refs/main"), "rev_main").unwrap();
+
+    // Repo 3: refs/main is empty or holds only mmproj -> falls back to older snapshot without traversing `snapshots/` itself.
+    let r3 = d.join("models--unsloth--Qwen4-35B-A3B-GGUF");
+    for (f, sz) in [
+        ("snapshots/rev_mmproj/mmproj-BF16.gguf", 8usize),
+        ("snapshots/rev_full/Q8_0/qwen4-00001-of-00002.gguf", 11),
+        ("snapshots/rev_full/Q8_0/qwen4-00002-of-00002.gguf", 12),
+    ] {
+        std::fs::create_dir_all(r3.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r3.join(f), vec![0u8; sz]).unwrap();
+    }
+    std::fs::create_dir_all(r3.join("refs")).unwrap();
+    std::fs::write(r3.join("refs/main"), "rev_mmproj").unwrap();
+
+    // Repo 4: malformed / empty refs/main must not treat `snapshots/` itself as a snapshot dir.
+    let r4 = d.join("models--org--EmptyRef-GGUF");
+    for f in ["snapshots/stray.gguf", "snapshots/rev_a/good.gguf"] {
+        std::fs::create_dir_all(r4.join(f).parent().unwrap()).unwrap();
+        std::fs::write(r4.join(f), [0u8; 4]).unwrap();
+    }
+    std::fs::create_dir_all(r4.join("refs")).unwrap();
+    std::fs::write(r4.join("refs/main"), "  \n").unwrap();
+
+    let l: Vec<_> = hub_models(&d).into_iter()
+        .map(|(id, p, n)| (id, p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"), n))
+        .collect();
+    std::fs::remove_dir_all(&d).unwrap();
+
+    // Repo 1: complete split model listed once (not dropped, not duplicated).
+    let r1_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/nokeepai/")).collect();
+    assert_eq!(r1_entries.len(), 1, "complete split model must appear exactly once: {r1_entries:?}");
+    assert_eq!(r1_entries[0].0, "hf/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/Q8_0/model-00001-of-00002.gguf");
+    assert!(r1_entries[0].1.contains("snap_complete_"), "must point to a complete snapshot: {}", r1_entries[0].1);
+
+    // Repo 2: all 3 distinct quants listed once each, with Q4_K_XL coming from refs/main (size 20, not 99).
+    let r2_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/unsloth/Qwen3.8-27B-GGUF/")).cloned().collect();
+    assert_eq!(r2_entries, vec![
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_0.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_old/Q4_0.gguf".into(), 30),
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_K_M.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_main/Q4_K_M.gguf".into(), 10),
+        ("hf/unsloth/Qwen3.8-27B-GGUF/Q4_K_XL.gguf".into(), "models--unsloth--Qwen3.8-27B-GGUF/snapshots/rev_main/Q4_K_XL.gguf".into(), 20),
+    ]);
+
+    // Repo 3: mmproj-only refs/main falls through to complete snapshot.
+    let r3_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/unsloth/Qwen4-35B-A3B-GGUF/")).cloned().collect();
+    assert_eq!(r3_entries, vec![
+        ("hf/unsloth/Qwen4-35B-A3B-GGUF/Q8_0/qwen4-00001-of-00002.gguf".into(),
+            "models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/rev_full/Q8_0/qwen4-00001-of-00002.gguf".into(), 23),
+    ]);
+
+    // Repo 4: empty refs/main ignores stray.gguf directly inside snapshots/ and lists rev_a/good.gguf.
+    let r4_entries: Vec<_> = l.iter().filter(|(id, _, _)| id.starts_with("hf/org/EmptyRef-GGUF/")).cloned().collect();
+    assert_eq!(r4_entries, vec![
+        ("hf/org/EmptyRef-GGUF/good.gguf".into(), "models--org--EmptyRef-GGUF/snapshots/rev_a/good.gguf".into(), 4),
+    ]);
 }
 
 #[test]

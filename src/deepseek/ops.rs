@@ -53,12 +53,25 @@ impl Rope {
         (theta.cos(), theta.sin())
     }
 
+    /// A prompt uses the same angles for every head, both before and after attention.
+    pub(crate) fn angles(&self, p0: usize, nt: usize) -> Vec<(f32, f32)> {
+        (p0..p0 + nt).flat_map(|p| (0..self.n_dims / 2).map(move |i| self.cs(p as f32, i))).collect()
+    }
+
+    pub(crate) fn apply_angles(&self, v: &mut [f32], angles: &[(f32, f32)], t: usize, inverse: bool) {
+        let n = self.n_dims / 2;
+        self.rotate(v, inverse, angles[t * n..][..n].iter().copied());
+    }
+
     /// Rotate the LAST n_dims of v in place (NORM pairing). inverse=true de-ropes.
     pub fn apply(&self, v: &mut [f32], pos: usize, inverse: bool) {
+        self.rotate(v, inverse, (0..self.n_dims / 2).map(|i| self.cs(pos as f32, i)));
+    }
+
+    fn rotate(&self, v: &mut [f32], inverse: bool, angles: impl Iterator<Item = (f32, f32)>) {
         let off = v.len() - self.n_dims;
         let sgn = if inverse { -1.0 } else { 1.0 };
-        for i in 0..self.n_dims / 2 {
-            let (c, s) = self.cs(pos as f32, i);
+        for (i, (c, s)) in angles.enumerate() {
             let (a, b) = (v[off + 2 * i], v[off + 2 * i + 1]);
             v[off + 2 * i] = a * c - sgn * b * s;
             v[off + 2 * i + 1] = a * s * sgn + b * c;
@@ -174,6 +187,23 @@ pub fn swiglu_clamp(gate: f32, up: f32, limit: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_angles_match_each_head_bit_for_bit() {
+        for ext in [0.0, 1.0] {
+            let rope = Rope::new(10000., 0.25, ext, 64, 4096, 32., 1.);
+            let angles = rope.angles(4095, 3);
+            for t in 0..3 {
+                for inverse in [false, true] {
+                    let mut a = std::array::from_fn::<_, 512, _>(|i| (i as f32 - 200.) / 17.);
+                    let mut b = a;
+                    rope.apply(&mut a, 4095 + t, inverse);
+                    rope.apply_angles(&mut b, &angles, t, inverse);
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                }
+            }
+        }
+    }
 
     #[test]
     fn chained_attention_rejects_bad_shapes() {

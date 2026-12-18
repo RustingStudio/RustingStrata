@@ -48,7 +48,7 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 
 | Value | Searched | Applies to |
 |---|---|---|
-| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, Inkling 2 (capped at 256). DeepSeek has none. |
+| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, NemoChonk Nano, Inkling 2 (capped at 256). DeepSeek has none. |
 | `mtp` | `0,1,2,4` | Main-engine models with a draft head, otherwise `0` only. |
 | `short` | 32 and one value just above each `--pp` depth (default `32,129,513,2049`) | Main engine only. |
 
@@ -63,12 +63,29 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 ```
 
 - The baseline uses the default chunk, short-prompt threshold 32, the physical core count and no drafts.
-- That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri. For Inkling 2
+- That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri, 256 for NemoChonk Nano. For Inkling 2
   `calibrate` starts from 256.
 - Another chunk is searched only when it splits some `--pp` prompt differently from the default chunk: below the default, the longest `--pp` must reach the default; above it, the longest must be longer. Values dropped for this, for `--ctx` or for the Inkling 2 cap are printed with the reason, and so is the default chunk when it is added.
 - A candidate wins when it is more than 2% better than the baseline. If none is, the file holds the baseline's
   settings with score 1.02.
 - If the baseline fails, calibrate warns and writes a file only when a point beats a neutral reference.
+
+## Dense weight streaming: `--dense-stream`
+
+Tunes `resident_layers`, `weight_stream` (`sync` / `async` with 1 or 2 buffers) and prefill `chunk` for single-GPU dense models that exceed VRAM.
+
+```bash
+rustingstrata calibrate --model model.gguf --dense-stream --ctx 256 --pp 128 --tg 64 --vram-margin 256
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dense-stream` | Auto-derives feasible `resident_layers` from the VRAM budget and searches `sync` / `async-1` / `async-2` + `chunk`. |
+| `--resident-layers N` | Fixes resident layers to `N`; tunes mode, buffers and `chunk`. |
+| `--resident-layers-values A,B` | Explicit resident layer counts to search (implies `--dense-stream`). |
+| `--weight-stream sync\|async` | Fixes transfer mode (implies `--dense-stream`). |
+
+Defaults to `--chunk-values 32,64,128,256,512`, `mtp 0`, `short 2`, no thread pass; requires one GPU, `--kv f16` and no `--arena`/draft files. Results go under `dense_stream` in the same calibration file (other fields stay intact) and are picked up by later `--resident-layers N` runs unless overridden.
 
 ## Speculative decoding: `calibrate spec`
 
@@ -109,6 +126,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 | `search` | `samples_used`, `score`, `stop_reason`, `elapsed_ms`, `seed`. |
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
+| `dense_stream` | Dense weight streaming winner: `resident_layers`, `weight_stream`, `buffers`, `chunk`, `short`, `ctx`, `measured`. |
 
 The file has no `kv`, `threads` or `split` key.
 
@@ -129,3 +147,4 @@ wins over the file.
 | `STRATA_G4_CHUNK` | Gemma 4 |
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
+| `STRATA_NEMO_CHUNK` | NemoChonk Nano |
