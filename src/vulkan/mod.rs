@@ -700,6 +700,27 @@ impl Vk {
     }
 }
 
+// Only submitted signals are safe to wait on during recovery.
+fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
+    let next = *value + 1;
+    submit(next)?;
+    *value = next;
+    Ok(())
+}
+
+#[test]
+fn failed_submit_preserves_last_waitable_signal() {
+    let mut value = 7;
+    let result = submit_signal(&mut value, |signal| {
+        assert_eq!(signal, 8);
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    });
+    assert!(result.is_err());
+    assert_eq!(value, 7);
+    submit_signal(&mut value, |signal| { assert_eq!(signal, 8); Ok(()) }).unwrap();
+    assert_eq!(value, 8);
+}
+
 impl Inner {
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -824,13 +845,15 @@ impl Inner {
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
-        st.cval += 1;
-        let (wv, sv, ws, ss, wst) = ([st.twait], [st.cval], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
-        let n = (st.twait > 0) as usize;
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(self.queue, &[si], fence) }?;
+        let wait_value = st.twait;
+        submit_signal(&mut st.cval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([wait_value], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
+            let n = (wait_value > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(self.queue, &[si], fence) }
+        })?;
         st.twait = 0;
         st.busy = true;
         if wait {
@@ -913,17 +936,18 @@ impl Inner {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
         unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
-        st.tval += 1;
-        let (a, b, v) = (st.tstart, st.staged, st.tval);
-        st.tring.push_back((a, b, v));
         st.tbytes = 0;
-        let (wv, sv, ws, ss, wst) = ([st.bwait], [st.tval], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
-        let n = (st.bwait > 0) as usize;
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-        let cs = [c];
-        let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
-            .signal_semaphores(&ss).push_next(&mut tl);
-        unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        let wait_value = st.bwait;
+        submit_signal(&mut st.tval, |signal| {
+            let (wv, sv, ws, ss, wst) = ([wait_value], [signal], [self.csem], [self.tsem], [vk::PipelineStageFlags::TRANSFER]);
+            let n = (wait_value > 0) as usize;
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
+            let cs = [c];
+            let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+                .signal_semaphores(&ss).push_next(&mut tl);
+            unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }
+        })?;
+        st.tring.push_back((st.tstart, st.staged, st.tval));
         st.busy = true;
         Ok(())
     }
