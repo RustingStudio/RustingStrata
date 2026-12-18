@@ -187,6 +187,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
     let max_ctx = m.cfg.n_ctx;
+    let mut rng = smp.rng;
     let stdin = std::io::stdin();
     loop {
         print!("{}", crate::term::prompt());
@@ -210,8 +211,9 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         }
         let logits = m.prefill(&ids);
         let left = max_ctx - m.toks.len();
-        let (mut smp, mut last) = (smp.clone(), Part::Text);
-        decode(&mut m, &tok, &mut smp, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
+        // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
+        let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
+        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
             if p != last {
                 let on = crate::term::out();
                 print!("{}", match (last, p) {
@@ -223,14 +225,17 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
             }
             show(s)
         });
+        rng = turn.rng;
         if last == Part::Think { print!("{}", if crate::term::out() { "]\x1b[0m" } else { "]" }); }
         println!();
     }
     Ok(())
 }
 
-/// The request's sampling fields over the server's sampler `smp`, and its grammar.
-fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer) -> Result<Sampler> {
+/// The request's sampling fields over the server's sampler `smp`, and its grammar. As the main engine's server: the
+/// random state starts from the request's `seed`, else the server's `seed`, else the clock, so requests without one
+/// differ; DRY gets the model's breaker tokens (`name` keys their cache).
+fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer, name: &str, seed: Option<u64>) -> Result<Sampler> {
     let mut smp = smp.clone();
     if let Some(t) = q.temperature { smp.temp = t; }
     if let Some(t) = q.think_temperature { smp.think_temp = Some(t); }
@@ -245,7 +250,8 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     if let Some(d) = q.dry_multiplier { smp.dry_mult = d; }
     if let Some(d) = q.dry_base { smp.dry_base = d; }
     if let Some(d) = q.dry_allowed_length { smp.dry_allowed = d; }
-    if let Some(s) = q.seed { smp.rng = s.max(1); }
+    if smp.dry_mult > 0.0 { smp.dry_breakers = crate::ops::dry_breakers(tok, name); }
+    smp.rng = crate::ops::seed(q.seed.or(seed));
     smp.limit = crate::grammar::Constraint::new(q, tok)?;
     Ok(smp)
 }
@@ -255,7 +261,7 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 /// `[/THINK]` arrives as `reasoning_content`; tools, tool messages and images are refused. The recurrent state and the
 /// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
 /// the model starts over.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, budget: usize) -> Result<crate::serve::Own<'a>> {
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize) -> Result<crate::serve::Own<'a>> {
     use anyhow::Context;
     use serde_json::json;
     gpu_defaults();
@@ -263,7 +269,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, b
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut smp = request_sampler(&smp, q, tok)?;
+        let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for nemochonk");
         let text = render(&q.messages, effort(q.think, q.reasoning_effort.as_deref()))?;
@@ -432,6 +438,23 @@ mod tests {
         }
         assert_eq!(out[..5], [think, words[0], words[1], words[2], end]);
         assert_eq!(out[5..], script[5..]);
+    }
+
+    /// As the main engine's server: DRY gets the breaker tokens, and the random state starts from the request's seed,
+    /// else the server's, else the clock.
+    #[test]
+    fn request_sampler_as_the_main_engine() {
+        let tok = tekken();
+        let req = |extra: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#).as_bytes()).unwrap();
+        let smp = request_sampler(&Sampler::greedy(), &req(r#","dry_multiplier":0.8"#), &tok, "nemochonk-test", None).unwrap();
+        let nl = tok.encode("\n").unwrap();
+        assert_eq!(smp.dry_breakers.len(), tok.vocab_size());
+        assert!(smp.dry_breakers[nl[0] as usize] && !smp.dry_breakers[tok.encode(" a").unwrap()[0] as usize]);
+        assert!(request_sampler(&Sampler::greedy(), &req(""), &tok, "nemochonk-test", None).unwrap().dry_breakers.is_empty());
+        let rng = |extra: &str, seed: Option<u64>| request_sampler(&Sampler::greedy(), &req(extra), &tok, "nemochonk-test", seed).unwrap().rng;
+        assert_ne!(rng("", None), rng("", None), "two requests without a seed draw the same");
+        assert_eq!(rng("", Some(5)), rng("", Some(5)));
+        assert_eq!(rng(r#","seed":7"#, Some(5)), crate::ops::seed(Some(7)));
     }
 
     /// The prompt of the GGUF's template tokenizes to what llama.cpp gives (ids from `llama-tokenize --ids`, one BOS
