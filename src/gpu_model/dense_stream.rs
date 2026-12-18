@@ -705,13 +705,24 @@ pub(crate) fn validate_streaming_config(
         "dense layer streaming does not support looped physical layers"
     );
     ensure!(
-        c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0,
-        "dense layer streaming does not support hyper-connections, mHC, or PLE layers"
+        c.mhc_streams == 0,
+        "dense layer streaming does not support mHC layers"
     );
     ensure!(
-        c.idx_top_k == 0 && !(0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok()),
-        "dense layer streaming does not support QSA sparse indexer layers"
+        c.hc_n == 0 || c.is_moe(),
+        "hyper-connections without MoE are not supported on the GPU"
     );
+    let qsa_on = c.idx_top_k > 0 && (0..c.n_layer).any(|il| m.w.layer(il, "indexer.k_proj.weight").is_ok());
+    if qsa_on {
+        ensure!(
+            c.idx_head_dim == super::QSA_D && c.idx_n_head == super::QSA_H,
+            "QSA indexer: {} heads of {} (the GPU kernels take {} of {})",
+            c.idx_n_head,
+            c.idx_head_dim,
+            super::QSA_H,
+            super::QSA_D
+        );
+    }
     ensure!(
         k == 0 && !snap && c.dflash.is_none() && m.draft_model.is_none(),
         "dense layer streaming does not support speculative drafting or rollback (--mtp 0 required)"
@@ -730,9 +741,20 @@ pub(crate) fn validate_streaming_config(
     Ok(())
 }
 
-/// Ordered layer tensor suffixes read during forward for a dense layer `il`.
+/// Ordered layer tensor suffixes read during forward for a layer `il`.
 pub(super) fn stream_layer_tensors(c: &ModelConfig, il: usize) -> Vec<&'static str> {
-    let mut names = vec!["attn_norm.weight", "post_attention_norm.weight"];
+    let mut names = if c.hc_n > 0 {
+        vec![
+            "hc_attn_norm.weight",
+            "hc_attn_down.weight",
+            "hc_attn_up.weight",
+            "hc_ffn_norm.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_up.weight",
+        ]
+    } else {
+        vec!["attn_norm.weight", "post_attention_norm.weight"]
+    };
     if c.layers[il] == LayerKind::Delta {
         names.extend([
             "attn_qkv.weight",
@@ -771,8 +793,17 @@ pub(super) fn tensor_upload_layout(
     gpu_name: &str,
     tensor_name: &str,
 ) -> anyhow::Result<(GgmlType, WeightLayout)> {
+    tensor_upload_layout_mode(t, gpu_name, tensor_name, false)
+}
+
+fn tensor_upload_layout_mode(
+    t: crate::weights::Tensor<'_>,
+    gpu_name: &str,
+    tensor_name: &str,
+    force_f32: bool,
+) -> anyhow::Result<(GgmlType, WeightLayout)> {
     ensure!(
-        t.ty.gpu(gpu_name) || t.ty == GgmlType::F16,
+        force_f32 || t.ty.gpu(gpu_name) || t.ty == GgmlType::F16,
         "tensor {tensor_name} has type {}, which the {gpu_name} backend does not support",
         t.ty.name()
     );
@@ -792,12 +823,12 @@ pub(super) fn tensor_upload_layout(
         "tensor {tensor_name} byte length mismatch: expected {source_bytes}, got {}",
         t.data.len()
     );
-    let compute_ty = upload_type(t.ty);
+    let compute_ty = if force_f32 { GgmlType::F32 } else { upload_type(t.ty) };
     let compute_bytes = if compute_ty != t.ty {
-        // Backend::upload widens F16 to F32 on device. Convert once at pack time so streamed
-        // layer transfers remain one bulk H2D per layer across every backend.
+        // Backend::upload widens F16 to F32 on device, and `ple_conv1d.weight` is always converted
+        // to F32. Convert once at pack time so streamed layer transfers remain one bulk H2D per layer.
         ensure!(
-            t.ty == GgmlType::F16 && compute_ty == GgmlType::F32,
+            force_f32 || (t.ty == GgmlType::F16 && compute_ty == GgmlType::F32),
             "unexpected upload type conversion {} -> {} for {tensor_name}",
             t.ty.name(),
             compute_ty.name()
@@ -819,8 +850,8 @@ pub(super) fn tensor_upload_layout(
     ))
 }
 
-/// Ensure the GGUF block does not contain unexpected weight tensors outside `expected` (or their arch aliases)
-/// for streamed layer `il`.
+/// Ensure the GGUF block does not contain unexpected weight tensors outside `expected` (or their arch aliases
+/// and upstream fused-weight equivalents) for streamed layer `il`.
 fn verify_no_unexpected_layer_tensors(
     m: &Model<'_>,
     il: usize,
@@ -832,6 +863,20 @@ fn verify_no_unexpected_layer_tensors(
         if allowed.contains(canon) {
             allowed.insert(alias);
         }
+    }
+    // Upstream `Weights::new_with_aux` splits these fused GGUF tensors into their canonical names.
+    if allowed.contains("attn_qkv.weight") && allowed.contains("attn_gate.weight") {
+        allowed.insert("attn_qkv_gate.weight");
+    }
+    if allowed.contains("ssm_beta.weight") && allowed.contains("ssm_alpha.weight") {
+        allowed.insert("ssm_beta_alpha.weight");
+        allowed.insert("ssm_ba.weight");
+    }
+    if allowed.contains("hc_attn_down.weight") {
+        allowed.insert("hc_attn_down_inject.weight");
+    }
+    if allowed.contains("hc_ffn_down.weight") {
+        allowed.insert("hc_ffn_down_inject.weight");
     }
     for name in m.w.g.tensors.keys() {
         let Some(suffix) = name.strip_prefix(&prefix) else { continue };
@@ -853,6 +898,35 @@ pub(super) fn stream_layer_layout(
     gpu_name: &str,
 ) -> anyhow::Result<(Vec<PackedStreamSpec>, usize)> {
     let mut names = stream_layer_tensors(&m.cfg, il);
+    if m.cfg.hc_n > 0 {
+        if m.w.layer(il, "hc_attn_inject.weight").is_ok() {
+            names.push("hc_attn_inject.weight");
+        }
+        if m.w.layer(il, "hc_ffn_inject.weight").is_ok() {
+            names.push("hc_ffn_inject.weight");
+        }
+    }
+    if m.cfg.layers[il] != LayerKind::Delta
+        && m.cfg.idx_top_k > 0
+        && m.w.layer(il, "indexer.k_proj.weight").is_ok()
+    {
+        names.extend([
+            "indexer.k_proj.weight",
+            "indexer.q_proj.weight",
+            "indexer.k_norm.weight",
+            "indexer.q_norm.weight",
+        ]);
+    }
+    if m.w.layer(il, "ple_key.weight").is_ok() {
+        names.extend([
+            "ple_key.weight",
+            "ple_value.weight",
+            "ple_norm_key.weight",
+            "ple_norm_query.weight",
+            "ple_norm_conv.weight",
+            "ple_conv1d.weight",
+        ]);
+    }
     if m.cfg.is_moe_layer(il) && m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
         names.extend(["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"]);
         if m.w.layer(il, "ffn_gate_inp_shexp.weight").is_ok() {
@@ -865,7 +939,8 @@ pub(super) fn stream_layer_layout(
     for name in names {
         let t = m.w.layer(il, name)?;
         let full_name = format!("blk.{il}.{name}");
-        let (source_ty, mut compute) = tensor_upload_layout(t, gpu_name, &full_name)?;
+        let force_f32 = name == "ple_conv1d.weight";
+        let (source_ty, mut compute) = tensor_upload_layout_mode(t, gpu_name, &full_name, force_f32)?;
         compute.place(&mut end)?;
         specs.push(PackedStreamSpec {
             il,
@@ -929,7 +1004,10 @@ fn pack_dense_stream_layout(
             // SAFETY: all bit patterns are valid f32, and we exclusively own the mapped bytes.
             let (head, floats, tail) = unsafe { dst.align_to_mut::<f32>() };
             ensure!(head.is_empty() && tail.is_empty(), "unaligned dense F32 tensor");
-            dequant_row(spec.source_ty, t.data, floats);
+            let rb = t.row_bytes();
+            for (r, out_row) in floats.chunks_exact_mut(t.cols).enumerate() {
+                dequant_row(spec.source_ty, &t.data[r * rb..(r + 1) * rb], out_row);
+            }
             #[cfg(target_endian = "big")]
             for f in floats { *f = f32::from_bits(f.to_bits().to_le()); }
         }
@@ -1044,7 +1122,7 @@ pub(super) fn build_dense_stream(
     ))
 }
 
-/// Unique compute bytes uploaded for resident layers `0..resident_layers` plus `output_norm.weight`.
+/// Unique compute bytes uploaded for resident layers `0..resident_layers` plus output norm / `output_hc_*`.
 fn resident_weight_bytes(
     m: &Model<'_>,
     resident_layers: usize,
@@ -1059,24 +1137,41 @@ fn resident_weight_bytes(
     let mut total = 0usize;
     for name in m.w.g.tensors.keys() {
         let Some(rest) = name.strip_prefix("blk.") else { continue };
-        let Some((idx, _)) = rest.split_once('.') else { continue };
+        let Some((idx, suffix)) = rest.split_once('.') else { continue };
         let Ok(il) = idx.parse::<usize>() else { continue };
-        if name.contains("_exps.") || phys.binary_search(&il).is_err() {
+        if name.contains("_exps.") || suffix.ends_with(".scale") || phys.binary_search(&il).is_err() {
             continue;
         }
-        let (_, layout) = tensor_upload_layout(m.w.get(name)?, gpu_name, name)?;
+        let force_f32 = suffix == "ple_conv1d.weight";
+        let (_, layout) = tensor_upload_layout_mode(m.w.get(name)?, gpu_name, name, force_f32)?;
         total = total
             .checked_add(layout.bytes)
             .context("dense resident weight budget overflow")?;
     }
-    let (_, norm_layout) = tensor_upload_layout(
-        m.w.get("output_norm.weight")?,
-        gpu_name,
-        "output_norm.weight",
-    )?;
-    total
-        .checked_add(norm_layout.bytes)
-        .context("dense output_norm budget overflow")
+    if c.hc_n > 0 {
+        for s in ["norm", "down", "up", "inject"] {
+            let name = format!("output_hc_{s}.weight");
+            let t = match m.w.get(&name) {
+                Ok(t) => t,
+                Err(_) if s == "inject" => continue,
+                Err(e) => return Err(e),
+            };
+            let (_, layout) = tensor_upload_layout(t, gpu_name, &name)?;
+            total = total
+                .checked_add(layout.bytes)
+                .context("dense output_hc budget overflow")?;
+        }
+        Ok(total)
+    } else {
+        let (_, norm_layout) = tensor_upload_layout(
+            m.w.get("output_norm.weight")?,
+            gpu_name,
+            "output_norm.weight",
+        )?;
+        total
+            .checked_add(norm_layout.bytes)
+            .context("dense output_norm budget overflow")
+    }
 }
 
 /// Estimate VRAM and owned host RAM budget for dense layer streaming under `config`.
@@ -1152,8 +1247,42 @@ pub(super) fn compute_budget_for_layout(
         .checked_mul(per_delta)
         .context("dense recurrent state budget overflow")?;
 
+    let hcn = c.hc_n.max(1);
+    let qsa_layers = if c.idx_top_k > 0 {
+        (0..c.n_layer)
+            .filter(|&il| c.layers[il] != LayerKind::Delta && m.w.layer(il, "indexer.k_proj.weight").is_ok())
+            .count()
+    } else {
+        0
+    };
+    let qsa_on = qsa_layers > 0;
     let ke = c.n_expert_used.max(1);
-    let mut decode_bytes = super::decode_sizes(c, ke)
+    let mut decode_sizes = super::decode_sizes(c, ke);
+    if qsa_on {
+        decode_sizes.extend([
+            ("ik", super::QSA_D),
+            ("iq", super::QSA_H * super::QSA_D),
+            ("iqn", super::QSA_H * super::QSA_D),
+        ]);
+    }
+    if c.hc_n > 0 {
+        let d = c.hc_n * c.n_embd;
+        decode_sizes.extend([
+            ("xn", d),
+            ("xnq", d * 9 / 32),
+            ("lo", c.hc_rank),
+            ("hg", d),
+            ("inj", c.hc_n),
+            ("mo", c.n_embd),
+            ("pk", d),
+            ("pq", d),
+            ("pg", d),
+            ("pn", d),
+            ("pv", c.n_embd),
+            ("emb", c.n_embd),
+        ]);
+    }
+    let mut decode_bytes = decode_sizes
         .into_iter()
         .map(|(_, width)| (size_of::<f32>() * width * TMAX).max(1))
         .sum::<usize>();
@@ -1177,13 +1306,41 @@ pub(super) fn compute_budget_for_layout(
         .filter(|r| r.dense)
         .and_then(|r| r.ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank))
         .map_or(0, |p| p.len() * size_of::<u32>());
+    let ple_ring_bytes = if c.n_embd_ple > 0 {
+        2 * 16 * hcn * c.n_embd * size_of::<f32>()
+    } else {
+        0
+    };
+    let hc_cnt_bytes = if c.hc_n > 0 {
+        super::HC_CNT * size_of::<u32>()
+    } else {
+        0
+    };
 
     // `x`, `logits`, `amax`, `ids`, `slots`, `step_buf`, `rope_buf`, `gpu_mrope`
-    let fixed_bytes = size_of::<f32>() * (TMAX * c.n_embd + TMAX * c.n_vocab)
+    let pf_rows = chunk.min(ctx);
+    let qsa_bytes = if qsa_on {
+        let nbs = ctx / super::QSA_POOL;
+        let sst = 1 + c.idx_top_k + super::QSA_POOL;
+        let mw = (nbs + 1).div_ceil(32);
+        let rows = pf_rows.next_multiple_of(64);
+        let sel_rows = TMAX.max(pf_rows);
+        let per_layer_pool = (ctx * super::QSA_D / super::QSA_POOL) * size_of::<f32>();
+        let pools = qsa_layers.checked_mul(per_layer_pool).context("dense QSA pool budget overflow")?;
+        let bufs = size_of::<f32>() * (2 * c.n_layer * super::QSA_RING + super::QSA_ROWS.max(TMAX) * nbs)
+            + size_of::<i32>() * (sel_rows * sst)
+            + size_of::<u32>() * (rows * mw).max(1);
+        pools.checked_add(bufs).context("dense QSA budget overflow")?
+    } else {
+        0
+    };
+    let fixed_bytes = size_of::<f32>() * (TMAX * hcn * c.n_embd + TMAX * c.n_vocab)
         + size_of::<i32>() * (TMAX + TMAX * ke + TMAX * ke + 2 * TMAX + 2 * TMAX + 8)
         + sign_bytes
-        + perm_bytes;
-    let pf_rows = chunk.min(ctx);
+        + perm_bytes
+        + ple_ring_bytes
+        + hc_cnt_bytes
+        + qsa_bytes;
     let pf_bytes = if pf_rows > 0 {
         prefill::Scratch::bytes_for(m, pf_rows)
     } else {
@@ -1214,7 +1371,7 @@ pub(super) fn compute_budget_for_layout(
         host_slab_bytes,
         pinned_host_target,
         mapped_host: m.w.g.mapped_len(),
-        host_scratch: size_of::<f32>() * (pf_rows * c.n_embd + c.n_vocab + c.n_embd + c.n_ff),
+        host_scratch: size_of::<f32>() * (pf_rows * hcn * c.n_embd + c.n_vocab + hcn * c.n_embd + c.n_ff),
         kv,
         recurrent,
         scratch,
@@ -3327,5 +3484,376 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn qwen3next_fused_weights_stream_layout_and_budget() {
+        let dir = TempDir::new("qwen3next_fused");
+        let path = dir.path().join("q3next_fused.gguf");
+        let embed = 64usize;
+        let ff_exp = 64usize;
+        let vocab = 16usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 64usize;
+        let ssm_nv = 2usize;
+        let ssm_nk = 1usize;
+        let ssm_dk = 64usize;
+        let inner = ssm_nv * 64;
+        let channels = inner + 2 * ssm_nk * ssm_dk;
+        let q = nh * hd;
+        let kv = nkv * hd;
+        let n_expert = 4usize;
+
+        fn push_s(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+            push_s(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_s(b, v);
+        }
+        fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+            push_s(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) {
+            push_s(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut offset = 0usize;
+        let mut n_tensors = 0u64;
+        let mut push_t = |name: String, dims: &[u64]| {
+            push_s(&mut hdr, &name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&0u32.to_le_bytes()); // F32
+            hdr.extend_from_slice(&(offset as u64).to_le_bytes());
+            let elems: usize = dims.iter().product::<u64>() as usize;
+            let nbytes = elems * 4;
+            body.resize(body.len() + nbytes, 0);
+            offset += nbytes;
+            let pad = offset.next_multiple_of(32) - offset;
+            body.resize(body.len() + pad, 0);
+            offset += pad;
+            n_tensors += 1;
+        };
+
+        push_t("token_embd.weight".into(), &[embed as u64, vocab as u64]);
+        push_t("output_norm.weight".into(), &[embed as u64]);
+        push_t("output.weight".into(), &[embed as u64, vocab as u64]);
+
+        // Layer 0 (Delta with fused attn_qkv_gate + ssm_beta_alpha), Layer 1 (Attn)
+        for il in 0..2 {
+            push_t(format!("blk.{il}.attn_norm.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.post_attention_norm.weight"), &[embed as u64]);
+            if il == 0 {
+                push_t(format!("blk.{il}.attn_qkv_gate.weight"), &[embed as u64, (channels + inner) as u64]);
+                push_t(format!("blk.{il}.ssm_beta_alpha.weight"), &[embed as u64, (2 * ssm_nv) as u64]);
+                push_t(format!("blk.{il}.ssm_dt.bias"), &[ssm_nv as u64]);
+                push_t(format!("blk.{il}.ssm_a"), &[ssm_nv as u64]);
+                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, channels as u64]);
+                push_t(format!("blk.{il}.ssm_norm.weight"), &[64]);
+                push_t(format!("blk.{il}.ssm_out.weight"), &[inner as u64, embed as u64]);
+            } else {
+                push_t(format!("blk.{il}.attn_q.weight"), &[embed as u64, (2 * q) as u64]);
+                push_t(format!("blk.{il}.attn_k.weight"), &[embed as u64, kv as u64]);
+                push_t(format!("blk.{il}.attn_v.weight"), &[embed as u64, kv as u64]);
+                push_t(format!("blk.{il}.attn_q_norm.weight"), &[hd as u64]);
+                push_t(format!("blk.{il}.attn_k_norm.weight"), &[hd as u64]);
+                push_t(format!("blk.{il}.attn_output.weight"), &[q as u64, embed as u64]);
+            }
+            push_t(format!("blk.{il}.ffn_gate_inp.weight"), &[embed as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_gate_exps.weight"), &[embed as u64, ff_exp as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_up_exps.weight"), &[embed as u64, ff_exp as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_down_exps.weight"), &[ff_exp as u64, embed as u64, n_expert as u64]);
+        }
+
+        let mut kv_buf = Vec::new();
+        let mut n_kv = 0u64;
+        macro_rules! mkv { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv_buf, $k, $v); n_kv += 1; }; }
+        mkv!(kv_str, "general.architecture", "qwen3next");
+        mkv!(kv_u32, "qwen3next.block_count", 2);
+        mkv!(kv_u32, "qwen3next.embedding_length", embed as u32);
+        mkv!(kv_u32, "qwen3next.feed_forward_length", ff_exp as u32);
+        mkv!(kv_u32, "qwen3next.expert_feed_forward_length", ff_exp as u32);
+        mkv!(kv_u32, "qwen3next.expert_count", n_expert as u32);
+        mkv!(kv_u32, "qwen3next.expert_used_count", 2);
+        mkv!(kv_u32, "qwen3next.attention.head_count", nh as u32);
+        mkv!(kv_u32, "qwen3next.attention.head_count_kv", nkv as u32);
+        mkv!(kv_u32, "qwen3next.attention.key_length", hd as u32);
+        mkv!(kv_f32, "qwen3next.attention.layer_norm_rms_epsilon", 1e-6);
+        mkv!(kv_u32, "qwen3next.full_attention_interval", 2);
+        mkv!(kv_u32, "qwen3next.ssm.conv_kernel", 4);
+        mkv!(kv_u32, "qwen3next.ssm.state_size", ssm_dk as u32);
+        mkv!(kv_u32, "qwen3next.ssm.group_count", ssm_nk as u32);
+        mkv!(kv_u32, "qwen3next.ssm.time_step_rank", ssm_nv as u32);
+        mkv!(kv_u32, "qwen3next.ssm.inner_size", inner as u32);
+
+        let mut gg = Vec::new();
+        gg.extend_from_slice(b"GGUF");
+        gg.extend_from_slice(&3u32.to_le_bytes());
+        gg.extend_from_slice(&n_tensors.to_le_bytes());
+        gg.extend_from_slice(&n_kv.to_le_bytes());
+        gg.extend_from_slice(&kv_buf);
+        gg.extend_from_slice(&hdr);
+        let pad = gg.len().next_multiple_of(32) - gg.len();
+        gg.resize(gg.len() + pad, 0);
+        gg.extend_from_slice(&body);
+        std::fs::write(&path, &gg).unwrap();
+
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        validate_streaming_config(&m, 0..2, 1, 0, false, 0).unwrap();
+        let layout = plan_dense_stream_layers(&m, 0, "cuda").unwrap();
+        assert_eq!(layout.layer_ranges.len(), 2);
+        assert!(layout.specs.iter().any(|s| s.il == 0 && s.name == "attn_qkv.weight"));
+        assert!(layout.specs.iter().any(|s| s.il == 0 && s.name == "attn_gate.weight"));
+        assert!(layout.specs.iter().any(|s| s.il == 0 && s.name == "ssm_beta.weight"));
+        assert!(layout.specs.iter().any(|s| s.il == 0 && s.name == "ssm_alpha.weight"));
+
+        let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
+        let budget = compute_budget_for_layout(&m, &mock, 64, 16, 0, WeightStreamConfig::async_double(), &layout).unwrap();
+        assert!(budget.required_vram().unwrap() > 0);
+        let _gm = GpuModel::load_with_stream_config(
+            &m,
+            Box::new(mock),
+            64,
+            16,
+            0,
+            0,
+            0,
+            WeightStreamConfig::async_double(),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn qwen4exp_hc_ple_qsa_stream_layout_budget_and_load() {
+        let dir = TempDir::new("qwen4exp_stream");
+        let path = dir.path().join("q4exp.gguf");
+        let embed = 64usize;
+        let hc_n = 2usize;
+        let hc_rank = 16usize;
+        let d = hc_n * embed;
+        let ff_exp = 64usize;
+        let ff_shexp = 64usize;
+        let vocab = 16usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 64usize;
+        let ssm_nv = 2usize;
+        let ssm_nk = 1usize;
+        let ssm_dk = 64usize;
+        let inner = ssm_nv * 64;
+        let channels = inner + 2 * ssm_nk * ssm_dk;
+        let q = nh * hd;
+        let kv = nkv * hd;
+        let n_expert = 4usize;
+
+        fn push_s(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+            push_s(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_s(b, v);
+        }
+        fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+            push_s(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) {
+            push_s(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut hdr = Vec::new();
+        let mut body = Vec::new();
+        let mut offset = 0usize;
+        let mut n_tensors = 0u64;
+        let mut push_t = |name: String, dims: &[u64]| {
+            push_s(&mut hdr, &name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&0u32.to_le_bytes()); // F32
+            hdr.extend_from_slice(&(offset as u64).to_le_bytes());
+            let elems: usize = dims.iter().product::<u64>() as usize;
+            let nbytes = elems * 4;
+            body.resize(body.len() + nbytes, 0);
+            offset += nbytes;
+            let pad = offset.next_multiple_of(32) - offset;
+            body.resize(body.len() + pad, 0);
+            offset += pad;
+            n_tensors += 1;
+        };
+
+        push_t("token_embd.weight".into(), &[embed as u64, vocab as u64]);
+        push_t("per_layer_token_embd.weight".into(), &[(embed / 2) as u64, 16]);
+        // Qwen4 uses output_hc_* instead of output_norm.weight.
+        push_t("output_hc_norm.weight".into(), &[embed as u64]);
+        push_t("output_hc_down.weight".into(), &[d as u64, hc_rank as u64]);
+        push_t("output_hc_up.weight".into(), &[hc_rank as u64, d as u64]);
+        push_t("output.weight".into(), &[embed as u64, vocab as u64]);
+
+        for il in 0..2 {
+            push_t(format!("blk.{il}.hc_attn_norm.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.hc_attn_down_inject.weight"), &[d as u64, (hc_rank + hc_n) as u64]);
+            push_t(format!("blk.{il}.hc_attn_up.weight"), &[hc_rank as u64, d as u64]);
+            push_t(format!("blk.{il}.hc_ffn_norm.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.hc_ffn_down_inject.weight"), &[d as u64, (hc_rank + hc_n) as u64]);
+            push_t(format!("blk.{il}.hc_ffn_up.weight"), &[hc_rank as u64, d as u64]);
+            // PLE weights
+            push_t(format!("blk.{il}.ple_key.weight"), &[embed as u64, d as u64]);
+            push_t(format!("blk.{il}.ple_value.weight"), &[embed as u64, embed as u64]);
+            push_t(format!("blk.{il}.ple_norm_key.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.ple_norm_query.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.ple_norm_conv.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.ple_conv1d.weight"), &[4, d as u64]);
+            if il == 0 {
+                push_t(format!("blk.{il}.attn_qkv_gate.weight"), &[embed as u64, (channels + inner) as u64]);
+                push_t(format!("blk.{il}.ssm_beta_alpha.weight"), &[embed as u64, (2 * ssm_nv) as u64]);
+                push_t(format!("blk.{il}.ssm_dt.bias"), &[ssm_nv as u64]);
+                push_t(format!("blk.{il}.ssm_a"), &[ssm_nv as u64]);
+                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, channels as u64]);
+                push_t(format!("blk.{il}.ssm_norm.weight"), &[64]);
+                push_t(format!("blk.{il}.ssm_out.weight"), &[inner as u64, embed as u64]);
+            } else {
+                push_t(format!("blk.{il}.attn_q.weight"), &[embed as u64, (2 * q) as u64]);
+                push_t(format!("blk.{il}.attn_k.weight"), &[embed as u64, kv as u64]);
+                push_t(format!("blk.{il}.attn_v.weight"), &[embed as u64, kv as u64]);
+                push_t(format!("blk.{il}.attn_q_norm.weight"), &[hd as u64]);
+                push_t(format!("blk.{il}.attn_k_norm.weight"), &[hd as u64]);
+                push_t(format!("blk.{il}.attn_output.weight"), &[q as u64, embed as u64]);
+                // QSA indexer weights on attention layer
+                push_t(format!("blk.{il}.indexer.k_proj.weight"), &[embed as u64, crate::gpu_model::QSA_D as u64]);
+                push_t(format!("blk.{il}.indexer.q_proj.weight"), &[embed as u64, (crate::gpu_model::QSA_H * crate::gpu_model::QSA_D) as u64]);
+                push_t(format!("blk.{il}.indexer.k_norm.weight"), &[crate::gpu_model::QSA_D as u64]);
+                push_t(format!("blk.{il}.indexer.q_norm.weight"), &[crate::gpu_model::QSA_D as u64]);
+            }
+            push_t(format!("blk.{il}.ffn_gate_inp.weight"), &[embed as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_gate_exps.weight"), &[embed as u64, ff_exp as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_up_exps.weight"), &[embed as u64, ff_exp as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_down_exps.weight"), &[ff_exp as u64, embed as u64, n_expert as u64]);
+            push_t(format!("blk.{il}.ffn_gate_shexp.weight"), &[embed as u64, ff_shexp as u64]);
+            push_t(format!("blk.{il}.ffn_up_shexp.weight"), &[embed as u64, ff_shexp as u64]);
+            push_t(format!("blk.{il}.ffn_down_shexp.weight"), &[ff_shexp as u64, embed as u64]);
+            push_t(format!("blk.{il}.ffn_gate_inp_shexp.weight"), &[embed as u64, 1]);
+        }
+
+        let mut kv_buf = Vec::new();
+        let mut n_kv = 0u64;
+        macro_rules! mkv { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv_buf, $k, $v); n_kv += 1; }; }
+        fn kv_arr_u32(b: &mut Vec<u8>, k: &str, vals: &[u32]) {
+            push_s(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        mkv!(kv_str, "general.architecture", "qwen4exp");
+        mkv!(kv_u32, "qwen4exp.block_count", 2);
+        mkv!(kv_u32, "qwen4exp.embedding_length", embed as u32);
+        mkv!(kv_u32, "qwen4exp.feed_forward_length", ff_exp as u32);
+        mkv!(kv_u32, "qwen4exp.expert_feed_forward_length", ff_exp as u32);
+        mkv!(kv_u32, "qwen4exp.expert_shared_feed_forward_length", ff_shexp as u32);
+        mkv!(kv_u32, "qwen4exp.expert_count", n_expert as u32);
+        mkv!(kv_u32, "qwen4exp.expert_used_count", 2);
+        mkv!(kv_u32, "qwen4exp.attention.head_count", nh as u32);
+        mkv!(kv_u32, "qwen4exp.attention.head_count_kv", nkv as u32);
+        mkv!(kv_u32, "qwen4exp.attention.key_length", hd as u32);
+        mkv!(kv_f32, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+        mkv!(kv_u32, "qwen4exp.full_attention_interval", 2);
+        mkv!(kv_u32, "qwen4exp.ssm.conv_kernel", 4);
+        mkv!(kv_u32, "qwen4exp.ssm.state_size", ssm_dk as u32);
+        mkv!(kv_u32, "qwen4exp.ssm.group_count", ssm_nk as u32);
+        mkv!(kv_u32, "qwen4exp.ssm.time_step_rank", ssm_nv as u32);
+        mkv!(kv_u32, "qwen4exp.ssm.inner_size", inner as u32);
+        mkv!(kv_u32, "qwen4exp.hyper_connection.count", hc_n as u32);
+        mkv!(kv_u32, "qwen4exp.hyper_connection.low_rank", hc_rank as u32);
+        mkv!(kv_u32, "qwen4exp.embedding_length_per_layer_input", (embed / 2) as u32);
+        mkv!(kv_u32, "qwen4exp.ple.heads_per_ngram", 1);
+        mkv!(kv_u32, "qwen4exp.ple.ngram_size", 3);
+        mkv!(kv_u32, "qwen4exp.ple.conv_kernel", 4);
+        mkv!(kv_arr_u32, "qwen4exp.ple.layer_multipliers", &[1, 3, 5]);
+        mkv!(kv_arr_u32, "qwen4exp.ple.head_offsets", &[0, 8]);
+        mkv!(kv_arr_u32, "qwen4exp.ple.head_vocab_sizes", &[8, 8]);
+        mkv!(kv_u32, "qwen4exp.ple.eos_token_id", 0);
+        mkv!(kv_u32, "qwen4exp.attention.indexer.head_count", crate::gpu_model::QSA_H as u32);
+        mkv!(kv_u32, "qwen4exp.attention.indexer.key_length", crate::gpu_model::QSA_D as u32);
+        mkv!(kv_u32, "qwen4exp.attention.indexer.top_k", 8);
+
+        let mut gg = Vec::new();
+        gg.extend_from_slice(b"GGUF");
+        gg.extend_from_slice(&3u32.to_le_bytes());
+        gg.extend_from_slice(&n_tensors.to_le_bytes());
+        gg.extend_from_slice(&n_kv.to_le_bytes());
+        gg.extend_from_slice(&kv_buf);
+        gg.extend_from_slice(&hdr);
+        let pad = gg.len().next_multiple_of(32) - gg.len();
+        gg.resize(gg.len() + pad, 0);
+        gg.extend_from_slice(&body);
+        std::fs::write(&path, &gg).unwrap();
+
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        validate_streaming_config(&m, 0..2, 1, 0, false, 1).unwrap();
+        let layout = plan_dense_stream_layers(&m, 1, "cuda").unwrap();
+        assert_eq!(layout.layer_ranges.len(), 1);
+        for required in [
+            "hc_attn_norm.weight",
+            "hc_attn_down.weight",
+            "hc_attn_inject.weight",
+            "hc_attn_up.weight",
+            "hc_ffn_norm.weight",
+            "hc_ffn_down.weight",
+            "hc_ffn_inject.weight",
+            "hc_ffn_up.weight",
+            "ple_key.weight",
+            "ple_conv1d.weight",
+            "indexer.k_proj.weight",
+            "indexer.q_proj.weight",
+            "indexer.k_norm.weight",
+            "indexer.q_norm.weight",
+        ] {
+            assert!(
+                layout.specs.iter().any(|s| s.il == 1 && s.name == required),
+                "missing streamed tensor {required}"
+            );
+        }
+
+        let mock = MockHandle(MockGpu::new("cuda", 512 << 20, 512 << 20));
+        let budget = compute_budget_for_layout(&m, &mock, 64, 16, 0, WeightStreamConfig::async_double(), &layout).unwrap();
+        // Verify output_hc_* bytes are included in resident_weights (without output_norm.weight).
+        let expected_output_hc = (embed + d * hc_rank + hc_rank * d) * 4;
+        assert!(budget.resident_weights >= expected_output_hc);
+        let _gm = GpuModel::load_with_stream_config(
+            &m,
+            Box::new(mock),
+            64,
+            16,
+            0,
+            0,
+            1,
+            WeightStreamConfig::async_double(),
+            None,
+        )
+        .unwrap();
     }
 }
