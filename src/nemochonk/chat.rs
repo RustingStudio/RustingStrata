@@ -355,12 +355,42 @@ mod tests {
         assert_eq!(effort(None, Some("foo")), "high");
     }
 
-    /// The GGUF of `STRATA_TEST_TEKKEN_GGUF`, else the IQ2_M one in `~/models`; None when it is not on this machine.
-    pub(super) fn tekken() -> Option<Tokenizer> {
+    /// The full tekken vocabulary: the GGUF of `STRATA_TEST_TEKKEN_GGUF`, else the IQ2_M one in `~/models`; None (and a
+    /// line saying the test was skipped) when it is not on this machine.
+    fn tekken_full(test: &str) -> Option<Tokenizer> {
         let path = std::env::var_os("STRATA_TEST_TEKKEN_GGUF").map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models/NemoChonk-Nano-IQ2_M/NemoChonk-Nano-IQ2_M.gguf"));
-        if !path.exists() { eprintln!("skipped: {} not found", path.display()); return None; }
+        if !path.exists() {
+            // Past the test harness's capture, so a plain `cargo test` shows it.
+            let _ = writeln!(std::io::stderr(), "SKIPPED {test}: needs the full tekken vocabulary, {} not found (set STRATA_TEST_TEKKEN_GGUF to a NemoChonk Nano GGUF)", path.display());
+            return None;
+        }
         Some(Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap())
+    }
+
+    /// The tokenizer for the tests: `tests/fixtures/tekken-tokenizer.gguf` (`tools/gen_tekken_fixture.py`), the control
+    /// tokens at their real ids and the ordinary ones the tests' strings need; `STRATA_TEST_TEKKEN_GGUF` names a full
+    /// GGUF to run them with instead.
+    pub(super) fn tekken() -> Tokenizer {
+        let path = std::env::var_os("STRATA_TEST_TEKKEN_GGUF").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf"));
+        Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap()
+    }
+
+    /// The fixture splits the tests' strings into the same pieces as the full vocabulary (its ordinary ids differ).
+    #[test]
+    fn fixture_tokenizes_as_the_full_vocabulary() {
+        let fix = Tokenizer::from_gguf(&Gguf::open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tekken-tokenizer.gguf")).unwrap()).unwrap();
+        for t in [THINK, THINK_END, "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[MODEL_SETTINGS]"] {
+            assert!(fix.token_id(t).is_some_and(|id| id < 1000), "{t}");
+        }
+        let Some(full) = tekken_full("fixture_tokenizes_as_the_full_vocabulary") else { return };
+        let pieces = |tok: &Tokenizer, s: &str| tok.encode(s).unwrap().iter().map(|&t| tok.decode(&[t]).unwrap()).collect::<Vec<_>>();
+        let rendered = render(&[Msg::new("system", "S"), Msg::new("user", "q"), Msg::new("assistant", "a"), Msg::new("user", "q2")], "low").unwrap();
+        for s in ["[THINK]Der Nutzer fragt: 2+2 😀[/THINK]\nDas ist 4.", "plain answer", "a [THINK]b", " a b c d e f", &rendered] {
+            assert_eq!(pieces(&fix, s), pieces(&full, s), "{s:?}");
+            assert_eq!(fix.encode(s).unwrap().iter().filter(|&&t| t < 1000).collect::<Vec<_>>(), full.encode(s).unwrap().iter().filter(|&&t| t < 1000).collect::<Vec<_>>());
+        }
     }
 
     /// The parts of a reply's tokens in order, a new entry at each part change.
@@ -378,7 +408,7 @@ mod tests {
 
     #[test]
     fn reasoning_is_split_from_the_answer() {
-        let Some(tok) = tekken() else { return };
+        let tok = tekken();
         assert_eq!(split(&tok, "[THINK]Der Nutzer fragt: 2+2 😀[/THINK]\nDas ist 4."), [(Part::Think, "Der Nutzer fragt: 2+2 😀".into()), (Part::Text, "Das ist 4.".into())]);
         assert_eq!(split(&tok, "plain answer"), [(Part::Text, "plain answer".into())]);
         // [THINK] later than the first token is text
@@ -388,7 +418,7 @@ mod tests {
     /// The budget: three reasoning tokens, then [/THINK] forced, and the answer goes on.
     #[test]
     fn thinking_budget() {
-        let Some(tok) = tekken() else { return };
+        let tok = tekken();
         let (think, end) = (tok.token_id(THINK).unwrap(), tok.token_id(THINK_END).unwrap());
         let words = tok.encode(" a b c d e f").unwrap();
         let script: Vec<u32> = [think].into_iter().chain(words.iter().copied()).collect();
@@ -405,10 +435,10 @@ mod tests {
     }
 
     /// The prompt of the GGUF's template tokenizes to what llama.cpp gives (ids from `llama-tokenize --ids`, one BOS
-    /// from the `<s>` of the template). Skipped when the GGUF is not on this machine.
+    /// from the `<s>` of the template). Needs the full vocabulary: skipped without it.
     #[test]
     fn rendered_prompt_tokenizes_with_one_bos() {
-        let Some(tok) = tekken() else { return };
+        let Some(tok) = tekken_full("rendered_prompt_tokenizes_with_one_bos") else { return };
         let text = render(&[Msg::new("system", "You are helpful."), Msg::new("user", "Hi")], "low").unwrap();
         assert_eq!(tok.encode(&text).unwrap(), [1, 17, 8683, 1907, 30469, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 25415, 4]);
     }
