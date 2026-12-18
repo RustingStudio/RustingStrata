@@ -461,18 +461,23 @@ impl<'a> GigaChat4Model<'a> {
                     for h in q.chunks_exact_mut(hd) { rope_neox(rope, h, p0 + t); }
                 });
                 let iw: Vec<f32> = long.iter().flat_map(|&t| &p[4][t * c.idx_n_head..(t + 1) * c.idx_n_head]).map(|v| v * sc).collect();
-                // On the GPU: the scores of every query over all the keys, then each query's top keys among its own.
+                // On the GPU: the scores of every query over all the keys, then each query's top keys among its own; in
+                // blocks of queries that keep the scores under 128 MB.
                 let ik = &self.state[il].ik;
                 let key = &self.state[il] as *const _ as usize + 1;
-                let gpu = (!self.trace).then(|| crate::deepseek::mat::idx_score(key, p0, ik, &iq, &iw, c.idx_n_head, hd)).flatten();
-                if let Some(scores) = gpu {
-                    let nk = ik.len() / hd;
-                    let got: Vec<Vec<u32>> = long.par_iter().enumerate().map(|(i, &t)| {
+                let (nk, ih) = (ik.len() / hd, c.idx_n_head);
+                let block = ((32usize << 20) / nk).max(1);
+                let gpu = (!self.trace).then(|| (0..long.len()).step_by(block).map(|a| {
+                    let b = (a + block).min(long.len());
+                    let scores = crate::deepseek::mat::idx_score(key, p0, ik, &iq[a * nq..b * nq], &iw[a * ih..b * ih], ih, hd)?;
+                    Some(long[a..b].par_iter().enumerate().map(|(i, &t)| {
                         let mut sel = top_n(scores[i * nk..i * nk + p0 + t + 1].iter().copied().zip(0u32..).collect(), c.idx_top_k);
                         sel.sort_unstable();
                         sel
-                    }).collect();
-                    for (&t, s) in long.iter().zip(got) { sels[t] = Some(s); }
+                    }).collect::<Vec<Vec<u32>>>())
+                }).collect::<Option<Vec<_>>>()).flatten();
+                if let Some(got) = gpu {
+                    for (&t, s) in long.iter().zip(got.into_iter().flatten()) { sels[t] = Some(s); }
                 } else {
                     for (i, &t) in long.iter().enumerate() {
                         sels[t] = self.select(il, &iq[i * nq..(i + 1) * nq], &iw[i * c.idx_n_head..(i + 1) * c.idx_n_head], p0 + t);

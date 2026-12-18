@@ -1,0 +1,38 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+// Lightning-indexer scores (`Backend::idx_score`, the scores of `nemochonk::forward::attention`):
+// s[t][j] = sum_h relu(q[t][h] . k[j]) w[t][h] for all nk keys (f32 rows of d = 4 D4 floats), each sum a chain of
+// fma in index order; the host paths sum in their own order, so the scores can differ in the last bits. Workgroup:
+// 256 keys and 8 queries, the queries in shared memory (32 KB at NH 4 and d 256), each lane one key read once for all 8.
+layout(constant_id = 1) const uint NH = 4;
+layout(constant_id = 2) const uint D4 = 32;
+layout(push_constant) uniform P { F32 q; F32 w; F32 k; F32 s; uint nt; uint nk; } p;
+shared vec4 qs[8 * NH * D4];  // [query][head][d / 4]
+void main() {
+    uint tid = gl_LocalInvocationID.x, t0 = gl_WorkGroupID.y * 8, j = gl_WorkGroupID.x * 256 + tid;
+    for (uint i = tid; i < 8 * NH * D4; i += 256) {
+        uint qi = i / (NH * D4);
+        qs[i] = t0 + qi < p.nt ? FV4(uint64_t(p.q)).v[t0 * NH * D4 + i] : vec4(0.0);
+    }
+    barrier();
+    if (j >= p.nk) return;
+    precise float acc[8 * NH];
+    [[unroll]] for (uint i = 0; i < 8 * NH; i++) acc[i] = 0.0;
+    for (uint c = 0; c < D4; c++) {
+        vec4 k4 = FV4(uint64_t(p.k)).v[j * D4 + c];
+        [[unroll]] for (uint qi = 0; qi < 8; qi++)
+            [[unroll]] for (uint h = 0; h < NH; h++) {
+                vec4 q4 = qs[(qi * NH + h) * D4 + c];
+                [[unroll]] for (uint e = 0; e < 4; e++) acc[qi * NH + h] = fma(q4[e], k4[e], acc[qi * NH + h]);
+            }
+    }
+    [[unroll]] for (uint qi = 0; qi < 8; qi++) {
+        uint t = t0 + qi;
+        if (t >= p.nt) continue;
+        precise float sc = 0.0;
+        [[unroll]] for (uint h = 0; h < NH; h++) sc = fma(max(acc[qi * NH + h], 0.0), p.w.v[t * NH + h], sc);
+        p.s.v[t * p.nk + j] = sc;
+    }
+}

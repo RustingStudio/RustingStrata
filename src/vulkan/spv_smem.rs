@@ -375,6 +375,18 @@ mod tests {
             worst_v100.1, worst_v100.0);
     }
 
+    /// NemoChonk's prompt kernels fit Vulkan's guaranteed 32 KB with the model's shapes: indexer scores of 4 heads of
+    /// 128 (and the widest the launch allows, 4 x 256), attention of 16 heads of 256 over one f16 K/V head, and the
+    /// plain causal attention of a chunk within the top-k.
+    #[test]
+    fn nemochonk_prompt_kernels_fit_32kb() {
+        assert_eq!(shared_bytes("idx_score", &[0, 4, 32], 0).unwrap(), 16384);
+        assert_eq!(shared_bytes("idx_score", &[0, 4, 64], 0).unwrap(), 32768);
+        assert_eq!(shared_bytes("attn_sel_wide", &[0, 2, 8], 0).unwrap(), 32768);
+        assert_eq!(shared_bytes("attn_sel_wide", &[0, 4, 8], 0).unwrap(), 32768);
+        assert!(shared_bytes("nemo_attn_chunk", &[], 0).unwrap() <= 32768);
+    }
+
     /// PR 120: without TurboQuant the prompt attention fits NVIDIA's 48 KB for every other KV type.
     #[test]
     fn attn_prefill_non_turbo_fits_48kb() {

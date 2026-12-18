@@ -108,6 +108,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("idx_score", include_bytes!("spv/idx_score.spv")),
+    ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -1734,7 +1736,12 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
-    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        // Elementwise: launches of at most 65535 workgroups (the guaranteed grid size) in turn.
+        const STEP: usize = 65535 * 256;
+        for at in (0..n).step_by(STEP) { self.run("relu_sqr", &[], [(n - at).min(STEP).div_ceil(256), 1, 1], &[&(x + 4 * at as u64), &((n - at).min(STEP) as u32), &lim])?; }
+        Ok(())
+    }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
@@ -1760,6 +1767,7 @@ impl Backend for Vk {
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        ensure!(nt <= 65535, "nemo_conv_chunk: {nt} tokens in one launch");
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
     }
     fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
@@ -1768,6 +1776,7 @@ impl Backend for Vk {
     fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
+        ensure!(nt <= 65535, "nemo_gdp_scan: {nt} tokens in one launch");
         self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
@@ -1900,8 +1909,23 @@ impl Backend for Vk {
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
+        ensure!(nt <= 65535, "attn_sel: {nt} queries in one launch");
+        // One K/V head for more than 8 query heads (NemoChonk): attn_sel.comp would hold every head's query in shared
+        // memory, so these take a kernel that keeps the queries in registers; it reads plain f16 rows only.
+        if nkv == 1 && per > 8 {
+            ensure!(per % 8 == 0 && per <= 32 && hd % 32 == 0 && hd <= 256 && self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0,
+                "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd} (or a non-f16 cache)");
+            return self.run("attn_sel_wide", &[0, (nh / 8) as u32, (hd / 32) as u32], [nt, 1, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(ns as u32), &scale]);
+        }
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
+    }
+    fn idx_score(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        // The 8 queries of a workgroup sit in shared memory: 8 * nh * hd floats, 32 KB at most.
+        ensure!(hd % 4 == 0 && hd <= 256 && (1..=4).contains(&nh) && nt <= nk && nt <= 8 * 65535 && nk <= 256 * 65535 && nt * nk < 1 << 32,
+            "idx_score: {nh} heads of {hd} ({nt} queries, {nk} keys) unsupported");
+        if nt == 0 { return Ok(()); }
+        self.run("idx_score", &[0, nh as u32, (hd / 4) as u32], [nk.div_ceil(256), nt.div_ceil(8), 1], &[&q, &w, &k, &out, &(nt as u32), &(nk as u32)])
     }
     fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
@@ -1958,8 +1982,17 @@ impl Backend for Vk {
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &(nsnap as u32)])
     }
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
-        self.run("conv_seq", &[], [(t * ch).div_ceil(256), 1, 1], &[&qkv, &state, &w, &y, &(ch as u32), &(kw as u32), &(t as u32)])?;
-        self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&qkv, &state, &snap, &(ch as u32), &(kw as u32), &(t as u32), &(nsnap as u32)])
+        // In runs of tokens that keep the grid within 65535 workgroups (the guaranteed size): each run leaves the
+        // state at its end for the next, so the result is the one long launch's. The snapshots are the first run's.
+        let step = (65535 * 256 / ch.max(1)).max(1);
+        ensure!(t <= step || nsnap < step, "conv_seq: {nsnap} snapshots over runs of {step} tokens");
+        for t0 in (0..t).step_by(step) {
+            let (m, off) = (step.min(t - t0), 4 * (t0 * ch) as u64);
+            let (sn, ns) = if t0 == 0 { (snap, nsnap) } else { (0, 0) };
+            self.run("conv_seq", &[], [(m * ch).div_ceil(256), 1, 1], &[&(qkv + off), &state, &w, &(y + off), &(ch as u32), &(kw as u32), &(m as u32)])?;
+            self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&(qkv + off), &state, &sn, &(ch as u32), &(kw as u32), &(m as u32), &(ns as u32)])?;
+        }
+        Ok(())
     }
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
@@ -2018,7 +2051,15 @@ impl Backend for Vk {
         Ok(())
     }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
-        self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
+        // In runs of tokens that keep the grid within 65535 workgroups; `ye` is addressed through `inv`.
+        let step = (65535 * 256 / n.max(1)).max(1);
+        let at = |a: u64, per: usize, t0: usize| if a == 0 { 0 } else { a + 4 * (t0 * per) as u64 };
+        for t0 in (0..t).step_by(step) {
+            let m = step.min(t - t0);
+            self.run("moe_combine_seq", &[], [(m * n).div_ceil(256), 1, 1], &[&at(x, n, t0), &ye, &at(wts, k, t0), &at(inv, k, t0), &at(sh, n, t0), &at(sg, 1, t0),
+                &(k as u32), &(n as u32), &(m as u32)])?;
+        }
+        Ok(())
     }
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()> {
         self.run("norm_gate", &[], [heads, 1, 1], &[&o, &w, &z, &(n as u32), &eps, &0u64, &0u32])
