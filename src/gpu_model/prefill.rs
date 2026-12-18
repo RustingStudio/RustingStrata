@@ -194,6 +194,10 @@ impl Scratch {
         })
     }
 
+    pub(super) fn clear_hc_output(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        gpu.memset(&self.slab.view(4 * self.lay.mo, 4 * (self.lay.emb - self.lay.mo))?)
+    }
+
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
