@@ -146,6 +146,44 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 #[derive(Clone, Copy)]
 struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
 
+/// The PLE gates and normalized conv input for `nt` rows at `x` with PLE input `emb`, into `a.pk`..`pn`.
+fn ple_prep(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+    let hmv = |w: &GpuTensor, xs: u64, xstr: usize, y: u64, ys: usize| -> anyhow::Result<()> {
+        if a.gemm { g.gemm_dense(w, nt, xs, xstr, y, ys, 0) } else if nt == 1 { g.gemv(w, xs, y) } else { g.gemvn(w, xs, xstr, y, ys, nt) }
+    };
+    hmv(&pl.key, emb, ne, a.xn, d)?;
+    g.rms_norm_streams(a.xn, pl.norm_key.ptr, a.pk, ne, hc, nt, c.eps, 0)?;
+    g.rms_norm_streams(x, pl.norm_query.ptr, a.pq, ne, hc, nt, c.eps, 0)?;
+    hmv(&pl.value, emb, ne, a.pv, ne)?;
+    g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
+    g.rms_norm_streams(a.pg, pl.norm_conv.ptr, a.pn, ne, hc, nt, c.eps, 0)?;
+    Ok(())
+}
+
+/// The PLE block for `nt` rows at `x`, PLE input `emb`, conv ring `ring`. `step` holds the position of row 0. `tile` > 0
+/// runs `tile` rows a slice from position `pos0`, so `a.pk`..`pv` need only `tile` rows.
+#[allow(clippy::too_many_arguments)]
+fn ple_block(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, ring: u64, step: u64,
+             ple_step: &Buf, pos0: i32, nt: usize, tile: usize, a: &HcAt) -> anyhow::Result<()> {
+    let (ne, d) = (c.n_embd, c.hc_n * c.n_embd);
+    if tile > 0 && tile < nt {
+        // Tiled: the PLE temporaries (`pk`..`pv`) hold `tile` rows, so the block runs `tile` rows at a time in place.
+        // The conv ring carries across slices as it does across chunks; the per-row math is unchanged.
+        for r0 in (0..nt).step_by(tile) {
+            let cnt = tile.min(nt - r0);
+            let (xs, es) = (x + 4 * (r0 * d) as u64, emb + 4 * (r0 * ne) as u64);
+            g.put(&[pos0 + r0 as i32, 0], ple_step, 0)?;
+            ple_prep(g, c, pl, xs, es, cnt, a)?;
+            g.ple_conv(xs, a.pg, a.pn, pl.conv.ptr, ring, ple_step.addr(), d, cnt)?;
+        }
+        return Ok(());
+    }
+    ple_prep(g, c, pl, x, emb, nt, a)?;
+    g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring, step, d, nt)
+}
+
+
 enum Mixer {
     Delta {
         qkv: GpuTensor, gate: GpuTensor, beta: GpuTensor, alpha: GpuTensor, dt_bias: GpuTensor, a: GpuTensor,
@@ -809,6 +847,8 @@ pub struct GpuModel<'a> {
     slots: Buf,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
+    /// One [position, 0] pair for a PLE slice of a prefill chunk (`STRATA_PLE_TILE`).
+    ple_step: Buf,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
     /// RoPE position minus KV row for the next token (0 for text-only).
@@ -1641,6 +1681,7 @@ impl<'a> GpuModel<'a> {
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        let ple_step = gpu.zeros::<i32>(2)?;
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         let pf_min = chunk.min(ctx);
@@ -1962,7 +2003,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3881,12 +3922,6 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// Per-stream RMSNorm of nt stacks (rows of hc * n_embd) at `x` with the hc * n_embd gamma `w` into `out`.
-    fn gnorm(&self, x: u64, w: u64, out: u64, nt: usize) -> anyhow::Result<()> {
-        let c = &self.m.cfg;
-        self.gpu.rms_norm_streams(x, w, out, c.n_embd, c.hc_n, nt, c.eps, 0)
-    }
-
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
         HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
@@ -3963,17 +3998,16 @@ impl<'a> GpuModel<'a> {
     }
 
     /// The PLE block (see `Model::ple`) on the stacks at `x`, PLE input in `a.emb`.
-    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
-        let (c, g) = (&self.m.cfg, &self.gpu);
-        let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
-        self.hmv(a, &pl.key, a.emb, ne, a.xn, d, nt)?;
-        self.gnorm(a.xn, pl.norm_key.ptr, a.pk, nt)?;
-        self.gnorm(x, pl.norm_query.ptr, a.pq, nt)?;
-        self.hmv(a, &pl.value, a.emb, ne, a.pv, ne, nt)?;
-        g.ple_gate(a.pk, a.pq, a.pv, a.pg, ne, hc, nt)?;
-        self.gnorm(a.pg, pl.norm_conv.ptr, a.pn, nt)?;
+    /// `tile`: rows a PLE slice (`STRATA_PLE_TILE`, 0: the whole chunk, the untiled layout).
+    fn ple(&self, pl: &Ple, x: u64, step: u64, nt: usize, a: &HcAt, tile: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let g = self.gpu.as_ref();
         let ring = self.ple_ring.as_ref().unwrap();
-        if self.rows.is_empty() { return g.ple_conv(x, a.pg, a.pn, pl.conv.ptr, ring[self.cur].0.addr(), step, d, nt); }
+        if self.rows.is_empty() {
+            return ple_block(g, c, pl, x, a.emb, ring[self.cur].0.addr(), step, &self.ple_step, if tile > 0 { self.kv_row(self.pos) as i32 } else { 0 }, nt, tile, a);
+        }
+        ple_prep(g, c, pl, x, a.emb, nt, a)?;
+        let d = c.hc_n * c.n_embd;
         // `step_rows`: each row convolves over its own slot's ring.
         for (r, &(sl, _)) in self.rows.iter().enumerate() {
             let o = (4 * r * d) as u64;
@@ -5151,7 +5185,7 @@ impl<'a> GpuModel<'a> {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
             }
             let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
-            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
+            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha, 0)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
                 let d = s * ne;
@@ -5773,8 +5807,82 @@ mod tests {
         adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
+    use crate::backend::GpuTensor;
     use crate::gguf::Gguf;
     use crate::model::Model;
+    use crate::quant::GgmlType;
+
+    /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
+    /// ring state carries across the slice boundary.
+    #[test]
+    fn ple_tiled_matches_untiled_bits() {
+        let dir = std::env::temp_dir().join(format!("strata_ple_tile_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let gg = Gguf::open(&path).unwrap();
+        let mut m = Model::load(&gg).unwrap();
+        m.cfg.hc_n = 4;
+        m.cfg.hc_rank = 16;
+        let c = &m.cfg;
+        let (ne, hc) = (c.n_embd, c.hc_n);
+        let d = hc * ne;
+        let devs: Vec<Box<dyn crate::backend::Backend>> =
+            [crate::hip::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::cuda::Gpu::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>),
+             crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>)].into_iter().flatten().collect();
+        if devs.is_empty() { eprintln!("SKIP: no GPU backend"); return; }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let vals = |n: usize, seed: f32| -> Vec<f32> { (0..n).map(|i| (((i as f32 * 0.7548777 + seed).fract()) - 0.5) * 2.0).collect() };
+        for gpu in devs {
+            let g = gpu.as_ref();
+            let mk = |ty: GgmlType, rows: usize, cols: usize, v: Vec<f32>| -> GpuTensor {
+                let b = g.zeros::<f32>(v.len()).unwrap();
+                g.put(&v, &b, 0).unwrap();
+                GpuTensor::new(ty, rows, cols, b)
+            };
+            let pl = super::Ple {
+                key: mk(GgmlType::F32, d, ne, vals(d * ne, 0.1)),
+                value: mk(GgmlType::F32, ne, ne, vals(ne * ne, 0.2)),
+                norm_key: mk(GgmlType::F32, d, 1, vals(d, 0.3).into_iter().map(|v| v + 1.0).collect()),
+                norm_query: mk(GgmlType::F32, d, 1, vals(d, 0.4).into_iter().map(|v| v + 1.0).collect()),
+                norm_conv: mk(GgmlType::F32, d, 1, vals(d, 0.5).into_iter().map(|v| v + 1.0).collect()),
+                conv: mk(GgmlType::F32, d, 4, vals(d * 4, 0.6)),
+            };
+            let nt = 2048;
+            let x0 = vals(nt * d, 0.7);
+            let e0 = vals(nt * ne, 0.8);
+            let run = |tile: usize| -> (Vec<f32>, Vec<f32>) {
+                let xb = g.zeros::<f32>(nt * d).unwrap();
+                let eb = g.zeros::<f32>(nt * ne).unwrap();
+                g.put(&x0, &xb, 0).unwrap();
+                g.put(&e0, &eb, 0).unwrap();
+                let ring = g.zeros::<f32>(16 * d).unwrap();
+                let ple_step = g.zeros::<i32>(2).unwrap();
+                let pt = if tile == 0 { nt } else { tile.min(nt).max(1) };
+                let mut off = 0usize;
+                let mut take = |n: usize| { let o = off; off += n; o };
+                let (xn, lo, hg, h, pk, pq, pg, pn, pv) = (take(d * nt), take(m.cfg.hc_rank * nt), take(d * nt), take(d * nt),
+                    take(d * pt), take(d * pt), take(d * pt), take(d * pt), take(ne * pt));
+                let slab = g.zeros::<f32>(off).unwrap();
+                let sb = slab.addr();
+                let a = super::HcAt { xn: sb + 4 * xn as u64, xnq: 0, lo: sb + 4 * lo as u64, hg: sb + 4 * hg as u64, inj: 0,
+                    h: sb + 4 * h as u64, hq: 0, emb: eb.addr(), pk: sb + 4 * pk as u64, pq: sb + 4 * pq as u64,
+                    pg: sb + 4 * pg as u64, pn: sb + 4 * pn as u64, pv: sb + 4 * pv as u64, gemm: true };
+                g.put(&[0i32, 0], &ple_step, 0).unwrap();
+                super::ple_block(g, c, &pl, xb.addr(), eb.addr(), ring.addr(), ple_step.addr(), &ple_step, 0, nt, tile, &a).unwrap();
+                (g.get::<f32>(&xb, 0, nt * d).unwrap(), g.get::<f32>(&ring, 0, 16 * d).unwrap())
+            };
+            let (xw, rw) = run(0);
+            for tile in [1024usize, 333, 1] {
+                let (xt, rt) = run(tile);
+                assert!(bits(&xw) == bits(&xt), "PLE tiled in {tile} rows differs from the untiled block");
+                assert!(bits(&rw) == bits(&rt), "PLE ring after tiling in {tile} rows differs");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dflash_shortens_after_misses_and_recovers_within_cap() {

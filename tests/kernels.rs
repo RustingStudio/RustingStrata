@@ -2095,6 +2095,40 @@ fn hc_and_ple_kernels_match_reference() {
     }
 }
 
+/// PLE conv tiled in slices across the slice boundary gives the bits of one whole chunk (ring state carries over).
+#[test]
+fn ple_conv_tiled_matches_whole_bits() {
+    let (d, npos) = (64, 2500);
+    let kw = xs(4 * d + 19)[19..].to_vec();
+    let (gall, nall, rall) = (xs(npos * d + 23)[23..].to_vec(), xs(npos * d + 29)[29..].to_vec(), xs(npos * d + 31)[31..].to_vec());
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let kb = up(gpu, &kw);
+        let run = |tile: usize| -> Vec<f32> {
+            let ring = gpu.zeros::<f32>(16 * d).unwrap();
+            let rb = up(gpu, &rall);
+            let gb = up(gpu, &gall);
+            let nb = up(gpu, &nall);
+            if tile == 0 {
+                gpu.ple_conv(rb.addr(), gb.addr(), nb.addr(), kb.addr(), ring.addr(), up(gpu, &[0i32]).addr(), d, npos).unwrap();
+            } else {
+                for r0 in (0..npos).step_by(tile) {
+                    let cnt = tile.min(npos - r0);
+                    gpu.ple_conv(rb.addr() + 4 * (r0 * d) as u64, gb.addr() + 4 * (r0 * d) as u64, nb.addr() + 4 * (r0 * d) as u64,
+                                 kb.addr(), ring.addr(), up(gpu, &[r0 as i32]).addr(), d, cnt).unwrap();
+                }
+            }
+            down::<f32>(gpu, &rb)
+        };
+        let whole = run(0);
+        for tile in [1024, 333, 1] {
+            let tiled = run(tile);
+            assert!(bits(&whole) == bits(&tiled), "{bk}: ple_conv tiled in {tile} rows differs from one chunk");
+        }
+    }
+}
+
 /// The fused hyper-connection launches (`hc_write_norm`, `hc_mix_q`) give the bits of the unfused pairs they replace,
 /// and the norms' quantized output those of `quant_xq` on the norm.
 #[test]
