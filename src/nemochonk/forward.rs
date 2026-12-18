@@ -429,6 +429,33 @@ impl<'a> NemoModel<'a> {
             .expect("nemochonk: recurrent layer on the GPU")
     }
 
+    /// A chunk of tokens through recurrent layer `il` on the GPU, one round trip (state and conv state stay on the device).
+    fn gdp_chunk_gpu(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
+        let cfg = &self.cfg;
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let x = curs.concat();
+        let t0 = std::time::Instant::now();
+        let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, &x, curs.len(), cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)
+            .expect("nemochonk: recurrent layer chunk on the GPU");
+        CORE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        y.chunks_exact(o.rows).map(|c| c.to_vec()).collect()
+    }
+
+    /// `gdp_chunk_gpu` next to the CPU `gdp` on a copy of the same state (`STRATA_NEMO_CHECK_GDP`): prints the relative errors.
+    fn gdp_chunk_checked(&self, il: usize, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let (cl, sl) = (self.rec[il].conv.len(), self.rec[il].state.len());
+        let g = self.gdev[il].as_ref().unwrap();
+        let (c0, s0) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let mut rec = Rec { conv: c0, state: s0 };
+        let want = self.gdp(il, curs, &mut rec);
+        let got = self.gdp_chunk_gpu(il, curs);
+        let (c1, s1) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
+        eprintln!("CHECK gdp chunk of {} layer {il}: out {:.2e} state {:.2e} conv {:.2e}", curs.len(), rel(&got.concat(), &want.concat()), rel(&s1, &rec.state), rel(&c1, &rec.conv));
+        got
+    }
+
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
@@ -486,13 +513,16 @@ impl<'a> NemoModel<'a> {
         // One token with no dump: the recurrent layers run on the GPU. Anything else reads the host state.
         if nt == 1 && !dump && !self.force_host { self.open_gdev(); }
         let gpu_gdp = nt == 1 && !dump && !self.force_host && !self.gdev.is_empty();
+        // A prompt chunk: the recurrent layers run on the GPU too, their state staying there.
+        if nt > 1 && !dump && !self.force_host && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() { self.open_gdev(); }
+        let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
         if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
             self.rec_to_device();
             self.kv_to_device(p0);
             return self.forward_dev(toks[0], want, p0, t0);
         }
         self.kv_to_host();
-        if gpu_gdp { self.rec_to_device(); } else { self.rec_to_host(); }
+        if gpu_gdp || gpu_chunk { self.rec_to_device(); } else { self.rec_to_host(); }
         // The embedding goes into all three streams.
         let mut xs: Vec<Vec<f32>> = toks.iter().map(|&t| {
             let mut emb = vec![0f32; n];
@@ -510,6 +540,8 @@ impl<'a> NemoModel<'a> {
             let upd = match &l.mixer {
                 Mixer::Gdp { .. } if gpu_gdp && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_checked(il, &curs),
                 Mixer::Gdp { .. } if gpu_gdp => vec![self.gdp_gpu(il, &curs[0])],
+                Mixer::Gdp { .. } if gpu_chunk && std::env::var_os("STRATA_NEMO_CHECK_GDP").is_some() => self.gdp_chunk_checked(il, &curs),
+                Mixer::Gdp { .. } if gpu_chunk => self.gdp_chunk_gpu(il, &curs),
                 Mixer::Gdp { .. } => {
                     let mut rec = std::mem::take(&mut self.rec[il]);
                     let upd = self.gdp(il, &curs, &mut rec);
