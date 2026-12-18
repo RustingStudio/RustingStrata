@@ -201,8 +201,13 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 
 How it runs on the GPU:
 
-- A prompt chunk (48 tokens or more) runs the projections and all routed experts on the GPU, the experts that are not
-  in VRAM streamed up in groups. The recurrent core and the attention of a chunk run on the CPU.
+- A prompt chunk (48 tokens or more, 1024 by default) runs on the GPU except for the routing and the streams. A
+  recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the
+  output projection, with the state staying on the GPU. The attention of a chunk runs on the GPU while the context is
+  within the indexer's `top_k` (2048 keys), on the CPU beyond. The router, the latent projection and the shared
+  expert go in one round trip. The routed experts run in groups, the ones not in VRAM streamed up; the staged ones
+  that get at most `STRATA_NEMO_CPUMIN` tokens in the chunk run on the CPU instead, at the same time, so their
+  weights do not cross PCIe.
 - A decode token keeps the three streams, the recurrent state and the K/V on the GPU, so a mixer layer costs no
   round trip. Each MoE layer reads its router and block input back once, the experts in VRAM run as one grouped call,
   and the others on the CPU at the same time. This path holds for contexts up to 2048 tokens (the indexer's `top_k`);
@@ -219,17 +224,29 @@ How it runs on the GPU:
 | `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
+| `STRATA_NEMO_CPUMIN` | `24` | A prompt chunk runs the staged experts that get at most this many tokens on the CPU; `0` streams them all |
+| `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
+| `STRATA_NEMO_NOGPUATT` | unset | `1` runs the attention of a prompt chunk on the CPU |
 
-Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, a prompt of 512 tokens and 256 generated: with an 11 GB
-expert budget prefill is 47 tokens/s and decode 19.3 tokens/s; with 14 GB prefill is 52 and decode 21. The prompt is
-the slow part: the experts of a chunk stream through PCIe once a chunk. These are RustingStrata numbers only; the
-model has not been measured against llama.cpp yet.
+Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs:
+a prompt of 512 tokens prefills at 189 tokens/s and decodes at 21; a prompt of 2048 tokens prefills at 186 and decodes
+at 15.5 (226 and 16.5 with `STRATA_VK_GFX_QUEUE=1`, the graphics queue family: on AMD the default is a compute-only
+family so that a long prefill does not hold back the desktop, and this workload runs about 18% slower there). With
+the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256 tokens, the same prompts prefilled at
+55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
+chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These are RustingStrata numbers
+only; the model has not been measured against llama.cpp yet.
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older
 projection-only one included, because the GPU GEMVs quantize their activations to 8 bits. `STRATA_NEMO_CHECK_GDP=1` and
 `STRATA_NEMO_CHECK_DEV=1` run each recurrent layer, and each decode token, on the host path as well and print the
-difference; `tests/nemochonk_dev.rs` checks the stream, K/V and attention kernels against host code.
+difference; `tests/nemochonk_dev.rs` checks the stream, K/V, attention and prompt-chunk kernels against host code.
+`score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
+prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's
+log-probability to the CPU is 0.033 against 0.028. `STRATA_NEMO_CPUMIN` moves a few experts' arithmetic from the
+GPU to the CPU, which flips near-ties in greedy text (at 28 and 32 on one prompt), so a text compared across settings
+is not a regression test.
 
 ## GigaChat 4 (37B-A4B Q4_K_M, 23 GB)
 
