@@ -837,6 +837,18 @@ impl Inner {
         Ok(())
     }
 
+    /// Wait on the compute timeline semaphore without locking `State` (Vulkan `vkWaitSemaphores` is thread-safe).
+    fn wait_signal(&self, val: u64) -> anyhow::Result<()> {
+        if val == 0 { return Ok(()); }
+        unsafe {
+            self.dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default().semaphores(&[self.csem]).values(&[val]),
+                u64::MAX,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Submit the open command buffer, then `graph`; with `wait`, wait for all submitted work.
     fn submit(&self, st: &mut State, graph: Option<vk::CommandBuffer>, wait: bool) -> anyhow::Result<()> {
         self.enqueue_cb(st, graph)?;
@@ -1506,6 +1518,19 @@ impl Backend for Vk {
         let mut st = self.0.st();
         if st.rec.is_some() || st.batch || st.beside { return Ok(()); }
         self.0.submit(&mut st, None, false)
+    }
+    // Timeline-semaphore completion signal for explicit Vulkan handoff: orders host mailbox reads
+    // after `moe_route` + its `COMPUTE_SHADER -> HOST_READ` barrier under the Vulkan memory model
+    // (conceptual reference: Khronos SYCL host/device interaction; Siju Samuel, arXiv:2612.10247).
+    fn kick_signal(&self) -> anyhow::Result<u64> {
+        let mut st = self.0.st();
+        if st.rec.is_some() || st.batch || st.beside { return Ok(0); }
+        self.0.submit(&mut st, None, false)?;
+        Ok(st.cval)
+    }
+    fn signal_waiter(&self) -> Option<Arc<dyn Fn(u64) -> anyhow::Result<()> + Send + Sync>> {
+        let inner = Arc::clone(&self.0);
+        Some(Arc::new(move |val| inner.wait_signal(val)))
     }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }

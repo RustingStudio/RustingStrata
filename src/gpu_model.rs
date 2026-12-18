@@ -5521,9 +5521,10 @@ impl<'a> GpuModel<'a> {
                     if !fast {
                         route()?;
                         if explicit_handoff {
-                            // Submit `moe_route` asynchronously (with its HOST_READ barrier) so `CpuWorker` starts
-                            // immediately without stalling the host thread on `gpu.sync()`.
-                            g.kick()?;
+                            // Submit `moe_route` asynchronously (with its HOST_READ barrier) and publish its
+                            // timeline token so `CpuWorker` waits on `vkWaitSemaphores` before reading `BAR`.
+                            let sig = g.kick_signal()?;
+                            w.publish_route(il, sig);
                         }
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }

@@ -6,7 +6,7 @@
 
 use crate::model::Model;
 use crate::backend::{Backend, Buf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -105,6 +105,8 @@ pub struct CpuWorker {
     tx: Option<mpsc::Sender<u32>>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
+    route_seq: Arc<Vec<AtomicU32>>,
+    route_cval: Arc<Vec<AtomicU64>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -120,6 +122,11 @@ impl CpuWorker {
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
+        let max_layer = moe_layers.iter().copied().max().map_or(0, |il| il + 1);
+        let route_seq = Arc::new((0..max_layer).map(|_| AtomicU32::new(0)).collect::<Vec<_>>());
+        let route_cval = Arc::new((0..max_layer).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+        let (rseq_w, rcval_w) = (route_seq.clone(), route_cval.clone());
+        let route_waiter = if gpu.moe_explicit_handoff() { gpu.signal_waiter() } else { None };
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
@@ -157,7 +164,8 @@ impl CpuWorker {
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
-            let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
+            let first_il = moe_layers.first().copied().unwrap_or(0);
+            let first = first_il * lay.stride;
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
                     let b = il * lay.stride;
@@ -165,12 +173,20 @@ impl CpuWorker {
                     // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
                     // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
                     // would hang: a forward that failed after `begin` raised none of its layers.
-                    let req = || unsafe { at(REQ).read_volatile() };
-                    let skip = || unsafe {
-                        let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
-                        skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
-                    };
-                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                    let Some(r) = (if let Some(waiter) = &route_waiter {
+                        let req = || rseq_w[il].load(Ordering::Acquire);
+                        let skip = || skip_word(seq, 0, rseq_w[first_il].load(Ordering::Acquire), 0);
+                        let res = wait_req_hot(seq, req, skip, &st);
+                        if res == Some(seq) && waiter(rcval_w[il].load(Ordering::Relaxed)).is_err() { return; }
+                        res
+                    } else {
+                        let req = || unsafe { at(REQ).read_volatile() };
+                        let skip = || unsafe {
+                            let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
+                            skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
+                        };
+                        wait_req_hot(seq, req, skip, &st)
+                    }) else { return };
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
@@ -261,7 +277,16 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, timeout: wait_timeout(), layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, timeout: wait_timeout(), layers, tx: Some(tx), stop, busy_ns, route_seq, route_cval, thread: Some(thread) })
+    }
+
+    /// Publish the Vulkan submission completion token for layer `il` of the current sequence so
+    /// `CpuWorker` waits on `vkWaitSemaphores` before reading the host-mapped mailbox payload.
+    pub fn publish_route(&self, il: usize, cval: u64) {
+        if il < self.route_seq.len() {
+            self.route_cval[il].store(cval, Ordering::Relaxed);
+            self.route_seq[il].store(self.seq, Ordering::Release);
+        }
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
