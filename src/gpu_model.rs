@@ -212,12 +212,12 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
-const QSA_POOL: usize = 4;
-const QSA_D: usize = 128;
-const QSA_H: usize = 4;
-const QSA_RING: usize = 32 * QSA_D;
+pub(super) const QSA_POOL: usize = 4;
+pub(super) const QSA_D: usize = 128;
+pub(super) const QSA_H: usize = 4;
+pub(super) const QSA_RING: usize = 32 * QSA_D;
 /// Query rows per `qsa_select` launch in prefill (score rows).
-const QSA_ROWS: usize = 64;
+pub(super) const QSA_ROWS: usize = 64;
 /// CUDA, HIP and Vulkan can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
 /// backend without a compatible gather implementation stays on the masked/tile path. HIP retains its existing
 /// `STRATA_QSA_GATHER` policy and default. CUDA is experimental and opt-in through `STRATA_CUDA_QSA_GATHER`; unset
@@ -236,7 +236,7 @@ enum Ffn {
 }
 
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
-const HC_CNT: usize = 64;
+pub(super) const HC_CNT: usize = 64;
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }
@@ -1426,6 +1426,14 @@ impl<'a> GpuModel<'a> {
             let t = |s: &str| up(&format!("{p}{s}.weight"));
             Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject: t("inject").ok() })
         };
+        let hc_read_layer = |il: usize, names: [&'static str; 4]| -> anyhow::Result<HcRead> {
+            Ok(HcRead {
+                norm: lt(il, names[0])?,
+                down: lt(il, names[1])?,
+                up: lt(il, names[2])?,
+                inject: lt(il, names[3]).ok(),
+            })
+        };
         let hcn = c.hc_n.max(1);
         let (free0, _) = gpu.mem_info()?;
         if c.hc_n > 0 && !c.is_moe() { bail!("hyper-connections without MoE are not supported on the GPU"); }
@@ -1526,7 +1534,12 @@ impl<'a> GpuModel<'a> {
             } else {
                 Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
             };
-            let hc = if c.hc_n > 0 { Some([hc_read(&format!("blk.{il}.hc_attn_"))?, hc_read(&format!("blk.{il}.hc_ffn_"))?]) } else { None };
+            let hc = if c.hc_n > 0 {
+                Some([
+                    hc_read_layer(il, ["hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"])?,
+                    hc_read_layer(il, ["hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight"])?,
+                ])
+            } else { None };
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
             let mhc = if c.mhc_streams > 0 && mk != 0 {
                 Some((mk, mhc_load(il, "mhc_attn")?, mhc_load(il, "mhc_ffn")?))
@@ -1534,13 +1547,18 @@ impl<'a> GpuModel<'a> {
                 None
             };
             let ple = if m.w.layer(il, "ple_key.weight").is_ok() {
-                let kw = m.w.layer(il, "ple_conv1d.weight")?;
-                let conv = gpu.zeros::<f32>(kw.rows * kw.cols)?;
-                gpu.put(&kw.to_f32(), &conv, 0)?;
+                let conv = if stream_tensors.contains_key(&(il, "ple_conv1d.weight")) {
+                    lt(il, "ple_conv1d.weight")?
+                } else {
+                    let kw = m.w.layer(il, "ple_conv1d.weight")?;
+                    let conv = gpu.zeros::<f32>(kw.rows * kw.cols)?;
+                    gpu.put(&kw.to_f32(), &conv, 0)?;
+                    GpuTensor::new(GgmlType::F32, kw.rows, kw.cols, conv)
+                };
                 Some(Ple {
                     key: lt(il, "ple_key.weight")?, value: lt(il, "ple_value.weight")?, norm_key: lt(il, "ple_norm_key.weight")?,
                     norm_query: lt(il, "ple_norm_query.weight")?, norm_conv: lt(il, "ple_norm_conv.weight")?,
-                    conv: GpuTensor::new(GgmlType::F32, kw.rows, kw.cols, conv),
+                    conv,
                 })
             } else { None };
             let (attn_norm, post_norm) = if hc.is_some() { (None, None) } else { (Some(lt(il, "attn_norm.weight")?), Some(lt(il, "post_attention_norm.weight")?)) };
