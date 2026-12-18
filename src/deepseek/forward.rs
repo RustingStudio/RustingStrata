@@ -298,6 +298,14 @@ impl<'a> DsModel<'a> {
     /// their outputs, token after token.
     fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>) -> Vec<f32> {
         use rayon::prelude::*;
+        let profile = nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some();
+        let mut last = profile.then(std::time::Instant::now);
+        let mut elapsed = || last.as_mut().map_or(0.0, |t| {
+            let now = std::time::Instant::now();
+            let ms = (now - *t).as_secs_f64() * 1e3;
+            *t = now;
+            ms
+        });
         let first = self.first(il);
         let cfg = &self.cfg;
         let (nh, hd, ql) = (cfg.n_head, cfg.head_dim, cfg.q_lora);
@@ -362,6 +370,7 @@ impl<'a> DsModel<'a> {
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
         if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
         let l = &self.layers[il];
+        let prep_ms = elapsed();
         let mut q = rows(&[l.wq_b], &qr.chunks_exact(ql).collect::<Vec<_>>()).swap_remove(0);
         let rope = l.rope;
         let angles = (nt > 1).then(|| rope.angles(p0, nt));
@@ -377,7 +386,10 @@ impl<'a> DsModel<'a> {
             for h in q.chunks_exact_mut(hd) { rotate(h, 0, false); }
         }
         if nt == 1 { self.tr("q", il as i32, &q); }
+        let query_ms = elapsed();
         let gpu = self.attn_gpu(il, p0, &q);
+        let device_ms = elapsed();
+        let path = if gpu.is_some() { "gpu" } else if self.gkv.is_empty() { "cpu" } else { "cpu-fallback" };
 
         let cfg = &self.cfg;
         let l = &self.layers[il];
@@ -407,6 +419,7 @@ impl<'a> DsModel<'a> {
             }
             rotate(o, t, true);
         }); }
+        let host_ms = elapsed();
         if nt == 1 { self.tr("attn_derope", il as i32, &out); }
         let og = cfg.o_groups;
         let gsz = nh * hd / og;
@@ -421,7 +434,12 @@ impl<'a> DsModel<'a> {
             (0..nt).flat_map(|t| (0..og).flat_map(move |g| (g * nt + t) * r..(g * nt + t + 1) * r)).map(|i| y[i]).collect()
         };
         if nt == 1 { self.tr("attn_wo_a", il as i32, &oa); }
-        rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0)
+        let output = rows(&[l.wo_b], &oa.chunks_exact(l.wo_b.cols).collect::<Vec<_>>()).swap_remove(0);
+        if profile {
+            // Wall time, including copies. The host stage includes attention itself on CPU fallback.
+            eprintln!("DS_ATTN pos={p0} layer={il} nt={nt} path={path} ms prep={prep_ms:.2} query_rope={query_ms:.2} gpu_with_copies={device_ms:.2} host_derope={host_ms:.2} output={:.2}", elapsed());
+        }
+        output
     }
 
     /// Attention of layer `il` on the GPU (`mla_attn`) for the roped queries `q` of the tokens at `p0..`, their keys

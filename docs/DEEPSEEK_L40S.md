@@ -47,8 +47,12 @@ Plain weights are the non-expert weights. The weight budget is the plain weights
 ## Check after start
 
 - The log has a `cuda device N: ...` line for each GPU.
-- `STRATA_DS_PROF=1` prints one line per forward pass: the time in `experts` and `attn`, `gpu-round-trips`,
-  `vram-expert-lookups hit` and `miss`, and `disk_read_MB`.
+- `STRATA_DS_PROF=1` reports `experts`, `attn`, `gpu-round-trips`, expert hits and misses, and disk reads per forward pass.
+  For multi-token chunks, `DS_ATTN` splits each layer's wall time into preparation, query projection and rotation,
+  the GPU call including key selection and copies, host work including inverse rotation, and output projections.
+  With `path=cpu-fallback`, the host time includes CPU attention after the GPU path failed.
+  On CUDA, `DS_MLA` names the kernel launched and gives the padded dimensions. The last prompt token runs separately,
+  so use `--pp 513` for one full 512-token chunk. Turn profiling off for speed comparisons.
 - Compare cold and warm runs separately. Check whether disk reads fall after warmup and how many expert uploads each card still needs.
 - `gpu-round-trips` counts the host-device synchronizations per token. Each one waits for the GPU, so fewer is better.
   Compare device 0 alone with devices 0,1 using the same prompt length, context, thread count and GGUF.

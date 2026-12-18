@@ -2557,6 +2557,10 @@ impl Backend for Gpu {
             launch!(self, "mla_attn", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32);
         }
         if nsp > 1 { launch!(self, "mla_combine", cfg(((nt * nh) as u32, 1), 128, 0), pa, out, vd as i32, nsp as i32); }
+        if nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
+            let kernel = if tc { "mla_attn_tc" } else { "mla_attn" };
+            eprintln!("DS_MLA kernel={kernel} nt={nt} nh={nh} hd={hd} vd={vd} splits={nsp}");
+        }
         Ok(())
     }
 

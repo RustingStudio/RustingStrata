@@ -242,6 +242,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         drop(m);
         set("STRATA_CPU_REF", None);
 
+        if std::env::var("STRATA_TEST_BACKENDS").as_deref() == Ok("cpu") { continue; }
         let _gpu = common::gpu_lock();
         let (plain, ex) = sizes(&g);
         // F32 everywhere: only the summation order differs, so the logits match to 1e-3. Q8_0 experts: the reference
