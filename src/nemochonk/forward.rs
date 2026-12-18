@@ -98,8 +98,14 @@ fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 }
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
+/// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP) is an error: the expert paths would hand it
+/// to the GPU anyway.
 fn load<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
+    if let Some((backend, ..)) = crate::deepseek::mat::dev_info() {
+        anyhow::ensure!(m.ty == crate::quant::GgmlType::F16 || m.ty.gpu(backend),
+            "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
+    }
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().upload(m.data, m.ty, m.rows, m.cols, m.scale));
     }

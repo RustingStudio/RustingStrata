@@ -63,11 +63,14 @@ impl NemoConfig {
                 v => Ok(vec![v.as_u64().with_context(|| k(s))? as usize; n]),
             }
         };
-        let n_layer = u("block_count")?;
-        let n_head_kv = arr("attention.head_count_kv", n_layer)?;
-        let n_ff = arr("feed_forward_length", n_layer)?;
-        let n_ff_exp = arr("expert_feed_forward_length", n_layer)?;
-        ensure!(n_head_kv.len() == n_layer && n_ff.len() == n_layer && n_ff_exp.len() == n_layer, "per-layer metadata does not cover {n_layer} layers");
+        // A file converted with the MTP head counts its block as the last one; the forward does not run it.
+        let n_block = u("block_count")?;
+        let n_mtp = g.get(&k("nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        ensure!(n_mtp < n_block, "{n_mtp} MTP blocks of {n_block}");
+        let n_layer = n_block - n_mtp;
+        let (mut n_head_kv, mut n_ff, mut n_ff_exp) = (arr("attention.head_count_kv", n_block)?, arr("feed_forward_length", n_block)?, arr("expert_feed_forward_length", n_block)?);
+        ensure!(n_head_kv.len() == n_block && n_ff.len() == n_block && n_ff_exp.len() == n_block, "per-layer metadata does not cover {n_block} blocks");
+        for v in [&mut n_head_kv, &mut n_ff, &mut n_ff_exp] { v.truncate(n_layer); }
         let cfg = NemoConfig {
             n_ctx: crate::ctx_limit(u("context_length")?),
             n_layer,
@@ -106,4 +109,62 @@ impl NemoConfig {
 
     /// Whether a layer is a recurrent one (no K/V head).
     pub fn recurrent(&self, il: usize) -> bool { self.n_head_kv[il] == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF with the metadata `from_gguf` reads and a 4 x 8 `token_embd`, for `n_block` blocks: block 0 recurrent
+    /// with a dense FFN, the others attention with experts. `n_mtp` adds `nextn_predict_layers`.
+    fn config_file(n_block: u32, n_mtp: Option<u32>) -> NemoConfig {
+        let (mut kvs, mut n_kv) = (Vec::new(), 0u64);
+        let mut kv = |k: &str, t: u32, p: &[u8]| {
+            kvs.extend((k.len() as u64 + 10).to_le_bytes());
+            kvs.extend(format!("{ARCH}.{k}").as_bytes());
+            kvs.extend(t.to_le_bytes());
+            kvs.extend(p);
+            n_kv += 1;
+        };
+        let u = |v: u32| v.to_le_bytes().to_vec();
+        let arr = |v: &[u32]| [4u32.to_le_bytes().to_vec(), (v.len() as u64).to_le_bytes().to_vec(), v.iter().flat_map(|x| x.to_le_bytes()).collect()].concat();
+        let per = |first: u32, rest: u32| arr(&(0..n_block).map(|i| if i == 0 { first } else { rest }).collect::<Vec<_>>());
+        kv("block_count", 4, &u(n_block));
+        if let Some(n) = n_mtp { kv("nextn_predict_layers", 4, &u(n)); }
+        kv("attention.head_count_kv", 9, &per(0, 1));
+        kv("feed_forward_length", 9, &per(64, 0));
+        kv("expert_feed_forward_length", 9, &per(0, 32));
+        for (k, v) in [("context_length", 2048), ("embedding_length", 4), ("attention.head_count", 2), ("attention.key_length", 8),
+                       ("expert_count", 8), ("expert_used_count", 2), ("moe_latent_size", 4), ("expert_weights_norm", 1),
+                       ("attention.indexer.head_count", 2), ("attention.indexer.key_length", 8), ("attention.indexer.top_k", 16),
+                       ("ssm.group_count", 2), ("ssm.state_size", 128), ("ssm.inner_size", 128), ("ssm.conv_kernel", 4),
+                       ("ssm.time_step_rank", 2), ("hyper_connection.count", 3), ("expert_gating_func", 2), ("expert_shared_count", 1)] {
+            kv(k, 4, &u(v));
+        }
+        for k in ["attention.layer_norm_rms_epsilon", "attention.layer_norm_epsilon", "expert_weights_scale"] { kv(k, 6, &1e-5f32.to_le_bytes()); }
+        kv("router_bias_space", 8, &[5u64.to_le_bytes().as_slice(), b"score"].concat());
+        let mut f = [b"GGUF".as_slice(), &3u32.to_le_bytes(), &1u64.to_le_bytes(), &n_kv.to_le_bytes()].concat();
+        f.extend(kvs);
+        f.extend(17u64.to_le_bytes());
+        f.extend(b"token_embd.weight");
+        f.extend(2u32.to_le_bytes());
+        f.extend([4u64, 8].iter().flat_map(|d| d.to_le_bytes()));
+        f.extend([0u32.to_le_bytes().as_slice(), &0u64.to_le_bytes()].concat());
+        while f.len() % 32 != 0 { f.push(0); }
+        f.extend([0u8; 4 * 32]);
+        let path = std::env::temp_dir().join(format!("nemo-cfg-{}-{n_block}-{n_mtp:?}.gguf", std::process::id()));
+        std::fs::write(&path, &f).unwrap();
+        let cfg = NemoConfig::from_gguf(&Gguf::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        cfg.unwrap()
+    }
+
+    #[test]
+    fn mtp_block_is_not_a_layer() {
+        let plain = config_file(4, None);
+        assert_eq!((plain.n_layer, plain.n_head_kv.as_slice(), plain.n_ff_exp.as_slice()), (4, [0, 1, 1, 1].as_slice(), [0, 32, 32, 32].as_slice()));
+        let mtp = config_file(5, Some(1));
+        assert_eq!((mtp.n_layer, &mtp.n_head_kv, &mtp.n_ff, &mtp.n_ff_exp), (4, &plain.n_head_kv, &plain.n_ff, &plain.n_ff_exp));
+        assert_eq!(config_file(4, Some(0)).n_layer, 4);
+    }
 }
