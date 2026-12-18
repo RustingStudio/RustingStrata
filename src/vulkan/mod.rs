@@ -219,6 +219,8 @@ struct Inner {
     igpu: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
+    /// Whether compute pipelines may request an explicit subgroup size.
+    request_sg: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
     /// deltanet: 4-float chunks of a state row per lane (4; 2 on Intel: fewer registers per lane).
@@ -400,6 +402,12 @@ impl Drop for Inner {
     }
 }
 
+// NVK can guarantee 32 lanes without allowing an explicit compute subgroup size.
+fn supported_subgroup(min: u32, max: u32, default: u32, request: bool) -> bool {
+    (request && (min..=max).contains(&32))
+        || (min == max && min == default && matches!(default, 32 | 64))
+}
+
 /// Why `pd` cannot run the kernels, if it cannot.
 fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> {
     let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -409,8 +417,8 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let p = p2.properties;
     if p.device_type == vk::PhysicalDeviceType::CPU { return Some("a CPU device".into()); }
     if p.api_version < vk::API_VERSION_1_3 { return Some("Vulkan 1.3 is needed".into()); }
-    if !((sg.min_subgroup_size..=sg.max_subgroup_size).contains(&32) && sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE))
-        && !(sg.min_subgroup_size == 64 && sg.max_subgroup_size == 64 && p11.subgroup_size == 64) {
+    if !supported_subgroup(sg.min_subgroup_size, sg.max_subgroup_size, p11.subgroup_size,
+        sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)) {
         return Some(format!("subgroup size 32 or fixed size 64 is needed (it has {}-{})", sg.min_subgroup_size, sg.max_subgroup_size));
     }
     let ops = vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE;
@@ -483,6 +491,7 @@ impl Vk {
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
+        let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).context("no compute queue")? as u32;
@@ -639,7 +648,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -966,7 +975,10 @@ impl Inner {
         let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
-        let stage = if self.wave64 { stage } else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
+        let stage = if self.wave64 { stage } else {
+            let stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            if self.request_sg { stage.push_next(&mut sub) } else { stage }
+        };
         let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
             &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
                 .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
@@ -2119,6 +2131,16 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_subgroup_without_size_requests() {
+        assert!(supported_subgroup(32, 32, 32, false));
+        assert!(supported_subgroup(64, 64, 64, false));
+        assert!(!supported_subgroup(32, 32, 64, false));
+        assert!(!supported_subgroup(16, 16, 16, false));
+        assert!(!supported_subgroup(16, 64, 32, false));
+        assert!(supported_subgroup(16, 64, 16, true));
+    }
 
     #[test]
     fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
