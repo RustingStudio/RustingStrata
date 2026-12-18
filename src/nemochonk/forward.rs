@@ -880,10 +880,11 @@ impl<'a> NemoModel<'a> {
 
     /// The routed experts of a prompt chunk on the GPU: every expert in VRAM or streamed up (`staged`), in groups that
     /// bound the temporary VRAM, each group one `relu2_chunk` call; a group the GPU cannot take runs on the CPU.
-    /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows.
+    /// Returns the weighted sums of the experts' down rows per token, and the shared expert's down rows (`shared`
+    /// when the device path already produced them, else computed from `sh_act`).
     #[allow(clippy::too_many_arguments)]
     fn moe_experts_chunk(&self, by_e: &std::collections::BTreeMap<usize, Vec<(usize, usize)>>, sels: &[Vec<(usize, f32)>], lat: &[f32],
-                         sh_act: &[f32], up_exps: &Mat, down_exps: &Mat, down_sh: &Mat) -> (Vec<Vec<f32>>, Vec<f32>) {
+                         sh_act: &[f32], up_exps: &Mat, down_exps: &Mat, down_sh: &Mat, shared: Option<Vec<f32>>) -> (Vec<Vec<f32>>, Vec<f32>) {
         let cfg = &self.cfg;
         let (ne, nl, nt, k) = (cfg.n_expert, cfg.latent, sels.len(), cfg.n_used);
         let exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter().map(|(&e, uses)| {
@@ -1000,7 +1001,7 @@ impl<'a> NemoModel<'a> {
                 for (a, b) in sums[t].iter_mut().zip(d) { *a += w * b; }
             }
         }
-        let shared = matvec_rows(down_sh, &sh_act.chunks_exact(down_sh.cols).collect::<Vec<_>>());
+        let shared = shared.unwrap_or_else(|| matvec_rows(down_sh, &sh_act.chunks_exact(down_sh.cols).collect::<Vec<_>>()));
         (sums, shared)
     }
 
@@ -1014,12 +1015,36 @@ impl<'a> NemoModel<'a> {
         let t_m = std::time::Instant::now();
         let cs = rows_of(curs);
         // One token (decode, no dump): the shared expert's down joins the same round trip, so the grouped expert call below
-        // is the only other one. `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
-        let fused = if nt == 1 && nt < gpu_moe_min() && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
-            crate::deepseek::mat::dev::get().and_then(|d| d.lock().unwrap().nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
+        // is the only other one. A prompt chunk (no dump) does the same for the whole chunk (`nemo_moe_chunk_in`).
+        // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
+        let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
+        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
+            let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
+            if nt == 1 && nt < gpu_moe_min() {
+                dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
+            } else if nt > 1 {
+                let (xr, xc) = (flat(routed), flat(curs));
+                dev().and_then(|d| d.nemo_moe_chunk_in(gate_inp, lat_down, up_sh, down_sh, &xr, &xc, nt, RELU_CLAMP))
+            } else { None }
         } else { None };
         let (logits, lat, sh_act, pre_shared) = match fused {
-            Some((lg, la, sh)) => (lg, la, Vec::new(), Some(sh)),
+            Some((lg, la, sh)) => {
+                if nt > 1 && std::env::var_os("STRATA_NEMO_CHECK").is_some() {
+                    // The same inputs through the host path, to compare the device chunk with.
+                    let mut p = proj_x(&[(gate_inp, &rs), (lat_down, &rs), (up_sh, &cs)]).into_iter();
+                    let (wl, wla, want_sh) = (p.next().unwrap(), p.next().unwrap(), p.nth(0).unwrap());
+                    let mut ha = want_sh;
+                    ha.par_iter_mut().for_each(|v| *v = relu_sqr(*v));
+                    let wsh = matvec_rows(down_sh, &ha.chunks_exact(down_sh.cols).collect::<Vec<_>>());
+                    let rel = |a: &[f32], b: &[f32]| {
+                        let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2)));
+                        (n / d.max(1e-30)).sqrt()
+                    };
+                    eprintln!("CHECK shared expert layer {il}: rel err {:.3e}", rel(&sh, &wsh));
+                    eprintln!("CHECK moe proj layer {il}: logits {:.3e} latent {:.3e}", rel(&lg, &wl), rel(&la, &wla));
+                }
+                (lg, la, Vec::new(), Some(sh))
+            }
             None => {
                 let mut p = proj_x(&[(gate_inp, &rs), (lat_down, &rs), (up_sh, &cs)]).into_iter();
                 let (logits, lat, mut sh_act) = (p.next().unwrap(), p.next().unwrap(), p.nth(0).unwrap());
@@ -1056,7 +1081,7 @@ impl<'a> NemoModel<'a> {
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
-            self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh)
+            self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
         } else {
             // Where each expert runs: the ones in VRAM on the GPU (one round trip for the ups, one for the downs), the
             // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
