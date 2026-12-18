@@ -47,7 +47,7 @@ const N_FF: usize = 256;
 const N_VOCAB: usize = 64;
 pub const N_EXPERT: usize = 8;
 
-fn metadata() -> (Vec<u8>, u64) {
+fn metadata(wide: bool) -> (Vec<u8>, u64) {
     let mut kv = Vec::new();
     let mut n = 0u64;
     macro_rules! add { ($f:ident, $k:expr, $v:expr) => { $f(&mut kv, &format!("deepseek41.{}", $k), $v); n += 1; }; }
@@ -59,14 +59,14 @@ fn metadata() -> (Vec<u8>, u64) {
     add!(kv_u32_arr, "attention.kv_source_layers", &[1]);
     add!(kv_u32_arr, "attention.indexer.source_layers", &[1]);
     add!(kv_u32, "embedding_length", N_EMBD as u32);
-    add!(kv_u32, "attention.head_count", 4);
-    add!(kv_u32, "attention.key_length", 32);
-    add!(kv_u32, "rope.dimension_count", 16);
-    add!(kv_u32, "attention.q_lora_rank", 32);
-    add!(kv_u32, "attention.output_group_count", 2);
-    add!(kv_u32, "attention.output_lora_rank", 16);
+    add!(kv_u32, "attention.head_count", if wide { 64 } else { 4 });
+    add!(kv_u32, "attention.key_length", if wide { 512 } else { 32 });
+    add!(kv_u32, "rope.dimension_count", if wide { 64 } else { 16 });
+    add!(kv_u32, "attention.q_lora_rank", if wide { 128 } else { 32 });
+    add!(kv_u32, "attention.output_group_count", if wide { 8 } else { 2 });
+    add!(kv_u32, "attention.output_lora_rank", if wide { 64 } else { 16 });
     add!(kv_f32, "attention.layer_norm_rms_epsilon", 1e-6);
-    add!(kv_u32, "attention.sliding_window", 4);
+    add!(kv_u32, "attention.sliding_window", if wide { 128 } else { 4 });
     add!(kv_u32, "hyper_connection.count", 4);
     add!(kv_f32, "hyper_connection.epsilon", 1e-6);
     add!(kv_u32, "hyper_connection.sinkhorn_iterations", 20);
@@ -102,8 +102,8 @@ fn metadata() -> (Vec<u8>, u64) {
 }
 
 /// Write the GGUF: every tensor F32 except the routed experts, which are Q8_0 when `q8`.
-fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
-    let (kv, n_kv) = metadata();
+fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool, wide: bool) {
+    let (kv, n_kv) = metadata(wide);
     let mut hdr = Vec::new();
     hdr.extend_from_slice(b"GGUF");
     hdr.extend_from_slice(&3u32.to_le_bytes());
@@ -148,13 +148,15 @@ fn write(path: &std::path::Path, tensors: &[(String, Vec<u64>)], q8: bool) {
 
 /// The model's file: the metadata alone fixes the tensor table (`DsConfig::expected_tensors`), so a first file with
 /// only `token_embd` (and the Engram table) gives the config that lists the rest.
-pub fn build(path: &std::path::Path, q8: bool) {
+pub fn build(path: &std::path::Path, q8: bool) { build_model(path, q8, false); }
+
+fn build_model(path: &std::path::Path, q8: bool, wide: bool) {
     // The Engram table too: a file with Engram metadata and no table does not open.
-    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false);
+    write(path, &[("token_embd.weight".into(), vec![N_EMBD as u64, N_VOCAB as u64]), ("per_layer_token_embd.weight".into(), vec![8, 48])], false, wide);
     let cfg = DsConfig::from_gguf(&Gguf::open(path).unwrap()).unwrap();
     let mut tensors = cfg.expected_tensors();
     for i in 0..cfg.n_layer { tensors.push((format!("blk.{i}.exp_probs_b_vl.bias"), vec![N_EXPERT as u64])); }
-    write(path, &tensors, q8);
+    write(path, &tensors, q8, wide);
     let g = Gguf::open(path).unwrap();
     DsConfig::from_gguf(&g).unwrap().validate(&g).unwrap();
 }
@@ -440,4 +442,54 @@ fn grouped_prefill_step_shapes() {
     let eight = run("8");
     assert_eq!(baseline, four);
     assert_eq!(baseline, eight);
+}
+
+/// Two handles on one CUDA card. Require real 512-row launches so a fallback cannot pass by comparing
+/// the baseline with itself. Run with cargo test --release --test deepseek_synthetic cuda_full_chunks -- --ignored
+#[test]
+#[ignore = "requires CUDA and compiles two variants of the kernels"]
+fn cuda_full_chunks() {
+    let lock = common::gpu_lock();
+    if std::env::var_os("DS_CUDA_CHUNK_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cuda_full_chunks", "--ignored", "--nocapture"])
+            .env("DS_CUDA_CHUNK_CHILD", "1").env("STRATA_DS_GPU", "1").env("STRATA_DS_BACKEND", "cuda")
+            .env("STRATA_DS_DEVICES", "0,0").env("STRATA_DS_CHUNK", "512").env("STRATA_DS_PROF", "1")
+            .env("STRATA_DS_CPU_SHARE", "0").env_remove("STRATA_DS_CPU_ATTN").env_remove("STRATA_MLA_SIMT")
+            .env_remove("STRATA_DS_DUMP").env_remove("STRATA_DS_TRACE").output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        for (prefix, count) in [("DS_HOST_PREFILL ", 4), ("DS_PREFILL_CHAIN ", 4)] {
+            let hits = log.lines().filter(|l| l.starts_with(prefix) && l.ends_with(" 512 1")).count();
+            assert_eq!(hits, count, "{log}");
+        }
+        assert_eq!(log.matches("DS_MLA kernel=mla_attn_tc nt=512 nh=64 ").count(), 12, "{log}");
+        return;
+    }
+    use common::EnvVar;
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ds_cuda_{}.gguf", std::process::id()));
+    build_model(&path, false, true);
+    let g = Gguf::open(&path).unwrap();
+    let l0: usize = g.tensors.iter().filter(|(n, t)| n.starts_with("blk.0.") && !n.contains("_exps") && t.dims.len() == 2)
+        .map(|(_, t)| g.bytes(t).len()).sum();
+    let _room = EnvVar::set(&lock, "STRATA_DS_ROOM_GB", &format!("{}", (l0 + 4096) as f64 / 1e9));
+    let _group = EnvVar::set(&lock, "STRATA_DS_PREFILL_GROUP", "1");
+    let ids: Vec<_> = PROMPT.iter().copied().cycle().take(1025).collect();
+    let run = |host, chain| {
+        let _host = EnvVar::set(&lock, "STRATA_DS_PREFILL_HOST", host);
+        let _chain = EnvVar::set(&lock, "STRATA_DS_PREFILL_CHAIN", chain);
+        let mut m = DsModel::new(&g).unwrap();
+        assert_eq!(m.attn_cards(), [0, 1]);
+        let mut logits = m.prefill(&ids);
+        logits.extend(m.step(17));
+        drop(m);
+        mat::dev_free();
+        assert!(logits.iter().all(|v| v.is_finite()));
+        logits.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let baseline = run("0", "0");
+    assert_eq!(run("1", "0"), baseline);
+    assert_eq!(run("0", "1"), baseline);
+    drop(g);
+    std::fs::remove_file(path).unwrap();
 }
