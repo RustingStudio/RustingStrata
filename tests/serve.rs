@@ -777,6 +777,7 @@ fn list_leaves_out_unsupported_architectures_and_tokenizers() {
     write_gguf("qwen4.gguf", &[("general.type", "model"), ("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4")]);
     write_gguf("gemma4.gguf", &[("general.architecture", "gemma4"), ("tokenizer.ggml.model", "gemma4")]);
     write_gguf("deepseek.gguf", &[("general.architecture", "deepseek41"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen2")]);
+    write_gguf("nemo.gguf", &[("general.architecture", "nemochonk"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "tekken-num3")]);
 
     // Unsupported models / non-models that must be omitted:
     write_gguf("cohere-transcribe.gguf", &[("general.architecture", "cohere_transcribe"), ("tokenizer.ggml.model", "bpe")]);
@@ -788,7 +789,7 @@ fn list_leaves_out_unsupported_architectures_and_tokenizers() {
 
     let l: Vec<_> = list_models(&d).into_iter().map(|m| m.0).collect();
     std::fs::remove_dir_all(&d).unwrap();
-    assert_eq!(l, ["deepseek.gguf", "gemma4.gguf", "qwen4.gguf"]);
+    assert_eq!(l, ["deepseek.gguf", "gemma4.gguf", "nemo.gguf", "qwen4.gguf"]);
 }
 
 /// Issue #473: Hugging Face hub caches spread downloaded files across per-commit snapshots.
