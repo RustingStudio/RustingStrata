@@ -80,6 +80,43 @@ fn nemo_kv_and_attention_match_host() {
     assert!(rel(&got, &want) < 1e-5, "nemo_attn rel err {:e}", rel(&got, &want));
 }
 
+/// Attention of a chunk of queries (`nemo_attn_chunk`): plain causal attention over all preceding keys, f16-rounded K/V.
+#[test]
+fn nemo_attn_chunk_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (nh, hd) = (16usize, 256usize);
+    let mut s = 31;
+    for (p0, nt) in [(19usize, 37usize), (0, 5)] {
+        let n = p0 + nt;
+        let q = rand(nt * nh * hd, &mut s, 1.0);
+        let kc: Vec<f32> = rand(n * hd, &mut s, 3.0).into_iter().map(r16).collect();
+        let vc: Vec<f32> = rand(n * hd, &mut s, 3.0).into_iter().map(r16).collect();
+        let (qb, kb, vb) = (common::up(g, &q), common::up(g, &kc), common::up(g, &vc));
+        let ob = g.zeros::<f32>(nt * nh * hd).unwrap();
+        g.nemo_attn_chunk(qb.addr(), kb.addr(), vb.addr(), ob.addr(), p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).unwrap();
+        let got: Vec<f32> = common::down(g, &ob);
+        let mut want = vec![0f32; nt * nh * hd];
+        for t in 0..nt {
+            let nk = p0 + t + 1;
+            for h in 0..nh {
+                let qh = &q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                let mut p: Vec<f32> = (0..nk).map(|j| qh.iter().zip(&kc[j * hd..(j + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt()).collect();
+                let mx = p.iter().cloned().fold(f32::MIN, f32::max);
+                let mut z = 0f32;
+                for x in p.iter_mut() { *x = (*x - mx).exp(); z += *x; }
+                for (j, x) in p.iter().enumerate() {
+                    let w = x / z;
+                    for d in 0..hd { want[(t * nh + h) * hd + d] += w * vc[j * hd + d]; }
+                }
+            }
+        }
+        let e = rel(&got, &want);
+        eprintln!("nemo_attn_chunk p0={p0} nt={nt}: rel err {e:e}");
+        assert!(e < 1e-4, "nemo_attn_chunk p0={p0} nt={nt} rel err {e:e}");
+    }
+}
+
 /// A chunk of the recurrent layer (`nemo_conv_chunk`, `nemo_conv_state`, `nemo_gdp_scan`) against the host's per-token code of
 /// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
 #[test]

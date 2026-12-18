@@ -1698,6 +1698,29 @@ pub(crate) mod dev {
             drop(owned);
             y
         }
+        /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
+        /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
+        /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the
+        /// shape is outside its limits or does not fit the scratch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let n = p0 + nt;
+            if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
+                || kc.len() < n * hd || vc.len() < n * hd { return None; }
+            let qo = nt * nh * hd;
+            let total = 2 * qo + 2 * n * hd;
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let (qa, oa, ka, va) = (base, base + 4 * qo as u64, base + 8 * qo as u64, base + 4 * (2 * qo + n * hd) as u64);
+            p.be.put(q, sc.as_ref()?, 0).ok()?;
+            p.be.put(&kc[..n * hd], sc.as_ref()?, 2 * qo).ok()?;
+            p.be.put(&vc[..n * hd], sc.as_ref()?, 2 * qo + n * hd).ok()?;
+            p.be.nemo_attn_chunk(qa, ka, va, oa, p0, nt, nh, hd, scale).ok()?;
+            trip();
+            p.be.get(sc.as_ref()?, qo, qo).ok()
+        }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on
         /// another GPU, or the chunk does not fit the scratch buffers.

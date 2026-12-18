@@ -825,6 +825,16 @@ impl<'a> NemoModel<'a> {
             self.tr("indexer_top_k", il as i32, &rows.iter().map(|&x| f32::from_bits(x as u32)).collect::<Vec<_>>());
         }
         let mut att = vec![0f32; nt * nh * hd];
+        if !sel_on && !self.dumping() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && let Some(d) = crate::deepseek::mat::dev::get()
+        {
+            let got = { let d = d.lock().unwrap(); d.nemo_attn_chunk(&qp, &kv.k, &kv.v, p0, nt, nh, hd, scale) };
+            if let Some(a) = got {
+                ATT_NS.fetch_add(t_core.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let y = matvec_rows(o, &a.chunks_exact(nh * hd).collect::<Vec<_>>());
+                return y.chunks_exact(o.rows).map(|c| c.to_vec()).collect();
+            }
+        }
         att.par_chunks_mut(nh * hd).enumerate().for_each(|(t, out)| {
             let keys: Vec<u32> = picks[t].clone().unwrap_or_else(|| (0..(p0 + t + 1) as u32).collect());
             let n = keys.len();
