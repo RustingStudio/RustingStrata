@@ -1552,10 +1552,11 @@ pub(crate) mod dev {
             let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
-            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses.
+            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses
+            // on the device: a host buffer of zeros cost ~5.6 GB of PCIe traffic per prompt chunk.
             let need = 4 * (nt * nl + np * (nf + nl));
             let (b, _) = sections(p, &[need])?;
-            p.be.put(&vec![0f32; need / 4], &b, 0).ok()?;
+            p.be.memset(&Buf::new(b.addr(), need, b.clone())).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
             p.be.put(x, xd, 0).ok()?;

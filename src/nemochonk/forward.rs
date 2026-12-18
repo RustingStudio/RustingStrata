@@ -957,7 +957,7 @@ impl<'a> NemoModel<'a> {
             None => {
                 let mut p = proj_x(&[(gate_inp, &rs), (lat_down, &rs), (up_sh, &cs)]).into_iter();
                 let (logits, lat, mut sh_act) = (p.next().unwrap(), p.next().unwrap(), p.nth(0).unwrap());
-                sh_act.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                sh_act.par_iter_mut().for_each(|v| *v = relu_sqr(*v));
                 (logits, lat, sh_act, None)
             }
         };
