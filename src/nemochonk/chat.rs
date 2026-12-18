@@ -129,6 +129,12 @@ impl Steer {
     }
 }
 
+/// A grammar (`response_format`) holds for the answer: the first token may open a think block, and then the grammar
+/// holds from its end on; any other first token is the grammar's. Decided on the token the sampler takes, not the argmax.
+fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer) {
+    if let (Some(c), Some(open), Some(close)) = (smp.limit.as_mut(), tok.token_id(THINK), tok.token_id(THINK_END)) { c.may_think(open, close); }
+}
+
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
@@ -136,11 +142,7 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
-    // A grammar (`response_format`) holds for the answer: when the model opens a think block, from its end on.
-    // ponytail: decided on the first token's argmax; a sampled first token that is not [THINK] then leaves the reply
-    // unconstrained.
-    if let (Some(c), Some(open), Some(close)) = (smp.limit.as_mut(), tok.token_id(THINK), tok.token_id(THINK_END))
-        && crate::ops::argmax(&logits) == open as usize { c.after_think(close); }
+    think_or_grammar(smp, tok);
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
         let next = match steer.next(parts.part) {
@@ -438,6 +440,35 @@ mod tests {
         }
         assert_eq!(out[..5], [think, words[0], words[1], words[2], end]);
         assert_eq!(out[5..], script[5..]);
+    }
+
+    /// A grammar is decided on the first token the sampler takes, not on the argmax: a penalty on the argmax makes
+    /// them differ.
+    #[test]
+    fn grammar_follows_the_sampled_first_token() {
+        let tok = tekken();
+        let think = tok.token_id(THINK).unwrap();
+        let word = tok.encode(" a b c d e f").unwrap()[0];
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}"#).unwrap();
+        let mut logits = vec![0f32; tok.vocab_size()];
+        // argmax [THINK], penalised: the sampler takes another token, and the grammar holds for it and from then on
+        (logits[think as usize], logits[word as usize]) = (10.0, 5.0);
+        let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
+        (smp.presence, smp.hist) = (20.0, vec![think as usize]);
+        think_or_grammar(&mut smp, &tok);
+        let t = smp.pick(&logits).unwrap() as u32;
+        assert!(t != think && t != word, "the grammar refuses a word as the start of a JSON object");
+        assert!(tok.decode(&[t]).unwrap().trim_start().starts_with('{'));
+        let c = smp.limit.as_ref().unwrap();
+        assert!(!c.waiting() && !c.allows(think));
+        // argmax a word, penalised: the sampler takes [THINK], and the grammar waits for [/THINK]
+        (logits[think as usize], logits[word as usize]) = (9.0, 10.0);
+        let mut smp = request_sampler(&Sampler::greedy(), &q, &tok, "nemochonk", None).unwrap();
+        (smp.presence, smp.hist) = (20.0, vec![word as usize]);
+        think_or_grammar(&mut smp, &tok);
+        assert_eq!(smp.pick(&logits).unwrap() as u32, think);
+        let c = smp.limit.as_ref().unwrap();
+        assert!(c.waiting() && c.allows(word));
     }
 
     /// As the main engine's server: DRY gets the breaker tokens, and the random state starts from the request's seed,

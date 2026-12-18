@@ -757,6 +757,8 @@ pub struct Constraint {
     /// `</think>` while the reply is still reasoning: the grammar holds for the answer after it (as llama.cpp's), so
     /// a thinking model can think before a constrained answer and the answer is not read as reasoning.
     wait: Option<u32>,
+    /// `(open, close)` while no token is out yet and the reply may open a think block with `open` (`may_think`).
+    think: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for Constraint {
@@ -785,12 +787,18 @@ impl Constraint {
             let stacks = g.start();
             Matcher { g, stacks, part: vec![], bytes: tok.grammar_bytes() }
         });
-        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None }))
+        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None, think: None }))
     }
 
     /// The reply starts inside a think block that `close` ends: the grammar waits for it.
     pub fn after_think(&mut self, close: u32) {
         if self.gram.is_some() { self.wait = Some(close); }
+    }
+
+    /// The reply may open a think block with `open` as its first token: the grammar allows it then, and when it comes
+    /// waits for `close` (`after_think`); any other first token is the grammar's.
+    pub fn may_think(&mut self, open: u32, close: u32) {
+        if self.gram.is_some() { self.think = Some((open, close)); }
     }
 
     /// Whether the grammar still waits for the end of the think block.
@@ -806,7 +814,7 @@ impl Constraint {
 
     fn allows_in(&self, t: u32, steps: &mut usize) -> bool {
         let Some(m) = &self.gram else { return true };
-        if self.wait.is_some() { return true; }
+        if self.wait.is_some() || self.think.is_some_and(|(open, _)| open == t) { return true; }
         if self.eos.contains(&t) { return m.part.is_empty() && m.stacks.iter().any(Vec::is_empty); }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
         !b.is_empty() && m.g.feed(&m.stacks, &m.part, b, steps).is_some()
@@ -834,6 +842,10 @@ impl Constraint {
 
     /// The reply got token `t`.
     pub fn accept(&mut self, t: u32) {
+        if let Some((open, close)) = self.think.take() && t == open {
+            self.wait = Some(close);
+            return;
+        }
         if let Some(close) = self.wait {
             if t == close { self.wait = None; }
             return;
@@ -867,7 +879,7 @@ mod tests {
         let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
         // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (special: no bytes), 4 end of turn
         let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]]);
-        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None };
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None, think: None };
         c.after_think(3);
         assert!(c.allows(2) && c.allows(3));
         c.accept(2);
@@ -879,6 +891,28 @@ mod tests {
         c.accept(0);
         c.accept(1);
         assert!(c.allows(4));
+    }
+
+    /// `may_think`: the first token may be the think opener (then the grammar waits for its end), else it is the
+    /// grammar's and the opener is refused from then on.
+    #[test]
+    fn grammar_may_start_with_a_think_block() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        // tokens: 0 "{", 1 "}", 2 "hello", 3 `[/THINK]`, 4 end of turn, 5 `[THINK]` (specials: no bytes)
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![], vec![]]);
+        let c0 = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None, think: None };
+        let mut c = c0.clone();
+        c.may_think(5, 3);
+        assert!(c.allows(5) && c.allows(0) && !c.allows(2));
+        c.accept(5);
+        assert!(c.waiting() && c.allows(2));
+        c.accept(2);
+        c.accept(3);
+        assert!(!c.waiting() && !c.allows(2) && c.allows(0));
+        let mut c = c0.clone();
+        c.may_think(5, 3);
+        c.accept(0);
+        assert!(!c.waiting() && !c.allows(5) && c.allows(1));
     }
 
     /// Whether the grammar takes `s` whole.
@@ -1170,7 +1204,7 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         let bytes = Arc::new(vec![
             b"{\"".to_vec(), vec![0xed], vec![0x95], vec![0x9c], vec![0xa0], vec![0xed, 0xa0], vec![0x80], vec![],
         ]);
-        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g: g.clone(), part: vec![], bytes }), eos: vec![7], wait: None };
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g: g.clone(), part: vec![], bytes }), eos: vec![7], wait: None, think: None };
         c.accept(0);
         assert!(c.allows(1) && !c.allows(5));
         c.accept(1);
