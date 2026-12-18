@@ -27,6 +27,8 @@ pub(super) struct Pf {
     step: Buf, steps: Buf,
     /// i32 [first position relative to the first key a sliding-window layer reads, 0]
     step_rel: Buf,
+    /// i32 [cache row of the chunk's first token, 0] for a compacted sliding-window layer's K/V store
+    step_kv: Buf,
     /// i32: slot -> token (xrow), then token * k + j -> slot (inv)
     ints: Buf,
     tiles: Buf,
@@ -58,7 +60,7 @@ impl Pf {
             part: z(c.min(ATT_ROWS) * nh * ATT_SPLITS * (hd_max + 2))?,
             g: z(c * nff)?, u: z(c * nff)?, logits_r: z(c * cfg.n_expert.max(1))?,
             ids: be.zeros::<i32>(c * k)?, wts: z(c * k)?, ge: z(c * k * 2 * nf)?, ye: z(c * k * n)?,
-            step: be.zeros::<i32>(2)?, steps: be.zeros::<i32>(2 * c)?, step_rel: be.zeros::<i32>(2)?,
+            step: be.zeros::<i32>(2)?, steps: be.zeros::<i32>(2 * c)?, step_rel: be.zeros::<i32>(2)?, step_kv: be.zeros::<i32>(2)?,
             ints: be.zeros::<i32>(2 * c * k)?, tiles: be.zeros::<u64>(2 * n_tiles)?,
             staging: be.zeros::<u8>((STAGE_GROUPS * sec).max(16))?,
             gub, db, sec,
@@ -69,7 +71,7 @@ impl Pf {
     pub(super) fn bytes(&self) -> usize {
         [&self.x, &self.xn, &self.tmp, &self.tmp2, &self.mlp, &self.m1, &self.m2, &self.rt, &self.mi, &self.moe, &self.q, &self.q2,
          &self.ao, &self.k, &self.k2, &self.v, &self.v2, &self.part, &self.g, &self.u, &self.logits_r, &self.ids, &self.wts,
-         &self.ge, &self.ye, &self.step, &self.steps, &self.step_rel, &self.ints, &self.tiles, &self.staging].iter().map(|b| b.len()).sum()
+         &self.ge, &self.ye, &self.step, &self.steps, &self.step_rel, &self.step_kv, &self.ints, &self.tiles, &self.staging].iter().map(|b| b.len()).sum()
     }
 }
 
@@ -84,6 +86,10 @@ impl GpuG4 {
         pf.staged.set(0);
         for a in (0..nt).step_by(c) {
             let b = (a + c).min(nt);
+            {
+                let Self { drop, layers, be, swa_compact, swa_cap, .. } = self;
+                Self::compact_swa_parts(drop, layers, be.as_ref(), *swa_compact, *swa_cap, p0 + a, b - a, m.cfg.window)?;
+            }
             self.prefill_chunk(m, pf, &rows(a..b), p0 + a, b - a)?;
             // the next chunk's host copies overwrite the inputs of this one
             self.be.sync()?;
@@ -102,14 +108,18 @@ impl GpuG4 {
         be.put(&[p0 as i32, 0], &pf.step, 0)?;
         be.put(&(0..t).flat_map(|i| [(p0 + i) as i32, 0]).collect::<Vec<_>>(), &pf.steps, 0)?;
         // A sliding-window layer reads only the keys from the window of the chunk's first query on. The start is rounded
-        // down to a multiple of `SWA_KEY_STEP` so the kernel's key tiles and sums line up with those of a read from row 0.
+        // down to a multiple of `SWA_KEY_STEP` so the kernel's key tiles and sums line up with those of a read from row 0;
+        // `drop` is a multiple of the same step and at most the window start, so it is at most `k_lo`.
         let k_lo = (p0 + 1).saturating_sub(cfg.window) / SWA_KEY_STEP * SWA_KEY_STEP;
+        ensure!(k_lo >= self.drop, "SWA prefill: key {k_lo} is before the {} dropped rows", self.drop);
         be.put(&[(p0 - k_lo) as i32, 0], &pf.step_rel, 0)?;
+        be.put(&[(p0 - self.drop) as i32, 0], &pf.step_kv, 0)?;
         be.put(xin, &pf.x, 0)?;
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         let a = |b: &Buf| b.addr();
         let step = a(&pf.step);
         let step_rel = a(&pf.step_rel);
+        let step_kv = a(&pf.step_kv);
         let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
         let tr = |name: &str, il: usize, b: &Buf, w: usize| -> Result<()> {
             if dump { be.sync()?; m.tr(name, il as i32, &be.get::<f32>(b, 0, t * w)?); }
@@ -133,15 +143,18 @@ impl GpuG4 {
             be.rms_norm(a(&pf.v), hd, a(&self.ones), a(&pf.v2), hd, hd, t * nkv, eps)?;
             be.rope_pairs(a(&pf.q2), hd, t * nh, nh, hd, step, base, 0, hi)?;
             be.rope_pairs(a(&pf.k2), hd, t * nkv, nkv, hd, step, base, 0, hi)?;
-            be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc), a(&l.vc), kvw, t, step, hd)?;
             if swa {
-                // The cache holds every position at its own row; the keys before k_lo are never loaded, and the step
-                // counts rows from k_lo.
+                // A compacted sliding cache stores at row p - drop and reads from row k_lo - drop; k_lo is at or past
+                // drop (the compaction planner keeps it so), so the rows before the window are never loaded.
+                let compacted = self.swa_compact;
+                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc), a(&l.vc), kvw, t, if compacted { step_kv } else { step }, hd)?;
+                let off = k_lo - self.drop;
                 let krow = be.kv_words(nkv * hd, hd) * 2;
                 let vrow = be.kv_words_v(nkv * hd, hd) * 2;
-                be.attn_prefill_m(a(&pf.q2), a(&l.kc) + (k_lo * krow) as u64, a(&l.vc) + (k_lo * vrow) as u64,
+                be.attn_prefill_m(a(&pf.q2), a(&l.kc) + (off * krow) as u64, a(&l.vc) + (off * vrow) as u64,
                                   0, a(&pf.ao), step_rel, t, nh, nkv, hd, 1.0, 0, 0, 0, cfg.window)?;
             } else {
+                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc), a(&l.vc), kvw, t, step, hd)?;
                 for s in (0..t).step_by(ATT_ROWS) {
                     let (o, r) = ((4 * s * nh * hd) as u64, ATT_ROWS.min(t - s));
                     be.attn_decode_gq(a(&pf.q2) + o, a(&l.kc), a(&l.vc), 0, a(&pf.ao) + o, a(&pf.part), a(&pf.steps) + 8 * s as u64,
