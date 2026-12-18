@@ -3526,10 +3526,26 @@ fn dot_f8_e4m3(row: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// MXFP8 row (blocks of an E8M0 scale and 32 E4M3 bytes) times x: eight partial sums a block through the E4M3 LUT,
+/// then the block's power-of-two scale.
+fn dot_mxfp8(row: &[u8], x: &[f32]) -> f32 {
+    let lut = &crate::quant::F8_E4M3_LUT;
+    let mut sum = 0f32;
+    for (b, xb) in row.chunks_exact(33).zip(x.chunks_exact(32)) {
+        let mut acc = [0f32; 8];
+        for (q, xs) in b[1..].chunks_exact(8).zip(xb.chunks_exact(8)) {
+            for i in 0..8 { acc[i] += lut[q[i] as usize] * xs[i]; }
+        }
+        sum += crate::quant::e8m0_to_f32(b[0]) * acc.iter().sum::<f32>();
+    }
+    sum
+}
+
 /// The f32 kernel of a type that has no integer one but is too slow through `Tensor::row`.
 pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
     match ty {
         GgmlType::F8E4M3 => Some(dot_f8_e4m3),
+        GgmlType::MXFP8 => Some(dot_mxfp8),
         GgmlType::TQ2T => Some(dot_tq::<34>),
         GgmlType::TQK6 => Some(dot_tq::<26>),
         GgmlType::TQK7 => Some(dot_tq::<30>),
@@ -5993,6 +6009,27 @@ mod tests {
         let xq = quantize_q8k(&(0..n).map(|i| ((i * 13) % 97) as f32 * 0.37 - 17.0).collect::<Vec<_>>());
         let (old, new) = (int_dot(GgmlType::PTQ1_0).unwrap()(&src, &xq), int_dot(GgmlType::PTQ1R).unwrap()(&dst, &xq));
         assert!(((old - new) / old.abs().max(1e-3)).abs() < 1e-5, "{old} vs {new}");
+    }
+
+    #[test]
+    fn mxfp8_dot_and_scale_match_dequant() {
+        let mut r = 0x517CC1B727220A95u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
+        let (rows, cols) = (37usize, 320usize);
+        let mut data: Vec<u8> = (0..rows * cols / 32 * 33).map(|_| rnd()).collect();
+        for b in data.chunks_exact_mut(33) { b[0] = 117 + b[0] % 16; }
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect();
+        let t = Tensor { ty: GgmlType::MXFP8, cols, rows, data: &data, scale: 0.5 };
+        let mut got = vec![0.0f32; rows];
+        matvec(&t, &x, &mut got);
+        // Against an f64 sum of the dequantised row, within f32 rounding of the summed magnitudes (rows cancel).
+        let mut w = vec![0f32; cols];
+        for (i, &g) in got.iter().enumerate() {
+            t.row(i, &mut w);
+            let want: f64 = w.iter().zip(&x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>();
+            let l1: f64 = w.iter().zip(&x).map(|(&a, &b)| (a as f64 * b as f64).abs()).sum::<f64>();
+            assert!((g as f64 - want).abs() <= 1e-6 * l1, "row {i}: {g} vs {want} (l1 {l1})");
+        }
     }
 
     #[test]

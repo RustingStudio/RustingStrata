@@ -517,6 +517,22 @@ pub(crate) mod dev {
         assert_eq!(reserve(), 0);
     }
     #[test]
+    fn heap_upload_keeps_host_bytes_when_the_model_exceeds_ram() {
+        // A load-time repack lives on the heap; the CPU paths read it after the upload. With `fits_ram` false, `cold`
+        // (MADV_DONTNEED) would zero-fill its pages.
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+        let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
+        crate::weights::NO_FIT.set(true);
+        let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
+        crate::weights::NO_FIT.set(false);
+        assert!(id.is_some());
+        assert!(heap.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8 + 1), "heap bytes dropped after the upload");
+    }
+    #[test]
     fn expert_group_is_consumed_on_a_cache_hit() {
         let mut d = Dev::default();
         let data = vec![0u8; 8];
@@ -872,22 +888,37 @@ pub(crate) mod dev {
             while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
             self.cur
         }
+        /// Uploads mapped file bytes to GPU `d`, then drops their host pages (`weights::cold`): a later read faults
+        /// them back in from the file.
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_to(d, data, ty, rows, cols, scale, false)
+        }
+        /// `upload_on`; `heap` bytes have no file behind them, so their pages are only marked cold (`weights::cold_heap`).
+        #[allow(clippy::too_many_arguments)]
+        fn upload_to(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
             let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
             p.bytes += data.len();
             p.ts.push(t);
-            crate::weights::cold(data);
+            if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any(data, ty, rows, cols, scale, false)
+        }
+        /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
+        /// never dropped like the pages of a mapped file.
+        pub fn upload_heap(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            self.upload_any(data, ty, rows, cols, scale, true)
+        }
+        fn upload_any(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             let key = (data.as_ptr() as usize, data.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
             let d = self.pick(data.len());
-            let id = self.upload_on(d, data, ty, rows, cols, scale)?;
+            let id = self.upload_to(d, data, ty, rows, cols, scale, heap)?;
             self.uploaded.insert(key, id);
             Some(id)
         }

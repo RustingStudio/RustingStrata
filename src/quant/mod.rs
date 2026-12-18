@@ -8,7 +8,7 @@ use half::{bf16, f16};
 use tables::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4 }
+pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8 }
 use GgmlType::*;
 
 impl GgmlType {
@@ -16,6 +16,8 @@ impl GgmlType {
         Ok(match id {
             0 => F32, 1 => F16, 30 => BF16, 43 => F8E4M3, 41 => Q1_0, 42 => Q2_0, 142 => PQ2_0, 34 => TQ1_0, 35 => TQ2_0, 143 => PTQ1_0, 144 => TQ2T, 145 => TQK6, 146 => TQK7, 2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1, 10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
             16 => IQ2XXS, 17 => IQ2XS, 19 => IQ1S, 29 => IQ1M, 18 => IQ3XXS, 21 => IQ3S, 22 => IQ2S, 23 => IQ4XS, 20 => IQ4NL, 39 => MXFP4, 40 => NVFP4,
+            // Never in a file: the load-time repack of FP8-grid BF16 weights (`bf16_to_mxfp8_exact`) makes it.
+            141 => MXFP8,
             _ => {
                 const NAMES: [&str; 44] = ["F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K",
                     "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S",
@@ -33,22 +35,22 @@ impl GgmlType {
     }
     /// A GPU matvec of this type reads its input as floats, not as int8: the float types (F16 is uploaded as F32)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
-    pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | TQ2T | TQK6 | TQK7) }
-    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
+    pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | MXFP8 | TQ2T | TQK6 | TQK7) }
+    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP8 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
     pub const fn block_bytes(self) -> usize {
         match self {
             F32 => 4, F16 => 2, BF16 => 2, F8E4M3 => 1, Q1_0 | Q2_0 => 18, PQ2_0 => 34, TQ1_0 => 54, TQ2_0 => 66, PTQ1_0 => 28, PTQ1R => 34, TQ2T => 34, TQK6 => 26, TQK7 => 30, Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36, Q8K => 292, Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210,
-            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36,
+            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36, MXFP8 => 33,
         }
     }
     /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
-    /// it to F32, which holds its values exactly. MXFP4 has kernels on Vulkan only.
-    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (self != MXFP4 || backend == "vulkan") }
+    /// it to F32, which holds its values exactly. MXFP4 and MXFP8 have kernels on Vulkan only.
+    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (!matches!(self, MXFP4 | MXFP8) || backend == "vulkan") }
     pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
     pub fn name(self) -> &'static str {
         match self {
             F32 => "F32", F16 => "F16", BF16 => "BF16", F8E4M3 => "F8_E4M3", Q1_0 => "Q1_0", PQ2_0 => "PQ2_0", Q2_0 => "Q2_0", TQ1_0 => "TQ1_0", TQ2_0 => "TQ2_0", PTQ1_0 => "PTQ1_0", PTQ1R => "PTQ1_0R", TQ2T => "TQ2_T", TQK6 => "TQK6", TQK7 => "TQK7", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0", Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q8K => "Q8_K", Q2K => "Q2_K", Q3K => "Q3_K", Q4K => "Q4_K",
-            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4",
+            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4", MXFP8 => "MXFP8",
         }
     }
 }
@@ -118,6 +120,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
             Q8_1 => unpack_q8_1(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             Q8K => unpack_q8k(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             MXFP4 => unpack_mxfp4(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
+            MXFP8 => mxfp8(blk, y),
             Q2K => q2k(blk, y), Q3K => q3k(blk, y), Q4K => q4k(blk, y), Q5K => q5k(blk, y), Q6K => q6k(blk, y),
             IQ1S => iq1s(blk, y), IQ1M => iq1m(blk, y), IQ2XXS => iq2xxs(blk, y), IQ2XS => iq2xs(blk, y), IQ2S => iq2s(blk, y), IQ3XXS => iq3xxs(blk, y), IQ3S => iq3s(blk, y), IQ4XS => iq4xs(blk, y), IQ4NL => iq4nl(blk, y), NVFP4 => nvfp4(blk, y),
         }
@@ -695,6 +698,81 @@ pub(crate) fn unpack_mxfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
     }
 }
 
+/// An E8M0 scale byte as llama.cpp's `ggml_e8m0_to_fp32`: 2^(e - 127), with e = 0 as the subnormal 2^-127.
+#[inline]
+pub fn e8m0_to_f32(e: u8) -> f32 { f32::from_bits(if e == 0 { 0x0040_0000 } else { (e as u32) << 23 }) }
+
+/// MXFP8 (OCP MX, E4M3 elements; never in a file): 32 values as an E8M0 scale byte, then 32 E4M3 bytes.
+fn mxfp8(b: &[u8], y: &mut [f32]) {
+    let d = e8m0_to_f32(b[0]);
+    for (v, &q) in y.iter_mut().zip(&b[1..33]) { *v = mxfp8_value(q, d); }
+}
+
+/// One MXFP8 value: E4M3 code `q` times scale `d`, with code 0x80 as -0 (`F8_E4M3_LUT` gives +0 there), so a repacked
+/// BF16 -0 comes back with its sign. The dot products ignore the sign of a zero weight.
+#[inline]
+fn mxfp8_value(q: u8, d: f32) -> f32 { if q == 0x80 { -0.0 } else { f8_e4m3_to_f32(q) * d } }
+
+/// The E4M3 code of a non-negative f32 that is exactly an E4M3 value (0 to 448), else None.
+#[inline]
+fn e4m3_code_exact(a: f32) -> Option<u8> {
+    if a == 0.0 { return Some(0); }
+    if a < 1.0 / 64.0 {  // subnormal: m / 512
+        let m = a * 512.0;
+        return (m.fract() == 0.0 && m >= 1.0).then_some(m as u8);
+    }
+    let bits = a.to_bits();
+    let (e, m) = ((bits >> 23) as i32 - 127 + 7, (bits >> 20) & 7);
+    (bits & 0xF_FFFF == 0 && (1..=15).contains(&e) && (e, m) != (15, 7)).then_some(((e as u32) << 3 | m) as u8)
+}
+
+/// A BF16 matrix (little-endian bytes, rows of `cols` values) as MXFP8, if every block of 32 values along a row is
+/// exactly an E4M3 value times one power of two: then the repack loses nothing. The scale is the smallest power 2^k
+/// with amax / 2^k <= 448; when any scale is exact this one is (a larger one only shifts values down, towards the
+/// E4M3 subnormals). An all-zero block gets scale byte 127. None when `cols` is not a multiple of 32, the bytes are
+/// not whole rows, or a block is off the grid (NaN and infinity included).
+pub fn bf16_to_mxfp8_exact(bf16: &[u8], cols: usize) -> Option<Vec<u8>> {
+    if cols == 0 || cols % 32 != 0 || bf16.len() % (2 * cols) != 0 { return None; }
+    let mut out = vec![0u8; bf16.len() / 64 * 33];
+    bf16_blocks_to_mxfp8(bf16, &mut out).then_some(out)
+}
+
+/// `bf16_to_mxfp8_exact` of whole blocks (64 bytes in, 33 out), for callers that split a matrix themselves: false
+/// at the first block that is off the grid, with `out` then partly written.
+pub fn bf16_blocks_to_mxfp8(bf16: &[u8], out: &mut [u8]) -> bool {
+    debug_assert_eq!(bf16.len() / 64 * 33, out.len());
+    for (src, dst) in bf16.chunks_exact(64).zip(out.chunks_exact_mut(33)) {
+        let mut v = [0f32; 32];
+        for (x, b) in v.iter_mut().zip(src.chunks_exact(2)) { *x = bf16::from_le_bytes([b[0], b[1]]).to_f32(); }
+        let amax = v.iter().fold(0f32, |m, x| if x.abs() > m || x.is_nan() { x.abs() } else { m });
+        if !amax.is_finite() { return false; }
+        if amax == 0.0 {
+            dst[0] = 127;
+            for (q, x) in dst[1..].iter_mut().zip(&v) { *q = if x.is_sign_negative() { 0x80 } else { 0 }; }
+            continue;
+        }
+        // Smallest k with amax <= 448 * 2^k, from the exponent and corrected by exact power-of-two comparisons.
+        let amax = amax as f64;
+        let mut k = (amax / 448.0).log2().ceil() as i32;
+        while amax > 448.0 * 2f64.powi(k) { k += 1; }
+        while amax <= 448.0 * 2f64.powi(k - 1) { k -= 1; }
+        let e = k + 127;
+        if !(0..=254).contains(&e) { return false; }
+        dst[0] = e as u8;
+        let (d, inv) = (e8m0_to_f32(e as u8), 2f64.powi(-k));
+        for (q, &x) in dst[1..].iter_mut().zip(&v) {
+            let a = (x.abs() as f64 * inv) as f32;  // exact: a power of two, and a is near E4M3's range
+            let Some(code) = e4m3_code_exact(a) else { return false };
+            let code = code | if x.is_sign_negative() { 0x80 } else { 0 };
+            // What `dequant_row` gives back must be the value itself, bit for bit (f32 subnormal products and the sign
+            // of zero included).
+            if mxfp8_value(code, d).to_bits() != x.to_bits() { return false; }
+            *q = code;
+        }
+    }
+    true
+}
+
 /// NVFP4: 64 values as four sub-blocks of 16, each with a UE4M3 scale `d[s]`, then 32 bytes of E2M1 codes.
 fn nvfp4(b: &[u8], y: &mut [f32]) {
     unpack_nvfp4(b, |i, code, scale, offset| y[i] = affine_value(code, scale, offset));
@@ -774,5 +852,114 @@ mod tests {
             let c = if j < 8 { q & 15 } else { q >> 4 };
             assert_eq!(y[i], d[s] * KVALUES_FP4[c as usize] as f32, "value {i}");
         }
+    }
+
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|&x| bf16::from_f32(x).to_le_bytes()).collect() }
+    fn back(q: &[u8], n: usize) -> Vec<f32> { let mut y = vec![0f32; n]; dequant_row(MXFP8, q, &mut y); y }
+
+    #[test]
+    fn mxfp8_round_trip_is_exact() {
+        assert_eq!(e8m0_to_f32(127), 1.0);
+        assert_eq!(e8m0_to_f32(0), 2f32.powi(-127));
+        assert_eq!(e8m0_to_f32(130), 8.0);
+        // 2 rows of 64: every block an E4M3 code times its own power of two, octaves -20 to +5 apart.
+        let mut r = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+        for _ in 0..50 {
+            let mut v = vec![0f32; 128];
+            for (b, blk) in v.chunks_exact_mut(32).enumerate() {
+                let k = (rnd() % 26) as i32 - 20 + b as i32;
+                for x in blk.iter_mut() {
+                    let c = (rnd() % 256) as u8;
+                    *x = f8_e4m3_to_f32(if c & 0x7F == 0x7F { 0x7E } else { c }) * 2f32.powi(k);
+                }
+            }
+            let src = bf16_bytes(&v);
+            let q = bf16_to_mxfp8_exact(&src, 64).expect("on the grid");
+            assert_eq!(q.len(), 4 * 33);
+            assert_eq!(MXFP8.row_bytes(64), 2 * 33);
+            for (a, b) in back(&q, 128).iter().zip(&v) { assert_eq!(a, b); }
+        }
+    }
+
+    /// BF16 bytes -> MXFP8 -> f32 (`dequant_row`) -> BF16 bytes is the identity, -0 and subnormals included.
+    #[test]
+    fn mxfp8_round_trip_is_bit_exact_on_bf16_bytes() {
+        let mut r = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+        for round in 0..200 {
+            let mut v = vec![0f32; 96];
+            for (b, blk) in v.chunks_exact_mut(32).enumerate() {
+                let k = (rnd() % 40) as i32 - 30;
+                for x in blk.iter_mut() {
+                    let c = (rnd() % 256) as u8;
+                    *x = f8_e4m3_to_f32(if c & 0x7F == 0x7F { 0x7E } else { c }) * 2f32.powi(k);
+                    if c == 0x80 { *x = -0.0; }
+                }
+                // an all-zero block of mixed signs, and -0 next to values
+                if (round + b) % 7 == 0 { for (i, x) in blk.iter_mut().enumerate() { *x = if i % 3 == 0 { -0.0 } else { 0.0 }; } }
+                if b == 1 { blk[5] = -0.0; }
+            }
+            let src = bf16_bytes(&v);
+            let q = bf16_to_mxfp8_exact(&src, 96).expect("on the grid");
+            let back_bytes: Vec<u8> = back(&q, 96).iter().flat_map(|&x| {
+                assert_eq!(x.to_bits() & 0xFFFF, 0, "not a BF16 value");
+                bf16::from_f32(x).to_le_bytes()
+            }).collect();
+            assert_eq!(back_bytes, src, "round {round}");
+        }
+    }
+
+    #[test]
+    fn mxfp8_edges() {
+        // Max 448 and subnormal E4M3 (2^-9 .. 7 * 2^-9) in one block: scale 2^0.
+        let mut v = vec![0f32; 32];
+        v[0] = 448.0; v[1] = -448.0; v[2] = 2f32.powi(-9); v[3] = -7.0 * 2f32.powi(-9); v[4] = 0.015625; v[5] = 1.0 / 128.0 * 1.5;
+        let q = bf16_to_mxfp8_exact(&bf16_bytes(&v), 32).unwrap();
+        assert_eq!(q[0], 127);
+        assert_eq!(q[1], 0x7E);
+        assert_eq!(q[3], 0x01);
+        assert_eq!(back(&q, 32), v);
+        // The same block times 2^-30 and 2^40: the scale follows, the codes stay.
+        for k in [-30, 40] {
+            let w: Vec<f32> = v.iter().map(|x| x * 2f32.powi(k)).collect();
+            let qk = bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).unwrap();
+            assert_eq!(qk[0] as i32, 127 + k);
+            assert_eq!(&qk[1..], &q[1..]);
+            assert_eq!(back(&qk, 32), w);
+        }
+        // All-zero blocks (and -0) take scale byte 127 and decode to zero.
+        let mut z = vec![0f32; 64];
+        z[33] = -0.0;
+        z[40] = 3.0;
+        let qz = bf16_to_mxfp8_exact(&bf16_bytes(&z), 64).unwrap();
+        assert_eq!(qz[0], 127);
+        assert!(qz[1..33].iter().all(|&c| c == 0));
+        assert_eq!(back(&qz, 64), z);
+        // Above 448 the scale steps up: 480 is 240 * 2^1.
+        let mut g = vec![0f32; 32];
+        g[0] = 480.0;  // 240 * 2
+        let qg = bf16_to_mxfp8_exact(&bf16_bytes(&g), 32).unwrap();
+        assert_eq!(qg[0], 128);
+        assert_eq!(back(&qg, 32), g);
+    }
+
+    #[test]
+    fn mxfp8_rejects_off_grid() {
+        // 1 + 1/16 needs 4 mantissa bits.
+        let mut v = vec![1.0f32; 32];
+        v[7] = 1.0625;
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&v), 32).is_none());
+        // On the grid alone, but 2^-10 below a block max of 448 * 2^0 is beneath the smallest subnormal.
+        let mut w = vec![0f32; 32];
+        w[0] = 448.0; w[1] = 2f32.powi(-10);
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).is_none());
+        // NaN, infinity, a width that is not a multiple of 32, a partial row.
+        w[1] = f32::NAN;
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).is_none());
+        w[1] = f32::INFINITY;
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).is_none());
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 48]), 48).is_none());
+        assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 96]), 64).is_none());
     }
 }

@@ -1617,6 +1617,7 @@ fn attn_decode_bandwidth() {
 /// | IQ4_XS | 136 | `d` f16 @0 |
 /// | IQ4_NL | 18 | `d` f16 @0 |
 /// | MXFP4 | 17 | E8M0 scale @0, exponents -6 to 2 |
+/// | MXFP8 | 33 | E8M0 scale @0, exponents -10 to -6 (E4M3 values up to 448) |
 ///
 /// Every produced f32 is asserted finite, so a NaN/inf scale cannot mask a kernel bug later.
 fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
@@ -1657,6 +1658,8 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
                     GgmlType::NVFP4 => for v in &mut b[..4] { *v = 0x18 + (rnd() % 16) as u8; },
                     // One E8M0 scale, 2^-6 to 2^2 (bias 127).
                     GgmlType::MXFP4 => b[0] = 121 + (rnd() % 9) as u8,
+                    // One E8M0 scale, 2^-10 to 2^-6, for E4M3 values up to 448.
+                    GgmlType::MXFP8 => b[0] = 117 + (rnd() % 5) as u8,
                     _ => b[0..2].copy_from_slice(&scale(&mut rnd)),
                 }
                 b
@@ -1695,8 +1698,8 @@ fn all_types() -> Vec<GgmlType> {
 fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
-            if !ty.gpu(bk) { continue; }  // MXFP4: Vulkan only
+        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+            if !ty.gpu(bk) { continue; }  // MXFP4, MXFP8: Vulkan only
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
@@ -1865,7 +1868,7 @@ fn vulkan_type_matrix() {
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
-    assert_eq!(types.len(), 32, "GgmlType variants");
+    assert_eq!(types.len(), 33, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
     let mut failures = 0;
     for ty in types {
