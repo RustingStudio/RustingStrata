@@ -167,9 +167,12 @@ adapts to the routing during a run and writes its routing profile at exit, which
 STRATA_G4_RESIDENT=1 rustingstrata chat --model <file>.gguf --vram-margin 512 --ctx 8192
 ```
 
-- `--ctx` sizes the KV cache of every layer, which is allocated whole in f16, sliding layers included. Without
-  `--ctx` it reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run
-  with an error.
+- `--ctx` sizes the KV cache of the full-attention layers, allocated whole in f16. The sliding-window layers keep
+  only a ring of `window + chunk + 128` rows (rounded to 128, never more than `--ctx`): before a forward would pass
+  that many positions from the oldest retained one, the rows still inside the window are moved down by a multiple
+  of 128 and the older prefix is dropped, so their cache stays a few hundred MB at any context. Without `--ctx` it
+  reserves 4096 positions, not the trained context. A prompt plus reply longer than that stops the run with an
+  error.
 - `--vram-margin` is honoured; the default here is 3072 MB. The prefill scratch and the KV cache are allocated first
   and the slots take what is left above the margin, so a larger `STRATA_G4_CHUNK` or `--ctx` leaves fewer slots.
 - The prompt goes through the card in chunks of `STRATA_G4_CHUNK` tokens (default 256). `STRATA_G4_CHUNK=1` keeps it
@@ -194,6 +197,22 @@ from activation quantization. After a 2388-token prompt the logits drift on ever
 CPU forward the mean relative L2 of the logits was 0.225 on HIP, 0.191 on Vulkan and 0.208 on HIP with WMMA off, and
 the top token agreed on 90%, 94% and 96% of the steps. One position's logits can differ by 0.06-0.34 relative L2
 depending on rounding.
+
+The sliding-window layers read only the keys inside the window of a chunk's first query, starting at a multiple of
+128 rows so the attention kernel's tiles and sums stay as they were, and keep a bounded ring (above). Compared with
+the build before this change (Vulkan, UD-Q4_K_M, `--vram-margin 3072`, `--ctx 16384`, two runs each):
+
+| | Before | After |
+|---|---|---|
+| Prefill 8192 tokens, `STRATA_G4_LAYERS=6` (all experts resident) | 8080-8100 tok/s | 8850-8860 tok/s |
+| Prefill 2048 tokens, `STRATA_G4_LAYERS=6` | 10230-10250 tok/s | 10250-10300 tok/s |
+| Expert slots, full model | 1431 | 2257 |
+| Prefill 2048 / 8192 tokens, full model | 526-528 / 546-548 tok/s | 931-953 / 977-983 tok/s |
+| Decode, full model | 58-61 tok/s | 73-79 tok/s |
+
+With all experts resident the logits of the new build, with and without the ring (`STRATA_G4_SWA_FULL=1`), equal
+the old build's bit for bit over a 4136-token prompt (the ring shifts several times) and 8 decoded tokens. The full-model
+rows differ mostly because the freed KV memory (about 1.4 GB at `--ctx` 8192, 3 GB at 16384) holds more experts.
 
 `STRATA_G4_LAYERS=N` runs only the first N layers, on the resident and the host path, to test on a card that cannot
 hold the model; the output is then not the model's. `STRATA_G4_DUMP` and `STRATA_G4_LOGITS_DUMP` write intermediate
