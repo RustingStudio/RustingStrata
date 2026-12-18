@@ -607,8 +607,10 @@ impl<'a> DsModel<'a> {
             let side = if cpu { &mut on_cpu } else { &mut on_gpu };
             side.push((e, mats));
         }
-        // The shared expert rides with the routed ones on the GPU (slot `n_used`, weight 1), as in `ffn`.
-        let sh = (super::mat::dev_info().is_some() && cfg.n_shared == 1 && lim == lim_sh && l.gsh.gpu.is_some_and(|i| i != u32::MAX))
+        // swiglu_chunk needs one weight type per projection. On 1214 the shared
+        // Q5_K expert would force every routed IQ expert back to individual calls.
+        let sh = (cfg.n_shared == 1 && lim == lim_sh && l.gsh.gpu.is_some_and(|i| i != u32::MAX)
+            && [l.gsh.ty, l.ush.ty, l.dsh.ty] == [l.gexps.ty, l.uexps.ty, l.dexps.ty])
             .then_some([l.gsh, l.ush, l.dsh]);
         let rows_of = |e: usize| -> Vec<&[f32]> { by_e[&e].iter().map(|&(t, _)| xs[t]).collect() };
         let gpu = || {

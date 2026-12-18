@@ -236,8 +236,9 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         set("STRATA_DS_CHUNK", Some("3"));
         let three = m.prefill_images(&ids, &features).unwrap();
         assert!(three.iter().all(|v| v.is_finite()));
-        assert!(worst(&[one], &[three]) < 1e-4);
+        assert!(worst(&[one], std::slice::from_ref(&three)) < 1e-4);
         set("STRATA_DS_CHUNK", None);
+        let image_ref = [three, m.step(7)];
         drop(m);
         set("STRATA_CPU_REF", None);
 
@@ -272,6 +273,17 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
                 eprintln!("q8={q8} {label}: {ms:.1} ms, max |gpu - cpu| = {w:.2e} (max |logit| {top:.3}), rel L2 {r:.2e}");
                 let w = if q8 { r } else { w };
                 assert!(w < tol, "q8={q8} {label}: GPU logits differ from CPU by {w} (tolerance {tol})");
+                // Image routing, a chunk boundary inside the image, then decode from its KV state.
+                set("STRATA_DS_CHUNK", Some("3"));
+                let mut model = DsModel::new(&g).unwrap();
+                let backend = mat::dev_info().expect("GPU disappeared").0;
+                let image = [model.prefill_images(&ids, &features).unwrap(), model.step(7)];
+                set("STRATA_DS_CHUNK", None);
+                assert!(image.iter().flatten().all(|v| v.is_finite()));
+                let error = if q8 { rel_l2(&image, &image_ref) } else { worst(&image, &image_ref) };
+                eprintln!("{backend} q8={q8} {label} image and decode error {error:.2e}");
+                assert!(error < tol, "{backend} {label} image error {error} (tolerance {tol})");
+                drop(model);
                 let ch = chunked(&g);
                 let (w, r) = (worst(&ends, &ch), rel_l2(&ch, &ends));
                 eprintln!("q8={q8} {label} chunked prefill: max |gpu - cpu| = {w:.2e}, rel L2 {r:.2e}");
