@@ -2267,7 +2267,7 @@ impl Backend for Gpu {
         Ok(())
     }
     fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
-        launch!(self, "gather_mul", cfg((1, 1), 32, 0), w, ids, table, k as i32);
+        launch!(self, "gather_mul", Self::grid(k), w, ids, table, k as i32);
         Ok(())
     }
     fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {

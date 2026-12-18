@@ -1112,8 +1112,9 @@ fn elementwise_ops_match_cpu() {
         }
         // gather_mul, wsum, add_scale
         {
-            let (k, n) = (8usize, 300usize);
-            let ids: Vec<i32> = vec![5, 0, 127, 3, 64, 9, 100, 42];
+            // k past one 32-lane group: a prefill chunk scales t * k weights at once.
+            let (k, n) = (100usize, 300usize);
+            let ids: Vec<i32> = (0..k as i32).map(|j| (j * 7 + j / 5) % 128).collect();
             let table: Vec<f32> = xs(128).iter().map(|v| v + 1.5).collect();
             let w: Vec<f32> = xs(k).iter().map(|v| v.abs() + 0.1).collect();
             let (di, dt, dw) = (up(gpu, &ids), up(gpu, &table), up(gpu, &w));
