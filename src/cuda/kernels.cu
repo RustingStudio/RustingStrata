@@ -3609,7 +3609,7 @@ extern "C" __global__ void swiglu(float* g, const float* u, int n) {
 }
 
 extern "C" __global__ void gather_mul(float* w, const int* ids, const float* table, int k) {
-    int j = threadIdx.x;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j < k) w[j] *= table[ids[j]];
 }
 extern "C" __global__ void wsum(float* y, const float* ye, const float* w, int k, int n) {

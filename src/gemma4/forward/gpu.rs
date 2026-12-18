@@ -140,7 +140,7 @@ impl GpuG4 {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
         ensure!(std::env::var_os("STRATA_G4_CPU").is_none(), "STRATA_G4_RESIDENT and STRATA_G4_CPU are both set");
         let cfg = &m.cfg;
-        // `gather_mul` is one 32-lane group.
+        // The decode kernels have only been run with up to 32 experts a token.
         ensure!(cfg.n_used <= 32, "STRATA_G4_RESIDENT: {} experts per token, at most 32 supported", cfg.n_used);
         // The K/V cache of every layer is allocated whole: `--ctx`, and 4096 without it (not the trained 262144).
         let ctx = if crate::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { ctx } else { ctx.min(4096) };

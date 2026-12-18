@@ -2524,7 +2524,7 @@ impl Backend for Vk {
         Ok(())
     }
     fn gather_mul(&self, w: u64, ids: u64, table: u64, k: usize) -> anyhow::Result<()> {
-        self.run("gather_mul", &[], [1, 1, 1], &[&w, &ids, &table, &(k as u32)])
+        self.run("gather_mul", &[], [k.div_ceil(256), 1, 1], &[&w, &ids, &table, &(k as u32)])
     }
     fn wsum(&self, y: u64, ye: u64, w: u64, k: usize, n: usize) -> anyhow::Result<()> {
         self.run("wsum", &[], [n.div_ceil(256), 1, 1], &[&y, &ye, &w, &(k as u32), &(n as u32)])
