@@ -889,6 +889,7 @@ fn verify_no_unexpected_layer_tensors(
     for name in m.w.g.tensors.keys() {
         let Some(suffix) = name.strip_prefix(&prefix) else { continue };
         let base = suffix.strip_suffix(".scale").unwrap_or(suffix);
+        if base != suffix && allowed.contains(format!("{base}.weight").as_str()) { continue; }
         if m.cfg.is_moe_layer(il) && ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"].contains(&base) {
             continue;
         }
@@ -957,7 +958,7 @@ pub(super) fn stream_layer_layout(
             compute,
             rows: t.rows,
             cols: t.cols,
-            scale: t.scale,
+            scale: if force_f32 { 1.0 } else { t.scale },
         });
     }
     let layer_bytes = end
@@ -1006,7 +1007,9 @@ fn pack_dense_stream_layout(
         let t = m.w.layer(spec.il, spec.name)?;
         let (start, end) = layer_ranges[spec.il - resident_layers];
         let dst = &mut host_slab[start..end][spec.compute.offset..][..spec.compute.bytes];
-        if spec.source_ty == spec.compute.ty {
+        // ple_conv consumes a raw pointer, so bake in its scale as resident to_f32 does.
+        let conv = spec.name == "ple_conv1d.weight";
+        if spec.source_ty == spec.compute.ty && !conv {
             dst.copy_from_slice(t.data);
         } else {
             // SAFETY: all bit patterns are valid f32, and we exclusively own the mapped bytes.
@@ -1014,7 +1017,11 @@ fn pack_dense_stream_layout(
             ensure!(head.is_empty() && tail.is_empty(), "unaligned dense F32 tensor");
             let rb = t.row_bytes();
             for (r, out_row) in floats.chunks_exact_mut(t.cols).enumerate() {
-                dequant_row(spec.source_ty, &t.data[r * rb..(r + 1) * rb], out_row);
+                if conv {
+                    t.row(r, out_row);
+                } else {
+                    dequant_row(spec.source_ty, &t.data[r * rb..(r + 1) * rb], out_row);
+                }
             }
             #[cfg(target_endian = "big")]
             for f in floats { *f = f32::from_bits(f.to_bits().to_le()); }
@@ -3731,6 +3738,11 @@ mod tests {
             let elems: usize = dims.iter().product::<u64>() as usize;
             let nbytes = elems * 4;
             body.resize(body.len() + nbytes, 0);
+            if name.ends_with("ple_conv1d.weight") {
+                body[offset..offset + 4].copy_from_slice(&3.0f32.to_le_bytes());
+            } else if name.ends_with("ple_conv1d.scale") {
+                body[offset..offset + 4].copy_from_slice(&0.5f32.to_le_bytes());
+            }
             offset += nbytes;
             let pad = offset.next_multiple_of(32) - offset;
             body.resize(body.len() + pad, 0);
@@ -3759,6 +3771,7 @@ mod tests {
             push_t(format!("blk.{il}.ple_norm_key.weight"), &[embed as u64]);
             push_t(format!("blk.{il}.ple_norm_query.weight"), &[embed as u64]);
             push_t(format!("blk.{il}.ple_norm_conv.weight"), &[embed as u64]);
+            push_t(format!("blk.{il}.ple_conv1d.scale"), &[1]);
             push_t(format!("blk.{il}.ple_conv1d.weight"), &[4, d as u64]);
             if il == 0 {
                 push_t(format!("blk.{il}.attn_qkv_gate.weight"), &[embed as u64, (channels + inner) as u64]);
@@ -3873,6 +3886,12 @@ mod tests {
                 "missing streamed tensor {required}"
             );
         }
+
+        let packed = pack_dense_stream_layout(&m, layout).unwrap();
+        let conv = packed.specs.iter().find(|s| s.name == "ple_conv1d.weight").unwrap();
+        assert_eq!(conv.scale, 1.0);
+        let offset = conv.compute.offset;
+        assert_eq!(&packed.host_slab[offset..offset + 4], &1.5f32.to_le_bytes());
 
         // Exercise the first streamed layer at both boundaries and the all-resident
         // budget path. This fixture deliberately has no output_norm.weight.
