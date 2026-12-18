@@ -266,6 +266,58 @@ pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) 
 /// through a long prompt (`f` must not write to `c`).
 pub fn alive<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce() -> T) -> T { alive_every(c, stream.then_some(KEEP), f) }
 
+/// `alive` for a stream that asked for `return_progress`: while `f` runs, `chunk` (a `chat.completion.chunk`) goes
+/// out with llama.cpp's `prompt_progress` each time more of the `total` prompt tokens have been read, the last one
+/// with `processed == total`. Comments keep a quiet stream open as in `alive` (`f` must not write to `c`).
+pub fn alive_progress<T>(c: &std::net::TcpStream, total: usize, mut chunk: Value, f: impl FnOnce() -> T) -> T {
+    use std::io::Write;
+    use std::sync::mpsc::RecvTimeoutError;
+    crate::term::reuse_reset();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut c = c;
+            let start = std::time::Instant::now();
+            let (mut wrote, mut sent) = (start, None);
+            loop {
+                // Disconnected: `f` returned. One more look, so the final count goes out.
+                let done = rx.recv_timeout(std::time::Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout);
+                // `done`: the last token is not counted by every model's prefill loop.
+                let now = crate::term::reuse_progress()
+                    .map(|(cache, read)| (cache, if done { total } else { (cache + read).min(total) }));
+                let ok = if let Some((cache, processed)) = now.filter(|_| now != sent) {
+                    sent = now;
+                    wrote = std::time::Instant::now();
+                    chunk["prompt_progress"] = serde_json::json!({"total": total, "cache": cache,
+                        "processed": processed, "time_ms": start.elapsed().as_millis() as u64});
+                    write!(c, "data: {chunk}\n\n").is_ok()
+                } else if !done && wrote.elapsed() >= KEEP {
+                    wrote = std::time::Instant::now();
+                    c.write_all(b": keep-alive\n\n").is_ok()
+                } else {
+                    true
+                };
+                if done || !ok { break; }
+            }
+        });
+        let r = f();
+        drop(tx);
+        r
+    })
+}
+
+/// The prompt phase of a model with its own chat (`Own`): `alive_progress` if the request asked for it, else `alive`.
+/// `f` says how much it takes from the cache with `term::reused`, before it reads the rest.
+pub fn alive_prompt<T>(c: &std::net::TcpStream, q: &ChatRequest, model: &str, total: usize, f: impl FnOnce() -> T) -> T {
+    if q.stream && q.return_progress {
+        let first = serde_json::json!({"object": "chat.completion.chunk", "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]});
+        alive_progress(c, total, first, f)
+    } else {
+        alive(c, q.stream, f)
+    }
+}
+
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
 /// such as Inkling 2). After `QUEUE_HEAD` in the queue its response head goes out, then `: keep-alive` every 15 s,
 /// so a client with a time limit for the head (OpenCode) waits for its turn instead of giving up. `take` ends that
@@ -734,6 +786,8 @@ pub struct ChatRequest {
     pub max_tokens: Option<usize>,
     pub stream: bool,
     pub include_usage: bool,
+    /// llama.cpp's `return_progress`: a stream reports `prompt_progress` while the prompt is read.
+    pub return_progress: bool,
     pub think: Option<bool>,
     /// Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or float in `[0.0, 0.99]`).
     pub reasoning_effort: Option<String>,
@@ -848,7 +902,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
-    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
+    Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage,
+        return_progress: v["return_progress"].as_bool().unwrap_or(false), think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
@@ -1819,5 +1874,30 @@ mod phase_request_tests {
         assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
         let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
         assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    #[test]
+    fn prompt_progress_ends_at_total() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        super::alive_progress(&server, 100, serde_json::json!({}), || {
+            crate::term::reused(40);
+            for _ in 0..3 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                crate::term::prefilled(20);
+            }
+        });
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        let last: serde_json::Value = serde_json::from_str(out.trim().rsplit("data: ").next().unwrap()).unwrap();
+        let p = &last["prompt_progress"];
+        assert_eq!((p["total"].as_u64(), p["cache"].as_u64(), p["processed"].as_u64()), (Some(100), Some(40), Some(100)), "{out}");
+        assert!(super::chat_request(br#"{"messages":[{"role":"user","content":"a"}],"return_progress":true}"#).unwrap().return_progress);
     }
 }

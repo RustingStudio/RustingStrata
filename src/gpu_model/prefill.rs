@@ -520,6 +520,7 @@ impl GpuModel<'_> {
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
+        crate::term::reused(reused);
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;

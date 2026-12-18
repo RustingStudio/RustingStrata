@@ -2136,6 +2136,7 @@ impl<'a> GpuModel<'a> {
         // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
         let sys = if keep > 0 && sys <= keep && p.images.first().map_or(true, |s| s.start >= sys) { sys } else { 0 };
         let reused = self.cache_begin(&keys, keep)?;
+        crate::term::reused(reused);
         if sys > reused {
             self.prefill_image_range(p, embs, reused, sys, between)?;
             self.stash(&keys[..sys])?;

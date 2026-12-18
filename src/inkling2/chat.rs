@@ -547,15 +547,18 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
+        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
+            crate::term::reused(k);
             (k, m.prefill_embds(&seq[k..]))
         } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
             let k = ck.toks.len();
             m.restore(ck);
+            crate::term::reused(k);
             (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
         } else {
             m.reset();
+            crate::term::reused(0);
             (0, m.prefill_embds(&seq))
         });
         cur_imgs = hashes;
