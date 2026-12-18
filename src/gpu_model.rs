@@ -1046,6 +1046,15 @@ pub fn split_ends(share: &[f64], n: usize) -> Vec<usize> {
     ends
 }
 
+// HC heads can omit injection. Block writes always need the injection vector.
+fn optional_hc_inject<'a>(m: &Model<'a>, name: &str) -> anyhow::Result<Option<crate::weights::Tensor<'a>>> {
+    match m.w.get(name) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.to_string() == format!("missing tensor {name}") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn add_weight(total: &mut usize, t: anyhow::Result<crate::weights::Tensor<'_>>) {
     if let Ok(t) = t { *total += t.data.len(); }
 }
@@ -1350,14 +1359,16 @@ impl<'a> GpuModel<'a> {
         };
         let hc_read = |p: &str| -> anyhow::Result<HcRead> {
             let t = |s: &str| up(&format!("{p}{s}.weight"));
-            Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject: t("inject").ok() })
+            let inject = optional_hc_inject(m, &format!("{p}inject.weight"))?
+                .map(|w| arena.upload(&*gpu, &w)).transpose()?;
+            Ok(HcRead { norm: t("norm")?, down: t("down")?, up: t("up")?, inject })
         };
         let hc_read_layer = |il: usize, names: [&'static str; 4]| -> anyhow::Result<HcRead> {
             Ok(HcRead {
                 norm: lt(il, names[0])?,
                 down: lt(il, names[1])?,
                 up: lt(il, names[2])?,
-                inject: lt(il, names[3]).ok(),
+                inject: Some(lt(il, names[3])?),
             })
         };
         let hcn = c.hc_n.max(1);
