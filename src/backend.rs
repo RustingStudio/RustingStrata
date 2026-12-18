@@ -30,6 +30,12 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(addr: u64, len: usize, owner: impl Any + Send + Sync) -> Buf { Buf { addr, len, _owner: std::sync::Arc::new(owner) } }
+    /// Share the original allocation directly, even for a view of another view.
+    pub(crate) fn view(&self, offset: usize, len: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(offset <= self.len && len <= self.len - offset, "device buffer view out of bounds");
+        let addr = self.addr.checked_add(offset as u64).ok_or_else(|| anyhow::anyhow!("device address overflow"))?;
+        Ok(Self { addr, len, _owner: self._owner.clone() })
+    }
     pub fn addr(&self) -> u64 { self.addr }
     pub fn len(&self) -> usize { self.len }
 }
@@ -170,6 +176,37 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Explicit asynchronous H2D transfer capability for dense weight streaming (`--weight-stream async`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncCopyCapability {
+    /// Backend does not provide GPU-ordered asynchronous weight streaming (rejected when `async` is requested).
+    Unsupported,
+    /// Backend submits non-blocking GPU-ordered copies without per-layer CPU sync, but shares one hardware queue
+    /// with compute (e.g. Vulkan devices without a dedicated transfer-only queue family).
+    SingleQueueGpuAsync,
+    /// Backend provides an independent asynchronous copy queue/stream with GPU-side event/semaphore ordering
+    /// (`copy_beside` / `copy_independent` / `copy_join` / `copy_waits` / `main_mark`).
+    DedicatedCopyQueue,
+}
+
+impl AsyncCopyCapability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::SingleQueueGpuAsync => "single_queue_gpu_async",
+            Self::DedicatedCopyQueue => "dedicated_copy_queue",
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    pub fn has_copy_queue_overlap(self) -> bool {
+        matches!(self, Self::DedicatedCopyQueue)
+    }
+}
+
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -285,9 +322,15 @@ pub trait Backend: Send {
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Whether `copy_beside` puts its copies on a queue of their own, beside the ops queued after them.
     fn copy_beside_overlaps(&self) -> bool { false }
+    /// Explicit asynchronous weight-streaming transfer capability for this backend/device.
+    fn async_copy_capability(&self) -> AsyncCopyCapability { AsyncCopyCapability::Unsupported }
     /// Like `copy_beside`, for transfers whose buffers are already safe to write beside outstanding work.
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
-    /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
+    /// Order the next `copy_independent` transfer after a previously recorded `main_mark` on the compute queue,
+    /// GPU-side, so a reused staging slot is never overwritten before its previous reader completes.
+    fn copy_waits(&self, _main_mark: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Ops after this see the copies of the last `copy_beside` or `copy_independent` (GPU-side wait where
+    /// supported, without stalling the CPU).
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
@@ -896,6 +939,10 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+    /// Whether MoE layer streaming supports a partial GPU expert cache (CPU expert miss recovery).
+    /// Backends whose MoE combines can stall and resume via conditional rendering (Vulkan) require
+    /// every routed expert to remain resident in VRAM while layer streaming is active.
+    fn moe_stream_partial_cache_supported(&self) -> bool { false }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }
@@ -961,7 +1008,30 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{Buf, check_devices, check_margin, device_order};
+
+    #[test]
+    fn buffer_views_share_the_root_owner_and_respect_parent_bounds() {
+        use std::sync::Arc;
+
+        let root = Buf::new(0x1000, 1024, ());
+        let child = root.view(256, 512).unwrap();
+        let grandchild = child.view(128, 256).unwrap();
+        assert_eq!((grandchild.addr(), grandchild.len()), (0x1180, 256));
+        assert!(Arc::ptr_eq(&root._owner, &child._owner));
+        assert!(Arc::ptr_eq(&root._owner, &grandchild._owner));
+        assert!(child.view(513, 0).is_err());
+        assert!(child.view(256, 257).is_err());
+        assert!(child.view(usize::MAX, 1).is_err());
+        assert!(Buf::new(u64::MAX, 2, ()).view(1, 1).is_err());
+
+        let owner = Arc::downgrade(&root._owner);
+        drop(root);
+        drop(child);
+        assert!(owner.upgrade().is_some());
+        drop(grandchild);
+        assert!(owner.upgrade().is_none());
+    }
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]

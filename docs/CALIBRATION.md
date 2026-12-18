@@ -70,6 +70,23 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
   settings with score 1.02.
 - If the baseline fails, calibrate warns and writes a file only when a point beats a neutral reference.
 
+## Dense weight streaming: `--dense-stream`
+
+Tunes `resident_layers`, `weight_stream` (`sync` / `async` with 1 or 2 buffers) and prefill `chunk` for single-GPU dense models that exceed VRAM.
+
+```bash
+rustingstrata calibrate --model model.gguf --dense-stream --ctx 256 --pp 128 --tg 64 --vram-margin 256
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dense-stream` | Auto-derives feasible `resident_layers` from the VRAM budget and searches `sync` / `async-1` / `async-2` + `chunk`. |
+| `--resident-layers N` | Fixes resident layers to `N`; tunes mode, buffers and `chunk`. |
+| `--resident-layers-values A,B` | Explicit resident layer counts to search (implies `--dense-stream`). |
+| `--weight-stream sync\|async` | Fixes transfer mode (implies `--dense-stream`). |
+
+Defaults to `--chunk-values 32,64,128,256,512`, `mtp 0`, `short 2`, no thread pass; requires one GPU, `--kv f16` and no `--arena`/draft files. Results go under `dense_stream` in the same calibration file (other fields stay intact) and are picked up by later `--resident-layers N` runs unless overridden.
+
 ## Speculative decoding: `calibrate spec`
 
 `calibrate spec` finds the best spec type and draft count for each task.
@@ -109,6 +126,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 | `search` | `samples_used`, `score`, `stop_reason`, `elapsed_ms`, `seed`. |
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
+| `dense_stream` | Dense weight streaming winner: `resident_layers`, `weight_stream`, `buffers`, `chunk`, `short`, `ctx`, `measured`. |
 
 The file has no `kv`, `threads` or `split` key.
 
