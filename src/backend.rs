@@ -476,6 +476,22 @@ pub trait Backend: Send {
                 _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp not implemented", self.name())
     }
+    /// NemoChonk recurrent layer, a chunk of `nt` tokens: the causal conv (4 taps) and SiLU of `qkv` [nt][ch] over the conv state
+    /// `st` [3][ch] into `y`, with the first `nn` groups of 128 channels l2-normalized. `st` is not touched.
+    fn nemo_conv_chunk(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_chunk not implemented", self.name())
+    }
+    /// After `nemo_conv_chunk`: the conv state `st` becomes the last three rows of [state, qkv].
+    fn nemo_conv_state(&self, _qkv: u64, _st: u64, _ch: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
+    }
+    /// `nemo_gdp` for `nt` tokens in one launch: `mixed` [nt][ch] (conv output, q and k normalized), `al` [nt][h], `be` [nt][r * h],
+    /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv].
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
+    }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }

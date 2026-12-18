@@ -100,6 +100,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
+    ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
+    ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
+    ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
@@ -1750,6 +1753,19 @@ impl Backend for Vk {
         anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
         self.run("nemo_gdp", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
+    }
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
+    }
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &st, &0u64, &0u64, &(ch as u32), &(nt as u32), &0u32, &1u32])
+    }
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
+        self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
+                 &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
+        self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {

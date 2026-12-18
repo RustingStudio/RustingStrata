@@ -79,3 +79,63 @@ fn nemo_kv_and_attention_match_host() {
     }
     assert!(rel(&got, &want) < 1e-5, "nemo_attn rel err {:e}", rel(&got, &want));
 }
+
+/// A chunk of the recurrent layer (`nemo_conv_chunk`, `nemo_conv_state`, `nemo_gdp_scan`) against the host's per-token code of
+/// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
+#[test]
+fn nemo_gdp_chunk_matches_host() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    let g: &dyn Backend = &vk;
+    let (h, dk, dv, r, eps) = (4usize, 128usize, 64usize, 3usize, 1e-5f32);
+    let ch = h * (dk + r * (dk + dv));
+    let mut s = 21;
+    let (w, a, dtb, norm) = (rand(ch * 4, &mut s, 0.7), rand(h, &mut s, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>(), rand(h, &mut s, 0.5), rand(h * dv, &mut s, 1.0));
+    let (wb, ab, dtbb, nb) = (common::up(g, &w), common::up(g, &a), common::up(g, &dtb), common::up(g, &norm));
+    let (cb, sb) = (g.zeros::<f32>(3 * ch).unwrap(), g.zeros::<f32>(h * dv * dk).unwrap());
+    let (mut hc, mut hs) = (vec![0f32; 3 * ch], vec![0f32; h * dv * dk]);
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
+    for nt in [37usize, 5] {
+        let (qkv, al, be, gt) = (rand(nt * ch, &mut s, 2.0), rand(nt * h, &mut s, 1.0), rand(nt * r * h, &mut s, 2.0), rand(nt * h * dv, &mut s, 2.0));
+        let (qb, alb, beb, gtb) = (common::up(g, &qkv), common::up(g, &al), common::up(g, &be), common::up(g, &gt));
+        let (mb, ob) = (g.zeros::<f32>(nt * ch).unwrap(), g.zeros::<f32>(nt * h * dv).unwrap());
+        g.nemo_conv_chunk(qb.addr(), cb.addr(), wb.addr(), mb.addr(), ch, nt, h * (1 + r)).unwrap();
+        g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
+        g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+        // Host: conv, l2 norm of q and the k updates, then the core per token.
+        let inp: Vec<f32> = hc.iter().chain(&qkv).copied().collect();
+        let mut mixed = vec![0f32; nt * ch];
+        for t in 0..nt { for c in 0..ch {
+            mixed[t * ch + c] = silu((0..4).map(|j| w[c * 4 + j] * inp[(t + j) * ch + c]).sum());
+        } }
+        hc = inp[nt * ch..].to_vec();
+        for t in 0..nt { for v in 0..=r { for hd in 0..h {
+            let at = t * ch + v * h * dk + hd * dk;
+            let inv = 1.0 / (mixed[at..at + dk].iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+            for x in &mut mixed[at..at + dk] { *x *= inv; }
+        } } }
+        let mut want = vec![0f32; nt * h * dv];
+        for t in 0..nt { for hd in 0..h {
+            let e = { let x = al[t * h + hd] + dtb[hd]; (if x > 20.0 { x } else { x.exp().ln_1p() } * a[hd]).exp() };
+            let q = &mixed[t * ch + hd * dk..][..dk];
+            let mut res = vec![0f32; dv];
+            for j in 0..dv {
+                let row = &mut hs[(hd * dv + j) * dk..][..dk];
+                for x in row.iter_mut() { *x *= e; }
+                for step in 0..r {
+                    let k = &mixed[t * ch + h * dk + step * h * dk + hd * dk..][..dk];
+                    let vv = mixed[t * ch + h * dk * (1 + r) + step * h * dv + hd * dv + j];
+                    let delta = (vv - row.iter().zip(k).map(|(x, y)| x * y).sum::<f32>()) * sigm(be[(t * r + step) * h + hd]);
+                    for (x, kk) in row.iter_mut().zip(k) { *x += delta * kk; }
+                }
+                res[j] = row.iter().zip(q).map(|(x, y)| x * y).sum::<f32>() / (dk as f32).sqrt() * silu(gt[(t * h + hd) * dv + j]);
+            }
+            let ms = res.iter().map(|x| x * x).sum::<f32>() / dv as f32;
+            for j in 0..dv { want[(t * h + hd) * dv + j] = res[j] / (ms + eps).sqrt() * norm[hd * dv + j]; }
+        } }
+        let (got, gs, gc): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &ob), common::down(g, &sb), common::down(g, &cb));
+        assert!(rel(&got, &want) < 1e-4, "chunk of {nt}: output rel err {:e}", rel(&got, &want));
+        assert!(rel(&gs, &hs) < 1e-4, "chunk of {nt}: state rel err {:e}", rel(&gs, &hs));
+        assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
+    }
+}

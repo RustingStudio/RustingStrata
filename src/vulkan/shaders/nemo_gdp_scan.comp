@@ -1,0 +1,51 @@
+#version 460
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
+// delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
+// nemo_gdp_norm's). `mixed` is nemo_conv_chunk's output [nt][ch] with q and k already normalized. al [nt][h], be [nt][3 * h]
+// and gt [nt][h * dv] are the raw alpha, beta and gate projections; o is [nt][h * dv].
+// A state row (dk = 128 floats) lives in 8 lanes, 16 floats each (element sub + 8 m); a workgroup is one wave of 4 rows of
+// one head, so the token loop has no barrier. The arrays have constant bounds to stay in registers.
+layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 state; F32 o;
+                                  uint h; uint dv; uint nt; uint ch; float scale; float dmin; uint has_min; } p;
+const uint DK = 128, EPL = 16;
+float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
+void main() {
+    uint lane = gl_LocalInvocationID.x, sub = lane & 7u;
+    uint row = gl_WorkGroupID.x * 4u + (lane >> 3), dv = p.dv, h = p.h, ch = p.ch;
+    uint hd = row / dv, j = row % dv;
+    float st[EPL], q[EPL], k0[EPL], k1[EPL], k2[EPL];
+    [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = p.state.v[row * DK + sub + 8u * m];
+    for (uint t = 0; t < p.nt; t++) {
+        uint tb = t * ch;
+        [[unroll]] for (uint m = 0; m < EPL; m++) {
+            uint i = hd * DK + sub + 8u * m;
+            q[m] = p.mixed.v[tb + i];
+            k0[m] = p.mixed.v[tb + h * DK + i];
+            k1[m] = p.mixed.v[tb + 2u * h * DK + i];
+            k2[m] = p.mixed.v[tb + 3u * h * DK + i];
+        }
+        float g = softplus(p.al.v[t * h + hd] + p.dtb.v[hd]) * p.a.v[hd];
+        if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
+        float e = expf_(g);
+        uint vb = tb + 4u * h * DK + hd * dv + j;
+        float v0 = p.mixed.v[vb], v1 = p.mixed.v[vb + h * dv], v2 = p.mixed.v[vb + 2u * h * dv];
+        float b0 = sigmoid(p.be.v[(t * 3u) * h + hd]), b1 = sigmoid(p.be.v[(t * 3u + 1u) * h + hd]), b2 = sigmoid(p.be.v[(t * 3u + 2u) * h + hd]);
+        float d = 0.0;
+        [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] *= e; d += st[m] * k0[m]; }
+        float delta = (v0 - lsum(d)) * b0;
+        d = 0.0;
+        [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k0[m]; d += st[m] * k1[m]; }
+        delta = (v1 - lsum(d)) * b1;
+        d = 0.0;
+        [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k1[m]; d += st[m] * k2[m]; }
+        delta = (v2 - lsum(d)) * b2;
+        d = 0.0;
+        [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k2[m]; d += st[m] * q[m]; }
+        float res = lsum(d) * p.scale;
+        res *= silu(p.gt.v[(t * h + hd) * dv + j]);
+        if (sub == 0u) p.o.v[(t * h + hd) * dv + j] = res;
+    }
+    [[unroll]] for (uint m = 0; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
+}
