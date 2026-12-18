@@ -81,21 +81,41 @@ fn known_merges(vocab: &HashMap<String, u32>, merges: Vec<(String, String)>) -> 
     kept
 }
 
+/// Pre-tokenizer split regexes supported for `tokenizer.ggml.model = "gpt2"`.
+fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
+    Some(match pre {
+        "qwen35" | "qwen4" => &[QWEN35_RE],
+        "qwen2" => &[QWEN2_RE],
+        "joyai-llm" | "hy_v4" => &JOYAI_RE,
+        "flint" => &FLINT_RE,
+        "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
+        "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
+        "inkling2" | "gigachat4" => &[GPT4O_RE],
+        "raon" => &[RAON_RE],
+        _ => return None,
+    })
+}
+
 impl Tokenizer {
+    /// Whether `g`'s tokenizer metadata (`tokenizer.ggml.model` and `tokenizer.ggml.pre`), when present,
+    /// is supported by `from_gguf`. Omitted keys remain allowed for minimal header-only test fixtures.
+    pub fn supports_gguf(g: &Gguf) -> bool {
+        let Some(val) = g.meta.get("tokenizer.ggml.model") else { return true };
+        let Some(model) = val.as_str() else { return false };
+        if model == "gemma4" { return true; }
+        if model != "gpt2" { return false; }
+        match g.meta.get("tokenizer.ggml.pre") {
+            None => true,
+            Some(pre) => pre.as_str().is_some_and(|p| pre_regexes(p).is_some()),
+        }
+    }
+
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
-        let res: &[&str] = match pre {
-            "qwen35" | "qwen4" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
-            "flint" => &FLINT_RE,
-            "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
-            "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
-            "inkling2" | "gigachat4" => &[GPT4O_RE],
-            "raon" => &[RAON_RE],
-            _ => bail!("unsupported pre-tokenizer '{pre}'"),
-        };
+        let res = pre_regexes(pre).with_context(|| format!("unsupported pre-tokenizer '{pre}'"))?;
         let strs = |k: &str| -> anyhow::Result<Vec<String>> {
             g.get(k)?.as_arr().with_context(|| format!("{k}: not an array"))?
                 .iter().map(|v| v.as_str().map(str::to_string).with_context(|| format!("{k}: not a string"))).collect()
