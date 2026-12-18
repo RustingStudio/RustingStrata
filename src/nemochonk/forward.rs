@@ -588,7 +588,7 @@ impl<'a> NemoModel<'a> {
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
             eprintln!("  gdp proj {:.0} tail {:.0} wo {:.0} ms", PROJ_NS.swap(0, Relaxed) as f64 / 1e6, TAIL_NS.swap(0, Relaxed) as f64 / 1e6, WO_NS.swap(0, Relaxed) as f64 / 1e6);
-            eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms", R2_NS.swap(0, Relaxed) as f64 / 1e6, M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6);
+            eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, cpu experts {:.0} ms, join {:.0} ms", R2_NS.swap(0, Relaxed) as f64 / 1e6, M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, JOIN_NS.swap(0, Relaxed) as f64 / 1e6);
             { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             eprintln!("  recurrent cores {:.1} ms, attention {:.1} ms, experts in VRAM {} of {}, admitted {}", CORE_NS.swap(0, Relaxed) as f64 / 1e6, ATT_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
         }
@@ -895,55 +895,110 @@ impl<'a> NemoModel<'a> {
         let resident = exs.iter().filter(|x| x.2.gpu != Some(crate::deepseek::mat::dev::STAGED)).count();
         HITS[0].fetch_add(resident as u64, std::sync::atomic::Ordering::Relaxed);
         HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let budget = 192usize << 20;
-        let mut sums = vec![vec![0f32; nl]; nt];
-        let mut i = 0;
-        while i < exs.len() {
-            let (mut j, mut bytes) = (i, 0usize);
-            while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
-                if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
-                j += 1;
+        if std::env::var_os("STRATA_DS_PROF").is_some() {
+            const NB: usize = 6;
+            let edges = [1usize, 5, 9, 17, 33, usize::MAX];
+            let mut cnt = [0usize; NB];
+            let mut bts = [0usize; NB];
+            let mut tot = 0usize;
+            for x in &exs {
+                if x.2.gpu != Some(crate::deepseek::mat::dev::STAGED) { continue; }
+                let n = x.1.len();
+                let b = edges.iter().position(|&e| n < e).unwrap_or(NB - 1);
+                cnt[b] += 1;
+                bts[b] += x.2.data.len() + x.3.data.len();
+                tot += x.2.data.len() + x.3.data.len();
             }
-            let g = &exs[i..j];
-            let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
-            let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
-            let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-            let t_r2 = std::time::Instant::now();
-            let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
-            R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            match got {
-                Some(y) => {
-                    if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
-                        // The same group on the CPU, to compare the GPU kernel with.
-                        let mut want = vec![0f32; nt * nl];
-                        for x in g {
+            let names = ["1", "2..4", "5..8", "9..16", "17..32", "33+"];
+            let line: Vec<String> = (0..NB).map(|i| format!("{}: {} ({:.1}%)", names[i], cnt[i], if tot > 0 { 100.0 * bts[i] as f64 / tot as f64 } else { 0.0 })).collect();
+            eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
+        }
+        // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
+        let cpumin: usize = std::env::var("STRATA_NEMO_CPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+        let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
+        let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
+            exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
+        let budget = 192usize << 20;
+        let sums_gpu = || {
+            let mut sums = vec![vec![0f32; nl]; nt];
+            let exs = &gpu_exs;
+            let mut i = 0;
+            while i < exs.len() {
+                let (mut j, mut bytes) = (i, 0usize);
+                while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
+                    if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
+                    j += 1;
+                }
+                let g = &exs[i..j];
+                let ups: Vec<Mat> = g.iter().map(|x| x.2).collect();
+                let downs: Vec<Mat> = g.iter().map(|x| x.3).collect();
+                let pairs: Vec<Vec<(usize, usize, f32)>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
+                let t_r2 = std::time::Instant::now();
+                let got = crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP);
+                R2_NS.fetch_add(t_r2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                match got {
+                    Some(y) => {
+                        if std::env::var_os("STRATA_NEMO_CHECK").is_some() {
+                            // The same group on the CPU, to compare the GPU kernel with.
+                            let mut want = vec![0f32; nt * nl];
+                            for x in g {
+                                let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                                let mut h = matvec_rows(&up, &xs);
+                                h.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                                let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
+                                for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
+                            }
+                            let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
+                            let den: f32 = want.iter().map(|a| a * a).sum();
+                            eprintln!("CHECK group of {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
+                        }
+                        for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
+                    }
+                    None => {
+                        let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
                             let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
                             let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
-                            let mut h = matvec_rows(&up, &xs);
-                            h.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                            let o = matvec_rows(&down, &h.chunks_exact(up.rows).collect::<Vec<_>>());
-                            for (&(t, kk), d) in x.1.iter().zip(o.chunks_exact(nl)) { for (a, b) in want[t * nl..(t + 1) * nl].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
+                            let mut y = matvec_rows(&up, &xs);
+                            y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                            matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+                        }).collect();
+                        for (x, dy) in g.iter().zip(&outs) {
+                            for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
                         }
-                        let num: f32 = want.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
-                        let den: f32 = want.iter().map(|a| a * a).sum();
-                        eprintln!("CHECK group of {} experts: relu2_chunk vs CPU rel err {:.3e}", g.len(), (num / den).sqrt());
-                    }
-                    for (s, y) in sums.iter_mut().zip(y.chunks_exact(nl)) { for (a, b) in s.iter_mut().zip(y) { *a += b; } }
-                }
-                None => {
-                    let outs: Vec<Vec<f32>> = g.par_iter().map(|x| {
-                        let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
-                        let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
-                        let mut y = matvec_rows(&up, &xs);
-                        y.iter_mut().for_each(|v| *v = relu_sqr(*v));
-                        matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
-                    }).collect();
-                    for (x, dy) in g.iter().zip(&outs) {
-                        for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) { for (a, b) in sums[t].iter_mut().zip(d) { *a += sels[t][kk].1 * b; } }
                     }
                 }
+                i = j;
             }
-            i = j;
+            sums
+        };
+        let cpu_outs = || -> Vec<Vec<f32>> {
+            let t = std::time::Instant::now();
+            let r: Vec<Vec<f32>> = cpu_exs.par_iter().map(|x| {
+                let xs: Vec<&[f32]> = x.1.iter().map(|&(t, _)| &lat[t * nl..(t + 1) * nl]).collect();
+                let (up, down) = (up_exps.expert_host(x.0, ne), down_exps.expert_host(x.0, ne));
+                let mut y = matvec_rows(&up, &xs);
+                y.iter_mut().for_each(|v| *v = relu_sqr(*v));
+                matvec_rows(&down, &y.chunks_exact(up.rows).collect::<Vec<_>>())
+            }).collect();
+            CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            r
+        };
+        let t_join = std::time::Instant::now();
+        // The GPU loop stays on this thread (its staging memcpy is the bottleneck and ran 10% slower on a pool worker);
+        // the CPU experts run on the pool from a helper thread.
+        let (mut sums, cpu_outs) = std::thread::scope(|sc| {
+            let h = sc.spawn(cpu_outs);
+            let sums = sums_gpu();
+            (sums, h.join().expect("nemochonk: CPU experts"))
+        });
+        JOIN_NS.fetch_add(t_join.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // The CPU experts' contributions are added after the GPU groups.
+        for (x, dy) in cpu_exs.iter().zip(&cpu_outs) {
+            for (&(t, kk), d) in x.1.iter().zip(dy.chunks_exact(nl)) {
+                let w = sels[t][kk].1;
+                for (a, b) in sums[t].iter_mut().zip(d) { *a += w * b; }
+            }
         }
         let shared = matvec_rows(down_sh, &sh_act.chunks_exact(down_sh.cols).collect::<Vec<_>>());
         (sums, shared)
