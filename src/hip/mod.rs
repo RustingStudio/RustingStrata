@@ -1207,10 +1207,11 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 
 /// The kernel names to load: `cuda::kernel_names_with(false, true)` has the int8 GEMM (`gemmi_*`/`gemmis_*`), which
 /// this backend runs on the RDNA int8 dot (compat.h's `dp4a`) and load as the TU11x dp4a path does (no `gemmd_*`),
-/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
+/// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`: the Inkling 2, QSA and NemoChonk ones.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch"].map(String::from));
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
+              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     v
 }
 
@@ -1816,6 +1817,70 @@ impl Backend for Gpu {
 
     fn softcap(&self, x: u64, n: usize, cap: f32) -> anyhow::Result<()> {
         launch!(self, "softcap", Self::grid(n), x, n as i32, cap);
+        Ok(())
+    }
+
+    // ---- NemoChonk (the HIP kernels in kernels.cu, the same shapes as the Vulkan shaders) ----
+
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        launch!(self, "relu_sqr", Self::grid(n), x, n as i32, lim);
+        Ok(())
+    }
+
+    fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_read", cfg((1, 1), 256, 0), x, w, norm, o, n as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_write", Self::grid(n), x, mix, wr, u, n as i32);
+        Ok(())
+    }
+
+    fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
+        launch!(self, "nemo_kv", cfg((1, 1), 256, 0), k, v, ik, nw, nb, kc, vc, ic, pos as i32, hd as i32, id as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        launch!(self, "nemo_attn", cfg((nh as u32, 1), 256, 0), q, kc, vc, o, n as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        launch!(self, "nemo_attn_chunk", cfg((nh as u32, nt as u32), 256, 0), q, kc, vc, o, p0 as i32, nh as i32, hd as i32, scale);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
+        launch!(self, "nemo_gdp", cfg((h as u32, 1), 64, 0), mixed, al, be, gt, dtb, a, norm, s, o,
+                h as i32, dk as i32, dv as i32, r as i32, scale, eps, dmin.unwrap_or(0.0), dmin.is_some() as i32);
+        Ok(())
+    }
+
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_chunk", cfg((ch.div_ceil(128) as u32, nt as u32), 128, 0), qkv, st, w, y, ch as i32, nt as i32, nn as i32, 0i32);
+        Ok(())
+    }
+
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "nemo_conv_chunk", cfg((ch.div_ceil(128) as u32, 1), 128, 0), qkv, st, 0u64, 0u64, ch as i32, nt as i32, 0i32, 1i32);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
+        launch!(self, "nemo_gdp_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+                h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or(0.0), dmin.is_some() as i32);
+        launch!(self, "nemo_gdp_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
         Ok(())
     }
 
