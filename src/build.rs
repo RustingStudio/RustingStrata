@@ -1,8 +1,6 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=.git/HEAD");
-
     let commit = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
