@@ -277,3 +277,52 @@ fn nemo_sparse_keys_and_attention_match_host() {
         }
     }
 }
+
+/// `nemo_gdp` (one token) with a value width under the 64 invocations of a head: the extra invocations must not touch
+/// the next head's rows, the RMS norm or the memory after `o` and the state.
+#[test]
+fn nemo_gdp_narrow_value_width_matches_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
+    let (h, dk, dv, r, eps) = (3usize, 128usize, 32usize, 3usize, 1e-5f32);
+    let mut s = 33;
+    let mixed = rand(h * (dk + r * (dk + dv)), &mut s, 2.0);
+    let (al, be, gt) = (rand(h, &mut s, 1.0), rand(r * h, &mut s, 2.0), rand(h * dv, &mut s, 2.0));
+    let (a, dtb, norm) = (rand(h, &mut s, 1.0).iter().map(|x| -x.abs() - 0.1).collect::<Vec<_>>(), rand(h, &mut s, 0.5), rand(h * dv, &mut s, 1.0));
+    let st0 = rand(h * dv * dk, &mut s, 0.5);
+    let pad = 64usize; // sentinel floats after the state and the output
+    let mut st_in = st0.clone(); st_in.extend(vec![7.0f32; pad]);
+    let o_in = vec![7.0f32; h * dv + pad];
+    let (mb, alb, beb, gtb, ab, dtbb, nb) = (common::up(g, &mixed), common::up(g, &al), common::up(g, &be), common::up(g, &gt), common::up(g, &a), common::up(g, &dtb), common::up(g, &norm));
+    let (sb, ob) = (common::up(g, &st_in), common::up(g, &o_in));
+    g.nemo_gdp(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, None).unwrap();
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    let sigm = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let (mut hs, mut want) = (st0.clone(), vec![0f32; h * dv]);
+    for hd in 0..h {
+        let l2 = |at: usize| { let v = &mixed[at..at + dk]; let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt(); v.iter().map(|x| x * inv).collect::<Vec<f32>>() };
+        let q = l2(hd * dk);
+        let ks: Vec<Vec<f32>> = (0..r).map(|step| l2(h * dk + step * h * dk + hd * dk)).collect();
+        let e = { let x = al[hd] + dtb[hd]; (if x > 20.0 { x } else { x.exp().ln_1p() } * a[hd]).exp() };
+        let mut res = vec![0f32; dv];
+        for j in 0..dv {
+            let row = &mut hs[(hd * dv + j) * dk..][..dk];
+            for x in row.iter_mut() { *x *= e; }
+            for step in 0..r {
+                let vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
+                let delta = (vv - row.iter().zip(&ks[step]).map(|(x, y)| x * y).sum::<f32>()) * sigm(be[step * h + hd]);
+                for (x, kk) in row.iter_mut().zip(&ks[step]) { *x += delta * kk; }
+            }
+            res[j] = row.iter().zip(&q).map(|(x, y)| x * y).sum::<f32>() / (dk as f32).sqrt() * silu(gt[hd * dv + j]);
+        }
+        let ms = res.iter().map(|x| x * x).sum::<f32>() / dv as f32;
+        for j in 0..dv { want[hd * dv + j] = res[j] / (ms + eps).sqrt() * norm[hd * dv + j]; }
+    }
+    let (got_o, got_s): (Vec<f32>, Vec<f32>) = (common::down(g, &ob), common::down(g, &sb));
+    assert!(rel(&got_o[..h * dv], &want) < 1e-4, "{bk}: output rel err {:e}", rel(&got_o[..h * dv], &want));
+    assert!(rel(&got_s[..h * dv * dk], &hs) < 1e-4, "{bk}: state rel err {:e}", rel(&got_s[..h * dv * dk], &hs));
+    assert!(got_o[h * dv..].iter().all(|&x| x == 7.0), "{bk}: wrote past the output");
+    assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
+    }
+}

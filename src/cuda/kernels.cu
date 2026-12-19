@@ -506,6 +506,9 @@ __device__ __forceinline__ float ue4m3(u32 x) {
     u32 e = (x >> 3) & 15, m = x & 7;
     return x == 0x7F ? 0.0f : e ? __uint_as_float((e + 119) << 23 | m << 20) : (float)m * 0x1p-10f;
 }
+// E8M0 scale halved for the doubled E2M1 table (quant::mxfp4_scale): 2^(e - 128), with e 0 and 1 as the f32
+// subnormals 2^-128 and 2^-127.
+__device__ __forceinline__ float mxfp4_scale(u32 e) { return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23); }
 // 8 bytes at 2-aligned p from the three 4-byte words that cover them, shifted when p is not 4-aligned (so the 2
 // bytes after p + 8 must be readable). No branch, so the loads of unrolled superblocks can be issued together.
 __device__ __forceinline__ uint2 ld8a2(const u8* p) {
@@ -827,6 +830,25 @@ template <> struct QI<40> {  // NVFP4, 4 blocks of 36: 4 UE4M3 scales (one per 1
 template <> __device__ __forceinline__ void deq8<40>(const u8* b, int sub, float* o) {
     int lo, hi; float d, m;
     QI<40>::get(b, sub, lo, hi, d, m);
+    for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
+}
+template <> struct QI<39> {  // MXFP4, 8 blocks of 17: an E8M0 scale, then 16 code bytes; byte 1 + j holds values j and 16 + j
+    static constexpr bool MIN = false;
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        // Blocks start at any byte, so the codes are read bytewise.
+        const u8* p = b + 17 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        d = mxfp4_scale(p[0]);
+        const u8* q = p + 1 + (r & 15);
+        u32 sh = r < 16 ? 0 : 4;
+        u32 a = (u32)q[0] | (u32)q[1] << 8 | (u32)q[2] << 16 | (u32)q[3] << 24;
+        u32 c = (u32)q[4] | (u32)q[5] << 8 | (u32)q[6] << 16 | (u32)q[7] << 24;
+        lo = lut16h(a, sh, FP4_T); hi = lut16h(c, sh, FP4_T);
+    }
+};
+template <> __device__ __forceinline__ void deq8<39>(const u8* b, int sub, float* o) {
+    int lo, hi; float d, m;
+    QI<39>::get(b, sub, lo, hi, d, m);
     for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
 }
 template <> struct QI<20> {  // IQ4_NL, 8 blocks of 18 (2-byte aligned: ld16 only)
@@ -1253,9 +1275,14 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #endif
 
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
+#if STRATA_HIP
+#define ITYPES_EXTRA(X) X(39, mxfp4, 136)
+#else
+#define ITYPES_EXTRA(X)
+#endif
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) ITYPES_EXTRA(X)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \
@@ -2044,7 +2071,7 @@ __device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u
 }
 #endif  // __CUDA_ARCH__ >= 800
 // Weight types whose scale (and min) is constant over 32 weights: one 32-deep mma per scale.
-template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23; }
+template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 || T == 39; }
 // Volta (sm_70) has no cp.async (sm_80+). There the copy is a synchronous typed load/store by the same thread,
 // which is also why the "wait" sites need no thread barrier (see the audit at attn_decode_t / attn_prefill_t).
 // Zero fill: with `ok == false` the source is not read at all (cp.async's size operand 0 contract) and `dst`
@@ -9650,10 +9677,12 @@ extern "C" __global__ void nemo_gdp(const float* mixed, const float* al, const f
     float g = softplus(al[hd] + dtb[hd]) * a[hd];
     if (has_min) g = fminf(fmaxf(g, dmin), 0.0f);
     float e = expf(g);
-    size_t row = ((size_t)hd * dv + j) * dk;
+    // dv < 64: threads j >= dv own no state row; they only join the block sums with zero.
+    bool on = j < dv;
+    size_t row = ((size_t)hd * dv + (on ? j : 0)) * dk;
     float st[128];
-    for (int i = 0; i < dk; i++) st[i] = state[row + i] * e;
-    for (int step = 0; step < r; step++) {
+    if (on) for (int i = 0; i < dk; i++) st[i] = state[row + i] * e;
+    for (int step = 0; step < r && on; step++) {
         float d = 0.0f;
         for (int i = 0; i < dk; i++) d += st[i] * ks[step][i];
         float vv = mixed[h * dk * (1 + r) + step * h * dv + hd * dv + j];
@@ -9661,12 +9690,12 @@ extern "C" __global__ void nemo_gdp(const float* mixed, const float* al, const f
         for (int i = 0; i < dk; i++) st[i] += delta * ks[step][i];
     }
     float res = 0.0f;
-    for (int i = 0; i < dk; i++) { res += st[i] * qs[i]; state[row + i] = st[i]; }
+    if (on) for (int i = 0; i < dk; i++) { res += st[i] * qs[i]; state[row + i] = st[i]; }
     res *= scale;
     // Gate first, then the RMS norm over the head's value width and its weight.
-    res *= silu(gt[hd * dv + j]);
+    if (on) res *= silu(gt[hd * dv + j]);
     float ms = block_sum(res * res) / (float)dv;
-    o[hd * dv + j] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
+    if (on) o[hd * dv + j] = res * (1.0f / sqrtf(ms + eps)) * norm[hd * dv + j];
 }
 
 // NemoChonk recurrent layer, a chunk of nt tokens, step 1: the causal conv (4 taps) and SiLU over [3 state rows, the
