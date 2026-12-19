@@ -2117,6 +2117,10 @@ mod tests {
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
+        write_tiny_mtp_gguf_with_inject(tag, hc_n, true)
+    }
+
+    fn write_tiny_mtp_gguf_with_inject(tag: &str, hc_n: usize, with_block_inject: bool) -> TempFile {
         let mut kvs = Vec::new();
         let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -2160,7 +2164,7 @@ mod tests {
             let d = (hc_n * 64) as u64;
             add(&format!("{p}norm.weight"), &[d]);
             // Per-layer blocks carry the fused down+inject tensor (PR #472 requires the injection weights).
-            if p.contains(".hc_attn_") || p.contains(".hc_ffn_") {
+            if with_block_inject && (p.contains(".hc_attn_") || p.contains(".hc_ffn_")) {
                 add(&format!("{p}down_inject.weight"), &[d, 16 + hc_n as u64]);
             } else {
                 add(&format!("{p}down.weight"), &[d, 16]);
@@ -2692,5 +2696,17 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+    #[test]
+    fn hc_block_without_inject_weight_is_rejected() {
+        let path = write_tiny_mtp_gguf_with_inject("hc_missing_inject", 2, false);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let err = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).err().unwrap();
+        assert!(
+            err.to_string().contains("hc_attn_inject.weight"),
+            "unexpected error: {err}"
+        );
     }
 }
