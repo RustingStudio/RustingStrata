@@ -1,0 +1,42 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+
+// Second dispatch of ink_attn_verify: merges split partials with virtual sink (logit 0, val 0), applies sigmoid(gate),
+// and optionally fuses quant_xq into `xq` so the following wo GEMV skips a separate quant_xq dispatch.
+// Grid: [nh, nt, 1].
+layout(push_constant) uniform P { F32 sc; F32 gate; F32 o; U8 xq; uint splits; uint hd; uint nh; uint nt; } p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint w = p.hd + 2u;
+    uint b = (t * p.nh + h) * p.splits * w;
+    bool has_gate = uint64_t(p.gate) != 0ul;
+    float mx = has_gate ? 0.0 : -3.0e38;
+    for (uint j = 0u; j < p.splits; j++) {
+        if (p.sc.v[b + j * w + 1u] > 0.0) mx = max(mx, p.sc.v[b + j * w]);
+    }
+    float z = has_gate ? expf_(-mx) : 0.0, acc = 0.0;
+    for (uint j = 0u; j < p.splits; j++) {
+        float lj = p.sc.v[b + j * w + 1u];
+        if (lj > 0.0) {
+            float e = expf_(p.sc.v[b + j * w] - mx);
+            z += lj * e;
+            if (tid < p.hd) acc += p.sc.v[b + j * w + 2u + tid] * e;
+        }
+    }
+    if (tid < p.hd) {
+        uint tot_w = p.nh * p.hd;
+        uint idx = t * tot_w + h * p.hd + tid;
+        float v = fdiv(acc, z);
+        if (has_gate) v *= sigmoid(p.gate.v[idx]);
+        p.o.v[idx] = v;
+        if (uint64_t(p.xq) != 0ul) {
+            float amx = warp_max(abs(v)), id = amx > 0.0 ? rcp_d(127.0, amx) : 0.0;
+            p.xq.v[idx] = uint8_t(int(roundEven(v * id)) & 255);
+            if ((tid & 31u) == 0u) F32(uint64_t(p.xq) + uint64_t(p.nt * tot_w)).v[idx / 32u] = rcp_d(amx, 127.0);
+        }
+    }
+}

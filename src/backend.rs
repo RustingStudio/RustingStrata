@@ -49,6 +49,7 @@ impl GpuTensor {
     pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
+    pub fn buf(&self) -> &Buf { &self._buf }
 }
 
 /// Values copied to and from device memory as raw bytes.
@@ -231,6 +232,8 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// Dump and reset per-kernel GPU profiling timestamps if enabled (`STRATA_VK_PROF=1`).
+    fn dump_prof(&self) {}
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
@@ -395,6 +398,12 @@ pub trait Backend: Send {
     /// bytes. `pair` = (w2, y2) also computes the same product for the matrices at byte offset w2 into the output at
     /// byte offset y2. `xq` (not 0): x pre-quantized by `quant_xq` (k / xg rows), read in place of x.
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()>;
+    /// `moe_gemv` with an explicit upper bound `max_dup` on how many slots in `0..k` can share the same expert ID.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_dup(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
+        let _ = max_dup;
+        self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq)
+    }
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
     /// whose blocks wait on the link and would otherwise hold SMs the VRAM GEMVs beside them need.
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
@@ -626,6 +635,69 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: Inkling 2 prefill attention not implemented", self.name())
     }
+    /// Graph-capturable `ink_attn_prefill`: reads `pos` from device `i32` pointer `pos_ptr`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_attn_prefill_pos(
+        &self, _q: u64, _r: u64, _sink: u64, _gate: u64, _kc: u64, _vc: u64, _kc_new: u64, _vc_new: u64, _bias: u64, _out: u64,
+        _pos_ptr: u64, _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize, _ring: usize, _win: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Inkling 2 graphable prefill attention not implemented", self.name())
+    }
+    /// Whether Inkling 2 GPU DSpark kernels (`dspark_mix_norm`, `dspark_markov`) are available on this backend.
+    fn has_dspark_gpu(&self) -> bool { false }
+    /// Fuse 4 target hidden states `[4][nt][n]` into `n_layer` normed+quantized draft layer inputs + 1 committed ctx row.
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_mix_norm(
+        &self, _feats: u64, _fuse_sm: u64, _norms: u64, _out_layers: u64, _xq_layers: u64, _ctx_cache: u64,
+        _nt: usize, _keep: usize, _n: usize, _n_layer: usize, _pos0: usize, _xq_layer_stride: usize, _eps: f32,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: dspark_mix_norm not implemented", self.name())
+    }
+    /// Inkling 2 DSpark chained Markov RNN head glue op (mode 0 build_joint_in, 1 gru_update, 2 add2_logits).
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_markov(
+        &self, _w1: u64, _state: u64, _hidden: u64, _ctx_cache: u64, _joint_in: u64, _joint: u64, _bias: u64,
+        _latent: u64, _drafts: u64, _pos_anchor: u64, _r: usize, _n: usize, _step: usize, _nv: usize, _vrows: usize,
+        _mode: u32, _w1_ty: u32,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: dspark_markov not implemented", self.name())
+    }
+    /// Wave32 Split-K + GQA + Multi-Token Inkling 2 verify attention with fused `att_xq` output quantization.
+    /// Returns `Ok(Some(att_xq_used))` if handled, `Ok(None)` to fall back to `ink_attn_prefill_pos`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_attn_verify(
+        &self, _q: u64, _r: u64, _sink: u64, _gate: u64, _kc: u64, _vc: u64, _kc_new: u64, _vc_new: u64,
+        _bias: u64, _sc: u64, _out: u64, _att_xq: u64, _pos_ptr: u64, _pos: usize, _nt: usize,
+        _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize, _ring: usize, _win: usize, _splits: usize,
+    ) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Single-dispatch fused short causal convolution over `nt` tokens with optional MoE sum (`ne > 0`),
+    /// rollback `conv_log`, and residual `add_res`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_conv_fused(
+        &self, _cur: u64, _wts: u64, _w: u64, _taps: u64, _hist: u64, _conv_log: u64, _o: u64, _add_res: u64,
+        _n: usize, _nc: usize, _per: usize, _nt: usize, _ne: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: ink_conv_fused not implemented", self.name())
+    }
+    /// Single-dispatch Inkling 2 verify hist backup (`mode = 0`) and hist rollback + SWA KV commit (`mode = 1`).
+    #[allow(clippy::too_many_arguments)]
+    fn ink_commit_verify(
+        &self, _ptrs: u64, _hist_bak: u64, _conv_log: u64, _swa_kc_log: u64, _swa_vc_log: u64,
+        _n_slot: usize, _kw: usize, _n: usize, _hm: usize, _verify_max: usize,
+        _pos0: usize, _keep: usize, _nt: usize, _n_swa: usize, _rk: usize, _rv: usize, _mode: u32,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Fused depth mix + RMSNorm + optional `quant_x`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_mix_norm_q(
+        &self, _blocks: u64, _nb: usize, _cur: u64, _q: u64, _nw: u64, _o: u64, _xq: u64,
+        _n: usize, _nt: usize, _n_in: usize, _n_w: usize, _n_n: usize, _xq_stride_bytes: usize, _eps: f32,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: ink_mix_norm_q not implemented", self.name())
+    }
     /// `acc[c] = (cpu ? cpu[c] : 0) + sum over e < ne of wts[e] * d[e * n + c]`.
     fn ink_ffn_sum(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, cpu: u64) -> anyhow::Result<()> {
         self.ink_ffn_sum_n(acc, d, wts, ne, n, 1, cpu)
@@ -673,6 +745,29 @@ pub trait Backend: Send {
         anyhow::bail!("{}: no Inkling 2 expert pool kernels", self.name())
     }
     fn ink_route(&self, _logits: u64, _bias: u64, _ids: u64, _wts: u64, _gu_sc: u64, _dn_sc: u64, _gsc_out: u64, _n_expert: usize, _k: usize, _exp_scale: f32, _rows: usize) -> anyhow::Result<()> { anyhow::bail!("{}: Inkling 2 router not implemented", self.name()) }
+    /// Fused Inkling 2 MoE FFN (`ink_route` + `gate_up` + `situ_q` + `down`): backends may compact unique experts and
+    /// launch `gate_up` and `down` via indirect dispatch so zero duplicate expert workgroups run.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_moe_ffn(
+        &self,
+        rlogits: u64, bias: u64, ids: u64, wts: u64, gu_sc: u64, dn_sc: u64, gsc_out: u64,
+        n_expert: usize, k: usize, exp_scale: f32, nt: usize,
+        gu_ty: GgmlType, gu_rows: usize, gu_cols: usize, gu_w: u64, gu_stride: usize,
+        dn_ty: GgmlType, dn_rows: usize, dn_cols: usize, dn_w: u64, dn_stride: usize,
+        hn: u64, n: usize, xh: u64, y: u64, xq: u64, d: u64,
+        nf: usize, beta: f32, lin_beta: f32,
+    ) -> anyhow::Result<()> {
+        let np = nt * k;
+        self.ink_route(rlogits, bias, ids, wts, gu_sc, dn_sc, gsc_out, n_expert, k, exp_scale, nt)?;
+        self.moe_gemv(gu_ty, gu_rows, gu_cols, gu_w, gu_stride, ids, np, hn, n, k, y, None, xh)?;
+        if dn_ty.float_x() || nf % 32 != 0 {
+            self.situ(y, nf, np, gsc_out, beta, lin_beta)?;
+            self.moe_gemv_dup(dn_ty, dn_rows, dn_cols, dn_w, dn_stride, ids, np, y, 2 * nf, 1, d, None, 0, nt)
+        } else {
+            self.situ_q(y, nf, np, gsc_out, beta, lin_beta, xq)?;
+            self.moe_gemv_dup(dn_ty, dn_rows, dn_cols, dn_w, dn_stride, ids, np, y, 2 * nf, 1, d, None, xq, nt)
+        }
+    }
     /// Rotated files (`config::Hadamard`): each of `rows` rows of n floats at `x` (times silu(x) * u first when `u` is
     /// not 0) becomes H (s x) per `block` values, written to `out`. `s`: the row's n signs as floats. With `perm` (n u32
     /// indices, not 0) value c of a row is x[perm[c]] of that row and `out` must not be `x`; otherwise `out` may be `x`.
@@ -854,6 +949,12 @@ pub trait Backend: Send {
         anyhow::ensure!(sel == 0, "{}: QSA sparse attention not implemented", self.name());
         self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, sink, win)?;
         Ok(0)
+    }
+    /// Non-causal multi-token GQA attention + fused `quant_xq` for DSpark (`bs <= 8`, `hd == 128`, `G = nh / nkv`).
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_attn_q(&self, q: u64, kc: u64, vc: u64, out: u64, scratch: u64, step_full: u64,
+        nh: usize, nkv: usize, hd: usize, scale: f32, bs: usize, xq: u64, win: usize, _splits: usize) -> anyhow::Result<u64> {
+        self.attn_decode_q(q, kc, vc, 0, out, scratch, step_full, nh, nkv, hd, scale, i32::MAX, bs, xq, 0, 0, 0, win)
     }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }

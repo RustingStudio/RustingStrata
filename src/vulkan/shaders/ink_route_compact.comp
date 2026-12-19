@@ -1,0 +1,155 @@
+#version 460
+// Fused Inkling 2 router + unique-expert compactor + indirect dispatch emitter for nt <= 4, k <= 8 (np <= 32).
+// Fast unrolled scalar-register path for n == 128 (zero dynamic array spills) + Wave32 hardware subgroupMax/Min.
+layout(local_size_x = 128) in;
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(push_constant) uniform P {
+    F32 logits;
+    F32 bias;
+    I32 ids;
+    F32 wts;
+    F32 gu_sc;
+    F32 dn_sc;
+    F32 gsc_out;
+    I32 uniq_ids;
+    U32 uniq_masks;
+    U32 ind_args;
+    uint n;
+    uint k;
+    float exp_scale;
+    uint nt;
+    uint gu_gx;
+    uint dn_gx;
+} p;
+
+uint f2key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+shared int s_ids[32];
+
+const uint R = 16;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = tid >> 5u;
+    uint lane = LANE;
+    uint base = W64 ? (gl_SubgroupInvocationID & ~31u) : 0u;
+    if (row < p.nt) {
+        bool has_b = uint64_t(p.bias) != 0ul;
+        float sum = 0.0, mine = 0.0;
+        int id = 0;
+        if (p.n == 128u) {
+            // Fast 4-register unrolled path for Inkling 2 (n_expert == 128): zero scratch / v_movrels.
+            uint rbase = row * 128u + lane;
+            float p0 = sigmoid(p.logits.v[rbase]);
+            float p1 = sigmoid(p.logits.v[rbase + 32u]);
+            float p2 = sigmoid(p.logits.v[rbase + 64u]);
+            float p3 = sigmoid(p.logits.v[rbase + 96u]);
+            uint k0 = f2key(p0 + (has_b ? p.bias.v[lane] : 0.0));
+            uint k1 = f2key(p1 + (has_b ? p.bias.v[lane + 32u] : 0.0));
+            uint k2 = f2key(p2 + (has_b ? p.bias.v[lane + 64u] : 0.0));
+            uint k3 = f2key(p3 + (has_b ? p.bias.v[lane + 96u] : 0.0));
+            for (uint j = 0u; j < p.k; j++) {
+                uint bk = k0, bi = lane;
+                if (k1 > bk) { bk = k1; bi = lane + 32u; }
+                if (k2 > bk) { bk = k2; bi = lane + 64u; }
+                if (k3 > bk) { bk = k3; bi = lane + 96u; }
+                uint mk = W64 ? warp_max_uint(bk) : subgroupMax(bk);
+                uint cand_i = (bk == mk) ? bi : 0xffffffffu;
+                bi = W64 ? warp_min_uint(cand_i) : subgroupMin(cand_i);
+                uint wlane = bi & 31u, wr = bi >> 5u;
+                float wp = 0.0;
+                if (lane == wlane) {
+                    if (wr == 0u) { wp = p0; k0 = 0u; }
+                    else if (wr == 1u) { wp = p1; k1 = 0u; }
+                    else if (wr == 2u) { wp = p2; k2 = 0u; }
+                    else { wp = p3; k3 = 0u; }
+                }
+                wp = subgroupShuffle(wp, base + wlane);
+                if (lane == j) { id = int(bi); mine = wp; }
+                sum += wp;
+            }
+        } else {
+            uint nr = (p.n + 31u) >> 5u;
+            float p_arr[R];
+            uint k_arr[R];
+            for (uint r = 0u; r < nr; r++) {
+                uint i = lane + 32u * r;
+                if (i < p.n) {
+                    float pr = sigmoid(p.logits.v[row * p.n + i]);
+                    float b = has_b ? p.bias.v[i] : 0.0;
+                    p_arr[r] = pr;
+                    k_arr[r] = f2key(pr + b);
+                } else {
+                    p_arr[r] = 0.0;
+                    k_arr[r] = 0u;
+                }
+            }
+            uint taken = 0u;
+            for (uint j = 0u; j < p.k; j++) {
+                uint bk = 0u, bi = 0xffffffffu;
+                for (uint r = 0u; r < nr; r++) {
+                    uint i = lane + 32u * r;
+                    if (i < p.n && ((taken >> r) & 1u) == 0u) {
+                        uint key = k_arr[r];
+                        if (key > bk) { bk = key; bi = i; }
+                    }
+                }
+                uint mk = W64 ? warp_max_uint(bk) : subgroupMax(bk);
+                uint cand_i = (bk == mk) ? bi : 0xffffffffu;
+                bi = W64 ? warp_min_uint(cand_i) : subgroupMin(cand_i);
+                uint wlane = bi & 31u, wr = bi >> 5u;
+                float wp = 0.0;
+                if (lane == wlane) {
+                    taken |= 1u << wr;
+                    for (uint r = 0u; r < nr; r++) if (r == wr) wp = p_arr[r];
+                }
+                wp = subgroupShuffle(wp, base + wlane);
+                if (lane == j) { id = int(bi); mine = wp; }
+                sum += wp;
+            }
+        }
+        float scale = fdiv(p.exp_scale, sum + 1e-20);
+        if (lane < p.k) {
+            uint slot = row * p.k + lane;
+            p.ids.v[slot] = id;
+            s_ids[slot] = id;
+            float dn = uint64_t(p.dn_sc) != 0ul ? p.dn_sc.v[id] : 1.0;
+            p.wts.v[slot] = mine * scale * dn;
+            if (uint64_t(p.gsc_out) != 0ul) {
+                p.gsc_out.v[slot] = uint64_t(p.gu_sc) != 0ul ? p.gu_sc.v[id] : 1.0;
+            }
+        }
+    }
+    barrier();
+    if (tid < 32u) {
+        uint np = p.nt * p.k;
+        uint mask = 0u;
+        int e = -1;
+        if (tid < np) {
+            e = s_ids[tid];
+            for (uint j = 0u; j < np; j++) {
+                if (s_ids[j] == e) mask |= (1u << j);
+            }
+        }
+        bool is_first = (tid < np) && (e >= 0) && ((mask & ((1u << tid) - 1u)) == 0u);
+        uint first_mask = subgroupBallot(is_first).x;
+        if (is_first) {
+            uint u = uint(bitCount(first_mask & ((1u << tid) - 1u)));
+            p.uniq_ids.v[u] = e;
+            p.uniq_masks.v[u] = mask;
+        }
+        if (tid == 0u) {
+            uint nu = uint(bitCount(first_mask));
+            p.ind_args.v[0] = p.gu_gx;
+            p.ind_args.v[1] = nu;
+            p.ind_args.v[2] = 1u;
+            p.ind_args.v[3] = p.dn_gx;
+            p.ind_args.v[4] = nu;
+            p.ind_args.v[5] = 1u;
+        }
+    }
+}
