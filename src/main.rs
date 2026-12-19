@@ -266,7 +266,7 @@ struct Engine {
     #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
     /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
-    /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Sets `STRATA_KV_HOST`.
+    /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
     kv_host: Option<String>,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
@@ -323,6 +323,18 @@ fn parse_kv_host(s: &str) -> Result<String, String> {
 #[cfg(test)]
 mod kv_host_tests {
     use super::parse_kv_host;
+    #[test]
+    fn kv_host_switches_back_to_the_environment() {
+        use rusting_strata::host_attn::{on_host, set_kv_host};
+        let before = on_host(0);
+        set_kv_host(Some("all"));
+        assert!(on_host(0));
+        set_kv_host(Some("2"));
+        assert!(!on_host(1) && on_host(2));
+        set_kv_host(None);
+        assert_eq!(on_host(0), before);
+    }
+
     #[test]
     fn kv_host_values() {
         assert_eq!(parse_kv_host("all"), Ok("all".into()));
@@ -940,7 +952,7 @@ impl Engine {
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
-        if let Some(v) = &self.kv_host { unsafe { std::env::set_var("STRATA_KV_HOST", v) } }  // read by host_attn::on_host
+        rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {

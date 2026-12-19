@@ -425,8 +425,20 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
     run(unsafe { &*(user as *const HostAttn) });
 }
 
+// The server drains requests before switching models. Keep the current override
+// separate from the process environment so an omitted flag restores the default.
+static KV_HOST: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+pub fn set_kv_host(value: Option<&str>) {
+    *KV_HOST.lock().unwrap() = match value {
+        Some("all") => Some(0),
+        other => other.and_then(|v| v.parse().ok()),
+    };
+}
+
 /// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
 pub fn on_host(il: usize) -> bool {
+    if let Some(first) = *KV_HOST.lock().unwrap() { return il >= first; }
     match std::env::var("STRATA_KV_HOST").ok().as_deref() {
         None | Some("") => false,
         Some("all") => true,
