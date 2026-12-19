@@ -2423,12 +2423,19 @@ enum CalibrateSub {
     },
 }
 
+// Private exit status for a calibration bench child. Preserve the typed GPU error
+// across the process boundary without matching a filename or log message.
+const BENCH_GPU_LOST: i32 = 73;
+
 fn main() {
     no_power_throttling();
     let r = start();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
+        if std::env::var_os("STRATA_CALIB_CHILD").is_some() && serve::gpu_dead(&e) {
+            std::process::exit(BENCH_GPU_LOST);
+        }
         std::process::exit(1);
     }
 }
@@ -3209,7 +3216,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             for (k, (id, path, _)) in list.iter().enumerate() {
                 say!("calibrate {}/{}: {id}", k + 1, list.len());
                 settings.model = path.clone();
-                if let Err(e) = calibrate_v2(&settings) { say!("calibrate {id}: failed: {e:#}"); failed.push(id.as_str()); }
+                if let Err(e) = calibrate_v2(&settings) {
+                    if serve::gpu_dead(&e) { return Err(e); }
+                    say!("calibrate {id}: failed: {e:#}");
+                    failed.push(id.as_str());
+                }
             }
             anyhow::ensure!(failed.is_empty(), "calibration failed for {}", failed.join(", "));
         }
@@ -4539,6 +4550,7 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
 
     let build = |reps: usize| {
         let mut c = Command::new(&exe);
+        c.env("STRATA_CALIB_CHILD", "1");
         c.args(bench_sample_args(s, knobs, pps, reps, &json, prompt.as_deref()));
         // The architectures outside the main engine read their chunk from the environment at prefill time.
         c.env("STRATA_DS_CHUNK", chunk.to_string());
@@ -4547,8 +4559,17 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
         c.env("STRATA_NEMO_CHUNK", chunk.to_string());
         c
     };
-    if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
-    let out = run_capped(build(s.reps), s.timeout, &dir, id + 1)?;
+    let run = |reps, seq| -> anyhow::Result<CappedOutput> {
+        let out = run_capped(build(reps), s.timeout, &dir, seq)?;
+        if out.status.code() == Some(BENCH_GPU_LOST) {
+            let _ = std::fs::remove_file(&json);
+            let why = bench_failure(&format!("{}{}", out.stdout, out.stderr), &out.status.to_string());
+            return Err(anyhow::Error::new(serve::GpuLost).context(format!("calibration stopped after device loss: {why}")));
+        }
+        Ok(out)
+    };
+    if s.warmup > 0 { run(1, id)?; }
+    let out = run(s.reps, id + 1)?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&json);
         anyhow::bail!("bench failed: {}", bench_failure(&format!("{}{}", out.stdout, out.stderr), &out.status.to_string()));
@@ -4610,8 +4631,12 @@ fn measure_fn<'a>(s: &'a CalibSettings, backend: &'a RefCell<String>) -> impl Fn
 
 /// A failed baseline (typically OOM at the default chunk) must not abort the run: the search can still find a
 /// working point. Returning no baseline makes `search` use its neutral fallback for scoring.
-fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, Option<String>) {
-    match r { Ok(v) => (v, None), Err(e) => (vec![], Some(format!("{e:#}").lines().next().unwrap_or("").to_string())) }
+fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> anyhow::Result<(Vec<Measurement>, Option<String>)> {
+    match r {
+        Ok(v) => Ok((v, None)),
+        Err(e) if serve::gpu_dead(&e) => Err(e),
+        Err(e) => Ok((vec![], Some(format!("{e:#}").lines().next().unwrap_or("").to_string()))),
+    }
 }
 
 /// Whether the model has a draft head: an MTP head in the file, a DFlash/EAGLE3 head, or an auxiliary draft.
@@ -4779,9 +4804,9 @@ fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
 /// measured once on the same workloads (all cores too, in the same conditions as the others). Not part of the search:
 /// there the winner is taken as a whole combination, so a thread count riding on a chunk or MTP win would be noise,
 /// and the extra knob would take samples from the three that matter. `candidates` ascend, the last is all cores.
-fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> Option<usize>
+fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> anyhow::Result<Option<usize>>
 where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
-    let all = *candidates.last().filter(|_| candidates.len() > 1)?;
+    let Some(&all) = candidates.last().filter(|_| candidates.len() > 1) else { return Ok(None) };
     let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
     let mut bases = baseline.to_vec();
     while bases.len() < workloads.len() { bases.push(fallback.clone()); }
@@ -4790,7 +4815,11 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
     for &t in candidates.iter().rev() {  // all cores first
         let mut k = winner.clone();
         k.set("threads", t as f64);
-        let ms = match measure(&k, workloads) { Ok(ms) if ms.iter().any(|m| m.valid()) => ms, _ => { say!("threads {t}: no valid measurement"); continue } };
+        let ms = match measure(&k, workloads) {
+            Ok(ms) if ms.iter().any(|m| m.valid()) => ms,
+            Err(e) if serve::gpu_dead(&e) => return Err(e),
+            _ => { say!("threads {t}: no valid measurement"); continue }
+        };
         let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
         say!("threads {t}: score {score:.3}");
         scores.push((t, score));
@@ -4800,7 +4829,7 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
         Some(t) => say!("threads: {t} beats all {all} cores by more than {:.0}%, writing it", (calibrate::MIN_GAIN - 1.0) * 100.0),
         None => say!("threads: no count beats all {all} cores by {:.0}%, leaving it unset", (calibrate::MIN_GAIN - 1.0) * 100.0),
     }
-    picked
+    Ok(picked)
 }
 
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
@@ -5040,7 +5069,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
-    let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads))?;
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
@@ -5083,7 +5112,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
     if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
-        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure) {
+        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure)? {
             result.best.knobs.set("threads", t as f64);
         }
     }
@@ -5144,7 +5173,7 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
-    let (baseline, failed) = baseline_samples(measure(&base, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base, &workloads))?;
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
@@ -8059,12 +8088,25 @@ mod calibrate_cli_tests {
 
     #[test]
     fn a_failing_baseline_does_not_abort_the_search_setup() {
-        let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }]));
+        let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }])).unwrap();
         assert!(ok.is_none());
         assert_eq!(ms.len(), 1);
-        let (ms, failed) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory\nmore")));
+        let (ms, failed) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory\nmore"))).unwrap();
         assert_eq!(failed.as_deref(), Some("out of memory"));
         assert!(ms.is_empty());
+    }
+
+    #[test]
+    fn lost_device_stops_baseline_and_thread_search() {
+        let lost = || anyhow::Error::new(serve::GpuLost).context("bench failed");
+        assert!(baseline_samples(Err(lost())).is_err());
+        let mut calls = 0;
+        let result = thread_pass(&[2, 4], &Knobs::default(), &[], &[], &mut |_, _| {
+            calls += 1;
+            Err(lost())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -8459,13 +8501,13 @@ mod calibrate_cli_tests {
             let d = if k.i("threads") == Some(4) { 24.0 } else { 20.0 };
             Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
         };
-        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut measure), Some(4));
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut measure).unwrap(), Some(4));
         assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(6), Some(5), Some(4), Some(3)], "all cores first");
         assert!(seen.borrow().iter().all(|s| (s.1, s.2, s.3) == (Some(2048), Some(1), Some(32))));
         // Nothing to compare below 2 candidates, and no gain: no value.
-        assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure), None);
+        assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure).unwrap(), None);
         let mut flat = |_: &Knobs, w: &[Workload]| Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; w.len()]);
-        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat), None);
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat).unwrap(), None);
     }
 
     #[test]
