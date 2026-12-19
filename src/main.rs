@@ -6414,8 +6414,8 @@ fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &
     )
 }
 
-fn llama_timings(l: &serve::Last) -> serde_json::Value {
-    serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms)
+fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json::Value {
+    serve::timings(l.prompt_tokens, l.cached_tokens, l.completion_tokens, l.prefill_ms, l.decode_ms, drafts)
 }
 
 /// The chat page, served by the connection threads of `strata serve`.
@@ -6977,10 +6977,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
                 _ => String::new(),
             };
-            let drafts = match (d0, drafts_of(r)) {
-                (Some((_, before)), Some((kind, after))) => serve::format_drafts_suffix(serve::draft_delta(kind, before, after)),
-                _ => String::new(),
+            let draft_counts = match (d0, drafts_of(r)) {
+                (Some((_, before)), Some((kind, after))) => serve::draft_delta(kind, before, after),
+                _ => None,
             };
+            let drafts = serve::format_drafts_suffix(draft_counts);
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
@@ -7033,7 +7034,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
-            let timings = llama_timings(&last);
+            let timings = llama_timings(&last, draft_counts.map(|(_, proposed, accepted)| (proposed, accepted)));
             log(&last, &experts, &drafts);
             s.stats.lock().unwrap().record(last);
             let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
@@ -7789,7 +7790,7 @@ mod timing_tests {
     fn timings_match_llama_server() {
         let last = Last { prompt_tokens: 100, cached_tokens: 40, completion_tokens: 20,
             prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
-        let t = llama_timings(&last);
+        let t = llama_timings(&last, None);
         // llama-server counts the uncached prompt in prompt_n and the reused part in cache_n.
         assert_eq!(t["prompt_n"], 60);
         assert_eq!(t["cache_n"], 40);
@@ -7800,6 +7801,19 @@ mod timing_tests {
         assert_eq!(t["predicted_ms"], 400.0);
         assert_eq!(t["predicted_per_second"], 50.0);
         assert_eq!(t["predicted_per_token_ms"], 20.0);
+        // No drafts proposed: the counters are absent, not zero.
+        assert!(t.get("draft_n").is_none());
+        assert!(t.get("draft_n_accepted").is_none());
+    }
+
+    #[test]
+    fn timings_carry_draft_counts() {
+        let last = Last { prompt_tokens: 100, cached_tokens: 0, completion_tokens: 20,
+            prefill_ms: 60.0, decode_ms: 400.0, ..Default::default() };
+        // The names and meanings are llama-server's: drafted tokens and accepted ones.
+        let t = llama_timings(&last, Some((37, 27)));
+        assert_eq!(t["draft_n"], 37);
+        assert_eq!(t["draft_n_accepted"], 27);
     }
 }
 
