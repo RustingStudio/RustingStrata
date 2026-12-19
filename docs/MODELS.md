@@ -221,8 +221,10 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 
 How it runs on the GPU:
 
-- A prompt chunk (48 tokens or more, 4096 by default) runs on the GPU except for the routing and the streams. A
-  recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the output
+- A prompt chunk (48 tokens or more, 4096 by default) runs on the GPU with its three streams and activations kept on
+  the device between stages; per layer the router logits and the attention projections come back, for the expert
+  choice and the attention's cache rows on the host, and the latent of a MoE layer whose rarely used experts run on
+  the CPU. A recurrent layer is one device chain: the six projections, the conv, the delta-net scan over the chunk and the output
   projection, with the state staying on the GPU. The attention of a chunk runs on the GPU: while the context is within
   the indexer's `top_k` (2048 keys) as plain causal attention over all keys; beyond it the indexer scores come from
   the GPU, the top keys are picked on the CPU with the CPU path's order and tie-break (the GPU sums the scores in its
@@ -257,6 +259,7 @@ How it runs on the GPU:
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Chunks of at least this many tokens run their experts on the GPU |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |
 | `STRATA_NEMO_NODEV` | unset | `1` keeps the streams and the attention on the host (the recurrent layers stay on the GPU) |
+| `STRATA_NEMO_NOCHUNKDEV` | unset | `1` keeps the host chunk path: the streams of a prompt chunk on the host between stages (for comparisons) |
 | `STRATA_NEMO_NOGDP` | unset | `1` runs the recurrent layers of a decode token on the CPU |
 | `STRATA_NEMO_NOFUSE` | unset | `1` reads the router, the latent projection and the shared expert back in separate trips |
 | `STRATA_NEMO_NOFP8` | unset | `1` keeps the BF16 matrices on an FP8 grid as BF16 instead of repacking them as MXFP8 |
@@ -297,7 +300,8 @@ Q4_0 and Q4_K, an expert past 8192 uses, RADV's transfer queue, the CPU fallback
 and `tests/nemochonk_forward.rs` a small synthetic model's prompt path against the host path (`STRATA_NEMO_NOGDPCHUNK`,
 `STRATA_NEMO_NOGPUATT`, `STRATA_NEMO_NOFUSE`): an 18000-token prompt in chunks past the top-k with the indexer
 scores in two blocks, decode tokens and another chunk after them, a reset, a continuation, and two models open at
-once, within 0.2% of the logit range and with no stage fallen back to the CPU.
+once, within 0.2% of the logit range and with no stage fallen back to the CPU, a second time with most routed experts
+staged (streamed through the slots, the rarely used ones on the CPU).
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's
 log-probability to the CPU is 0.033 against 0.028. `STRATA_NEMO_CPUMIN` moves a few experts' arithmetic from the

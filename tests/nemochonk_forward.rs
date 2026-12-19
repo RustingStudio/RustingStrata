@@ -1,8 +1,11 @@
-//! NemoChonk's prompt path on the GPU against the same model with the recurrent layers, the attention and the MoE
-//! inputs of a chunk on the host (`STRATA_NEMO_NOGDPCHUNK`, `STRATA_NEMO_NOGPUATT`, `STRATA_NEMO_NOFUSE`),
+//! NemoChonk's prompt path on the GPU (the chunk's rows on the card) against the same model with the recurrent layers,
+//! the attention and the MoE inputs of a chunk on the host (`STRATA_NEMO_NOGDPCHUNK`, `STRATA_NEMO_NOGPUATT`,
+//! `STRATA_NEMO_NOFUSE`, `STRATA_NEMO_NOCHUNKDEV`),
 //! on a synthetic GGUF built in memory: 4 blocks (recurrent + dense FFN, attention + MoE, recurrent + MoE with q and k
 //! of norm about 1e-3, attention + MoE), 16 query heads on one K/V head, an indexer top-k of 16.
-//! Its own test binary: it opens the process-wide GPU path and switches variables between runs.
+//! Its own test binary: it opens the process-wide GPU path and switches variables between runs. The test runs itself
+//! again in a child process with a VRAM budget that leaves most routed experts staged (`NEMO_TEST_STAGED`), so the
+//! chunks stream them through the slots and run the rarely used ones on the CPU.
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
 use std::io::Write;
@@ -196,12 +199,30 @@ fn gpu_prompt_path_matches_host() {
     let path = dir.join("tiny_nemochonk.gguf");
     build(&path);
     let g = Gguf::open(&path).unwrap();
+    let staged = std::env::var_os("NEMO_TEST_STAGED").is_some();
+    if staged {
+        // The plain weights and about a quarter of the routed experts fit the budget; the rest are staged.
+        let (mut plain, mut exps) = (0usize, 0usize);
+        for t in g.tensors.values() { if t.name.contains("_exps") { exps += g.bytes(t).len() } else { plain += g.bytes(t).len() } }
+        // SAFETY: before the GPU path opens; this binary has no other test.
+        unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 4) as f64 / 1e9)) };
+    }
     let mut m = NemoModel::new(&g).unwrap();
     let gpu = session(&g, &mut m);
+    let (slots, cpu) = rusting_strata::nemochonk::forward::dev_chunk_staged();
+    eprintln!("staged experts of on-card chunks: {slots} through the slots, {cpu} on the CPU");
+    if staged { assert!(slots > 0 && cpu > 0, "staged experts: {slots} through the slots, {cpu} on the CPU"); }
     // A stage that fell back to the CPU would make the comparison host against host.
     let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
     assert!(fell.is_empty(), "the GPU session ran {fell:?} on the CPU");
-    const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
+    // The prompt chunks ran with their rows on the card, no stage of them through the host (`STRATA_NEMO_NODEV`
+    // keeps the streams on the host: then none may).
+    let chunks = rusting_strata::nemochonk::forward::dev_chunks();
+    if std::env::var_os("STRATA_NEMO_NODEV").is_some() { assert_eq!(chunks, 0, "prompt chunks ran on the card under STRATA_NEMO_NODEV"); }
+    else { assert!(chunks >= 10, "only {chunks} prompt chunks ran on the card"); }
+    let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
+    assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    const HOST: [&str; 4] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE", "STRATA_NEMO_NOCHUNKDEV"];
     for v in HOST { unsafe { std::env::set_var(v, "1") } }
     let host = session(&g, &mut m);
     for v in HOST { unsafe { std::env::remove_var(v) } }
@@ -214,4 +235,11 @@ fn gpu_prompt_path_matches_host() {
     }
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
+    if !staged {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{err}");
+        assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts failed");
+    }
 }
