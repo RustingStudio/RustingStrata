@@ -231,8 +231,8 @@ struct Inner {
     tsem: vk::Semaphore,
     mem: vk::PhysicalDeviceMemoryProperties,
     budget: bool,
-    /// The device's PCI IDs (vendor, device): the amdgpu card matching them is found in sysfs for `mem_info`.
-    pci: (u32, u32),
+    /// Resolve the amdgpu card once, then read its counters on each memory query.
+    drm: Option<std::path::PathBuf>,
     /// Device-local bytes freed in the last second: RADV's budget counts them as used until the kernel releases them
     /// (up to half a second later, measured on gfx1201), so `mem_info` adds them back, as the HIP backend does.
     freed: crate::hip::RecentFrees,
@@ -678,7 +678,10 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, pci: (dev_props.vendor_id, dev_props.device_id), freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+            drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
+        } else { None };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1295,30 +1298,29 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
     Ok(cols as u32)
 }
 
-/// Free VRAM as the kernel driver counts it, for the amdgpu card with these PCI IDs: `mem_info_vram_total -
-/// mem_info_vram_used`, every process's residency counted — the figure nvtop shows. The budget API cannot answer
-/// that: both its fields are process-relative, and once this process's own allocations dominate a heap they hide
-/// the device's occupancy entirely — `budget - usage` collapses to the heap's remainder whatever the device holds.
-/// None unless exactly one card matches: one card is several entries (`cardN`, `renderDn`, connectors) over the
-/// same PCI directory and counts once; two identical cards cannot be told apart (Vulkan exposes no PCI address),
-/// and the budget query is then the safer fallback. `root` is the sysfs directory scanned; tests point it at a fixture.
-fn drm_free(vendor: u32, device: u32, root: &std::path::Path) -> Option<usize> {
+/// A card can have several DRM entries pointing to one PCI directory.
+/// Fall back to the Vulkan budget when multiple cards have the same IDs.
+fn drm_device(vendor: u32, device: u32, root: &std::path::Path) -> Option<std::path::PathBuf> {
     let hex = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
-    let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
     let mut found = None;
     let mut seen: Vec<std::path::PathBuf> = Vec::new();
     for e in std::fs::read_dir(root).ok()?.flatten() {
         let dev = e.path().join("device");
         if hex(dev.join("vendor")) != Some(vendor) || hex(dev.join("device")) != Some(device) { continue }
-        if let Ok(pci) = std::fs::canonicalize(&dev) {
-            if seen.contains(&pci) { continue }
-            seen.push(pci);
-        }
-        let (Some(t), Some(u)) = (dec(dev.join("mem_info_vram_total")), dec(dev.join("mem_info_vram_used"))) else { continue };
+        let pci = std::fs::canonicalize(&dev).ok()?;
+        if seen.contains(&pci) { continue }
+        seen.push(pci.clone());
+        if drm_free(&pci).is_none() { continue }
         if found.is_some() { return None }
-        found = Some(t.saturating_sub(u));
+        found = Some(pci);
     }
     found
+}
+
+fn drm_free(dev: &std::path::Path) -> Option<usize> {
+    let dec = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<usize>().ok());
+    let total = dec(dev.join("mem_info_vram_total"))?;
+    Some(total.saturating_sub(dec(dev.join("mem_info_vram_used"))?))
 }
 
 #[allow(unused_variables)]
@@ -1488,7 +1490,7 @@ impl Backend for Vk {
         // The iGPU's sysfs figure is the BIOS carve-out, not its free space (that is GTT), so it keeps the budget path.
         let free = if !self.0.budget {
             total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
-        } else if let Some(f) = if self.0.igpu { None } else { drm_free(self.0.pci.0, self.0.pci.1, std::path::Path::new("/sys/class/drm")) } {
+        } else if let Some(f) = self.0.drm.as_deref().and_then(drm_free) {
             f.saturating_add(add_freed)
         } else {
             let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -2285,9 +2287,12 @@ mod tests {
         std::fs::create_dir_all(&bare).unwrap();
         std::fs::write(bare.join("vendor"), "0x1002\n").unwrap();
         std::fs::write(bare.join("device"), "0x66a0\n").unwrap();
-        assert_eq!(drm_free(0x1002, 0x66a0, &root), Some(34342961152 - 26446422016));
-        assert_eq!(drm_free(0x1002, 0x4680, &root), None, "no card carries both IDs");
-        assert_eq!(drm_free(0x9999, 0x66a0, &root), None, "no such card");
+        let dev = drm_device(0x1002, 0x66a0, &root).unwrap();
+        assert_eq!(drm_free(&dev), Some(34342961152 - 26446422016));
+        std::fs::write(dev.join("mem_info_vram_used"), "34342961150").unwrap();
+        assert_eq!(drm_free(&dev), Some(2));
+        assert_eq!(drm_device(0x1002, 0x4680, &root), None, "no card carries both IDs");
+        assert_eq!(drm_device(0x9999, 0x66a0, &root), None, "no such card");
         // A second card with the same IDs and counters: nothing says which one the device is — no guess.
         let twin = root.join("card4").join("device");
         std::fs::create_dir_all(&twin).unwrap();
@@ -2295,7 +2300,7 @@ mod tests {
         std::fs::write(twin.join("device"), "0x66a0\n").unwrap();
         std::fs::write(twin.join("mem_info_vram_total"), "34342961152\n").unwrap();
         std::fs::write(twin.join("mem_info_vram_used"), "10000000000\n").unwrap();
-        assert_eq!(drm_free(0x1002, 0x66a0, &root), None, "two identical cards: ambiguous");
+        assert_eq!(drm_device(0x1002, 0x66a0, &root), None, "two identical cards: ambiguous");
         let _ = std::fs::remove_dir_all(&root);
     }
 
