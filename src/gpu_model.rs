@@ -23,6 +23,16 @@ fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
     LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
 }
 
+/// Bytes of the growable int8 activation scratch (`q8_x`) for a prefill chunk of `chunk_rows` tokens: the larger
+/// of the widest dense GEMM input and the MoE down projection (`chunk_rows * n_expert_used * n_ff_exp`).
+fn q8_prefill_bytes(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
+    let q8 = |cols: usize| if cols.is_multiple_of(128) { cols + cols / 8 + cols / 4 } else { 0 };
+    let dense = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner]
+        .into_iter().map(q8).max().unwrap_or(0);
+    let moe_down = if c.is_moe() { c.n_expert_used * q8(c.n_ff_exp) } else { 0 };
+    chunk_rows * dense.max(moe_down)
+}
+
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
@@ -1662,7 +1672,8 @@ impl<'a> GpuModel<'a> {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
-            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
+            let saved_bytes: usize = if ns == 1 { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
+            qsa + saved_bytes + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
         let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
@@ -1721,7 +1732,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
         if arena_bytes > pf_slab_rest + (64 << 20) && !(want > 0 && evict == 0) {
-            match gpu.zeros::<u8>(arena_bytes) {
+            match { let _strict = crate::backend::strict_margin(); gpu.zeros::<u8>(arena_bytes) } {
                 Ok(a) => match ExpertCache::new_in(m, &*gpu, 0, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize, Some((&a, ((a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15).saturating_sub(a.addr()) as usize))) {
                     Ok(mut c) => {
                         c.uncap();
@@ -1770,6 +1781,15 @@ impl<'a> GpuModel<'a> {
             }
         } else { None };
         let pf_rows = if auto.is_some() && pf_arena.is_some() { pf_max } else { pf.as_ref().map_or(0, |p| p.chunk) };
+        // Pre-allocate the prefill int8 activation scratch before sizing the expert pools so the first full-chunk
+        // prompt does not allocate lazily after other processes lower free VRAM below `--vram-margin`.
+        let q8_reserved = if floor_on {
+            match pf.as_ref() {
+                Some(p) if pf_arena.is_none() => gpu.reserve_q8(q8_prefill_bytes(c, p.chunk)).unwrap_or(false),
+                Some(_) => gpu.reserve_q8(q8_prefill_bytes(c, pf_rows)).unwrap_or(false),
+                None => false,
+            }
+        } else { false };
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
@@ -1783,7 +1803,11 @@ impl<'a> GpuModel<'a> {
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
-        if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
+        if ns > 1 {
+            for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }
+        } else if floor_on {
+            seqs[0].saved = alloc_saved(&*gpu, &layers, false).unwrap_or_default();
+        }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also
@@ -1872,7 +1896,9 @@ impl<'a> GpuModel<'a> {
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
-                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
+                    let lazy = if floor_on || wddm_reserve {
+                        if q8_reserved { LAZY_FIXED } else { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) }
+                    } else { 0 };
                     free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
                 }
             };

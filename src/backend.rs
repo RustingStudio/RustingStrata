@@ -180,12 +180,33 @@ pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Or
 /// See `set_margin_floor`.
 pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
 
-/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
-/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
-/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+thread_local! {
+    static STRICT_MARGIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard for placement allocations (`ExpertCache::alloc_pools`): while active on this thread, `check_margin`
+/// enforces the full `--vram-margin` rather than letting placement eat into the half-margin cushion reserved for
+/// later buffers.
+pub struct StrictMargin;
+
+impl Drop for StrictMargin {
+    fn drop(&mut self) { STRICT_MARGIN.with(|d| d.set(d.get() - 1)); }
+}
+
+/// Enforce the full `--vram-margin` on the current thread for the lifetime of the returned guard.
+pub fn strict_margin() -> StrictMargin {
+    STRICT_MARGIN.with(|d| d.set(d.get() + 1));
+    StrictMargin
+}
+
+/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free (enforced via
+/// `strict_margin`); a buffer the engine makes later (scratch, K/V growth) may take up to half of it, with one
+/// warning, so a few MiB short of the margin does not fail a request. Past half the margin the allocation is refused
+/// as out of memory.
 pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
     if bytes + margin <= free { return Ok(()) }
-    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+    let strict = STRICT_MARGIN.with(|d| d.get() > 0);
+    anyhow::ensure!(!strict && bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
         the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
@@ -207,6 +228,9 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Pre-allocate the growable int8 activation scratch for `bytes` at load time so the first full-chunk prompt
+    /// does not hit `--vram-margin` after other processes lower free VRAM while idle. Returns `true` if reserved.
+    fn reserve_q8(&self, _bytes: usize) -> anyhow::Result<bool> { Ok(false) }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
@@ -992,6 +1016,15 @@ mod tests {
         assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
         assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
         assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
+
+    #[test]
+    fn strict_margin_refuses_dipping_into_margin_during_placement() {
+        const M: usize = 1 << 20;
+        let _g = super::strict_margin();
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(176 * M, 1197 * M, 1024 * M).is_err());
     }
 
     #[test]
