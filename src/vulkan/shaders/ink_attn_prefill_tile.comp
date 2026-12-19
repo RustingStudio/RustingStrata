@@ -1,0 +1,93 @@
+#version 460
+// Tiled prefill attention for Inkling 2's full-attention layers (non-turbo KV cache, --kv f16/q8/q4/q2).
+// One workgroup (256 threads = 8 warps x 4 groups of 8 lanes) handles 32 queries of one query head; the
+// KV tile of BK rows is dequantized into shared once and read by all 32 tasks. Eight lanes per dot
+// (D_split = 8), DP = HD/8 dims a lane, three XOR shuffles per key. Same math as ink_attn_prefill.comp:
+// virtual sink logit 0, relative bias over `nr`, output gate.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint HD = 128;  // host spec constant (hd)
+const uint DP = HD / 8u;                      // dims per lane: 16 for HD 128
+const uint BK = 8192u / HD;                   // keys per tile: 64 for HD 128
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 sink; F32 gate;
+    U16 kc; U16 vc; U16 kc_new; U16 vc_new;
+    F32 bias; F32 outp;
+    uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint ring; uint win;
+} p;
+shared float16_t skv[8192], svv[8192];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, warp = WARP, lane = LANE;
+    uint grp = lane >> 3u, dl = lane & 7u;
+    uint q0 = gl_WorkGroupID.x * 32u;
+    uint h = gl_WorkGroupID.y;
+    if (q0 >= p.nt) return;  // uniform in the workgroup: no barrier below has run
+    uint task = warp * 4u + grp;  // one (head, query) pair per eight-lane group
+    uint q = q0 + task;
+    bool live = q < p.nt;
+    uint qr = min(q, p.nt - 1u);
+    uint kh = h / max(p.nh / p.nkv, 1u);
+    uint kvd = p.nkv * HD;
+    uint col0 = dl * DP;
+    uint q_pos = p.pos + qr;
+    uint last_max = p.pos + min(q0 + 31u, p.nt - 1u);
+    float sink_v = live ? p.sink.v[qr * p.nh + h] : 0.0;
+    float scale = fdiv(1.0, sqrt_(float(HD)));
+    float qv[DP], acc[DP];
+    [[unroll]] for (uint j = 0; j < DP; j++) {
+        qv[j] = live ? p.q.v[(qr * p.nh + h) * HD + col0 + j] * scale : 0.0;
+        acc[j] = 0.0;
+    }
+    // Virtual sink has logit 0 and value 0.
+    float m = 0.0, l = 1.0;
+    for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        barrier();
+        for (uint i = tid * 4u; i < 8192u; i += 1024u) {
+            uint rr = i / HD, c = i % HD, k = k0 + rr;
+            bool ok = k <= last_max;
+            uint off = ok ? k * kvd + kh * HD + c : 0u;
+            uvec2 kk = ldkv4_k(p.kc, off, HD), vv = ldkv4_v(p.vc, off, HD);
+            vec2 ka = unpackFloat2x16(kk.x), kb = unpackFloat2x16(kk.y);
+            vec2 va = unpackFloat2x16(vv.x), vb = unpackFloat2x16(vv.y);
+            skv[i] = float16_t(ok ? ka.x : 0.0); skv[i + 1u] = float16_t(ok ? ka.y : 0.0);
+            skv[i + 2u] = float16_t(ok ? kb.x : 0.0); skv[i + 3u] = float16_t(ok ? kb.y : 0.0);
+            svv[i] = float16_t(ok ? va.x : 0.0); svv[i + 1u] = float16_t(ok ? va.y : 0.0);
+            svv[i + 2u] = float16_t(ok ? vb.x : 0.0); svv[i + 3u] = float16_t(ok ? vb.y : 0.0);
+        }
+        barrier();
+        if (live) {
+            uint kend = min(k0 + BK - 1u, q_pos);
+            for (uint k = k0; k <= kend; k++) {
+                uint rr = k - k0;
+                float s = 0.0;
+                [[unroll]] for (uint j = 0; j < DP; j++) s = fma(qv[j], float(skv[rr * HD + col0 + j]), s);
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                uint dist = q_pos - k;
+                float bb = 0.0;
+                if (dist < p.ext) {
+                    for (uint c = dl; c < p.nr; c += 8u)
+                        bb = fma(p.r.v[(qr * p.nh + h) * p.nr + c], p.bias.v[dist * p.nr + c], bb);
+                    bb += subgroupShuffleXor(bb, 1u);
+                    bb += subgroupShuffleXor(bb, 2u);
+                    bb += subgroupShuffleXor(bb, 4u);
+                }
+                float logit = s + bb - sink_v;
+                float mn = max(m, logit);
+                float c = expf_(m - mn), e = expf_(logit - mn);
+                l = fma(l, c, e);
+                [[unroll]] for (uint j = 0; j < DP; j++) acc[j] = fma(e, float(svv[rr * HD + col0 + j]), acc[j] * c);
+                m = mn;
+            }
+        }
+    }
+    if (!live) return;
+    float inv = fdiv(1.0, l);
+    [[unroll]] for (uint j = 0; j < DP; j++) {
+        uint col = col0 + j;
+        uint idx = (qr * p.nh + h) * HD + col;
+        p.outp.v[idx] = acc[j] * inv * sigmoid(p.gate.v[idx]);
+    }
+}
