@@ -38,6 +38,38 @@ pub(crate) mod dev {
         /// Positions in `ts` whose `pin` was dropped: the pool re-pins the same expert over a long run, and without
         /// reuse its `ts` grows by a few entries a token. Sorted so the lowest hole and the tail run are both cheap.
         free_ts: std::collections::BTreeSet<usize>,
+        /// Chunks the cached experts are carved from (`upload_expert`), with the bytes used of each; the last one
+        /// takes the next expert. Counted whole in `bytes`.
+        arena: Vec<(Buf, usize)>,
+        /// The chunk dense matrices (`upload_dense`) are carved from. Kept apart from `arena`: `release` frees whole
+        /// `arena` chunks, and a dense matrix is never evicted.
+        dense: Option<(Buf, usize)>,
+    }
+    /// Bytes of one `arena` chunk. A HIP allocation rounds up to 2 MiB, so a 1.7 MiB expert matrix allocated on its
+    /// own took 2 MiB (a 2.46 MiB one 4 MiB) of VRAM; carved from 64 MiB chunks it takes its size.
+    const CHUNK: usize = 64 << 20;
+    /// Offset alignment of an expert in its chunk.
+    const CHUNK_ALIGN: usize = 256;
+    /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
+    const SMALL_MAX: usize = 1 << 20;
+    const SMALL_CHUNK: usize = 4 << 20;
+    /// The size of a new chunk for an expert of `len` bytes when `left` bytes of budget remain: `CHUNK`, or the 2 MiB
+    /// multiples left below it. None when the expert does not fit.
+    fn chunk_size(left: usize, len: usize) -> Option<usize> {
+        let n = CHUNK.min(left / (2 << 20) * (2 << 20));
+        (n >= len).then_some(n)
+    }
+    /// Whether `be` takes its buffers from shared chunks. Only HIP: it rounds every allocation up to 2 MiB, while
+    /// Vulkan does not, and there the whole chunks the budget counts only cost slots (4550 against 4970 on NemoChonk
+    /// Q4_K_M). `STRATA_DS_ARENA=0` gives each buffer its own allocation on HIP too.
+    fn arena_on(be: &dyn Backend) -> bool { be.name() == "hip" && std::env::var("STRATA_DS_ARENA").map_or(true, |v| v != "0") }
+    #[test]
+    fn chunks_shrink_to_the_budget_left() {
+        let mib = 1 << 20;
+        assert_eq!(chunk_size(1 << 30, mib), Some(CHUNK));
+        assert_eq!(chunk_size(9 * mib, mib), Some(8 * mib));
+        assert_eq!(chunk_size(3 * mib, 2 * mib + 1), None);
+        assert_eq!(chunk_size(mib, 1000), None);
     }
     /// The position a `pin` takes: the lowest hole a previous `unpin` gave back, else the end of `ts`.
     ///
@@ -83,6 +115,8 @@ pub(crate) mod dev {
         uploaded: std::collections::HashMap<(usize, usize), u32>,
         slabs: std::collections::HashMap<(usize, usize), std::sync::Weak<SlabBuf>>,
         freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The chunk `small_f32` carves its buffers from and the bytes used of it.
+        small: Mutex<Option<(Buf, usize)>>,
         now: u64,
         cur: usize,
         lookups: u64,
@@ -526,7 +560,7 @@ pub(crate) mod dev {
         let mut d = Dev::default();
         d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
         let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
@@ -578,7 +612,7 @@ pub(crate) mod dev {
                 }
                 let empty = || Buf::new(0, 0, ());
                 d.parts.push(Part { be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default() });
+                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
             }
             (d, mem, fail)
         };
@@ -793,7 +827,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new() })
+            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -906,6 +940,59 @@ pub(crate) mod dev {
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
+        /// Whether GPU `d` takes a cached expert of `len` bytes: in its current chunk, or in a new one the budget has
+        /// room for.
+        fn expert_fits(&self, d: usize, len: usize) -> bool {
+            let p = &self.parts[d];
+            if !arena_on(&*p.be) { return p.bytes + len <= p.budget; }
+            p.arena.last().is_some_and(|(b, used)| used + len.next_multiple_of(CHUNK_ALIGN) <= b.len())
+                || chunk_size(p.budget.saturating_sub(p.bytes), len.next_multiple_of(CHUNK_ALIGN)).is_some()
+        }
+        /// `upload_on` for a cached expert: a slice of GPU `d`'s current arena chunk, after a new chunk when it is full.
+        /// A type `Backend::upload` converts (F16) still gets its own allocation.
+        fn upload_expert(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return self.upload_on(d, data, ty, rows, cols, scale); }
+            self.reclaim();
+            let p = &mut self.parts[d];
+            let len = data.len().next_multiple_of(CHUNK_ALIGN);
+            if !p.arena.last().is_some_and(|(b, used)| used + len <= b.len()) {
+                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
+                let b = p.be.alloc(n).ok()?;
+                p.bytes += n;
+                p.arena.push((b, 0));
+            }
+            let (chunk, used) = p.arena.last_mut().unwrap();
+            // The slice keeps the chunk alive: it is freed once `release` dropped the chunk and every slice of it.
+            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+            *used += len;
+            p.be.htod(data, &view, 0).ok()?;
+            p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
+            crate::weights::cold(data);
+            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+        }
+        /// `upload_to` for a dense matrix, as a slice of GPU `d`'s dense chunk (a new one when it is full). None when
+        /// the matrix takes the plain path: arenas off, a type `Backend::upload` converts (F16), a matrix larger than a
+        /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
+        #[allow(clippy::too_many_arguments)]
+        fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty { return None; }
+            self.reclaim();
+            let p = &mut self.parts[d];
+            let len = data.len().next_multiple_of(CHUNK_ALIGN);
+            if !p.dense.as_ref().is_some_and(|(b, used)| used + len <= b.len()) {
+                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
+                let b = p.be.alloc(n).ok()?;
+                p.bytes += n;
+                p.dense = Some((b, 0));
+            }
+            let (chunk, used) = p.dense.as_mut().unwrap();
+            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+            p.be.htod(data, &view, 0).ok()?;
+            *used += len;
+            p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
+            if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
+            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+        }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             self.upload_any(data, ty, rows, cols, scale, false)
         }
@@ -920,7 +1007,10 @@ pub(crate) mod dev {
                 return Some(id);
             }
             let d = self.pick(data.len());
-            let id = self.upload_to(d, data, ty, rows, cols, scale, heap)?;
+            let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
+                Some(id) => id,
+                None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
+            };
             self.uploaded.insert(key, id);
             Some(id)
         }
@@ -930,19 +1020,38 @@ pub(crate) mod dev {
         /// the room back. Returns the bytes freed.
         pub fn release(&mut self, d: usize, bytes: usize) -> usize {
             if self.parts[d].be.sync().is_err() { return 0; }
-            let mut old: Vec<(u64, usize)> = self.exs.iter().filter(|e| gpu_of(e.0) == d && !self.pinned.contains(&e.1)).map(|e| (e.2, e.1)).collect();
-            old.sort_unstable();
+            // What frees VRAM is a whole arena chunk, or a slot allocated on its own: blocks (address, bytes) with
+            // their slots, the block whose newest use is oldest first (an empty chunk before any). A chunk with a
+            // pinned slot stays: that slot keeps it alive, so dropping it would free nothing.
+            let chunks: Vec<(u64, usize)> = self.parts[d].arena.iter().map(|(b, _)| (b.addr(), b.len())).collect();
+            let in_chunk = |ptr: u64| chunks.iter().copied().find(|&(a, n)| a <= ptr && ptr < a + n as u64);
+            let mut blocks: std::collections::HashMap<(u64, usize), (u64, Vec<usize>)> = chunks.iter().map(|&c| (c, (0, vec![]))).collect();
+            let mut held = std::collections::HashSet::new();
+            for e in self.exs.iter().filter(|e| gpu_of(e.0) == d) {
+                let t = self.tensor(e.0);
+                let block = in_chunk(t.ptr).unwrap_or((t.ptr, t.bytes()));
+                if self.pinned.contains(&e.1) { held.insert(block); continue; }
+                let b = blocks.entry(block).or_default();
+                b.0 = b.0.max(e.2);
+                b.1.push(e.1);
+            }
+            blocks.retain(|k, _| !held.contains(k));
+            let mut order: Vec<_> = blocks.into_iter().collect();
+            order.sort_unstable_by_key(|&((a, _), (t, _))| (t, a));
             let mut freed = 0;
-            for (_, k) in old {
+            for ((addr, len), (_, keys)) in order {
                 if freed >= bytes { break; }
-                let p = self.ex.remove(&k).unwrap();
-                let (i, ..) = self.exs.swap_remove(p);
-                if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
-                self.pending.remove(&i);
-                // The slot index stays taken: tensor ids are positions in `ts`.
-                let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
-                freed += t.bytes();
-                *t = GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ()));
+                for k in keys {
+                    let p = self.ex.remove(&k).unwrap();
+                    let (i, ..) = self.exs.swap_remove(p);
+                    if p < self.exs.len() { self.ex.insert(self.exs[p].1, p); }
+                    self.pending.remove(&i);
+                    // The slot index stays taken: tensor ids are positions in `ts`.
+                    let t = &mut self.parts[d].ts[(i & (1 << SHIFT) - 1) as usize];
+                    *t = GpuTensor::new(t.ty, 0, 0, Buf::new(0, 0, ()));
+                }
+                self.parts[d].arena.retain(|(b, _)| b.addr() != addr);
+                freed += len;
             }
             let p = &mut self.parts[d];
             p.bytes -= freed;
@@ -1018,11 +1127,11 @@ pub(crate) mod dev {
             // layer's matvecs hit `batch_mats`' single-GPU path instead of two sequential batches with two readbacks.
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
-            let room = |p: &Part| (p.bytes + data.len() <= p.budget).then(|| p.budget - p.bytes);
-            let pick = pref.filter(|&d| room(&self.parts[d]).is_some())
-                .or_else(|| (0..self.parts.len()).filter_map(|d| room(&self.parts[d]).map(|r| (r, d))).max().map(|(_, d)| d));
+            let room = |s: &Self, d: usize| s.expert_fits(d, data.len()).then(|| s.parts[d].budget.saturating_sub(s.parts[d].bytes));
+            let pick = pref.filter(|&d| room(self, d).is_some())
+                .or_else(|| (0..self.parts.len()).filter_map(|d| room(self, d).map(|r| (r, d))).max().map(|(_, d)| d));
             if !replay && let Some(d) = pick {
-                let i = self.upload_on(d, data, ty, rows, cols, scale)?;
+                let i = self.upload_expert(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
                 self.ex.insert(k, self.exs.len());
                 self.exs.push((i, k, now, 1.0));
@@ -1611,11 +1720,29 @@ pub(crate) mod dev {
             drop(owned);
             Some(y)
         }
+        /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
+        /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise
+        /// take ~870 MiB for 84 MiB of data. Larger vectors get their own allocation.
+        pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
+            let p = self.parts.first()?;
+            let bytes = 4 * v.len().max(1);
+            let b = if bytes > SMALL_MAX || !arena_on(&*p.be) { p.be.alloc(bytes).ok()? } else {
+                let mut cur = self.small.lock().unwrap();
+                let len = bytes.next_multiple_of(CHUNK_ALIGN);
+                if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
+                let (chunk, used) = cur.as_mut().unwrap();
+                let view = Buf::new(chunk.addr() + *used as u64, bytes, chunk.clone());
+                *used += len;
+                view
+            };
+            if !v.is_empty() { p.be.put(v, &b, 0).ok()?; } else { p.be.put(&[0f32], &b, 0).ok()?; }
+            Some(b)
+        }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
         /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
         pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize) -> Option<NemoGdp> {
-            let p = self.parts.first()?;
-            let up = |v: &[f32]| -> Option<Buf> { let b = p.be.alloc(4 * v.len()).ok()?; p.be.put(v, &b, 0).ok()?; Some(b) };
+            self.parts.first()?;
+            let up = |v: &[f32]| self.small_f32(v);
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
             Some(NemoGdp { conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }

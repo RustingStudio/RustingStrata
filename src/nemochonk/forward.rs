@@ -107,7 +107,7 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 }
 
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
-/// A weight type without kernels on the open backend (MXFP4 on CUDA and HIP, F16 experts) is an error: the expert paths
+/// A weight type without kernels on the open backend (MXFP4 on CUDA, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
@@ -365,9 +365,9 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
-        // Only Vulkan implements the recurrent kernels. Other backends can
+        // Only Vulkan and HIP implement the recurrent kernels. Other backends can
         // still run the projections while the host maintains recurrent state.
-        if d.info().0 != "vulkan" { return; }
+        if !matches!(d.info().0, "vulkan" | "hip") { return; }
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -1307,7 +1307,7 @@ mod tests {
         use crate::quant::GgmlType::*;
         assert!(gpu_ok(F16, "vulkan", false) && gpu_ok(F16, "cuda", false));
         assert!(!gpu_ok(F16, "vulkan", true) && !gpu_ok(F16, "cuda", true), "F16 experts have no kernels");
-        assert!(gpu_ok(MXFP4, "vulkan", true) && !gpu_ok(MXFP4, "cuda", true) && !gpu_ok(MXFP4, "hip", false));
+        assert!(gpu_ok(MXFP4, "vulkan", true) && gpu_ok(MXFP4, "hip", true) && !gpu_ok(MXFP4, "cuda", true));
         assert!(gpu_ok(BF16, "vulkan", true) && gpu_ok(Q4K, "cuda", true));
     }
 

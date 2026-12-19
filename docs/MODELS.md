@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP tested, CUDA untested | sampling | text only, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -58,9 +58,10 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan and the CPU; CUDA and HIP have no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on Vulkan, HIP and the CPU; CUDA has no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
-f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there.
+f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there. HIP keeps those subnormals
+(`mxfp4_scale_exponents_match_cpu` passes on both GPU backends).
 
 The Gyro files of agentionai load too. Their names say TQ1_0 and TQ2_0, but the experts are stored in the trellis
 types.
@@ -184,8 +185,9 @@ Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed 
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan and on
-the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan, HIP
+and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
+stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -213,7 +215,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- Vulkan was run; CUDA and HIP were not.
+- Vulkan and HIP were run; CUDA was not.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
@@ -257,6 +259,25 @@ the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
 chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These are RustingStrata numbers
 only; the model has not been measured against llama.cpp yet.
+
+On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
+`runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
+The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
+`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap was the
+expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
+1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
+(1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
+the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
+dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
+`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
+arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
+15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
+24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
+6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
+found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
+them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+--vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
+`score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older

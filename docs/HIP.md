@@ -45,7 +45,7 @@ output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)
 HIP runs everything the Vulkan backend runs.
 
 - Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
-  GigaChat 4 37B-A4B and Inkling 2 Mini.
+  GigaChat 4 37B-A4B, Inkling 2 Mini and NemoChonk Nano (Q4_K_M and MXFP4).
 - `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
   cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
 
@@ -405,6 +405,7 @@ Environment variables for tests and tuning.
 |---|---|
 | `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
 | `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
+| `STRATA_DS_ARENA=0` | DeepSeek-style models (NemoChonk, GigaChat 4, ...) on HIP: one allocation per cached expert matrix, dense matrix and small per-layer vector, instead of shared 64, 64 and 4 MiB chunks. Each allocation rounds up to 2 MiB. |
 | `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
 | `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
 | `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
