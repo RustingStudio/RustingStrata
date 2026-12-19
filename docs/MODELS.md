@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan and HIP tested, CUDA untested | sampling | text only, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -58,7 +58,7 @@ a card with less than 8 GB free it is 0.6 for Inkling 2 and 0.8 for DeepSeek and
 | FP4 | MXFP4, NVFP4 |
 | Trellis types of agentionai's llama.cpp fork | TQ2_T, TQK6, TQK7 |
 
-MXFP4 runs on Vulkan and the CPU; CUDA and HIP have no MXFP4 kernels. On Vulkan it matches the CPU decode bit for bit
+MXFP4 runs on every backend; MXFP8 on the CPU and Vulkan only. On Vulkan it matches the CPU decode bit for bit
 except for blocks with the two smallest scales (E8M0 exponent 0 or 1, values below 2^-123): their halved scale is an
 f32 subnormal, and a device that flushes subnormals, as RADV does, gives 0 there.
 
@@ -184,8 +184,8 @@ Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed 
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on Vulkan and on
-the CPU. CUDA and HIP have no MXFP4 kernels and stop at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, with the MTP block, which is not run) runs on every backend;
+only CUDA was not run. `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
@@ -213,7 +213,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- Vulkan was run; CUDA and HIP were not.
+- Vulkan and HIP were run; CUDA was not.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and

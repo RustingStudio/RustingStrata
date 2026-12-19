@@ -818,6 +818,29 @@ template <> __device__ __forceinline__ void deq8<40>(const u8* b, int sub, float
     QI<40>::get(b, sub, lo, hi, d, m);
     for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
 }
+template <> struct QI<39> {  // MXFP4, 8 blocks of 17: an E8M0 scale byte, then 16 code bytes; byte 1 + j holds values j and 16 + j
+    static constexpr bool MIN = false;
+    __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        // The 17-byte blocks start at any offset, so the eight code bytes of a lane are read bytewise. The scale is
+        // halved for the doubled E2M1 values (FP4_T): 2^(e - 128), with e 0 and 1 as the subnormals 2^-128 and
+        // 2^-127, exactly as quant::mxfp4_scale.
+        const u8* p = b + 17 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        u32 sh = r < 16 ? 0 : 4;
+        const u8* o = p + 1 + (r & 15);
+        u32 q0 = (u32)o[0] | ((u32)o[1] << 8) | ((u32)o[2] << 16) | ((u32)o[3] << 24);
+        u32 q1 = (u32)o[4] | ((u32)o[5] << 8) | ((u32)o[6] << 16) | ((u32)o[7] << 24);
+        lo = lut16h(q0, sh, FP4_T); hi = lut16h(q1, sh, FP4_T);
+        u32 e = p[0];
+        d = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        m = 0.0f;
+    }
+};
+template <> __device__ __forceinline__ void deq8<39>(const u8* b, int sub, float* o) {
+    int lo, hi; float d, m;
+    QI<39>::get(b, sub, lo, hi, d, m);
+    for (int i = 0; i < 8; i++) o[i] = d * (float)(signed char)((i < 4 ? lo : hi) >> (8 * (i & 3)));
+}
 template <> struct QI<20> {  // IQ4_NL, 8 blocks of 18 (2-byte aligned: ld16 only)
     static constexpr bool MIN = false;
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
@@ -1244,7 +1267,7 @@ __device__ __forceinline__ void gemv_rows_qn(const u8* __restrict__ w, size_t ro
 #define FTYPES(X) X(0, f32, 1024) X(30, bf16, 512) X(43, f8_e4m3, 256) X(144, tq2_t, 68) X(145, tqk6, 52) X(146, tqk7, 60)
 #define ITYPES(X) X(8, q8_0, 272) X(10, q2_k, 84) X(11, q3_k, 110) X(12, q4_k, 144) X(13, q5_k, 176) X(14, q6_k, 210) \
     X(19, iq1_s, 50) X(29, iq1_m, 56) X(16, iq2_xxs, 66) X(17, iq2_xs, 74) X(22, iq2_s, 82) X(18, iq3_xxs, 98) X(21, iq3_s, 110) X(23, iq4_xs, 136) X(20, iq4_nl, 144) X(42, q2_0, 72) X(34, tq1_0, 54) X(143, ptq1_0, 56) X(35, tq2_0, 66) X(2, q4_0, 144) X(6, q5_0, 176) \
-    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144)
+    X(3, q4_1, 160) X(7, q5_1, 192) X(40, nvfp4, 144) X(39, mxfp4, 136)
 #define QTYPES(X) FTYPES(X) ITYPES(X)
 
 #define DEF_DEQUANT(T, NAME, SBB)                                                                                 \
@@ -2033,7 +2056,7 @@ __device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u
 }
 #endif  // __CUDA_ARCH__ >= 800
 // Weight types whose scale (and min) is constant over 32 weights: one 32-deep mma per scale.
-template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23; }
+template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 || T == 39; }
 // Volta (sm_70) has no cp.async (sm_80+). There the copy is a synchronous typed load/store by the same thread,
 // which is also why the "wait" sites need no thread barrier (see the audit at attn_decode_t / attn_prefill_t).
 // Zero fill: with `ok == false` the source is not read at all (cp.async's size operand 0 contract) and `dst`

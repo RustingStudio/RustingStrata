@@ -121,7 +121,6 @@ The build does not change decode: the memory bandwidth limits it.
 |---|---|
 | The KV rows or the prefill scratch run out of memory on a long context | Lower `STRATA_DS_GPU_FRACTION`. |
 | `GPU N: ...; running without it` in the log | A GPU did not open, so the whole model runs on the CPU. Fix that GPU or leave it out of `--device`. |
-| The GGUF has MXFP4 experts | Not supported. Use an IQ2_XXS, Q2_K, Q4_K or other GGML k-quant or i-quant GGUF. |
 | Decode is much slower than llama.cpp on the same host | Collect the output below. |
 
 ```bash
