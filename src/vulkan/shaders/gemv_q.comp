@@ -17,25 +17,149 @@ layout(constant_id = 5) const uint NT = 1;
 // SPLIT subgroups share one row (8 / SPLIT rows per workgroup, each taking every SPLIT-th super-block): few-row matrices then
 // fill the GPU. 1 keeps the CUDA summation order; more changes the float rounding slightly (the host asks for it by size).
 layout(constant_id = 6) const uint SPLIT = 1;
-shared float gq_red[8 * NT];
+// RPW rows per warp (when SPLIT == 1): cuts WG dispatch RPW-fold.
+layout(constant_id = 7) const uint RPW = 1;
+// XLDS: 0 = off, 1 = LDS cache x for cols <= 2304, 2 = LDS cache x for cols <= 3072 (supports gemvq, gemvq2, gemv_rows_n).
+layout(constant_id = 8) const uint XLDS = 0;
+// Large-table IQ types (IQ2_XXS/XS/S, IQ1_S) skip XLDS to keep total LDS low; IQ4_NL/IQ4_XS/IQ3_S/IQ3_XXS/NVFP4
+// tables are only 1-2 KB and fit cleanly alongside the 15 KB LDS x cache (<= 17 KB total, 3-4 WGs/CU on RDNA2).
+const bool HAS_TBL = T == 16u || T == 17u || T == 19u || T == 22u;
+const bool USE_X_LDS = (XLDS > 0u) && (SPLIT == 1u) && (NT <= 8u) && !HAS_TBL;
+const uint XN8 = (XLDS == 2u) ? 384u : 288u;
+const uint XN32 = (XLDS == 2u) ? 96u : 72u;
+shared float gq_red[SPLIT > 1u ? (8u * NT) : 1u];
+// Bank-conflict-free LDS cache for x: <= 15.1 KB for XLDS=1 NT=4 MIN=true (4 WGs/CU on RDNA2).
+shared uint s_xqa[USE_X_LDS ? (NT * XN8) : 1u];
+shared uint s_xqc[USE_X_LDS ? (NT * XN8) : 1u];
+shared float s_xd[USE_X_LDS ? (NT * XN32) : 1u];
+shared float s_msx[(USE_X_LDS && MIN) ? (NT * XN8) : 1u];
 
 void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise float acc[NT]) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
+    U32x2 xq2 = U32x2(uint64_t(p.xq));
     [[unroll]] for (uint t = 0; t < NT; t++) {
-        uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
-        int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
-        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
-        float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+        uvec2 xv = xq2.v[(t * p.cols + s * 256u) / 8u + lane];
+        int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+        float dx = xd.v[(t * p.cols + s * 256u) / 32u + (lane >> 2u)];
         acc[t] = fma(d * dx, float(dot), acc[t]);
         if (MIN) acc[t] = fma(-(m * dx), float(sx), acc[t]);  // types with a min
     }
 }
 
+void sb_step_lds(U8 w, uint row, uint rb, uint lane, uint s, bool full, uint n8, uint n32, inout precise float acc[NT]) {
+    uint lo, hi; float d, m;
+    // With x cached in LDS, Q6_K's shfl32 (ds_bpermute) contends on the single RDNA2 LDS pipe; direct L1 qw() runs 2x faster.
+    qw_sb_opt(w, row * rb + s * SBB, lane, full, false, lo, hi, d, m);
+    uint q_s = s * 32u + lane;
+    uint d_s = s * 8u + (lane >> 2u);
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        uint qi = t * n8 + q_s;
+        uint a = s_xqa[qi], c = s_xqc[qi];
+        int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
+        float dx = s_xd[t * n32 + d_s];
+        acc[t] = fma(d * dx, float(dot), acc[t]);
+        if (MIN) acc[t] = fma(m, s_msx[qi], acc[t]);
+    }
+}
+
 void main() {
-    uint rpw = 8 / SPLIT, part = WARP % SPLIT;
-    uint row = gl_WorkGroupID.x * rpw + WARP / SPLIT, lane = LANE, tot = p.rows + p.rows2;
+    uint lane = LANE;
     load_tables();
+    if (RPW > 1u && SPLIT == 1u && NT == 1u && p.rows2 == 0u && p.cols == 256u) {
+        F32 xd = F32(uint64_t(p.xq) + p.cols);
+        uvec2 xv = U32x2(uint64_t(p.xq)).v[lane];
+        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(xv.x)) + dotPacked4x8EXT(0x01010101, int(xv.y))) : 0;
+        float dx = xd.v[lane >> 2u];
+        uint rb = rowb(p.cols);
+        uint rbase = gl_WorkGroupID.x * 8u * RPW + WARP;
+        for (uint rr = 0u; rr < RPW; rr++) {
+            uint row = rbase + rr * 8u;
+            if (row >= p.rows) break;
+            uint wrow = uint64_t(p.ids) != 0ul ? uint(p.ids.v[row]) : row;
+            uint lo, hi; float d, m;
+            qw_sb(p.w, wrow * rb, lane, true, lo, hi, d, m);
+            int dot = dotPacked4x8EXT(int(lo), int(xv.x)) + dotPacked4x8EXT(int(hi), int(xv.y));
+            precise float acc = fma(d * dx, float(dot), 0.0);
+            if (MIN) acc = fma(-(m * dx), float(sx), acc);
+            float v = warp_sum(acc) * p.sc1;
+            if (lane == 0u) {
+                p.y.v[row] = v;
+            }
+        }
+        return;
+    }
+    if (USE_X_LDS && p.cols <= (XN8 * 8u)) {
+        F32 xd = F32(uint64_t(p.xq) + NT * p.cols);
+        uint n8 = p.cols >> 3u, n32 = p.cols >> 5u, nsb = p.cols >> 8u;
+        uint li = gl_LocalInvocationIndex;
+        for (uint i = li; i < NT * n32; i += 256u) s_xd[i] = xd.v[i];
+        U32x2 xq2 = U32x2(uint64_t(p.xq));
+        for (uint i = li; i < NT * n8; i += 256u) {
+            uvec2 v = xq2.v[i];
+            s_xqa[i] = v.x;
+            s_xqc[i] = v.y;
+            if (MIN) {
+                int sx = dotPacked4x8EXT(0x01010101, int(v.x)) + dotPacked4x8EXT(0x01010101, int(v.y));
+                s_msx[i] = -(xd.v[i >> 2u] * float(sx));
+            }
+        }
+        barrier();
+        uint rb = rowb(p.cols);
+        uint rbase = gl_WorkGroupID.x * 8u * RPW + WARP;
+        if (p.rows2 == 0u) {
+            // Uniform SGPR pointer path for single-matrix gemvq / gemv_rows_n (keeps VGPRs minimal on LM head).
+            for (uint rr = 0u; rr < RPW; rr++) {
+                uint row = rbase + rr * 8u;
+                if (row >= p.rows) break;
+                uint wrow = uint64_t(p.ids) != 0ul ? uint(p.ids.v[row]) : row;
+                precise float acc[NT];
+                [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+                uint s = 0u;
+                if (NT <= 2u || (NT <= 4u && T != 14u)) {
+                    for (; s + 2u <= nsb; s += 2u) [[unroll]] for (uint j = 0u; j < 2u; j++) sb_step_lds(p.w, wrow, rb, lane, s + j, true, n8, n32, acc);
+                }
+                for (; s < nsb; s++) sb_step_lds(p.w, wrow, rb, lane, s, true, n8, n32, acc);
+                if ((p.cols & 255u) > lane * 8u) sb_step_lds(p.w, wrow, rb, lane, nsb, false, n8, n32, acc);
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    float a = warp_sum(acc[t]);
+                    if (lane == 0u) {
+                        p.y.v[t * p.ys + row] = a * p.sc1;
+                    }
+                }
+            }
+        } else {
+            uint tot = p.rows + p.rows2;
+            for (uint rr = 0u; rr < RPW; rr++) {
+                uint row = rbase + rr * 8u;
+                if (row >= tot) break;
+                bool sec = row >= p.rows;
+                U8 w = sec ? U8(p.w2) : p.w;
+                uint lr = sec ? (row - p.rows) : row;
+                precise float acc[NT];
+                [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+                uint s = 0u;
+                if (NT <= 2u || (NT <= 4u && T != 14u)) {
+                    for (; s + 2u <= nsb; s += 2u) [[unroll]] for (uint j = 0u; j < 2u; j++) sb_step_lds(w, lr, rb, lane, s + j, true, n8, n32, acc);
+                }
+                for (; s < nsb; s++) sb_step_lds(w, lr, rb, lane, s, true, n8, n32, acc);
+                if ((p.cols & 255u) > lane * 8u) sb_step_lds(w, lr, rb, lane, nsb, false, n8, n32, acc);
+                F32 y = sec ? F32(p.y2) : p.y;
+                uint ys = sec ? p.rows2 : p.ys;
+                float sc = sec ? p.sc2 : p.sc1;
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    float a = warp_sum(acc[t]);
+                    if (lane == 0u) {
+                        y.v[t * ys + lr] = a * sc;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    uint rpw = 8 / SPLIT, part = WARP % SPLIT;
+    uint row = gl_WorkGroupID.x * rpw + WARP / SPLIT, tot = p.rows + p.rows2;
     bool live = row < tot;
     if (SPLIT == 1 && !live) return;
     bool sec = row >= p.rows;
@@ -56,7 +180,9 @@ void main() {
         for (; s < nsb; s++) sb_step(xd, w, wrow, lane, s, true, acc);
     } else if (live) {
         uint s = part;
-        for (; s + 3 * SPLIT < nsb; s += 4 * SPLIT) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j * SPLIT, true, acc);
+        if (NT <= 4u) {
+            for (; s + 3 * SPLIT < nsb; s += 4 * SPLIT) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j * SPLIT, true, acc);
+        }
         for (; s < nsb; s += SPLIT) sb_step(xd, w, wrow, lane, s, true, acc);
     }
     if (live && (SPLIT == 1 || part == 0) && (p.cols & 255) > lane * 8) sb_step(xd, w, wrow, lane, nsb, false, acc);

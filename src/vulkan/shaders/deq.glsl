@@ -87,6 +87,7 @@ int sgn(uint g, uint sg, uint j) { int v = int((g >> (8 * (j & 3))) & 255); retu
 
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32x4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
 // Q4_K, Q5_K and IQ4_XS blocks (144, 176, 136 bytes) and every field ld8 reads in them are 8-aligned; Q2_K's (84) and NVFP4's (36) 4-aligned.
 const bool A8 = T == 12 || T == 13 || T == 23;
 const bool A4 = T == 10 || T == 3 || T == 7 || T == 40 || T == 43;  // and Q4_1, Q5_1, NVFP4, F8_E4M3 (20, 24, 36, 4n)
@@ -96,8 +97,9 @@ uvec2 ld8(U8 w, uint o) {
     uint64_t a = uint64_t(w) + o;
     if (A8) return U32x2(a).v[0];
     if (A4) { U32 u = U32(a); return uvec2(u.v[0], u.v[1]); }
-    uint sh = uint(a & 2) * 8, w0 = U32(a & ~3ul).v[0], w1 = U32((a & ~3ul) + 4).v[0], w2 = U32((a + 7) & ~3ul).v[0];
-    return uvec2(uint(packUint2x32(uvec2(w0, w1)) >> sh), uint(packUint2x32(uvec2(w1, w2)) >> sh));
+    uint64_t b4 = a & ~3ul;
+    uint w0 = U32(b4).v[0], w1 = U32(b4 + 4ul).v[0], w2 = U32((a + 7ul) & ~3ul).v[0];
+    return (uint(a) & 2u) != 0u ? uvec2((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u)) : uvec2(w0, w1);
 }
 #ifdef SHARED_TABLES
 void load_tables() {
@@ -327,6 +329,18 @@ void qw(U8 w, uint b, uint sub, out uint lo, out uint hi, out float d, out float
         lo = apply_signs(g0, sg & 15); hi = apply_signs(g1, sg >> 4);
         return;
     }
+    if (T == 19 || T == 29) {  // IQ1_S / IQ1_M: fast bytewise 8*trit +- 1 without scalar pack4
+        uint idx; float dl; bool neg;
+        iq1_sub(w, b, sub >> 2u, sub & 3u, idx, dl, neg);
+        d = dl * 0.125; m = 0.0;
+        uint off = neg ? 0x09090909u : 0x07070707u;
+        uint64_t g = iq1s_grid[idx];
+        uint q0 = ((uint(g) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+        uint q1 = ((uint(g >> 32u) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+        lo = vsub4(q0 << 3u, off);
+        hi = vsub4(q1 << 3u, off);
+        return;
+    }
     if (T == 42) {  // Q2_0 as QI<42>: the 8 codes spread to bytes, minus 1 per byte (code 0 wraps to -1)
         uint p0 = b + 18 * (sub >> 3), q = ld16(w, p0 + 2 + 2 * (sub & 7)), c = q >> 8;
         d = ldh(w, p0); m = 0.0;
@@ -367,7 +381,39 @@ uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInv
 
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
-void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {
+// `q6k_sb` controls whether Q6_K/Q4_0 use shfl32 (false when x is cached in LDS to avoid RDNA2 LDS/bpermute contention).
+void qw_sb_opt(U8 w, uint b, uint sub, bool full, bool q6k_sb, out uint lo, out uint hi, out float d, out float m) {
+    if (full && T == 2 && q6k_sb) {  // Q4_0 (144 bytes = 36 uint32 words): 1.125 coalesced U32 loads/lane + uniform shfl32
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        bool off2 = (addr & 2ul) != 0ul;
+        U32 wb = U32(base4);
+        uint w0 = wb.v[sub];
+        uint w1 = (sub < 4u || (off2 && sub == 4u)) ? wb.v[32u + sub] : 0u;
+        uint w0_next = shfl32(w0, (sub + 1u) & 31u);
+        uint w1_0 = shfl32(w1, 0u);
+        uint w1_next = shfl32(w1, min(sub + 1u, 4u));
+        uint wa = off2 ? ((w0 >> 16u) | (((sub == 31u) ? w1_0 : w0_next) << 16u)) : w0;
+        uint wb_hi = off2 ? ((w1 >> 16u) | (w1_next << 16u)) : w1;
+        uint ib = sub >> 2u;
+        uint half_ = sub & 1u;
+        uint sh = (sub & 2u) << 1u;
+        bool odd = (ib & 1u) != 0u;
+        uint pair_base = 9u * (ib >> 1u);
+        uint dw = shfl32(wa, pair_base + (odd ? 4u : 0u));
+        d = h2f(odd ? (dw >> 16u) : (dw & 0xFFFFu));
+        uint k0 = pair_base + (odd ? 5u : 0u) + 2u * half_;
+        uint a0 = shfl32(wa, min(k0, 31u));
+        uint a1 = shfl32(wa, min(k0 + 1u, 31u));
+        uint a2 = shfl32(wa, min(k0 + 2u, 31u));
+        uint b0 = shfl32(wb_hi, 2u * half_);
+        uint b1 = shfl32(wb_hi, 2u * half_ + 1u);
+        uint v0 = (ib == 7u) ? b0 : (odd ? a0 : ((a0 >> 16u) | (a1 << 16u)));
+        uint v1 = (ib == 7u) ? b1 : (odd ? a1 : ((a1 >> 16u) | (a2 << 16u)));
+        lo = vsub4((v0 >> sh) & 0x0F0F0F0Fu, 0x08080808u);
+        hi = vsub4((v1 >> sh) & 0x0F0F0F0Fu, 0x08080808u);
+        return;
+    }
     if (full && T == 19) {  // IQ1_S (50 bytes = 13 uint32 words from 4-aligned base)
         m = 0.0;
         uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
@@ -382,9 +428,11 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         d = d0 * float(2u * ((qh >> 12u) & 7u) + 1u) * 0.125;
         uint idx = q8 | (((qh >> (3u * l)) & 7u) << 8u);
         uint64_t g = iq1s_grid[idx];
-        int delt = (qh & 0x8000u) != 0u ? -1 : 1;
-        lo = pack4(8 * sb(uint(g)) + delt, 8 * sb(uint(g >> 8u)) + delt, 8 * sb(uint(g >> 16u)) + delt, 8 * sb(uint(g >> 24u)) + delt);
-        hi = pack4(8 * sb(uint(g >> 32u)) + delt, 8 * sb(uint(g >> 40u)) + delt, 8 * sb(uint(g >> 48u)) + delt, 8 * sb(uint(g >> 56u)) + delt);
+        uint off = (qh & 0x8000u) != 0u ? 0x09090909u : 0x07070707u;
+        uint q0 = ((uint(g) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+        uint q1 = ((uint(g >> 32u) & 0x03030303u) + 0x01010101u) & 0x03030303u;
+        lo = vsub4(q0 << 3u, off);
+        hi = vsub4(q1 << 3u, off);
         return;
     }
     if (full && T == 16) {  // IQ2_XXS (66 bytes = 17 uint32 words from 4-aligned base)
@@ -424,7 +472,7 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         hi = vsub4(((v.y >> (2u * j)) & 0x03030303u) | ((h.y >> hb) & 0x01010101u) << 2, 0x04040404u);
         return;
     }
-    if (full && T == 14) {  // Q6_K (210 bytes = 53 uint32 words from 4-aligned base): 2 coalesced U32 loads per lane + register shuffles
+    if (full && q6k_sb && T == 14) {  // Q6_K (210 bytes = 53 uint32 words from 4-aligned base): 2 coalesced U32 loads per lane + register shuffles
         m = 0.0;
         uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
         uint align_sh = uint(addr & 2ul) * 8u;
@@ -464,6 +512,9 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
     }
     qw(w, b, sub, lo, hi, d, m);
 }
+void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {
+    qw_sb_opt(w, b, sub, full, true, lo, hi, d, m);
+}
 
 // Codebook points of trellis step t of the 4 K code bytes at o (quant::tq_points; K 8 for TQ2_T, 6 TQK6, 7 TQK7).
 void tq_points(U8 w, uint o, uint K, uint t, out uint pa, out uint pb) {
@@ -489,7 +540,15 @@ void deq8(U8 w, uint b, uint sub, out float o[8]) {
             o[4 * i + 2] = tq_lut[2 * pb] * d; o[4 * i + 3] = tq_lut[2 * pb + 1] * d;
         }
     } else if (T == 0) {  // F32
-        [[unroll]] for (uint i = 0; i < 8; i++) o[i] = F32(uint64_t(w)).v[b / 4 + 8 * sub + i];
+        uint64_t a = uint64_t(w) + uint64_t(b) + uint64_t(32u * sub);
+        if ((uint(a) & 15u) == 0u) {
+            vec4 v0 = F32x4(a).v[0], v1 = F32x4(a + 16ul).v[0];
+            o[0] = v0.x; o[1] = v0.y; o[2] = v0.z; o[3] = v0.w;
+            o[4] = v1.x; o[5] = v1.y; o[6] = v1.z; o[7] = v1.w;
+        } else {
+            F32 fw = F32(a);
+            [[unroll]] for (uint i = 0; i < 8; i++) o[i] = fw.v[i];
+        }
     } else if (T == 30) {  // BF16
         uvec4 q = U32x4(uint64_t(w) + b + 16 * sub).v[0];  // rows of BF16 start 16-aligned (cols % 8 == 0)
         [[unroll]] for (uint i = 0; i < 4; i++) { o[2 * i] = uintBitsToFloat(q[i] << 16); o[2 * i + 1] = uintBitsToFloat(q[i] & 0xFFFF0000u); }
