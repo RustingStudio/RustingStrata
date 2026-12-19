@@ -308,12 +308,15 @@ The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_wr
 expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fitted 3658 expert slots in 11861 MiB and left
 1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left. A Q4_K expert matrix
 (1.69 MiB) took 2 MiB, a Q6_K one (2.46 MiB) took 4 MiB, the 428 dense matrices took 2576 MiB for 2091 MiB of data, and
-the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. The expert cache, the
-dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; `STRATA_DS_ARENA=0` goes back
-to one allocation each). Same command, one run each, arenas off then on: 3980 expert slots with 1621 MiB of the budget
-unused, then 4633 slots with 0 MiB unused; peak VRAM 14836 then 13740 MiB; prefill 130 then 235 tokens/s, decode 21.8
-to 28.8 on three reps. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same
-logit differences with them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
+the ~480 small per-layer vectors of the recurrent and attention layers took ~870 MiB for 84 MiB. On HIP the expert cache, the
+dense matrices and those vectors now come from shared chunks (64 MiB, 64 MiB and 4 MiB; Vulkan is unchanged, and
+`STRATA_DS_ARENA=0` goes back to one allocation each on HIP). Same command with `STRATA_MLOCK_EXPERTS=1`, three reps,
+arenas off then on: 4110 expert slots with 1662 MiB of the budget unused, then 4812 slots with none unused; peak VRAM
+15026 then 13792 MiB; prefill 122 then 230 tokens/s and decode 19.3 then 26.5 (Vulkan, same file and flags: 186.7 and
+24.5 with 5070 slots). Prefill follows the unused budget rather than the slot count: with arenas off, `--vram-margin
+6000` fits only 3387 slots but prefills at 234 tokens/s, because none of the budget is left over; the cause is not
+found. The arenas change nothing a kernel computes: `STRATA_NEMO_CHECK_DEV=1` gives the same logit differences with
+them on and off, and the argmax of every checked token matches the host path. The MXFP4 file runs on HIP too: on AtomicChat's MXFP4_MOE build (`--gpu --pp 512 --tg 64
 --vram-margin 3000`, one run each) HIP prefills 85.1 tokens/s and decodes 15.8 against Vulkan's 176.3 and 18.9;
 `score` on the Rome prompt gives the same top token " Rome" on both (-0.0078 against -0.0074 and the CPU's -0.0087).
 
