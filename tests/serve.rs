@@ -2167,6 +2167,9 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     std::fs::create_dir_all(&cfg).unwrap();
     for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
 
+    let cache = dir.join("rusting_strata");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("strata-a-vulkan-dev0-1.json"), "{}").unwrap();
     let router = cfg.join("router.toml");
     std::fs::write(&router, format!(
         "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[text]\nmodel = '../cfg/../a.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
@@ -2175,6 +2178,7 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let key = "root-0123456789abcdef";
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .env("XDG_CACHE_HOME", &dir)
         .args(["serve", "--router"]).arg(&router)
         .args(["--addr", &addr, "--api-key", key, "--models-dir"]).arg(&dir)
         .arg("--mcp").arg(dir.join("mcp.json"))
@@ -2192,6 +2196,8 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
         let (st, v) = req("GET", "/api/models", "");
         assert!(st.contains("200"), "{st} {v}");
         let models = v["models"].as_array().unwrap();
+        assert_eq!(models[0]["calibrations"], serde_json::json!([]));
+        assert_eq!(models[1]["calibrations"], serde_json::json!(["vulkan"]));
         let got: Vec<(&str, bool)> = models.iter()
             .filter(|m| matches!(m["id"].as_str(), Some("vision" | "text" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
             .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))

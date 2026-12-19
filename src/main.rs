@@ -6576,7 +6576,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Some(m) => m.as_os_str() != "none",
                     None => s.engine_for(&target, e).mmproj_for(p).is_some(),
                 };
-                json!({"id": id, "bytes": n, "image": image,
+                let engine = s.engine_for(&target, e);
+                let calibrations: Vec<_> = ["cuda", "hip", "vulkan"].into_iter()
+                    .filter(|b| engine.backend.as_deref().is_none_or(|selected| selected == *b))
+                    .filter(|b| calibration_path(p, b, &engine.device).is_file()).collect();
+                json!({"id": id, "bytes": n, "image": image, "calibrations": calibrations,
                     "loaded": l.as_ref().is_some_and(|l| l.target.same(&target)) || unloaded, "unloaded": unloaded})
             }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.

@@ -2515,6 +2515,7 @@ function tags(m, rec) {
   const size = n.match(/(?:^|[-_.])(\d+(?:\.\d+)?)[bB](?=$|[-_.])/), quant = n.match(/(?:^|[-_.])((?:I?Q\d|TQ\d)[A-Za-z0-9_]*|BF16|F16|F32)(?=$|[-.])/i);
   if (src) t.push(`<i title="Folder">${esc(src)}</i>`);
   if (rec) t.push('<i class="rec">recommended</i>');
+  if (m.calibrations?.length) t.push(`<i title="Saved calibration for this device selection">calibrated · ${esc(m.calibrations.join(', '))}</i>`);
   if (size) t.push(`<i>${size[1]}B</i>`);
   if (/(?:^|[-_.])A\d+(?:\.\d+)?B(?=$|[-_.])/i.test(n)) t.push('<i title="Mixture of experts">moe</i>');
   if (quant) t.push(`<i>${esc(quant[1].toUpperCase())}</i>`);
