@@ -88,6 +88,8 @@ pub(crate) mod dev {
         lookups: u64,
         /// Local patch (multi-GPU): the stacked expert tensor (base address, bytes) of the expert being looked up.
         group: Option<(usize, usize)>,
+        /// Scratch of `nemo_gdp_chunk`, `nemo_moe_chunk_in` and `nemo_attn_chunk` (grows to the largest chunk).
+        nemo_scratch: std::sync::Mutex<Option<Buf>>,
         /// Local patch: stacked expert tensor base address -> GPU that holds all of its experts; bytes promised per GPU.
         aff: std::collections::HashMap<usize, usize>,
         aff_bytes: Vec<usize>,
@@ -1581,10 +1583,11 @@ pub(crate) mod dev {
             let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
             let xd = xb.as_ref().unwrap_or(&p.x);
             // Zeroed: the sums, then per pair the activation rows, then per pair the down rows.
-            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses.
+            // The part's scratch (an allocation a call costs Vulkan about 0.6 ms), cleared for the region this call uses
+            // on the device: a host buffer of zeros cost ~5.6 GB of PCIe traffic per prompt chunk.
             let need = 4 * (nt * nl + np * (nf + nl));
             let (b, _) = sections(p, &[need])?;
-            p.be.put(&vec![0f32; need / 4], &b, 0).ok()?;
+            p.be.memset(&Buf::new(b.addr(), need, b.clone())).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
             p.be.put(x, xd, 0).ok()?;
@@ -1655,6 +1658,49 @@ pub(crate) mod dev {
             let latent = v.split_off(ng);
             Some((v, latent, shared))
         }
+        /// NemoChonk's MoE projections of a prompt chunk of `nt` tokens in one round trip: the router `gate` and the
+        /// latent `lat` on the routed rows `xr`, the shared expert (`up_sh`, the clamped squared ReLU, `down_sh`) on
+        /// the conditioned rows `xc`. Returns (logits, latent, shared down rows), each token-major. None unless the
+        /// four matrices are in VRAM on the first GPU or the chunk does not fit the scratch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_moe_chunk_in(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: &[f32], xc: &[f32], nt: usize, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if nt == 0 || xr.len() != nt * gate.cols || xc.len() != nt * up_sh.cols
+                || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
+            // Scratch floats: xr, xc, the up rows, then the logits, latent and shared down rows (contiguous outputs).
+            let sizes = [xr.len(), xc.len(), nt * nu, nt * ne, nt * nl, nt * nd];
+            let total: usize = sizes.iter().sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let at = |i: usize| base + 4 * sizes[..i].iter().sum::<usize>() as u64;
+            let (xa, xca, act, lg, la, sh) = (at(0), at(1), at(2), at(3), at(4), at(5));
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            p.be.put(xr, sc.as_ref()?, 0).ok()?;
+            p.be.put(xc, sc.as_ref()?, sizes[0]).ok()?;
+            if nt <= 4 {
+                p.be.gemvn(&ts[0], xa, gate.cols, lg, ne, nt).ok()?;
+                p.be.gemvn(&ts[1], xa, lat.cols, la, nl, nt).ok()?;
+                p.be.gemvn(&ts[2], xca, up_sh.cols, act, nu, nt).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemvn(&ts[3], act, nu, sh, nd, nt).ok()?;
+            } else {
+                p.be.gemm_dense(&ts[0], nt, xa, gate.cols, lg, ne, 0).ok()?;
+                p.be.gemm_dense(&ts[1], nt, xa, lat.cols, la, nl, 0).ok()?;
+                p.be.gemm_dense(&ts[2], nt, xca, up_sh.cols, act, nu, 0).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            }
+            trip();
+            let mut v = p.be.get(sc.as_ref()?, (lg - base) as usize / 4, nt * (ne + nl + nd)).ok()?;
+            drop(owned);
+            let shared = v.split_off(nt * (ne + nl));
+            let latent = v.split_off(nt * ne);
+            Some((v, latent, shared))
+        }
         /// One token through a NemoChonk recurrent layer in one round trip: `nemo_gdp_dev` on the host slice `x`, read back.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_step(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], h: usize, dk: usize, dv: usize, r: usize, eps: f32, conv_eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
@@ -1689,6 +1735,65 @@ pub(crate) mod dev {
             p.be.gemv(&ts[6], rd, y).ok()?;
             drop(owned);
             Some(())
+        }
+        /// A NemoChonk recurrent layer on a chunk of `nt` tokens, all on the device: `x` is `nt` rows of the block input; the six
+        /// projections `ms` (q, k, v, alpha, beta, gate) land in [token][channel] buffers, then `nemo_conv_chunk`, `nemo_gdp_scan`
+        /// (the state and conv state of `g` advance by the chunk) and the output projection `o`. One upload and one readback.
+        /// None unless all seven matrices are in VRAM on the first GPU.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_chunk(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: &[f32], nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
+            if nt == 0 || x.len() % nt != 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all])?;
+            let (n_in, ch) = (x.len() / nt, h * (dk + r * (dk + dv)));
+            // Scratch floats: x, qkv, conv out, alpha, beta, gate, read, y (each a block of nt rows).
+            let sizes = [n_in, ch, ch, h, r * h, h * dv, h * dv, o.rows];
+            let total: usize = sizes.iter().map(|s| s * nt).sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let mut at = [0u64; 8];
+            let mut off = 0u64;
+            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
+            let [xa, qkv, mixed, al, be, gt, rd, ya] = at;
+            p.be.put(x, sc.as_ref()?, 0).ok()?;
+            // (matrix, output address, output row stride)
+            let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
+            for (i, (y, st)) in outs.iter().enumerate() {
+                if nt <= 4 { p.be.gemvn(&ts[i], xa, n_in, *y, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, xa, n_in, *y, *st, 0).ok()?; }
+            }
+            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, ya, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, ya, o.rows, 0).ok()?; }
+            trip();
+            let y = p.be.get(sc.as_ref()?, (ya - base) as usize / 4, nt * o.rows).ok();
+            drop(owned);
+            y
+        }
+        /// NemoChonk attention of a chunk of `nt` queries at position `p0`, plain causal over all `p0 + nt` cached keys:
+        /// `q` is [nt][nh][hd], `kc` and `vc` are [p0 + nt][hd] (f16-rounded f32 values), the result [nt][nh][hd]. One
+        /// upload and one readback into the shared `nemo_scratch`. None unless the first GPU has the kernel or the
+        /// shape is outside its limits or does not fit the scratch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_attn_chunk(&self, q: &[f32], kc: &[f32], vc: &[f32], p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> Option<Vec<f32>> {
+            let p = self.parts.first()?;
+            let n = p0 + nt;
+            if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
+                || kc.len() < n * hd || vc.len() < n * hd { return None; }
+            let qo = nt * nh * hd;
+            let total = 2 * qo + 2 * n * hd;
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let (qa, oa, ka, va) = (base, base + 4 * qo as u64, base + 8 * qo as u64, base + 4 * (2 * qo + n * hd) as u64);
+            p.be.put(q, sc.as_ref()?, 0).ok()?;
+            p.be.put(&kc[..n * hd], sc.as_ref()?, 2 * qo).ok()?;
+            p.be.put(&vc[..n * hd], sc.as_ref()?, 2 * qo + n * hd).ok()?;
+            p.be.nemo_attn_chunk(qa, ka, va, oa, p0, nt, nh, hd, scale).ok()?;
+            trip();
+            p.be.get(sc.as_ref()?, qo, qo).ok()
         }
         /// `rows` for several matrices on one chunk of `n` rows: matrix i reads input set `ms[i].1` of `x` (set after
         /// set). One upload of the sets and one readback for all matrices. None when a matrix is staged or on

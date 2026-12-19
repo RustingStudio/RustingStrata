@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 64) in;
+#include "common.glsl"
+// NemoChonk recurrent layer, a chunk: the per-head RMS norm over the value width of nemo_gdp_scan's gated read, in place.
+// Workgroup (head, token); invocation j = value row j.
+layout(push_constant) uniform P { F32 o; F32 norm; uint h; uint dv; float eps; } p;
+void main() {
+    uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationID.x, dv = p.dv;
+    uint at = (t * p.h + hd) * dv + j;
+    float res = j < dv ? p.o.v[at] : 0.0;
+    float ms = block_sum(res * res) / float(dv);
+    if (j < dv) p.o.v[at] = res * fdiv(1.0, sqrt_(ms + p.eps)) * p.norm.v[hd * dv + j];
+}
