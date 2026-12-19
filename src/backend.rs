@@ -665,6 +665,9 @@ pub trait Backend: Send {
     /// [nt][nh][hd], w f32 [nt][nh], k f32 [nk][hd]. The queries are the last nt of the nk positions; only the scores
     /// up to each query's own position (j <= nk - nt + t) are defined.
     fn idx_score(&self, _q: u64, _w: u64, _k: u64, _out: u64, _nt: usize, _nk: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: indexer scores not implemented", self.name()) }
+    /// `idx_score` for keys the caller keeps on the f16 grid (NemoChonk's indexer cache): Vulkan scores chunks of
+    /// NemoChonk's shape on cooperative matrices then, which reads the keys as f16. Elsewhere `idx_score`.
+    fn idx_score_f16_keys(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> { self.idx_score(q, w, k, out, nt, nk, nh, hd) }
     /// Indexer key selection after `idx_score`: row r of `score` (u32 stride `sst`) belongs to the query at position
     /// base + r, which sees keys 0 ..= base + r. With at most `top` of them all are kept; else the `top` with the highest
     /// scores (`f32::total_cmp` order, ties to the lower position). The kept positions go ascending to idx[r * ns ..]

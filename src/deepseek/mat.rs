@@ -2533,8 +2533,9 @@ pub(crate) mod dev {
             true
         }
         /// Lightning-indexer scores (`Backend::idx_score`) of `nt` queries over the keys `ik` (f32 rows of `hd`, kept
-        /// on the card under `key` as in `rows_on_card`): [t][key].
-        pub fn idx_score(&mut self, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
+        /// on the card under `key` as in `rows_on_card`): [t][key]. `f16_keys`: the keys are on the f16 grid
+        /// (`Backend::idx_score_f16_keys`).
+        pub fn idx_score(&mut self, key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize, f16_keys: bool) -> Option<Vec<f32>> {
             // Vulkan's kernel takes 1 to 4 heads (NemoChonk has 4): with more (GigaChat 4) the rows are not put up for
             // nothing.
             if self.parts.first()?.be.name() == "vulkan" && !(1..=4).contains(&nh) { return None; }
@@ -2546,7 +2547,7 @@ pub(crate) mod dev {
             be.put(w, &b, o[1] / 4).ok()?;
             let a = |i: usize| b.addr() + o[i] as u64;
             let mut t = std::time::Instant::now();
-            be.idx_score(a(0), a(1), kaddr, a(2), nt, nk, nh, hd).ok()?;
+            if f16_keys { be.idx_score_f16_keys(a(0), a(1), kaddr, a(2), nt, nk, nh, hd) } else { be.idx_score(a(0), a(1), kaddr, a(2), nt, nk, nh, hd) }.ok()?;
             attp(0, &mut t, &**be, true);
             trip();
             let r = be.get(&b, o[2] / 4, nt * nk).ok();
@@ -2554,7 +2555,7 @@ pub(crate) mod dev {
             r
         }
         /// NemoChonk's prompt attention past `top` keys with no readback but its output (`STRATA_NEMO_NOGPUSEL` turns it
-        /// off): the indexer scores (`Backend::idx_score`, blocks of queries that keep them under 128 MB), the key
+        /// off; the scores stay on cooperative matrices unless `STRATA_NEMO_IDXSCORE=f32`): the indexer scores (`Backend::idx_score`, blocks of queries that keep them under 128 MB), the key
         /// selection (`Backend::idx_select`: the host path's order and tie-break on the same scores, so the same keys as
         /// `idx_score` followed by the host pick) and the attention over the picked rows (`Backend::attn_sel`, f16 K/V
         /// rows as in `attn_sel_rows`), all on the card. `ik` the indexer keys (rows of `id`, under `ikey` as in
@@ -2585,7 +2586,7 @@ pub(crate) mod dev {
             p.be.idx_select(a(4), a(2), a(3), sel, p0, p0 + sel, top, top).ok()?;
             for s0 in (sel..nt).step_by(block) {
                 let s1 = (s0 + block).min(nt);
-                p.be.idx_score(a(0) + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), s1 - s0, p0 + s1, ih, id).ok()?;
+                p.be.idx_score_f16_keys(a(0) + (4 * s0 * ih * id) as u64, a(1) + (4 * s0 * ih) as u64, kaddr, a(4), s1 - s0, p0 + s1, ih, id).ok()?;
                 attp(0, &mut t, &*p.be, true);
                 p.be.idx_select(a(4), a(2) + (4 * s0 * top) as u64, a(3) + (4 * s0) as u64, s1 - s0, p0 + s0, p0 + s1, top, top).ok()?;
                 attp(5, &mut t, &*p.be, true);
@@ -2933,7 +2934,11 @@ pub fn idx_attn_rows(ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32]
 }
 /// `Dev::idx_score` on the first GPU. None without a GPU or when the backend has no such kernel.
 pub fn idx_score(key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
-    dev::get().and_then(|d| d.lock().unwrap().idx_score(key, new, ik, q, w, nh, hd))
+    dev::get().and_then(|d| d.lock().unwrap().idx_score(key, new, ik, q, w, nh, hd, false))
+}
+/// `idx_score` for keys on the f16 grid (NemoChonk's indexer cache: `Backend::idx_score_f16_keys`).
+pub fn idx_score_f16_keys(key: usize, new: usize, ik: &[f32], q: &[f32], w: &[f32], nh: usize, hd: usize) -> Option<Vec<f32>> {
+    dev::get().and_then(|d| d.lock().unwrap().idx_score(key, new, ik, q, w, nh, hd, true))
 }
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prompt(key: usize, fresh: bool, back: bool, ms: &[Mat; 5], x: &[f32], w: &[f32], dtb: &[f32], a: &[f32], norm: &[f32], conv: &mut [f32], s: &mut [f32], nk: usize, dk: usize, eps: f32) -> Option<Vec<f32>> {

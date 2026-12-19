@@ -1,0 +1,142 @@
+#version 460
+// idx_score for prompt chunks on cooperative matrices (NemoChonk's indexer: 4 heads of 128): the scores of a call are
+// one GEMM, Q (rows * 4 head vectors) times the keys^T, then relu, the weights w and the sum over the heads. The keys
+// are f16 values already (the cache rounds them), so they load as f16 exactly. Each head vector of Q is first scaled
+// by a power of two that brings its largest |value| into [2^14, 2^15) (exact; undone on its products), then each
+// value q goes in as two halves, hi = f16(q) and lo = f16(q - hi), both multiplied in, the products summed in f32.
+// What a product misses is q - hi - lo: at most 2^-22 |q|, or 2^-25 of the scaled values (2^-40 of the vector's
+// largest) where lo is a subnormal half. idx_score's bits these are not: the sums run in another order.
+// The tiling is qsa_score_cm.comp's (Qwen4): workgroup x walks the key tiles x, x + gx, ... of BN = 64 keys;
+// subgroup w owns head vectors 32w .. 32w + 31 (query rows 8w .. 8w + 7) for all 64 keys of the tile: two 16-row
+// A tiles (hi and lo each) held in registers for the whole kernel, 2 x 4 accumulators. A call takes at
+// most 64 query rows; row r is the query at position p0 + r and scores the keys 0 ..= p0 + r into s[r * sst ..].
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 q; F32 w; F32 k; F32 s; uint p0; uint rows; uint sst; } p;
+// PQ: tile rows in uvec4 (8 halves), padded by one against bank conflicts.
+const uint BN = 64, PQ = 128 / 8 + 1;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+shared uvec4 ts[BN * PQ];   // the key tile (rows = keys); at the start 64 head vectors of Q at a time
+shared float ss[8 * 256];   // per subgroup a 16 x 16 scratch when the accumulator layout is not row-grouped; at the start the index matrices
+shared float qsc[256];      // per head vector of Q: the factor that undoes its scaling
+
+// 64 rows of 128 floats from x (row i at x + 128 (r0 + i), zero from row lim on) into ts as halves: the values
+// rounded (lo false) or what that rounding left (lo true). `sc`: each row scaled first (Q's head vectors), its
+// largest |value| into [2^14, 2^15); qsc[r0 + i] gets the inverse factor.
+void load(F32 x, uint r0, uint lim, bool lo, bool sc) {
+    for (uint i = gl_LocalInvocationID.x; i < BN * 16; i += 256) {  // the same trip count for all: the shuffles see every lane
+        uint r = i / 16, c = i % 16, o = (r0 + r) * 128 + 8 * c;
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        if (r0 + r < lim) { a = vec4(x.v[o], x.v[o + 1], x.v[o + 2], x.v[o + 3]); b = vec4(x.v[o + 4], x.v[o + 5], x.v[o + 6], x.v[o + 7]); }
+        if (sc) {
+            // The 16 lanes of a row are 16 consecutive invocations, so they sit in one subgroup.
+            vec4 m4 = max(abs(a), abs(b));
+            float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+            [[unroll]] for (uint d = 1; d < 16; d <<= 1) m = max(m, subgroupShuffleXor(m, d));
+            int ex = 0;
+            if (m > 0.0) frexp(m, ex);
+            int e = m > 0.0 ? clamp(15 - ex, -100, 100) : 0;
+            a = ldexp(a, ivec4(e)); b = ldexp(b, ivec4(e));
+            if (c == 0) qsc[r0 + r] = ldexp(1.0, -e);
+        }
+        // hi and lo both through packHalf2x16, one rounding for both: a conversion to f16 rounds as the driver
+        // likes, and a round trip through it folds away.
+        uvec4 h = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+        if (lo) {
+            a -= vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+            b -= vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w));
+            h = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+        }
+        ts[r * PQ + c] = h;
+    }
+}
+
+void main() {
+    uint nk = p.p0 + p.rows, w = WARP, lane = LANE, tid = gl_LocalInvocationID.x;
+    // The (row, col) of this lane's accumulator elements. `grp`: elements 4i .. 4i + 3 hold rows 4k .. 4k + 3 of one
+    // column (RDNA's layout), so a row's 4 heads sum in the lane; otherwise through the scratch.
+    for (uint i = tid; i < 256; i += 256) { ss[i] = float(i / 16); ss[256 + i] = float(i % 16); }
+    barrier();
+    uint r_pack = 0u, c_pack = 0u;
+    bool grp;
+    {
+        ACC ri, ci;
+        coopMatLoad(ri, ss, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ci, ss, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        grp = ri.length() % 4 == 0 && ri.length() <= 8;
+        [[unroll]] for (uint i = 0; i < ri.length(); i++) {
+            uint rv = uint(ri[i]), cv = uint(ci[i]);
+            grp = grp && rv % 4 == i % 4 && uint(ri[i & ~3u]) + i % 4 == rv && uint(ci[i & ~3u]) == cv;
+            r_pack |= (rv & 15u) << (4u * i);
+            c_pack |= (cv & 15u) << (4u * i);
+        }
+        grp = subgroupAll(grp);
+    }
+    // Q: 4 passes of 64 head vectors, each loaded as hi then lo; subgroups 2k and 2k + 1 take their A tiles from pass k.
+    MA qa[2][8], ql[2][8];
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        [[unroll]] for (uint l = 0; l < 2; l++) {
+            barrier();
+            load(p.q, 64 * k, 4 * p.rows, l == 1, true);
+            barrier();
+            if (w / 2 == k) {
+                [[unroll]] for (uint m = 0; m < 2; m++)
+                    [[unroll]] for (uint kk = 0; kk < 8; kk++) {
+                        if (l == 0) coopMatLoad(qa[m][kk], ts, ((w % 2) * 32 + m * 16) * PQ + kk * 2, PQ, gl_CooperativeMatrixLayoutRowMajor);
+                        else coopMatLoad(ql[m][kk], ts, ((w % 2) * 32 + m * 16) * PQ + kk * 2, PQ, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+            }
+        }
+    }
+    bool live = 8 * w < p.rows;
+    for (uint b0 = gl_WorkGroupID.x * BN; b0 < nk; b0 += gl_NumWorkGroups.x * BN) {
+        barrier();
+        load(p.k, b0, nk, false, false);
+        barrier();
+        if (!live) continue;
+        ACC acc[2][4];
+        [[unroll]] for (uint m = 0; m < 2; m++) [[unroll]] for (uint n = 0; n < 4; n++) acc[m][n] = ACC(0.0);
+        [[unroll]] for (uint kk = 0; kk < 8; kk++) {
+            [[unroll]] for (uint n = 0; n < 4; n++) {
+                MB kb;
+                coopMatLoad(kb, ts, n * 16 * PQ + kk * 2, PQ, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[0][n] = coopMatMulAdd(ql[0][kk], kb, acc[0][n]);
+                acc[1][n] = coopMatMulAdd(ql[1][kk], kb, acc[1][n]);
+                acc[0][n] = coopMatMulAdd(qa[0][kk], kb, acc[0][n]);
+                acc[1][n] = coopMatMulAdd(qa[1][kk], kb, acc[1][n]);
+            }
+        }
+        [[unroll]] for (uint m = 0; m < 2; m++)
+            [[unroll]] for (uint n = 0; n < 4; n++) {
+                uint rbase = 8 * w + 4 * m;  // query row of tile row 0
+                if (grp) {
+                    [[unroll]] for (uint g = 0; g < acc[m][n].length() / 4; g++) {
+                        uint i = 4 * g, j = rbase + ((r_pack >> (4u * i)) & 15u) / 4, b = b0 + n * 16 + ((c_pack >> (4u * i)) & 15u);
+                        if (j < p.rows && b <= p.p0 + j) {
+                            precise float s = 0.0;
+                            [[unroll]] for (uint h = 0; h < 4; h++) s = fma(max(acc[m][n][i + h] * qsc[4 * j + h], 0.0), p.w.v[4 * j + h], s);
+                            p.s.v[j * p.sst + b] = s;
+                        }
+                    }
+                } else {
+                    coopMatStore(acc[m][n], ss, w * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                    [[unroll]] for (uint e = 0; e < 2; e++) {
+                        uint o = lane + 32 * e, jj = o / 16, c = o % 16, j = rbase + jj, b = b0 + n * 16 + c;
+                        if (j < p.rows && b <= p.p0 + j) {
+                            precise float s = 0.0;
+                            [[unroll]] for (uint h = 0; h < 4; h++) s = fma(max(ss[w * 256 + (4 * jj + h) * 16 + c] * qsc[4 * j + h], 0.0), p.w.v[4 * j + h], s);
+                            p.s.v[j * p.sst + b] = s;
+                        }
+                    }
+                    subgroupBarrier();
+                }
+            }
+    }
+}

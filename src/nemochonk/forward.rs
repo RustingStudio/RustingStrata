@@ -1211,7 +1211,9 @@ impl<'a> NemoModel<'a> {
         let nt = qp.len() / (nh * hd);
         // The scores, the pick and the attention all on the card (`idx_attn_rows`), unless `STRATA_NEMO_NOGPUSEL` is
         // set, the K/V cache is not f16 (`--kv`: that path reads f16 rows only, so the host picks, without a warning)
-        // or a kernel refuses; the pick there is this one's on the same scores.
+        // or a kernel refuses; the pick there is this one's on the same scores. `STRATA_NEMO_NOGPUSEL` alone keeps
+        // the cooperative-matrix scores (Vulkan's `idx_score`); the path before both needs `STRATA_NEMO_IDXSCORE=f32`
+        // as well.
         let f16_kv = crate::cuda::kv_k_mode() == 0 && crate::cuda::kv_v_mode() == 0;
         if f16_kv && std::env::var_os("STRATA_NEMO_NOGPUSEL").is_none() {
             let wscale = 1.0 / ((id * ih) as f32).sqrt();
@@ -1237,7 +1239,7 @@ impl<'a> NemoModel<'a> {
                 // The queries p0 + a .. p0 + b are the last of the keys up to p0 + b. The chunk's rows go up from p0
                 // in its first block, the later blocks add theirs.
                 let new = if a == sel { p0 } else { p0 + a };
-                let sc = crate::deepseek::mat::idx_score(self.card_key(il, 1), new, &kv.idx[..(p0 + b) * id], &iq[a * ih * id..b * ih * id], &w[a * ih..b * ih], ih, id)?;
+                let sc = crate::deepseek::mat::idx_score_f16_keys(self.card_key(il, 1), new, &kv.idx[..(p0 + b) * id], &iq[a * ih * id..b * ih * id], &w[a * ih..b * ih], ih, id)?;
                 let ld = p0 + b;
                 let mut th = std::time::Instant::now();
                 idx[a * ns..b * ns].par_chunks_mut(ns).zip(cnt[a..b].par_iter_mut()).enumerate().for_each(|(i, (r, c))| {

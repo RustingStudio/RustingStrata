@@ -204,19 +204,37 @@ fn host_pick(row: &[f32], top: usize) -> Vec<u32> {
     p
 }
 
+/// Calls of the cooperative-matrix scorer so far (`idx_score_cm`).
+fn cm_runs() -> u64 { rusting_strata::vulkan::idx_score_cm_runs() }
+
 /// Indexer scores (`idx_score`) of 21 queries, the last of 321 keys (a partial block of 8 queries, two blocks of 256
-/// keys), and of one query: 4 heads of 128 (NemoChonk) and of 256 (the widest the kernel takes), 2 heads of 64.
+/// keys), and of one query: 4 heads of 128 (NemoChonk) and of 256 (the widest the kernel takes), 2 heads of 64; at
+/// 4 x 128 also 70 queries over 2100 keys (two calls of the cooperative-matrix kernel) and 40 over 9100 (each of its
+/// 128 workgroups takes a second tile of 64 keys). The keys are on the f16 grid, as in the indexer cache, and go in
+/// through `idx_score_f16_keys`: the cooperative-matrix kernel must have run for the 4 x 128 chunks where the device
+/// has it. Plain `idx_score` at 4 x 128 must not run it (its callers' keys need not be on the f16 grid).
 #[test]
 fn idx_score_matches_host() {
     let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
     let g: &dyn Backend = &vk;
     let mut s = 31;
     for (ih, d) in [(4usize, 128usize), (4, 256), (2, 64)] {
-        for (nk, nt) in [(321usize, 21usize), (41, 1)] {
+        for (nk, nt) in [(321usize, 21usize), (41, 1), (2100, 70), (9100, 40)] {
+            if nt >= 40 && d != 128 { continue; }
             let p0 = nk - nt;
-            let (q, w, k) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 1.0), rand(nk * d, &mut s, 1.0));
+            let (q, w) = (rand(nt * ih * d, &mut s, 1.0), rand(nt * ih, &mut s, 1.0));
+            let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
             let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), common::up(g, &vec![f32::NAN; nt * nk]));
-            g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+            let runs = cm_runs();
+            if nt >= 16 && (ih, d) == (4, 128) {
+                g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+                assert_eq!(cm_runs(), runs, "plain idx_score ran idx_score_cm for {nt} x {nk}");
+            }
+            g.idx_score_f16_keys(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+            if nt >= 16 && (ih, d) == (4, 128) {
+                if vk.coop_scores() { assert!(cm_runs() >= runs + nt.div_ceil(64) as u64, "idx_score_cm did not run for {nt} x {nk}"); }
+                else { eprintln!("SKIP (cooperative-matrix part): the device has no cooperative matrices or subgroup vote; f32 scores checked"); }
+            }
             let got: Vec<f32> = common::down(g, &sb);
             for t in 0..nt {
                 for j in 0..=p0 + t {
@@ -244,7 +262,7 @@ fn idx_score_picks_match_host() {
     let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
     let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), g.zeros::<f32>(nt * nk).unwrap());
     let (ib, cb) = (g.zeros::<u32>(nt * top).unwrap(), g.zeros::<i32>(nt).unwrap());
-    g.idx_score(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+    g.idx_score_f16_keys(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
     g.idx_select(sb.addr(), ib.addr(), cb.addr(), nt, p0, nk, top, top).unwrap();
     let (sc, idx, cnt): (Vec<f32>, Vec<u32>, Vec<i32>) = (common::down(g, &sb), common::down(g, &ib), common::down(g, &cb));
     let mut diff = 0;
@@ -259,6 +277,53 @@ fn idx_score_picks_match_host() {
     }
     eprintln!("idx_score + idx_select: {diff} of {} picked keys differ from the host pick on its own scores", nt * top);
     assert!(diff * 10000 <= nt * top, "{diff} of {} picked keys differ from the host pick", nt * top);
+}
+
+/// The cooperative-matrix scores under stress against f64 sums of the same f32 inputs: query values of about 1e-6,
+/// 1e-3, 1, 300 and 3e5 (past f16's range: the per-vector scaling brings them in), signed weights of alternating sign and like size (the heads cancel), keys on the f16 grid. The error of a
+/// score is measured against the magnitude of its products (sum over heads of |w| times the sum of |q k|), the scale
+/// any rounding of them works on; the pick (top 1024 of 3000) against the f64 pick.
+#[test]
+fn idx_score_cm_stress() {
+    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
+    if !vk.coop_scores() { return eprintln!("SKIP: the device has no cooperative matrices or subgroup vote (idx_score_cm)"); }
+    let g: &dyn Backend = &vk;
+    let (ih, d, nk, nt, top) = (4usize, 128usize, 3000usize, 64usize, 1024usize);
+    let p0 = nk - nt;
+    let mut s = 71;
+    for scale in [1e-6f32, 1e-3, 1.0, 300.0, 3e5] {
+        let q = rand(nt * ih * d, &mut s, scale);
+        let w: Vec<f32> = rand(nt * ih, &mut s, 0.1).iter().enumerate().map(|(i, x)| (1.0 + x) * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let k: Vec<f32> = rand(nk * d, &mut s, 1.0).into_iter().map(r16).collect();
+        let (qb, wb, kb, sb) = (common::up(g, &q), common::up(g, &w), common::up(g, &k), g.zeros::<f32>(nt * nk).unwrap());
+        let (ib, cb) = (g.zeros::<u32>(nt * top).unwrap(), g.zeros::<i32>(nt).unwrap());
+        let runs = cm_runs();
+        g.idx_score_f16_keys(qb.addr(), wb.addr(), kb.addr(), sb.addr(), nt, nk, ih, d).unwrap();
+        assert!(cm_runs() > runs, "idx_score_cm did not run");
+        g.idx_select(sb.addr(), ib.addr(), cb.addr(), nt, p0, nk, top, top).unwrap();
+        let (sc, idx): (Vec<f32>, Vec<u32>) = (common::down(g, &sb), common::down(g, &ib));
+        let (mut err, mut herr, mut miss) = (0f64, 0f64, 0usize);
+        for t in 0..nt {
+            let mut exact = vec![0f32; p0 + t + 1];
+            for (j, e) in exact.iter_mut().enumerate() {
+                let (mut sum, mut mag) = (0f64, 0f64);
+                for h in 0..ih {
+                    let pr = q[(t * ih + h) * d..][..d].iter().zip(&k[j * d..][..d]).map(|(a, b)| *a as f64 * *b as f64);
+                    let (dd, ab) = pr.fold((0f64, 0f64), |(s, m), x| (s + x, m + x.abs()));
+                    sum += dd.max(0.0) * w[t * ih + h] as f64;
+                    mag += ab * (w[t * ih + h] as f64).abs();
+                }
+                let host: f32 = (0..ih).map(|h| dot(&q[(t * ih + h) * d..][..d], &k[j * d..][..d]).max(0.0) * w[t * ih + h]).sum();
+                if mag > 0.0 { err = err.max((sc[t * nk + j] as f64 - sum).abs() / mag); herr = herr.max((host as f64 - sum).abs() / mag); }
+                *e = sum as f32;
+            }
+            let want: std::collections::BTreeSet<u32> = host_pick(&exact, top).into_iter().collect();
+            miss += idx[t * top..(t + 1) * top].iter().filter(|j| !want.contains(j)).count();
+        }
+        eprintln!("idx_score_cm, query values of {scale:e}: max error {err:.2e} of the products' magnitude (host f32 path {herr:.2e}), {miss} of {} picked keys differ from the f64 pick", nt * top);
+        assert!(err < 1e-6, "query values of {scale:e}: error {err:e}");
+        assert!(miss * 1000 <= nt * top, "query values of {scale:e}: {miss} picked keys differ");
+    }
 }
 
 /// `idx_select` at its cutoff, one row each against the host pick: all scores equal; three values only, so the cutoff

@@ -229,7 +229,8 @@ How it runs on the GPU:
   the indexer's `top_k` (2048 keys) as plain causal attention over all keys; beyond it the indexer scores, the top keys
   and the attention over them all come from the GPU, and only the attention output comes back. The keys are picked
   with the CPU path's order and tie-break (the GPU sums the scores in its own order, so they can differ in the last
-  bits). Past `top_k` the
+  bits). On Vulkan devices with cooperative matrices the scores are computed on them from the f16 keys and each query
+  split into two f16 halves, about as close to the CPU's as the f32 kernel's. Past `top_k` the
   K/V (f16, as the CPU path rounds them) and the indexer rows (f32) stay on the card between chunks: 12 KB a context
   token over the 8 attention layers (0.75 GB at 64K tokens, 3 GB at 256K), up to a quarter more while a buffer holds
   the room it grows into. The router, the latent projection and the shared expert go in one round trip. The routed
@@ -277,6 +278,7 @@ How it runs on the GPU:
 | `STRATA_NEMO_NOGDPCHUNK` | unset | `1` runs the recurrent layers of a prompt chunk on the CPU |
 | `STRATA_NEMO_NOGPUATT` | unset | `1` runs the attention of a prompt chunk on the CPU, the indexer's included |
 | `STRATA_NEMO_NOGPUSEL` | unset | `1` picks the indexer's top keys of a prompt chunk on the CPU from scores read back (for comparisons) |
+| `STRATA_NEMO_IDXSCORE` | unset | `f32` scores the indexer keys of a prompt chunk with the f32 kernel instead of cooperative matrices (for comparisons) |
 
 Speed of the Q4_K_M file on an RX 9070 XT (16 GB), Vulkan, `--vram-margin 2048`, 64 tokens generated, mean of two runs,
 with a 1024-token chunk whose experts ran in groups:

@@ -110,11 +110,21 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     ("idx_score", include_bytes!("spv/idx_score.spv")),
     ("idx_select", include_bytes!("spv/idx_select.spv")),
+    ("idx_score_cm", include_bytes!("spv/idx_score_cm.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
 ];
+
+thread_local! {
+    /// Calls of `idx_score_cm` on this thread so far: per thread, so that tests running side by side see only their own.
+    static IDX_SCORE_CM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Calls of `idx_score_cm` made on this thread so far (tests: the cooperative-matrix scorer ran, or did not).
+pub fn idx_score_cm_runs() -> u64 { IDX_SCORE_CM_RUNS.with(|c| c.get()) }
+/// Whether `idx_score_cm` was refused once.
+static CM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
@@ -270,6 +280,8 @@ struct Inner {
     /// `idx_select` can run: 1024-thread workgroups (size, invocations and subgroups a workgroup at the subgroup size
     /// the pipelines get) and subgroup ballot and vote in compute shaders.
     sel1024: bool,
+    /// Subgroup vote in compute shaders (`idx_score_cm`'s `subgroupAll`).
+    vote: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
@@ -529,6 +541,8 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
 }
 
 impl Vk {
+    /// Whether the cooperative-matrix kernels run (`idx_score_cm`: also subgroup vote).
+    pub fn coop_scores(&self) -> bool { self.0.coop && self.0.vote }
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
@@ -727,7 +741,7 @@ impl Vk {
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = if intel { 2 } else { 4 };  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, sel1024, vote, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2024,6 +2038,34 @@ impl Backend for Vk {
             "idx_score: {nh} heads of {hd} ({nt} queries, {nk} keys) unsupported");
         if nt == 0 { return Ok(()); }
         self.run("idx_score", &[0, nh as u32, (hd / 4) as u32], [nk.div_ceil(256), nt.div_ceil(8), 1], &[&q, &w, &k, &out, &(nt as u32), &(nk as u32)])
+    }
+    fn idx_score_f16_keys(&self, q: u64, w: u64, k: u64, out: u64, nt: usize, nk: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        // A prompt chunk with NemoChonk's 4 heads of 128 on cooperative matrices (`idx_score_cm`), 64 queries a call:
+        // the keys are on the f16 grid (the caller's promise: the indexer cache's); each query head vector is scaled by a power of two
+        // (its largest |value| into [2^14, 2^15), undone exactly), then each value goes in as hi = f16(q) plus
+        // lo = f16(q - hi), so a product with a key misses only q - hi - lo: at most 2^-22 |q|, or 2^-40 of the
+        // vector's largest |value| where lo is a subnormal half (the f32 path: 2^-24 |q k| a product). The sums run
+        // in another order than here. `STRATA_NEMO_IDXSCORE=f32` keeps `idx_score`, as does
+        // a device or driver that refuses the kernel (said once).
+        if nt >= 16 && nt <= nk && nk <= 256 * 65535 && nt * nk < 1 << 32 && nh == 4 && hd == 128 && self.0.coop && self.0.vote
+            && std::env::var_os("STRATA_NEMO_IDXSCORE").is_none_or(|v| v != "f32") {
+            let cm = || -> anyhow::Result<()> {
+                for r0 in (0..nt).step_by(64) {
+                    let rows = (nt - r0).min(64);
+                    let (qa, wa, oa) = (q + (4 * r0 * nh * hd) as u64, w + (4 * r0 * nh) as u64, out + (4 * r0 * nk) as u64);
+                    self.run("idx_score_cm", &[], [128, 1, 1], &[&qa, &wa, &k, &oa, &((nk - nt + r0) as u32), &(rows as u32), &(nk as u32)])?;
+                    IDX_SCORE_CM_RUNS.with(|c| c.set(c.get() + 1));
+                }
+                Ok(())
+            };
+            // A refusal comes from the pipeline, at the first call, before anything is queued; the f32 kernel then
+            // writes all the scores.
+            match cm() {
+                Ok(()) => return Ok(()),
+                Err(e) => if !CM_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) { crate::say!("warning: vulkan: idx_score_cm refused ({e}); indexer scores in f32"); },
+            }
+        }
+        self.idx_score(q, w, k, out, nt, nk, nh, hd)
     }
     fn idx_select(&self, score: u64, idx: u64, cnt: u64, rows: usize, base: usize, sst: usize, top: usize, ns: usize) -> anyhow::Result<()> {
         // The compaction packs a tile's counts in 16 bits; the row and its keys index in 32 bits, and a row's key count
