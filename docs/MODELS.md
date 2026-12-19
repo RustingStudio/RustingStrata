@@ -22,7 +22,7 @@ Which GGUF files RustingStrata runs, with which command, and what is limited per
 | [GigaChat 4](#gigachat-4-37b-a4b-q4_k_m-23-gb) | `gigachat4` | CUDA, HIP on AMD | greedy only | MTP drafts, Vulkan untested |
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
-| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan tested, CUDA and HIP untested | sampling | text only, tool calls |
+| [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP tested, CUDA untested | sampling | text only, tool calls |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -213,7 +213,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the
   cache and the thinking.
-- Vulkan was run; CUDA and HIP were not.
+- Vulkan and HIP were run; CUDA was not.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
   matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
@@ -257,6 +257,14 @@ the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
 chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These are RustingStrata numbers
 only; the model has not been measured against llama.cpp yet.
+
+On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
+`runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
+The HIP kernels are the same shapes as the Vulkan shaders (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`,
+`nemo_attn_chunk`, `nemo_gdp`, `nemo_conv_chunk`, `nemo_gdp_scan`, `nemo_gdp_norm`, `relu_sqr`). The gap is the
+expert budget: `hipMalloc` rounds every allocation up to 2 MiB, so HIP fits 3658 expert slots in 11861 MiB and leaves
+1927 MiB of the budget unused, against Vulkan's 4878 slots in 12049 MiB with 0 MiB left; the expert hit rate is 30.7%
+against 34.7%. The MXFP4 file is refused on HIP at load like on CUDA; use the Q4_K_M file.
 
 Checks: the CPU forward agrees with llama.cpp to quantization noise. The GPU paths are compared with the CPU: on a
 random-token input the logprob gap to the CPU run is the same (0.12 mean) for every GPU path of this engine, the older

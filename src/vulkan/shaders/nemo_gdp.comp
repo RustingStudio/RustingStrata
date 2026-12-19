@@ -27,10 +27,12 @@ void main() {
     float g = softplus(p.al.v[hd] + p.dtb.v[hd]) * p.a.v[hd];
     if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
     float e = expf_(g);
-    uint row = (hd * dv + j) * dk;
+    // dv < 64: invocations j >= dv own no state row; they only join the block sums with zero.
+    bool on = j < dv;
+    uint row = (hd * dv + (on ? j : 0)) * dk;
     float st[128];
-    for (uint i = 0; i < dk; i++) st[i] = p.state.v[row + i] * e;
-    for (uint step = 0; step < r; step++) {
+    if (on) for (uint i = 0; i < dk; i++) st[i] = p.state.v[row + i] * e;
+    for (uint step = 0; step < r && on; step++) {
         float d = 0.0;
         for (uint i = 0; i < dk; i++) d += st[i] * ks[step][i];
         float vv = p.mixed.v[h * dk * (1 + r) + step * h * dv + hd * dv + j];
@@ -38,10 +40,10 @@ void main() {
         for (uint i = 0; i < dk; i++) st[i] += delta * ks[step][i];
     }
     float res = 0.0;
-    for (uint i = 0; i < dk; i++) { res += st[i] * qs[i]; p.state.v[row + i] = st[i]; }
+    if (on) for (uint i = 0; i < dk; i++) { res += st[i] * qs[i]; p.state.v[row + i] = st[i]; }
     res *= p.scale;
     // Gate first, then the RMS norm over the head's value width and its weight.
-    res *= silu(p.gt.v[hd * dv + j]);
+    if (on) res *= silu(p.gt.v[hd * dv + j]);
     float ms = block_sum(res * res) / float(dv);
-    p.o.v[hd * dv + j] = res * fdiv(1.0, sqrt_(ms + p.eps)) * p.norm.v[hd * dv + j];
+    if (on) p.o.v[hd * dv + j] = res * fdiv(1.0, sqrt_(ms + p.eps)) * p.norm.v[hd * dv + j];
 }
