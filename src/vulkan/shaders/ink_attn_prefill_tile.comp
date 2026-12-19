@@ -1,0 +1,190 @@
+#version 460
+// Tiled Flash-style Inkling 2 causal prefill attention (hd = 128, non-turbo KV).
+// 1024 threads (32 logical warps): each warp owns 1 query token across all G (1..=4) query heads of 1 KV head,
+// so 32 queries x G heads = up to 128 tasks share 1 LDS tile of 64 K/V rows (32 KB LDS total).
+// Cuts global KV reads by 32*G (128x for G=4) vs 1-query-per-warp ink_attn_prefill, uses vectorized packed-FP16 Q4
+// dequantization and single-exp2 online softmax, and skips rel_bias completely on tiles with dist >= ext.
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+
+layout(constant_id = 1) const uint G = 4u;
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 sink; F32 gate; U16 kc; U16 vc; U16 kc_new; U16 vc_new; F32 bias; F32 outp; I32 pos_ptr;
+    uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint ring; uint win;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+
+// 64 rows x 32 lanes x uvec2 (4 f16 values) = 16 KB K + 16 KB V = 32 KB LDS.
+shared uvec2 sk[64u * 32u];
+shared uvec2 sv[64u * 32u];
+
+uvec2 ld_kv4_k_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (KV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return uvec2(packFloat2x16(a), packFloat2x16(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    return KV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, KV_MODE);
+}
+
+uvec2 ld_kv4_v_u2(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (VKV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return uvec2(packFloat2x16(a), packFloat2x16(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    return VKV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, VKV_MODE);
+}
+
+void main() {
+    uint w = WARP;
+    uint lane = LANE;
+    uint col = lane * 4u;
+    uint kh = gl_WorkGroupID.y;
+    uint q0 = gl_WorkGroupID.x * 32u;
+    if (q0 >= p.nt) return;
+    uint t = q0 + w;
+    bool live = t < p.nt;
+
+    uint kw = p.nkv * 128u;
+    uint base_pos = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : p.pos;
+    uint q_min = base_pos + q0;
+    uint q_max = base_pos + min(q0 + 32u, p.nt) - 1u;
+    uint k_start = (p.win > 0u && q_min + 1u > p.win) ? (q_min + 1u - p.win) : 0u;
+    uint q_pos = base_pos + min(t, p.nt - 1u);
+    uint my_start = (p.win > 0u && q_pos + 1u > p.win) ? (q_pos + 1u - p.win) : 0u;
+
+    float scale2 = fdiv(1.0, sqrt_(128.0)) * LOG2E;
+    vec4 qv[G];
+    vec4 acc[G];
+    float m[G];
+    float l[G];
+    float sink_v[G];
+    float r_reg[G];
+    [[unroll]] for (uint g = 0u; g < G; g++) {
+        uint h = kh * G + g;
+        if (live) {
+            uint qb = (t * p.nh + h) * 128u + col;
+            qv[g] = vec4(p.q.v[qb], p.q.v[qb + 1u], p.q.v[qb + 2u], p.q.v[qb + 3u]) * scale2;
+            sink_v[g] = p.sink.v[t * p.nh + h] * LOG2E;
+            r_reg[g] = (p.nr <= 32u && lane < p.nr) ? (p.r.v[(t * p.nh + h) * p.nr + lane] * LOG2E) : 0.0;
+        } else {
+            qv[g] = vec4(0.0);
+            sink_v[g] = 0.0;
+            r_reg[g] = 0.0;
+        }
+        acc[g] = vec4(0.0);
+        // Virtual sink has logit 0 and value 0 -> m = 0, l = 1.
+        m[g] = 0.0;
+        l[g] = 1.0;
+    }
+
+    bool has_new = uint64_t(p.kc_new) != 0ul;
+    bool ring_wrap = p.win > 0u;
+    bool ring_pow2 = ring_wrap && (p.ring & (p.ring - 1u)) == 0u;
+    uint ring_mask = p.ring - 1u;
+    uint q4_row_stride = p.nkv * 36u;
+    uint q4_head_off = kh * 36u;
+    uint q4_sc_off = 32u + (lane >> 3u);
+
+    for (uint k0 = k_start; k0 <= q_max; k0 += 64u) {
+        barrier();
+        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            uint r = w + pass * 32u;
+            uint k = k0 + r;
+            if (k <= q_max) {
+                bool use_new = has_new && k >= base_pos;
+                U16 kbuf = use_new ? p.kc_new : p.kc;
+                U16 vbuf = use_new ? p.vc_new : p.vc;
+                uint row = use_new ? (k - base_pos) : (ring_wrap ? (ring_pow2 ? (k & ring_mask) : (k % p.ring)) : k);
+                sk[r * 32u + lane] = ld_kv4_k_u2(kbuf, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+                sv[r * 32u + lane] = ld_kv4_v_u2(vbuf, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            }
+        }
+        barrier();
+        if (!live) continue;
+        uint r_lo = (my_start > k0) ? (my_start - k0) : 0u;
+        uint r_hi = (q_pos >= k0) ? min(64u, q_pos - k0 + 1u) : 0u;
+        if (r_lo >= r_hi) continue;
+        uint max_k = k0 + r_hi - 1u;
+        bool no_rel = (p.ext == 0u) || (q_pos >= max_k + p.ext);
+        if (no_rel) {
+            for (uint r = r_lo; r < r_hi; r++) {
+                uvec2 ku = sk[r * 32u + lane];
+                vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
+                uvec2 vu = sv[r * 32u + lane];
+                vec4 vv = vec4(unpackHalf2x16(vu.x), unpackHalf2x16(vu.y));
+                [[unroll]] for (uint g = 0u; g < G; g++) {
+                    float s = dot(qv[g], kv);
+                    s = W64 ? warp_sum(s) : subgroupAdd(s);
+                    float logit = s - sink_v[g];
+                    float mn = max(m[g], logit);
+                    float c = exp2(m[g] - mn);
+                    float e = exp2(logit - mn);
+                    l[g] = fma(l[g], c, e);
+                    acc[g] = fma(vec4(e), vv, acc[g] * c);
+                    m[g] = mn;
+                }
+            }
+        } else {
+            for (uint r = r_lo; r < r_hi; r++) {
+                uint k = k0 + r;
+                uint dist = q_pos - k;
+                bool use_b = dist < p.ext;
+                float bv = (use_b && p.nr <= 32u && lane < p.nr) ? p.bias.v[dist * p.nr + lane] : 0.0;
+                uvec2 ku = sk[r * 32u + lane];
+                vec4 kv = vec4(unpackHalf2x16(ku.x), unpackHalf2x16(ku.y));
+                uvec2 vu = sv[r * 32u + lane];
+                vec4 vv = vec4(unpackHalf2x16(vu.x), unpackHalf2x16(vu.y));
+                [[unroll]] for (uint g = 0u; g < G; g++) {
+                    float s = dot(qv[g], kv);
+                    float b = 0.0;
+                    if (use_b) {
+                        if (p.nr <= 32u) {
+                            b = r_reg[g] * bv;
+                        } else {
+                            uint h = kh * G + g;
+                            for (uint c = lane; c < p.nr; c += 32u)
+                                b += (p.r.v[(t * p.nh + h) * p.nr + c] * LOG2E) * p.bias.v[dist * p.nr + c];
+                        }
+                    }
+                    float sb = W64 ? warp_sum(s + b) : subgroupAdd(s + b);
+                    float logit = sb - sink_v[g];
+                    float mn = max(m[g], logit);
+                    float c = exp2(m[g] - mn);
+                    float e = exp2(logit - mn);
+                    l[g] = fma(l[g], c, e);
+                    acc[g] = fma(vec4(e), vv, acc[g] * c);
+                    m[g] = mn;
+                }
+            }
+        }
+    }
+
+    if (!live) return;
+    [[unroll]] for (uint g = 0u; g < G; g++) {
+        uint h = kh * G + g;
+        float inv = fdiv(1.0, l[g]);
+        vec4 ov = acc[g] * inv;
+        uint ob = (t * p.nh + h) * 128u + col;
+        p.outp.v[ob]      = ov.x * sigmoid(p.gate.v[ob]);
+        p.outp.v[ob + 1u] = ov.y * sigmoid(p.gate.v[ob + 1u]);
+        p.outp.v[ob + 2u] = ov.z * sigmoid(p.gate.v[ob + 2u]);
+        p.outp.v[ob + 3u] = ov.w * sigmoid(p.gate.v[ob + 3u]);
+    }
+}

@@ -1,0 +1,196 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused Inkling 2 depth mix + RMSNorm + optional quant_x across `nt` tokens.
+// Workgroup: (j, tok) where j in 0..n_n, tok in 0..nt.
+// NB_SPEC (constant_id=1): 0..4 specializes nb so ss/dd/sc/lg stay in static VGPRs (zero scratch spill on RDNA2),
+// with F32x4 vectorized passes and LDS s_mv4 (9.2 KB) eliminating global write+re-read.
+layout(constant_id = 1) const uint NB_SPEC = 255u;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    F32 blocks; F32 cur; F32 q; F32 nw; F32 o; U32 xq;
+    uint nb; uint n; uint nt; uint n_in; uint n_w; uint xq_stride_bytes; float eps;
+} p;
+
+shared float s_red[8 * 10];
+shared vec4 s_mv4[576];
+
+float state(uint s, uint tok, uint i) {
+    return s < p.nb ? p.blocks.v[(s * p.nt + tok) * p.n + i] : p.cur.v[tok * p.n + i];
+}
+vec4 state4(uint s, uint tok, uint i4, uint n4) {
+    return s < p.nb ? F32x4(uint64_t(p.blocks)).v[(s * p.nt + tok) * n4 + i4] : F32x4(uint64_t(p.cur)).v[tok * n4 + i4];
+}
+
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint w = WARP, lane = LANE;
+    uint qid = min(j, p.n_in - 1u);
+    uint wid = min(j, p.n_w - 1u);
+    uint qo = qid * p.n;
+    float inv_n = fdiv(1.0, float(p.n));
+    float inv_sqn = fdiv(1.0, sqrt_(float(p.n)));
+
+    bool aligned4 = ((p.n & 3u) == 0u) && p.n <= 2304u
+        && (((uint(uint64_t(p.blocks)) | uint(uint64_t(p.cur)) | uint(uint64_t(p.q)) | uint(uint64_t(p.nw)) | uint(uint64_t(p.o))) & 15u) == 0u);
+
+    if (NB_SPEC <= 4u && aligned4) {
+        const uint NS = (NB_SPEC <= 4u) ? (NB_SPEC + 1u) : 1u;
+        uint n4 = p.n >> 2u;
+        uint qo4 = qid * n4;
+        F32x4 qb4 = F32x4(uint64_t(p.q));
+        F32x4 bb4 = F32x4(uint64_t(p.blocks));
+        F32x4 cb4 = F32x4(uint64_t(p.cur));
+        float ss[NS], dd[NS];
+        [[unroll]] for (uint s = 0u; s < NS; s++) { ss[s] = 0.0; dd[s] = 0.0; }
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 qv = qb4.v[qo4 + i];
+            [[unroll]] for (uint s = 0u; s < NS; s++) {
+                vec4 xv = (s < NB_SPEC) ? bb4.v[(s * p.nt + tok) * n4 + i] : cb4.v[tok * n4 + i];
+                ss[s] += dot(xv, xv);
+                dd[s] += dot(xv, qv);
+            }
+        }
+        [[unroll]] for (uint s = 0u; s < NS; s++) {
+            float sv = W64 ? warp_sum(ss[s]) : subgroupAdd(ss[s]);
+            float dv = W64 ? warp_sum(dd[s]) : subgroupAdd(dd[s]);
+            if (lane == 0u) {
+                s_red[w * 10u + s] = sv;
+                s_red[w * 10u + 5u + s] = dv;
+            }
+        }
+        barrier();
+
+        float sc[NS], lg[NS];
+        float mx = -3.0e38, z = 0.0;
+        [[unroll]] for (uint s = 0u; s < NS; s++) {
+            float sv = 0.0, dv = 0.0;
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                sv += s_red[k * 10u + s];
+                dv += s_red[k * 10u + 5u + s];
+            }
+            sc[s] = fdiv(1.0, sqrt_(sv * inv_n + 1e-6));
+            lg[s] = dv * sc[s] * inv_sqn;
+            mx = max(mx, lg[s]);
+        }
+        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
+        float inv_z = fdiv(1.0, z);
+        [[unroll]] for (uint s = 0u; s < NS; s++) { lg[s] = lg[s] * inv_z * sc[s]; }
+
+        float mss = 0.0;
+        for (uint i = tid; i < n4; i += 256u) {
+            vec4 mv = vec4(0.0);
+            [[unroll]] for (uint s = 0u; s < NS; s++) {
+                vec4 xv = (s < NB_SPEC) ? bb4.v[(s * p.nt + tok) * n4 + i] : cb4.v[tok * n4 + i];
+                mv = fma(vec4(lg[s]), xv, mv);
+            }
+            s_mv4[i] = mv;
+            mss += dot(mv, mv);
+        }
+        float rsc = fdiv(1.0, sqrt_(block_sum(mss) * inv_n + p.eps));
+        barrier();
+
+        F32x4 dst4 = F32x4(uint64_t(p.o) + uint64_t((j * p.nt + tok) * p.n) * 4ul);
+        F32x4 gw4 = F32x4(uint64_t(p.nw) + uint64_t(wid * p.n) * 4ul);
+        if (uint64_t(p.xq) != 0ul) {
+            uint64_t xq_base = uint64_t(p.xq) + uint64_t(j) * uint64_t(p.xq_stride_bytes);
+            U32 qbuf = U32(xq_base);
+            F32 dbuf = F32(xq_base + uint64_t(p.nt * p.n));
+            uint qo_ = tok * (p.n >> 2u), do_ = tok * (p.n >> 5u);
+            for (uint i4 = tid * 2u; i4 < n4; i4 += 512u) {
+                vec4 v0 = s_mv4[i4] * rsc * gw4.v[i4];
+                vec4 v1 = s_mv4[i4 + 1u] * rsc * gw4.v[i4 + 1u];
+                dst4.v[i4] = v0;
+                dst4.v[i4 + 1u] = v1;
+                vec4 a0 = abs(v0), a1 = abs(v1);
+                float amx = max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w)));
+                float dd, id;
+                if (LLAMA_Q8) {
+                    float vals[8] = float[8](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+                    float sv = 0.0; uint si = 1u << 30;
+                    [[unroll]] for (uint k = 0u; k < 8u; k++) if (abs(vals[k]) == amx && si > i4 * 4u + k) { sv = vals[k]; si = i4 * 4u + k; }
+                    [[unroll]] for (uint o = 1u; o < 32u; o <<= 1u) {
+                        float ov = subgroupShuffleXor(sv, o); uint oi = subgroupShuffleXor(si, o);
+                        if (abs(ov) > abs(sv) || (abs(ov) == abs(sv) && oi < si)) { sv = ov; si = oi; }
+                    }
+                    id = sv != 0.0 ? rcp_d(-127.0, sv) : 0.0;
+                    dd = sv != 0.0 ? rcp_d(1.0, id) : 0.0;
+                } else {
+                    amx = max(amx, subgroupShuffleXor(amx, 1u));
+                    amx = max(amx, subgroupShuffleXor(amx, 2u));
+                    dd = rcp_d(amx, 127.0); id = amx > 0.0 ? rcp_d(127.0, amx) : 0.0;
+                }
+                ivec4 r0 = ivec4(roundEven(v0 * id));
+                ivec4 r1 = ivec4(roundEven(v1 * id));
+                qbuf.v[qo_ + i4] = pack4(r0.x, r0.y, r0.z, r0.w);
+                qbuf.v[qo_ + i4 + 1u] = pack4(r1.x, r1.y, r1.z, r1.w);
+                if ((tid & 3u) == 0u) dbuf.v[do_ + (i4 >> 3u)] = dd;
+            }
+        } else {
+            for (uint i = tid; i < n4; i += 256u) dst4.v[i] = s_mv4[i] * rsc * gw4.v[i];
+        }
+        return;
+    }
+
+    // Generic fallback for nb > 4 or n > 2304 or unaligned pointers.
+    float ss[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    float dd[5] = float[5](0.0, 0.0, 0.0, 0.0, 0.0);
+    for (uint i = tid; i < p.n; i += 256u) {
+        float qv = p.q.v[qo + i];
+        for (uint s = 0u; s <= p.nb; s++) {
+            float x = state(s, tok, i);
+            ss[s] = fma(x, x, ss[s]);
+            dd[s] = fma(x, qv, dd[s]);
+        }
+    }
+    for (uint s = 0u; s <= p.nb; s++) {
+        float sv = warp_sum(ss[s]);
+        float dv = warp_sum(dd[s]);
+        if (lane == 0u) {
+            s_red[w * 10u + s] = sv;
+            s_red[w * 10u + 5u + s] = dv;
+        }
+    }
+    barrier();
+    float sc[5], lg[5], mx = -3.0e38, z = 0.0;
+    for (uint s = 0u; s <= p.nb; s++) {
+        float sv = 0.0, dv = 0.0;
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            sv += s_red[k * 10u + s];
+            dv += s_red[k * 10u + 5u + s];
+        }
+        sc[s] = fdiv(1.0, sqrt_(sv * inv_n + 1e-6));
+        lg[s] = dv * sc[s] * inv_sqn;
+        mx = max(mx, lg[s]);
+    }
+    for (uint s = 0u; s <= p.nb; s++) { lg[s] = expf_(lg[s] - mx); z += lg[s]; }
+    float inv_z = fdiv(1.0, z);
+    for (uint s = 0u; s <= p.nb; s++) { lg[s] = lg[s] * inv_z * sc[s]; }
+
+    F32 dst = F32(uint64_t(p.o) + uint64_t((j * p.nt + tok) * p.n) * 4ul);
+    F32 gw = F32(uint64_t(p.nw) + uint64_t(wid * p.n) * 4ul);
+    float mss = 0.0;
+    for (uint i = tid; i < p.n; i += 256u) {
+        float mv = 0.0;
+        for (uint s = 0u; s <= p.nb; s++) mv = fma(lg[s], state(s, tok, i), mv);
+        dst.v[i] = mv;
+        mss = fma(mv, mv, mss);
+    }
+    float rsc = fdiv(1.0, sqrt_(block_sum(mss) * inv_n + p.eps));
+    memoryBarrierBuffer();
+    barrier();
+    if (uint64_t(p.xq) != 0ul) {
+        uint64_t xq_base = uint64_t(p.xq) + uint64_t(j) * uint64_t(p.xq_stride_bytes);
+        quant_x(dst, 0u, p.n, gw, rsc, F32(0ul),
+                U32(xq_base), tok * (p.n / 4u),
+                F32(xq_base + uint64_t(p.nt * p.n)), tok * (p.n / 32u),
+                dst, 0u);
+    } else {
+        for (uint i = tid; i < p.n; i += 256u) dst.v[i] = dst.v[i] * rsc * gw.v[i];
+    }
+}

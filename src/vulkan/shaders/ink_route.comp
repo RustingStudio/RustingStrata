@@ -17,38 +17,40 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint lane = LANE;
     uint base = W64 ? (gl_SubgroupInvocationID & ~31u) : 0u;
-    float p_arr[R], s_arr[R];
-    for (uint r = 0; r < R; r++) {
+    uint nr = (p.n + 31u) >> 5u;
+    float p_arr[R];
+    uint k_arr[R];
+    for (uint r = 0u; r < nr; r++) {
         uint i = lane + 32u * r;
         if (i < p.n) {
             float pr = sigmoid(p.logits.v[row * p.n + i]);
-            float b = uint64_t(p.bias) != 0 ? p.bias.v[i] : 0.0;
+            float b = uint64_t(p.bias) != 0ul ? p.bias.v[i] : 0.0;
             p_arr[r] = pr;
-            s_arr[r] = pr + b;
+            k_arr[r] = f2key(pr + b);
         } else {
             p_arr[r] = 0.0;
-            s_arr[r] = -1.0 / 0.0;
+            k_arr[r] = 0u;
         }
     }
     uint taken = 0u;
     float sum = 0.0, mine = 0.0;
     int id = 0;
-    for (uint j = 0; j < p.k; j++) {
+    for (uint j = 0u; j < p.k; j++) {
         uint bk = 0u, bi = 0xffffffffu;
-        for (uint r = 0; r < R; r++) {
+        for (uint r = 0u; r < nr; r++) {
             uint i = lane + 32u * r;
             if (i < p.n && ((taken >> r) & 1u) == 0u) {
-                uint key = f2key(s_arr[r]);
+                uint key = k_arr[r];
                 if (key > bk) { bk = key; bi = i; }
             }
         }
         uint mk = warp_max_uint(bk);
         bi = warp_min_uint(bk == mk ? bi : 0xffffffffu);
-        uint wlane = bi & 31u, wr = bi >> 5;
+        uint wlane = bi & 31u, wr = bi >> 5u;
         float wp = 0.0;
         if (lane == wlane) {
             taken |= 1u << wr;
-            for (uint r = 0; r < R; r++) if (r == wr) wp = p_arr[r];
+            for (uint r = 0u; r < nr; r++) if (r == wr) wp = p_arr[r];
         }
         wp = subgroupShuffle(wp, base + wlane);
         if (lane == j) { id = int(bi); mine = wp; }

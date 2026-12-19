@@ -1,0 +1,194 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+
+// Single-pass Wave32/Wave64 fused attention + virtual sink + sigmoid(gate) + quant_xq (hd = 128, non-turbo KV).
+// Grid: [nh, nt, 1]. 8 logical warps cooperatively scan KV positions with ZERO barriers inside the KV loop,
+// direct packed-FP16 Q4 decode, and single-exp2 warp-uniform online softmax, then merge in LDS with 1 barrier.
+// CAUSAL=true: Inkling 2 verify/decode (q_pos = base_pos + t, rel bias, virtual sink, sigmoid gate, SWA ring + kc_new).
+// CAUSAL=false: DSpark non-causal draft (q_pos = base_pos, linear KV, no sink/gate/bias, pos holds floatBitsToUint(scale)).
+layout(constant_id = 1) const bool CAUSAL = true;
+layout(constant_id = 2) const uint G = 3u;
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 sink; F32 gate;
+    U16 kc; U16 vc; U16 kc_new; U16 vc_new;
+    F32 bias; F32 o; U8 xq; I32 pos_ptr;
+    uint pos; uint nt; uint nh; uint nkv; uint nr; uint ext; uint ring; uint win;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_o[8u * 128u];
+
+vec4 ld_kv4_k(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (KV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = KV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, KV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+vec4 ld_kv4_v(U16 c, uint row, uint kw, uint kh, uint lane, uint q4_row_stride, uint q4_head_off, uint q4_sc_off) {
+    if (VKV_MODE == 2u) {
+        uint base16 = row * q4_row_stride + q4_head_off;
+        uint b = uint(c.v[base16 + lane]);
+        float16_t d = uint16BitsToHalf(c.v[base16 + q4_sc_off]);
+        const f16vec2 m16 = f16vec2(1032.0hf);
+        f16vec2 a = (unpackFloat2x16(((b & 0x000Fu) | ((b & 0x00F0u) << 12)) | 0x64006400u) - m16) * d;
+        f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m16) * d;
+        return vec4(vec2(a), vec2(z));
+    }
+    uint off = row * kw + kh * 128u + lane * 4u;
+    uvec2 u = VKV_MODE == 0u
+        ? uvec2(U32(uint64_t(c)).v[off >> 1u], U32(uint64_t(c)).v[(off >> 1u) + 1u])
+        : ldkv4(c, off, 128u, VKV_MODE);
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint w = WARP;
+    uint lane = LANE;
+    uint col = lane * 4u;
+    uint kh = h / G;
+    uint kw = p.nkv * 128u;
+
+    uint base_pos = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : p.pos;
+    uint q_pos = CAUSAL ? (base_pos + t) : base_pos;
+    uint start = (p.win > 0u && q_pos + 1u > p.win) ? (q_pos + 1u - p.win) : 0u;
+    float scale2 = (CAUSAL ? fdiv(1.0, sqrt_(128.0)) : uintBitsToFloat(p.pos)) * LOG2E;
+
+    uint qbase = (t * p.nh + h) * 128u + col;
+    vec4 qr = vec4(p.q.v[qbase], p.q.v[qbase + 1u], p.q.v[qbase + 2u], p.q.v[qbase + 3u]) * scale2;
+    float sink_v = CAUSAL ? (p.sink.v[t * p.nh + h] * LOG2E) : 0.0;
+    float r_reg = (CAUSAL && p.nr <= 32u && lane < p.nr) ? (p.r.v[(t * p.nh + h) * p.nr + lane] * LOG2E) : 0.0;
+
+    float m = -3.0e38;
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+
+    bool has_new = CAUSAL && uint64_t(p.kc_new) != 0ul;
+    uint cache_end = has_new ? min(base_pos, q_pos + 1u) : (q_pos + 1u);
+    bool ring_wrap = CAUSAL && p.win > 0u;
+    bool ring_pow2 = ring_wrap && (p.ring & (p.ring - 1u)) == 0u;
+    uint ring_mask = p.ring - 1u;
+
+    uint q4_row_stride = p.nkv * 36u;
+    uint q4_head_off = kh * 36u;
+    uint q4_sc_off = 32u + (lane >> 3u);
+
+    for (uint kp = start + w; kp < cache_end; kp += 8u) {
+        uint row = ring_wrap ? (ring_pow2 ? (kp & ring_mask) : (kp % p.ring)) : kp;
+        vec4 kv = ld_kv4_k(p.kc, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+        vec4 vv = ld_kv4_v(p.vc, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+        float s = fma(qr.x, kv.x, fma(qr.y, kv.y, fma(qr.z, kv.z, qr.w * kv.w)));
+        if (CAUSAL) {
+            uint dist = q_pos - kp;
+            if (dist < p.ext) {
+                if (p.nr <= 32u) {
+                    if (lane < p.nr) s = fma(r_reg, p.bias.v[dist * p.nr + lane], s);
+                } else {
+                    float b = 0.0;
+                    for (uint c = lane; c < p.nr; c += 32u) b += p.r.v[(t * p.nh + h) * p.nr + c] * p.bias.v[dist * p.nr + c];
+                    s += b * LOG2E;
+                }
+            }
+        }
+        s = W64 ? warp_sum(s) : subgroupAdd(s);
+        float logit = CAUSAL ? (s - sink_v) : s;
+        if (logit > m) {
+            float cs = l > 0.0 ? exp2(m - logit) : 0.0;
+            m = logit;
+            l = fma(l, cs, 1.0);
+            acc = fma(acc, vec4(cs), vv);
+        } else {
+            float e = exp2(logit - m);
+            l += e;
+            acc = fma(vec4(e), vv, acc);
+        }
+    }
+
+    if (has_new) {
+        uint new_start = max(start, base_pos);
+        for (uint kp = new_start + w; kp <= q_pos; kp += 8u) {
+            uint row = kp - base_pos;
+            vec4 kv = ld_kv4_k(p.kc_new, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            vec4 vv = ld_kv4_v(p.vc_new, row, kw, kh, lane, q4_row_stride, q4_head_off, q4_sc_off);
+            float s = fma(qr.x, kv.x, fma(qr.y, kv.y, fma(qr.z, kv.z, qr.w * kv.w)));
+            uint dist = q_pos - kp;
+            if (dist < p.ext) {
+                if (p.nr <= 32u) {
+                    if (lane < p.nr) s = fma(r_reg, p.bias.v[dist * p.nr + lane], s);
+                } else {
+                    float b = 0.0;
+                    for (uint c = lane; c < p.nr; c += 32u) b += p.r.v[(t * p.nh + h) * p.nr + c] * p.bias.v[dist * p.nr + c];
+                    s += b * LOG2E;
+                }
+            }
+            s = W64 ? warp_sum(s) : subgroupAdd(s);
+            float logit = s - sink_v;
+            if (logit > m) {
+                float cs = l > 0.0 ? exp2(m - logit) : 0.0;
+                m = logit;
+                l = fma(l, cs, 1.0);
+                acc = fma(acc, vec4(cs), vv);
+            } else {
+                float e = exp2(logit - m);
+                l += e;
+                acc = fma(vec4(e), vv, acc);
+            }
+        }
+    }
+
+    if (lane == 0u) { s_m[w] = m; s_l[w] = l; }
+    uint sb = w * 128u + col;
+    s_o[sb] = acc.x;
+    s_o[sb + 1u] = acc.y;
+    s_o[sb + 2u] = acc.z;
+    s_o[sb + 3u] = acc.w;
+    barrier();
+
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 128u) {
+        bool has_gate = CAUSAL && uint64_t(p.gate) != 0ul;
+        float mx = has_gate ? 0.0 : -3.0e38;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            if (s_l[j] > 0.0) mx = max(mx, s_m[j]);
+        }
+        float z = has_gate ? exp2(-mx) : 0.0;
+        float acc_f = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            float lj = s_l[j];
+            if (lj > 0.0) {
+                float e = exp2(s_m[j] - mx);
+                z += lj * e;
+                acc_f += s_o[j * 128u + tid] * e;
+            }
+        }
+        uint tot_w = p.nh * 128u;
+        uint idx = t * tot_w + h * 128u + tid;
+        float v = fdiv(acc_f, z);
+        if (has_gate) v *= sigmoid(p.gate.v[idx]);
+        p.o.v[idx] = v;
+        if (uint64_t(p.xq) != 0ul) {
+            float amx = warp_max(abs(v));
+            float id = amx > 0.0 ? rcp_d(127.0, amx) : 0.0;
+            p.xq.v[idx] = uint8_t(int(roundEven(v * id)) & 255);
+            if ((tid & 31u) == 0u) {
+                F32(uint64_t(p.xq) + uint64_t(p.nt * tot_w)).v[idx / 32u] = rcp_d(amx, 127.0);
+            }
+        }
+    }
+}

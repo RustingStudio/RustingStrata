@@ -42,9 +42,8 @@ impl Inkling2Opts {
         };
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
-        // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
-        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
-        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
+        // DSpark drafts 2 by default (optimal on discrete GPUs; 3 for n-gram) unless --spec-draft-n-max overrides it.
+        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else if m.dspark.is_some() { 2 } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
             cfg.n_vocab = m.cfg.n_vocab;
@@ -69,7 +68,7 @@ const DONE: &str = "<|content_model_end_sampling|>";
 
 pub fn gpu_defaults() {
     crate::deepseek::chat::gpu_defaults();
-    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9") } }
+    if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.96") } }
     // Local patch: with several GPUs the plain weights stay on GPU 0, where the device decode state lives.
     if std::env::var_os("STRATA_DS_PLAIN_FIRST").is_none() { unsafe { std::env::set_var("STRATA_DS_PLAIN_FIRST", "1") } }
 }
@@ -257,7 +256,7 @@ pub fn decode_with(
         .filter(|v| !v.is_empty());
     let mut hold = (!stops.is_empty()).then(|| Hold::new(false, stops.to_vec()));
     // Text outside a block is content. `None`: inside a block header (the tool name of a call).
-    let (mut part, mut start, mut buf, mut shown) = (Some(Part::Text), true, vec![], 0);
+    let (mut part, mut start, mut buf) = (Some(Part::Text), true, Vec::<u32>::with_capacity(8));
     let mut think_tokens = 0usize;
     let mut next = pick_tok(smp, &logits);
     let mut pending = std::collections::VecDeque::<u32>::new();
@@ -284,26 +283,33 @@ pub fn decode_with(
                 }
                 *h = Hold::new(false, stops.to_vec());
             }
-            (part, start, shown) = (p, true, 0);
+            (part, start) = (p, true);
             buf.clear();
         } else if let Some(p) = part {
             if p == Part::Think { think_tokens += 1; }
             buf.push(next);
             let s = tok.decode(&buf).unwrap_or_default();
-            if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-                let delta = &s[shown..];
-                shown = s.len();
-                if p == Part::Text && let Some(h) = &mut hold {
-                    let safe = h.push(delta);
-                    if !safe.is_empty() {
-                        if !piece(p, start, safe) { return (i + 1, false); }
+            if !s.is_empty() && (!s.ends_with('\u{FFFD}') || buf.len() >= 8) {
+                buf.clear();
+                let ok = if p == Part::Text && let Some(h) = &mut hold {
+                    let safe = h.push(&s);
+                    let keep_going = if !safe.is_empty() {
+                        let r = piece(p, start, safe);
                         start = false;
+                        r
+                    } else {
+                        true
+                    };
+                    if h.stopped {
+                        return (i + 1, true);
                     }
-                    if h.stopped { return (i + 1, true); }
+                    keep_going
                 } else {
-                    if !piece(p, start, delta) { return (i + 1, false); }
+                    let r = piece(p, start, &s);
                     start = false;
-                }
+                    r
+                };
+                if !ok { return (i + 1, false); }
             }
         }
         i += 1;
@@ -320,7 +326,7 @@ pub fn decode_with(
             seq.push(next);
             seq.extend_from_slice(close_ids);
             let l = m.prefill(&seq);
-            (part, start, shown) = (Some(Part::Text), true, 0);
+            (part, start) = (Some(Part::Text), true);
             buf.clear();
             next = pick_tok(smp, &l);
             continue;
@@ -388,7 +394,7 @@ pub fn generate_image_opts(
         crate::say!("prompt tokens: {ids:?}");
     }
     let logits = m.prefill_embds(&seq);
-    let (eos, mut out, mut shown) = (tok.eos_ids(), vec![], 0);
+    let (eos, mut out, mut emit_from) = (tok.eos_ids(), vec![], 0usize);
     let smp = &mut opts.sampler;
     let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
     let mut next = if pure_greedy { crate::ops::argmax(&logits) as u32 } else { smp.pick(&logits)? as u32 };
@@ -398,11 +404,11 @@ pub fn generate_image_opts(
         if eos.contains(&next) { break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
+        let s = tok.decode(&out[emit_from..]).unwrap_or_default();
+        if !s.is_empty() && (!s.ends_with('\u{FFFD}') || out.len() - emit_from >= 8) {
+            print!("{s}");
             std::io::stdout().flush()?;
-            shown = s.len();
+            emit_from = out.len();
         }
         if i + 1 < max_gen {
             if let Some(t) = pending.pop_front() {
@@ -585,6 +591,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
         let d0 = m.drafts;
+        let _ = c.set_nodelay(true);
+        let mut sse_buf = Vec::<u8>::with_capacity(512);
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
@@ -595,7 +603,12 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
                 Part::Think => { reasoning += s; "reasoning_content" }
                 _ => { content += s; "content" }
             };
-            !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
+            if !q.stream { return true; }
+            sse_buf.clear();
+            sse_buf.extend_from_slice(b"data: ");
+            let _ = serde_json::to_writer(&mut sse_buf, &chunk(json!({key: s}), None));
+            sse_buf.extend_from_slice(b"\n\n");
+            c.write_all(&sse_buf).is_ok()
         });
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
             let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});

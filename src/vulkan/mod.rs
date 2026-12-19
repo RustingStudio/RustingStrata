@@ -37,6 +37,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("deltanet", include_bytes!("spv/deltanet.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
+    ("dspark_attn", include_bytes!("spv/dspark_attn.spv")),
+    ("dspark_markov", include_bytes!("spv/dspark_markov.spv")),
+    ("dspark_mix_norm", include_bytes!("spv/dspark_mix_norm.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
@@ -59,6 +62,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
+    ("ink_attn_prefill_tile", include_bytes!("spv/ink_attn_prefill_tile.spv")),
+    ("ink_attn_verify", include_bytes!("spv/ink_attn_verify.spv")),
+    ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p.spv")),
+    ("ink_attn_verify_merge", include_bytes!("spv/ink_attn_verify_merge.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
@@ -66,13 +73,17 @@ const SPV: &[(&str, &[u8])] = &[
     ("vit_bias", include_bytes!("spv/vit_bias.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
+    ("ink_commit_verify", include_bytes!("spv/ink_commit_verify.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
+    ("ink_conv_fused", include_bytes!("spv/ink_conv_fused.spv")),
     ("ink_ctrl_gate", include_bytes!("spv/ink_ctrl_gate.spv")),
     ("ink_ctrl_out", include_bytes!("spv/ink_ctrl_out.spv")),
     ("ink_ffn_sum", include_bytes!("spv/ink_ffn_sum.spv")),
     ("ink_mix", include_bytes!("spv/ink_mix.spv")),
+    ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q.spv")),
     ("ink_route", include_bytes!("spv/ink_route.spv")),
+    ("ink_route_compact", include_bytes!("spv/ink_route_compact.spv")),
     ("kv_store", include_bytes!("spv/kv_store.spv")),
     ("l2_norm", include_bytes!("spv/l2_norm.spv")),
     ("moe_combine", include_bytes!("spv/moe_combine.spv")),
@@ -80,6 +91,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_combine_seq", include_bytes!("spv/moe_combine_seq.spv")),
     ("moe_gemv_f", include_bytes!("spv/moe_gemv_f.spv")),
     ("moe_gemv_q", include_bytes!("spv/moe_gemv_q.spv")),
+    ("moe_gemv_q8", include_bytes!("spv/moe_gemv_q8.spv")),
+    ("moe_gemv_iq8", include_bytes!("spv/moe_gemv_iq8.spv")),
     ("moe_route", include_bytes!("spv/moe_route.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate.spv")),
     ("ple_conv", include_bytes!("spv/ple_conv.spv")),
@@ -117,7 +130,11 @@ const SPV: &[(&str, &[u8])] = &[
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
+    ("dspark_mix_norm", include_bytes!("spv/dspark_mix_norm_nofp64.spv")),
+    ("ink_attn_verify_1p", include_bytes!("spv/ink_attn_verify_1p_nofp64.spv")),
+    ("ink_attn_verify_merge", include_bytes!("spv/ink_attn_verify_merge_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
+    ("ink_mix_norm_q", include_bytes!("spv/ink_mix_norm_q_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool_nofp64.spv")),
@@ -259,6 +276,8 @@ struct Inner {
     /// gemv_q: a matrix with fewer rows than this many workgroups (rows / 8) splits each row over several subgroups
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
+    /// Discrete AMD RDNA2 (RX 6000 / W6000 / gfx103x).
+    rdna2: bool,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
     /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
@@ -367,6 +386,8 @@ struct State {
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
     err: (vk::Buffer, vk::DeviceMemory, usize, u64),
+    /// Device-local scratch (512 B) for Inkling compacted unique MoE expert ids, slot bitmasks, and VkDispatchIndirectCommand args.
+    moe_ind: (vk::Buffer, vk::DeviceMemory, u64),
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
@@ -410,6 +431,8 @@ impl Drop for Inner {
             self.dev.free_memory(st.staging.1, None);
             self.dev.destroy_buffer(st.err.0, None);
             self.dev.free_memory(st.err.1, None);
+            self.dev.destroy_buffer(st.moe_ind.0, None);
+            self.dev.free_memory(st.moe_ind.1, None);
             if let Some((qp, ..)) = &st.prof { self.dev.destroy_query_pool(*qp, None) }
             self.dev.destroy_fence(st.fence, None);
             self.dev.destroy_command_pool(st.pool, None);
@@ -472,13 +495,15 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
-        let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        Self::new_kv(device, crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode())
+    }
+    fn new_kv(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Vk> {
         // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
         // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
         let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5
         ensure!((ready(kv_k_mode) && ready(kv_v_mode)) || std::env::var_os("STRATA_VK_TURBO").is_some(),
             "--kv turbo* is not ready on Vulkan yet; use the CUDA backend or --kv q8/q4/q5");
-        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
+        ensure!(!(kv_k_mode.max(kv_v_mode) > 0 && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         // RADV hides VK_AMD_device_coherent_memory on RDNA4 (RX 9000) unless this driconf option is set, and without
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
@@ -569,6 +594,8 @@ impl Vk {
             f.features.shader_float64 == vk::TRUE
         };
         let name_up = name.to_ascii_uppercase();
+        let rdna2 = dev_props.vendor_id == 0x1002 && !igpu
+            && ["RX 6", "W6", "GFX103", "NAVI2", "V620"].iter().any(|k| name_up.contains(k));
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
@@ -665,7 +692,7 @@ impl Vk {
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0,
-            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
+            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
@@ -681,7 +708,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, rdna2, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -692,6 +719,8 @@ impl Vk {
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
+        let (ib, im) = inner.buffer(512, DEVICE)?;
+        st.moe_ind = (ib, im, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(ib)) });
         drop(st);
         let mut v = Vk(
             Arc::new(inner),
@@ -752,6 +781,7 @@ impl Inner {
     fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
         let size = buffer_size(bytes);
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
@@ -816,6 +846,22 @@ impl Inner {
         let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(dst_access);
         unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
+    }
+
+    /// Orders shader writes before a subsequent indirect compute dispatch (`DRAW_INDIRECT` + `COMPUTE_SHADER`).
+    fn barrier_indirect(&self, cb: vk::CommandBuffer) {
+        let m = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        unsafe {
+            self.dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[m], &[], &[],
+            );
+        }
     }
 
     /// After a MoE combine that may give up waiting for the CPU worker: the dispatches `cb` records next run only
@@ -1138,6 +1184,32 @@ impl Vk {
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
             let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
+            unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
+        Ok(())
+    }
+
+    /// Record kernel `name` with indirect dispatch arguments from `(ind_buf, ind_off)` and push constants `args`.
+    fn run_indirect(&self, name: &'static str, spec: &[u32], ind_buf: vk::Buffer, ind_off: u64, args: &[&dyn Arg]) -> anyhow::Result<()> {
+        let mut pc = Vec::with_capacity(128);
+        for a in args { a.put(&mut pc) }
+        assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
+        let mut st = self.0.st();
+        let p = self.0.pipeline(&mut st, name, spec)?;
+        let cb = self.0.cb(&mut st)?;
+        let d = &self.0.dev;
+        unsafe {
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
+            d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+                if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
+                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
+            d.cmd_dispatch_indirect(cb, ind_buf, ind_off);
+        }
+        if !st.batch { self.0.barrier(cb, false); }
+        if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+            let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+            let rd = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
+            let label = format!("{name}{ty} {}x{} ind", rd(56), rd(60));
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
@@ -1510,6 +1582,23 @@ impl Backend for Vk {
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
+    fn dump_prof(&self) {
+        let mut st = self.0.st();
+        let _ = self.0.flush(&mut st);
+        if let Some((_, _, tot)) = &mut st.prof {
+            if tot.is_empty() { return; }
+            let scale = self.0.ts_period as f64;
+            let mut v: Vec<_> = tot.iter().map(|(k, &val)| (k.clone(), val)).collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+            eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.0.ts_period, all / 1e6);
+            for (n, (ticks, c)) in v {
+                let ns = ticks as f64 * scale;
+                eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / c.max(1) as f64);
+            }
+            tot.clear();
+        }
+    }
 
     fn batch_overlaps(&self) -> bool { true }
 
@@ -1688,6 +1777,9 @@ impl Backend for Vk {
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
     }
+    fn moe_gemv_dup(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, max_dup)
+    }
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
         self.run("dequant", &self.wspec(w.ty), [rows, 1, 1], &[&w.ptr, &out, &gemv_cols(0, w.ty, w.cols)?, &w.scale])
     }
@@ -1819,11 +1911,13 @@ impl Backend for Vk {
         self.run("softcap", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &cap])
     }
     fn ink_mix_n(&self, blocks: u64, nb: usize, cur: u64, q: u64, nq: usize, out: u64, n: usize, nt: usize) -> anyhow::Result<()> {
-        self.run("ink_mix", &[], [nq, nt, 1], &[&blocks, &cur, &q, &out, &(nb as u32), &(n as u32), &(nt as u32)])
+        let nb_spec = if nb <= 4 { nb as u32 } else { 255u32 };
+        self.run("ink_mix", &[0u32, nb_spec], [nq, nt, 1], &[&blocks, &cur, &q, &out, &(nb as u32), &(n as u32), &(nt as u32)])
     }
     fn ink_ctrl_n(&self, down: u64, gain: u64, forget: u64, cur: u64, nins: usize, msg: u64, gate: u64, out: u64, n: usize, rank: usize, count: usize, nt: usize) -> anyhow::Result<()> {
-        self.run("ink_ctrl_gate", &[], [rank, count, nt], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
-        self.run("ink_ctrl_out", &[], [n.div_ceil(256), count, nt], &[&gain, &forget, &gate, &cur, &msg, &out, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])
+        let tb = nt.div_ceil(4);
+        self.run("ink_ctrl_gate", &[], [rank, count, tb], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
+        self.run("ink_ctrl_out", &[], [n.div_ceil(64), count, tb], &[&gain, &forget, &gate, &cur, &msg, &out, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])
     }
     fn ink_conv(&self, cur: u64, w: u64, taps: u64, hist: u64, out: u64, n: usize, n_conv: usize, per: usize) -> anyhow::Result<()> {
         self.run("ink_conv", &[], [n.div_ceil(256), 1, 1], &[&cur, &w, &taps, &hist, &out, &(n as u32), &(n_conv as u32), &(per as u32)])
@@ -1917,21 +2011,165 @@ impl Backend for Vk {
         // independent, so the output is the same. kc_new reads rows relative to pos, so SWA chunks stay whole (their
         // window bounds them anyway). STRATA_VK_ATTN_BUDGET overrides the pairs per slice, 0 turns slicing off.
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
-        let per_slice = if budget == 0 || kc_new != 0 { nt } else { (budget / pos.saturating_add(nt).max(1)).max(1).min(nt) };
+        let kv_ok = |m: u32| m < 4 || m == 7;
+        let tile_ok = hd == 128 && nkv > 0 && nh % nkv == 0 && (1..=4).contains(&(nh / nkv))
+            && kv_ok(self.0.kv_k_mode) && kv_ok(self.0.kv_v_mode);
+        let per_slice = if budget == 0 || kc_new != 0 {
+            nt
+        } else {
+            let s = (budget / pos.saturating_add(nt).max(1)).max(if tile_ok { 32 } else { 1 }).min(nt);
+            if tile_ok && s < nt && s > 32 { (s / 32) * 32 } else { s }
+        };
         let sliced = per_slice < nt;
         for t0 in (0..nt.max(1)).step_by(per_slice.max(1)) {
             let n = per_slice.min(nt - t0);
             let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
-            self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
-                &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd),
-                &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
-            ])?;
+            if tile_ok && n >= 8 {
+                let g = (nh / nkv) as u32;
+                self.run("ink_attn_prefill_tile", &[0, g], [n.div_ceil(32), nkv, 1], &[
+                    &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
+                    &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+                ])?;
+            } else {
+                self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[
+                    &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
+                    &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+                ])?;
+            }
             if sliced {
                 let mut st = self.0.st();
                 self.0.submit(&mut st, None, false)?;
             }
         }
         Ok(())
+    }
+    fn ink_attn_prefill_pos(
+        &self, q: u64, r: u64, sink: u64, gate: u64, kc: u64, vc: u64, kc_new: u64, vc_new: u64, bias: u64, out: u64,
+        pos_ptr: u64, nt: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill_pos: unsupported hd={hd}");
+        self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
+            &q, &r, &sink, &gate, &kc, &vc, &kc_new, &vc_new, &bias, &out, &pos_ptr,
+            &0u32, &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+        ])
+    }
+    fn has_dspark_gpu(&self) -> bool { true }
+    fn dspark_mix_norm(
+        &self, feats: u64, fuse_sm: u64, norms: u64, out_layers: u64, xq_layers: u64, ctx_cache: u64,
+        nt: usize, keep: usize, n: usize, n_layer: usize, pos0: usize, xq_layer_stride: usize, eps: f32,
+    ) -> anyhow::Result<()> {
+        self.run("dspark_mix_norm", &[self.0.llama], [keep, n_layer + 1, 1], &[
+            &feats, &fuse_sm, &norms, &out_layers, &xq_layers, &ctx_cache,
+            &(nt as u32), &(keep as u32), &(n as u32), &(n_layer as u32), &(pos0 as u32), &(xq_layer_stride as u32), &eps,
+        ])
+    }
+    fn dspark_markov(
+        &self, w1: u64, state: u64, hidden: u64, ctx_cache: u64, joint_in: u64, joint: u64, bias: u64,
+        latent: u64, drafts: u64, pos_anchor: u64, r: usize, n: usize, step: usize, nv: usize, vrows: usize,
+        mode: u32, w1_ty: u32,
+    ) -> anyhow::Result<()> {
+        let grid_x = match mode {
+            0 => (2 * r + 2 * n).div_ceil(256),
+            1 => r.div_ceil(256),
+            _ => nv.div_ceil(256),
+        };
+        self.run("dspark_markov", &[], [grid_x, 1, 1], &[
+            &w1, &state, &hidden, &ctx_cache, &joint_in, &joint, &bias, &latent, &drafts, &pos_anchor,
+            &(r as u32), &(n as u32), &(step as u32), &(nv as u32), &(vrows as u32), &mode, &w1_ty,
+        ])
+    }
+    fn ink_attn_verify(
+        &self, q: u64, r: u64, sink: u64, gate: u64, kc: u64, vc: u64, kc_new: u64, vc_new: u64,
+        bias: u64, sc: u64, out: u64, att_xq: u64, pos_ptr: u64, pos: usize, nt: usize,
+        nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize, ring: usize, win: usize, splits: usize,
+    ) -> anyhow::Result<Option<u64>> {
+        if hd != 128 || nkv == 0 || nh % nkv != 0 || self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4 {
+            return Ok(None);
+        }
+        let g = nh / nkv;
+        if !(1..=4).contains(&g) || splits == 0 {
+            return Ok(None);
+        }
+        let xq = if self.0.llama != 0 { 0 } else { att_xq };
+        if splits == 1 {
+            self.run("ink_attn_verify_1p", &[0, 1u32, g as u32], [nh, nt, 1], &[
+                &q, &r, &sink, &gate, &kc, &vc, &kc_new, &vc_new, &bias, &out, &xq, &pos_ptr,
+                &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+            ])?;
+            return Ok(Some(xq));
+        }
+        let (nt_blk, gx) = if nt == 3 && g == 3 && win == 0 && splits >= 32 { (3u32, nkv) } else { (1u32, nkv * nt) };
+        self.run("ink_attn_verify", &[0, g as u32, nt_blk], [gx, splits, 1], &[
+            &q, &r, &sink, &kc, &vc, &kc_new, &vc_new, &bias, &sc, &pos_ptr,
+            &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+        ])?;
+        self.run("ink_attn_verify_merge", &[], [nh, nt, 1], &[
+            &sc, &gate, &out, &xq, &(splits as u32), &(hd as u32), &(nh as u32), &(nt as u32),
+        ])?;
+        Ok(Some(xq))
+    }
+    fn ink_conv_fused(
+        &self, cur: u64, wts: u64, w: u64, taps: u64, hist: u64, conv_log: u64, o: u64, add_res: u64,
+        n: usize, nc: usize, per: usize, nt: usize, ne: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(nc <= 8, "ink_conv_fused: nc={nc} > 8");
+        self.run("ink_conv_fused", &[], [n.div_ceil(64), 1, 1], &[
+            &cur, &wts, &w, &taps, &hist, &conv_log, &o, &add_res,
+            &(n as u32), &(nc as u32), &(per as u32), &(nt as u32), &(ne as u32),
+        ])
+    }
+    fn ink_commit_verify(
+        &self, ptrs: u64, hist_bak: u64, conv_log: u64, swa_kc_log: u64, swa_vc_log: u64,
+        n_slot: usize, kw: usize, n: usize, hm: usize, verify_max: usize,
+        pos0: usize, keep: usize, nt: usize, n_swa: usize, rk: usize, rv: usize, mode: u32,
+    ) -> anyhow::Result<bool> {
+        if rk % 4 != 0 || rv % 4 != 0 { return Ok(false); }
+        let gy = if mode == 0 { 4 } else { 6 };
+        self.run("ink_commit_verify", &[], [n_slot, gy, 1], &[
+            &ptrs, &hist_bak, &conv_log, &swa_kc_log, &swa_vc_log,
+            &(kw as u32), &(n as u32), &(hm as u32), &(verify_max as u32),
+            &(pos0 as u32), &(keep as u32), &(nt as u32), &(n_swa.max(1) as u32),
+            &((rk / 4) as u32), &((rv / 4) as u32), &mode,
+        ])?;
+        Ok(true)
+    }
+    fn ink_mix_norm_q(
+        &self, blocks: u64, nb: usize, cur: u64, q: u64, nw: u64, o: u64, xq: u64,
+        n: usize, nt: usize, n_in: usize, n_w: usize, n_n: usize, xq_stride_bytes: usize, eps: f32,
+    ) -> anyhow::Result<()> {
+        let nb_spec = if nb <= 4 { nb as u32 } else { 255u32 };
+        self.run("ink_mix_norm_q", &[self.0.llama, nb_spec], [n_n, nt, 1], &[
+            &blocks, &cur, &q, &nw, &o, &xq,
+            &(nb as u32), &(n as u32), &(nt as u32), &(n_in as u32), &(n_w as u32), &(xq_stride_bytes as u32), &eps,
+        ])
+    }
+    fn dspark_attn_q(
+        &self, q: u64, kc: u64, vc: u64, out: u64, scratch: u64, step_full: u64,
+        n_head: usize, n_head_kv: usize, head_dim: usize, scale: f32, bs: usize, xq: u64, window: usize, splits: usize,
+    ) -> anyhow::Result<u64> {
+        let g = n_head / n_head_kv.max(1);
+        if head_dim == 128 && bs <= 8 && n_head % n_head_kv == 0 && (1..=8).contains(&g) && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 && self.0.llama == 0 {
+            if splits == 1 {
+                let z = 0u64;
+                self.run("ink_attn_verify_1p", &[0u32, 0u32, g as u32], [n_head, bs, 1], &[
+                    &q, &z, &z, &z, &kc, &vc, &z, &z, &z, &out, &xq, &step_full,
+                    &scale.to_bits(), &(bs as u32), &(n_head as u32), &(n_head_kv as u32), &0u32, &0u32, &0u32, &(window as u32),
+                ])?;
+                return Ok(xq);
+            }
+            let sp = splits.max(1);
+            let (nt_blk, gx) = if bs == 3 && g == 3 && window == 0 && sp >= 32 { (3u32, n_head_kv) } else { (1u32, n_head_kv * bs) };
+            self.run("dspark_attn", &[0u32, g as u32, nt_blk], [gx, sp, 1], &[
+                &q, &kc, &vc, &scratch, &step_full,
+                &(bs as u32), &(n_head as u32), &(n_head_kv as u32), &(window as u32), &scale,
+            ])?;
+            self.run("ink_attn_verify_merge", &[], [n_head, bs, 1], &[
+                &scratch, &0u64, &out, &xq,
+                &(sp as u32), &(head_dim as u32), &(n_head as u32), &(bs as u32),
+            ])?;
+            return Ok(xq);
+        }
+        self.attn_decode_q(q, kc, vc, 0, out, scratch, step_full, n_head, n_head_kv, head_dim, scale, i32::MAX, bs, xq, 0, 0, 0, window)
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
         let per = nh / nkv.max(1);
@@ -1962,6 +2200,65 @@ impl Backend for Vk {
     fn ink_route(&self, logits: u64, bias: u64, ids: u64, wts: u64, gu_sc: u64, dn_sc: u64, gsc_out: u64, n_expert: usize, k: usize, exp_scale: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(n_expert <= 512 && k <= 32, "ink_route: n_expert={n_expert} k={k}");
         self.run("ink_route", &[], [rows, 1, 1], &[&logits, &bias, &ids, &wts, &gu_sc, &dn_sc, &gsc_out, &(n_expert as u32), &(k as u32), &exp_scale])
+    }
+    fn ink_moe_ffn(
+        &self,
+        rlogits: u64, bias: u64, ids: u64, wts: u64, gu_sc: u64, dn_sc: u64, gsc_out: u64,
+        n_expert: usize, k: usize, exp_scale: f32, nt: usize,
+        gu_ty: GgmlType, gu_rows: usize, gu_cols: usize, gu_w: u64, gu_stride: usize,
+        dn_ty: GgmlType, dn_rows: usize, dn_cols: usize, dn_w: u64, dn_stride: usize,
+        hn: u64, n: usize, xh: u64, y: u64, xq: u64, d: u64,
+        nf: usize, beta: f32, lin_beta: f32,
+    ) -> anyhow::Result<()> {
+        let np = nt * k;
+        if nt >= 2 && nt <= 4 && k <= 8 && n_expert <= 512 && !gu_ty.float_x() && !dn_ty.float_x() && nf % 32 == 0 && xh != 0 {
+            if let (Some((gu_k, gu_spec, gu_rpw, gu_gx)), Some((dn_k, dn_spec, dn_rpw, dn_gx))) = (
+                self.ink_moe_plan(gu_ty, gu_rows, gu_cols, nt, true),
+                self.ink_moe_plan(dn_ty, dn_rows, dn_cols, nt, true),
+            ) {
+                let gu_nc = gemv_cols(self.0.llama, gu_ty, gu_cols)?;
+                let dn_nc = gemv_cols(self.0.llama, dn_ty, dn_cols)?;
+                let (ind_buf, ind_addr) = {
+                    let st = self.0.st();
+                    (st.moe_ind.0, st.moe_ind.2)
+                };
+                let uniq_ids = ind_addr;
+                let uniq_masks = ind_addr + 128;
+                let ind_args = ind_addr + 256;
+                self.run(
+                    "ink_route_compact", &[], [1, 1, 1],
+                    &[
+                        &rlogits, &bias, &ids, &wts, &gu_sc, &dn_sc, &gsc_out,
+                        &uniq_ids, &uniq_masks, &ind_args,
+                        &(n_expert as u32), &(k as u32), &exp_scale, &(nt as u32), &(gu_gx as u32), &(dn_gx as u32),
+                    ],
+                )?;
+                {
+                    let mut st = self.0.st();
+                    let cb = self.0.cb(&mut st)?;
+                    self.0.barrier_indirect(cb);
+                }
+                self.run_indirect(
+                    gu_k, &gu_spec, ind_buf, 256,
+                    &[&gu_w, &uniq_ids, &xh, &y, &(gu_stride as u64), &uniq_masks, &0u64, &(gu_rows as u32), &gu_nc, &(k as u32), &(nt as u32), &(gu_rpw as u32)],
+                )?;
+                self.situ_q(y, nf, np, gsc_out, beta, lin_beta, xq)?;
+                self.run_indirect(
+                    dn_k, &dn_spec, ind_buf, 268,
+                    &[&dn_w, &uniq_ids, &xq, &d, &(dn_stride as u64), &uniq_masks, &0u64, &(dn_rows as u32), &dn_nc, &1u32, &(np as u32), &(dn_rpw as u32)],
+                )?;
+                return Ok(());
+            }
+        }
+        self.ink_route(rlogits, bias, ids, wts, gu_sc, dn_sc, gsc_out, n_expert, k, exp_scale, nt)?;
+        self.moe_gemv(gu_ty, gu_rows, gu_cols, gu_w, gu_stride, ids, np, hn, n, k, y, None, xh)?;
+        if dn_ty.float_x() || nf % 32 != 0 {
+            self.situ(y, nf, np, gsc_out, beta, lin_beta)?;
+            self.moe_gemv_dup(dn_ty, dn_rows, dn_cols, dn_w, dn_stride, ids, np, y, 2 * nf, 1, d, None, 0, nt)
+        } else {
+            self.situ_q(y, nf, np, gsc_out, beta, lin_beta, xq)?;
+            self.moe_gemv_dup(dn_ty, dn_rows, dn_cols, dn_w, dn_stride, ids, np, y, 2 * nf, 1, d, None, xq, nt)
+        }
     }
     fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
         // A block is one workgroup of at most 128 invocations (what every Vulkan device takes) and 16 KB of shared floats.
@@ -2140,6 +2437,54 @@ impl Backend for Vk {
 }
 
 impl Vk {
+    /// Select a dedicated lean Inkling MoE kernel (`moe_gemv_q8` for cols=1152 IQ4_NL/Q2_0 or `moe_gemv_iq8` for cols=2304 IQ*).
+    fn ink_moe_plan(&self, ty: GgmlType, rows: usize, cols: usize, max_dup: usize, compact: bool) -> Option<(&'static str, Vec<u32>, usize, usize)> {
+        let lean_max_nm = match max_dup.min(17) {
+            0 | 1 => 1u32,
+            2..=3 => 3,
+            4 => 4,
+            _ => return None,
+        };
+        let lean_rpw_num = if self.0.rdna2 { 24576 } else { 8192 };
+        let lean_rpw = if lean_max_nm > 1 {
+            (lean_rpw_num / cols).clamp(1, 32)
+        } else {
+            (4096 / cols).max(1)
+        };
+        if matches!(ty, GgmlType::IQ4NL | GgmlType::Q2_0) && cols == 1152 {
+            let need_lds = (lean_max_nm as usize) * 1296 + 1024;
+            if need_lds <= (self.0.smem_limit as usize).min(16384) {
+                let mut r = ((lean_rpw + 2) / 4).max(1) * 4;
+                if rows % 32 == 0 {
+                    let row_blocks = rows / 8;
+                    while r > 4 && row_blocks % r != 0 { r -= 4; }
+                }
+                let gx = rows.div_ceil(8 * r);
+                let tid = if ty == GgmlType::IQ4NL { 20u32 } else { 42u32 };
+                return Some(("moe_gemv_q8", vec![0, tid, lean_max_nm, compact as u32], r, gx));
+            }
+        }
+        if matches!(ty, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
+            && cols == 2304
+        {
+            let tbl_bytes = match ty {
+                GgmlType::IQ2S => 8192usize,
+                GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ1M => 4096,
+                GgmlType::IQ3S | GgmlType::IQ2XXS => 2048,
+                GgmlType::IQ3XXS => 1024,
+                _ => 0,
+            };
+            let need_lds = (lean_max_nm as usize) * 2592 + tbl_bytes + 16;
+            if need_lds <= (self.0.smem_limit as usize).min(20480) {
+                let r = ((lean_rpw + 2) / 4).max(1) * 4;
+                let gx = rows.div_ceil(8 * r);
+                let ws = self.wspec(ty);
+                return Some(("moe_gemv_iq8", [&ws[..], &[lean_max_nm, compact as u32]].concat(), r, gx));
+            }
+        }
+        None
+    }
+
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
@@ -2395,6 +2740,461 @@ mod tests {
             let expect = &idx[..k];
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_moe_ffn_compact_bit_exact() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0xcafe_babe_1234_5678u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        let (n, nf, n_exp, k) = (2304usize, 1152usize, 128usize, 8usize);
+        let fill_q = |ty: GgmlType, rows: usize, cols: usize, next: &mut dyn FnMut() -> u64| -> (Vec<u8>, usize) {
+            let rb = (cols / ty.block_elems()) * ty.block_bytes();
+            let stride = rows * rb;
+            let mut raw = vec![0u8; n_exp * stride];
+            for blk in raw.chunks_exact_mut(ty.block_bytes()) {
+                let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.04) + 0.005);
+                for b in blk.iter_mut() { *b = (next() >> 56) as u8; }
+                blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                if ty == GgmlType::Q4K {
+                    let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
+                    blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                }
+            }
+            (raw, stride)
+        };
+        for &(gu_ty, dn_ty, nt) in &[
+            (GgmlType::IQ3S, GgmlType::IQ4NL, 3usize),
+            (GgmlType::IQ2S, GgmlType::Q2_0, 3usize),
+            (GgmlType::IQ3XXS, GgmlType::IQ4NL, 4usize),
+            (GgmlType::IQ2XS, GgmlType::IQ4NL, 2usize),
+            (GgmlType::Q4_0, GgmlType::Q8_0, 3usize),
+        ] {
+            let np = nt * k;
+            let (gu_raw, gu_stride) = fill_q(gu_ty, 2 * nf, n, &mut next);
+            let (dn_raw, dn_stride) = fill_q(dn_ty, n, nf, &mut next);
+            let gu_b = vk.alloc(gu_raw.len()).unwrap();
+            let dn_b = vk.alloc(dn_raw.len()).unwrap();
+            vk.htod(&gu_raw, &gu_b, 0).unwrap();
+            vk.htod(&dn_raw, &dn_b, 0).unwrap();
+            // Craft router logits with deliberate duplicate top-k experts across tokens
+            let mut rlogits = vec![0f32; nt * n_exp];
+            for t in 0..nt {
+                for e in 0..n_exp {
+                    let base = if e < 12 { 1.5 } else { -1.0 };
+                    rlogits[t * n_exp + e] = base + ((next() >> 40) as f32 / (1u64 << 24) as f32);
+                }
+            }
+            let bias: Vec<f32> = (0..n_exp).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.2 - 0.1).collect();
+            let gu_sc: Vec<f32> = (0..n_exp).map(|_| 0.8 + ((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.4).collect();
+            let dn_sc: Vec<f32> = (0..n_exp).map(|_| 0.8 + ((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.4).collect();
+            let hn: Vec<f32> = (0..nt * n).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+
+            let rl_b = vk.alloc(rlogits.len() * 4).unwrap();
+            let bi_b = vk.alloc(bias.len() * 4).unwrap();
+            let gsc_src = vk.alloc(gu_sc.len() * 4).unwrap();
+            let dsc_src = vk.alloc(dn_sc.len() * 4).unwrap();
+            let hn_b = vk.alloc(hn.len() * 4).unwrap();
+            let xh_b = vk.alloc(nt * n * 9 / 8).unwrap();
+            vk.htod(to_bytes(&rlogits), &rl_b, 0).unwrap();
+            vk.htod(to_bytes(&bias), &bi_b, 0).unwrap();
+            vk.htod(to_bytes(&gu_sc), &gsc_src, 0).unwrap();
+            vk.htod(to_bytes(&dn_sc), &dsc_src, 0).unwrap();
+            vk.htod(to_bytes(&hn), &hn_b, 0).unwrap();
+            vk.quant_xq(hn_b.addr(), n, n, nt, xh_b.addr()).unwrap();
+
+            let (ids_r, wts_r, gsc_r, y_r, xq_r, d_r) = (
+                vk.alloc(np * 4).unwrap(), vk.alloc(np * 4).unwrap(), vk.alloc(np * 4).unwrap(),
+                vk.alloc(np * 2 * nf * 4).unwrap(), vk.alloc(np * nf * 9 / 8).unwrap(), vk.alloc(np * n * 4).unwrap(),
+            );
+            let (ids_c, wts_c, gsc_c, y_c, xq_c, d_c) = (
+                vk.alloc(np * 4).unwrap(), vk.alloc(np * 4).unwrap(), vk.alloc(np * 4).unwrap(),
+                vk.alloc(np * 2 * nf * 4).unwrap(), vk.alloc(np * nf * 9 / 8).unwrap(), vk.alloc(np * n * 4).unwrap(),
+            );
+            // Reference unfused path
+            vk.ink_route(rl_b.addr(), bi_b.addr(), ids_r.addr(), wts_r.addr(), gsc_src.addr(), dsc_src.addr(), gsc_r.addr(), n_exp, k, 8.0, nt).unwrap();
+            vk.moe_gemv(gu_ty, 2 * nf, n, gu_b.addr(), gu_stride, ids_r.addr(), np, hn_b.addr(), n, k, y_r.addr(), None, xh_b.addr()).unwrap();
+            vk.situ_q(y_r.addr(), nf, np, gsc_r.addr(), 4.0, 25.0, xq_r.addr()).unwrap();
+            vk.moe_gemv_dup(dn_ty, n, nf, dn_b.addr(), dn_stride, ids_r.addr(), np, y_r.addr(), 2 * nf, 1, d_r.addr(), None, xq_r.addr(), nt).unwrap();
+
+            // Compacted indirect ink_moe_ffn path
+            vk.ink_moe_ffn(
+                rl_b.addr(), bi_b.addr(), ids_c.addr(), wts_c.addr(), gsc_src.addr(), dsc_src.addr(), gsc_c.addr(),
+                n_exp, k, 8.0, nt,
+                gu_ty, 2 * nf, n, gu_b.addr(), gu_stride,
+                dn_ty, n, nf, dn_b.addr(), dn_stride,
+                hn_b.addr(), n, xh_b.addr(), y_c.addr(), xq_c.addr(), d_c.addr(),
+                nf, 4.0, 25.0,
+            ).unwrap();
+
+            assert_eq!(read_f32(&vk, &wts_c, np), read_f32(&vk, &wts_r, np), "ink_moe_ffn wts mismatch nt={nt}");
+            // Gate+up outputs match generic moe_gemv_q to fp32 reduction order (~1e-5); downstream situ_q int8 rounding
+            // can step by 1 LSB when a boundary value differs by 1 ULP, so verify d_c against generic d_r within 1e-2
+            // AND verify exact agreement against non-compacted moe_gemv_iq8/moe_gemv_q8 when the fast plan applies.
+            let yr = read_f32(&vk, &y_r, np * 2 * nf);
+            let yc = read_f32(&vk, &y_c, np * 2 * nf);
+            let max_ydiff = yr.iter().zip(&yc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_ydiff <= 1e-4, "ink_moe_ffn y mismatch gu={:?} dn={:?} nt={nt} max_ydiff={max_ydiff}", gu_ty, dn_ty);
+            let dr = read_f32(&vk, &d_r, np * n);
+            let dc = read_f32(&vk, &d_c, np * n);
+            let max_diff = dr.iter().zip(&dc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff <= 1e-2, "ink_moe_ffn d vs moe_gemv_q mismatch gu={:?} dn={:?} nt={nt} max_diff={max_diff}", gu_ty, dn_ty);
+            if let (Some((gu_k, gu_spec, gu_rpw, gu_gx)), Some((dn_k, dn_spec, dn_rpw, dn_gx))) = (
+                vk.ink_moe_plan(gu_ty, 2 * nf, n, nt, false),
+                vk.ink_moe_plan(dn_ty, n, nf, nt, false),
+            ) {
+                let gu_nc = gemv_cols(vk.0.llama, gu_ty, n).unwrap();
+                let dn_nc = gemv_cols(vk.0.llama, dn_ty, nf).unwrap();
+                let (y_nc, xq_nc, d_nc) = (
+                    vk.alloc(np * 2 * nf * 4).unwrap(),
+                    vk.alloc(np * nf * 9 / 8).unwrap(),
+                    vk.alloc(np * n * 4).unwrap(),
+                );
+                vk.run(gu_k, &gu_spec, [gu_gx, np, 1], &[&gu_b.addr(), &ids_r.addr(), &xh_b.addr(), &y_nc.addr(), &(gu_stride as u64), &0u64, &0u64, &((2 * nf) as u32), &gu_nc, &(k as u32), &(nt as u32), &(gu_rpw as u32)]).unwrap();
+                vk.situ_q(y_nc.addr(), nf, np, gsc_r.addr(), 4.0, 25.0, xq_nc.addr()).unwrap();
+                vk.run(dn_k, &dn_spec, [dn_gx, np, 1], &[&dn_b.addr(), &ids_r.addr(), &xq_nc.addr(), &d_nc.addr(), &(dn_stride as u64), &0u64, &0u64, &(n as u32), &dn_nc, &1u32, &(np as u32), &(dn_rpw as u32)]).unwrap();
+                let dnc = read_f32(&vk, &d_nc, np * n);
+                let max_exact = dnc.iter().zip(&dc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_exact <= 1e-5, "ink_moe_ffn compact vs non-compact mismatch gu={:?} dn={:?} nt={nt} max_exact={max_exact}", gu_ty, dn_ty);
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_moe_q8_iq8_matches_dequant() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x1357_9bdf_2468_ace0u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        for &(ty, rows, cols) in &[
+            (GgmlType::IQ1S,   64usize, 2304usize),
+            (GgmlType::IQ1M,   64usize, 2304usize),
+            (GgmlType::IQ2XXS, 64usize, 2304usize),
+            (GgmlType::IQ2XS,  64usize, 2304usize),
+            (GgmlType::IQ2S,   64usize, 2304usize),
+            (GgmlType::IQ3XXS, 64usize, 2304usize),
+            (GgmlType::IQ3S,   64usize, 2304usize),
+            (GgmlType::IQ4NL,  64usize, 1152usize),
+            (GgmlType::Q2_0,   64usize, 1152usize),
+        ] {
+            let row_bytes = (cols / ty.block_elems()) * ty.block_bytes();
+            let mut w_raw = vec![0u8; rows * row_bytes];
+            for blk in w_raw.chunks_exact_mut(ty.block_bytes()) {
+                for b in blk.iter_mut() { *b = (next() >> 56) as u8; }
+                let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.05) + 0.005);
+                if ty == GgmlType::IQ1M {
+                    let bits = d0.to_bits();
+                    blk[49] = (blk[49] & 0x0f) | (((bits & 0x000f) as u8) << 4);
+                    blk[51] = (blk[51] & 0x0f) | ((bits & 0x00f0) as u8);
+                    blk[53] = (blk[53] & 0x0f) | (((bits >> 4) & 0x00f0) as u8);
+                    blk[55] = (blk[55] & 0x0f) | (((bits >> 8) & 0x00f0) as u8);
+                } else {
+                    blk[0..2].copy_from_slice(&d0.to_le_bytes());
+                }
+            }
+            let w_b = vk.alloc(w_raw.len()).unwrap();
+            vk.htod(&w_raw, &w_b, 0).unwrap();
+            let x_vals: Vec<f32> = (0..cols).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+            let x_b = vk.alloc(cols * 4).unwrap();
+            vk.htod(to_bytes(&x_vals), &x_b, 0).unwrap();
+            let xq_b = vk.alloc(cols * 9 / 8).unwrap();
+            vk.quant_xq(x_b.addr(), cols, cols, 1, xq_b.addr()).unwrap();
+            let mut xq_raw = vec![0u8; cols * 9 / 8];
+            vk.dtoh(&xq_b, 0, &mut xq_raw).unwrap();
+            let mut x_deq = vec![0f32; cols];
+            for sb in 0..(cols / 32) {
+                let sc = f32::from_le_bytes(xq_raw[cols + sb * 4..cols + sb * 4 + 4].try_into().unwrap());
+                for j in 0..32 { x_deq[sb * 32 + j] = (xq_raw[sb * 32 + j] as i8) as f32 * sc; }
+            }
+            let ids: [i32; 4] = [0, 0, 0, 0];
+            let ids_b = vk.alloc(16).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), 16) }, &ids_b, 0).unwrap();
+            let nc = gemv_cols(vk.0.llama, ty, cols).unwrap();
+            let stride = rows * row_bytes;
+            let (k1, s1, rpw1, gx1) = vk.ink_moe_plan(ty, rows, cols, 1, false).expect("ink_moe_plan nm=1");
+            let (k4, s4, rpw4, gx4) = vk.ink_moe_plan(ty, rows, cols, 4, false).expect("ink_moe_plan nm=4");
+            let y1 = vk.alloc(4 * rows * 4).unwrap();
+            let y4 = vk.alloc(4 * rows * 4).unwrap();
+            vk.run(k1, &s1, [gx1, 4, 1], &[&w_b.addr(), &ids_b.addr(), &xq_b.addr(), &y1.addr(), &(stride as u64), &0u64, &0u64, &(rows as u32), &nc, &4u32, &1u32, &(rpw1 as u32)]).unwrap();
+            vk.run(k4, &s4, [gx4, 4, 1], &[&w_b.addr(), &ids_b.addr(), &xq_b.addr(), &y4.addr(), &(stride as u64), &0u64, &0u64, &(rows as u32), &nc, &4u32, &1u32, &(rpw4 as u32)]).unwrap();
+            let g1 = read_f32(&vk, &y1, 4 * rows);
+            let g4 = read_f32(&vk, &y4, 4 * rows);
+            for i in 0..4 * rows {
+                let d14 = (g1[i] - g4[i]).abs();
+                assert!(d14 <= g1[i].abs() * 1e-5 + 1e-5, "{} cols={cols} nm=1 vs nm=4 mismatch i={i}: g1={} g4={}", ty.name(), g1[i], g4[i]);
+            }
+            let mut deq_row = vec![0f32; cols];
+            for r in 0..rows {
+                crate::quant::dequant_row(ty, &w_raw[r * row_bytes..(r + 1) * row_bytes], &mut deq_row);
+                let expected: f32 = deq_row.iter().zip(&x_deq).map(|(&a, &b)| a * b).sum();
+                let diff = (g1[r] - expected).abs();
+                assert!(diff <= expected.abs() * 1e-4 + 1e-3, "{} cols={cols} moe_gemv_q8/iq8 mismatch row={r}: got={} exp={expected}", ty.name(), g1[r]);
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_dspark_attn_matches_attn_decode() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x9876_5432_10fe_dcba_u64;
+        let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        let (bs, nh, nkv, hd) = (8usize, 24usize, 8usize, 128usize);
+        let (qd, kw, pos) = (nh * hd, nkv * hd, 300usize);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..bs * qd).map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).collect();
+        let k_f16: Vec<half::f16> = (0..(pos + 1) * kw).map(|_| half::f16::from_f32(((next() >> 40) as f32 / (1u64 << 24) as f32) * 1.5 - 0.75)).collect();
+        let v_f16: Vec<half::f16> = (0..(pos + 1) * kw).map(|_| half::f16::from_f32(((next() >> 40) as f32 / (1u64 << 24) as f32) * 1.5 - 0.75)).collect();
+        let q_b = vk.alloc(q.len() * 4).unwrap();
+        let kc_b = vk.alloc(k_f16.len() * 2).unwrap();
+        let vc_b = vk.alloc(v_f16.len() * 2).unwrap();
+        let step_b = vk.alloc(2 * bs * 4).unwrap();
+        let sc_b = vk.alloc(bs * nh * ATT_SPLITS * (hd + 2) * 4).unwrap();
+        let out_ref = vk.alloc(bs * qd * 4).unwrap();
+        let out_got = vk.alloc(bs * qd * 4).unwrap();
+        let xq_ref = vk.alloc(bs * qd * 9 / 8).unwrap();
+        let xq_got = vk.alloc(bs * qd * 9 / 8).unwrap();
+        let steps: Vec<i32> = (0..bs).flat_map(|_| [pos as i32, 0]).collect();
+        vk.htod(to_bytes(&q), &q_b, 0).unwrap();
+        vk.htod(unsafe { std::slice::from_raw_parts(k_f16.as_ptr().cast::<u8>(), k_f16.len() * 2) }, &kc_b, 0).unwrap();
+        vk.htod(unsafe { std::slice::from_raw_parts(v_f16.as_ptr().cast::<u8>(), v_f16.len() * 2) }, &vc_b, 0).unwrap();
+        vk.htod(unsafe { std::slice::from_raw_parts(steps.as_ptr().cast::<u8>(), steps.len() * 4) }, &step_b, 0).unwrap();
+        for &win in &[0usize, 128usize] {
+            vk.attn_decode_q(q_b.addr(), kc_b.addr(), vc_b.addr(), 0, out_ref.addr(), sc_b.addr(), step_b.addr(), nh, nkv, hd, scale, i32::MAX, bs, xq_ref.addr(), 0, 0, 0, win).unwrap();
+            let r = read_f32(&vk, &out_ref, bs * qd);
+            for &sp in &[1usize, 4usize] {
+                let used = vk.dspark_attn_q(q_b.addr(), kc_b.addr(), vc_b.addr(), out_got.addr(), sc_b.addr(), step_b.addr(), nh, nkv, hd, scale, bs, xq_got.addr(), win, sp).unwrap();
+                assert_eq!(used, xq_got.addr());
+                let g = read_f32(&vk, &out_got, bs * qd);
+                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_diff <= 1e-4, "dspark_attn win={win} splits={sp} mismatch max_diff={max_diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_attn_verify_1p_matches_split() {
+        for &(kv_mode, row_b_per_head) in &[(0u32, 256usize), (2u32, 72usize)] {
+            let Ok(vk) = Vk::new_kv(0, kv_mode, kv_mode) else { eprintln!("SKIP: no Vulkan device"); return; };
+            let mut s = 0x55aa_1234_9876_fedc_u64;
+            let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+            let rand_f32 = |n: usize, lo: f32, hi: f32, next: &mut dyn FnMut() -> u64| -> Vec<f32> {
+                (0..n).map(|_| lo + ((next() >> 40) as f32 / (1u64 << 24) as f32) * (hi - lo)).collect()
+            };
+            let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+            let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+                let mut out = vec![0f32; n];
+                let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+                vk.dtoh(b, 0, dst).unwrap();
+                out
+            };
+            let (nt, nh, nkv, hd, nr, ext, pos0, ring) = (3usize, 24usize, 8usize, 128usize, 8usize, 256usize, 320usize, 128usize);
+            let (qd, kw) = (nh * hd, nkv * hd);
+            let q = rand_f32(nt * qd, -1.0, 1.0, &mut next);
+            let r_in = rand_f32(nt * nh * nr, -0.5, 0.5, &mut next);
+            let sink = rand_f32(nt * nh, -1.0, 1.0, &mut next);
+            let gate = rand_f32(nt * qd, -2.0, 2.0, &mut next);
+            let bias = rand_f32(ext * nr, -0.5, 0.5, &mut next);
+            let k_raw = rand_f32((pos0 + nt) * kw, -0.75, 0.75, &mut next);
+            let v_raw = rand_f32((pos0 + nt) * kw, -0.75, 0.75, &mut next);
+            let q_b = vk.alloc(q.len() * 4).unwrap();
+            let r_b = vk.alloc(r_in.len() * 4).unwrap();
+            let sink_b = vk.alloc(sink.len() * 4).unwrap();
+            let gate_b = vk.alloc(gate.len() * 4).unwrap();
+            let bias_b = vk.alloc(bias.len() * 4).unwrap();
+            let k_src = vk.alloc(k_raw.len() * 4).unwrap();
+            let v_src = vk.alloc(v_raw.len() * 4).unwrap();
+            vk.htod(to_bytes(&q), &q_b, 0).unwrap();
+            vk.htod(to_bytes(&r_in), &r_b, 0).unwrap();
+            vk.htod(to_bytes(&sink), &sink_b, 0).unwrap();
+            vk.htod(to_bytes(&gate), &gate_b, 0).unwrap();
+            vk.htod(to_bytes(&bias), &bias_b, 0).unwrap();
+            vk.htod(to_bytes(&k_raw), &k_src, 0).unwrap();
+            vk.htod(to_bytes(&v_raw), &v_src, 0).unwrap();
+            let row_b = nkv * row_b_per_head;
+            let kc_full = vk.alloc((pos0 + nt) * row_b).unwrap();
+            let vc_full = vk.alloc((pos0 + nt) * row_b).unwrap();
+            let steps: Vec<i32> = (0..(pos0 + nt)).flat_map(|i| [i as i32, 0]).collect();
+            let step_b = vk.alloc(steps.len() * 4).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(steps.as_ptr().cast::<u8>(), steps.len() * 4) }, &step_b, 0).unwrap();
+            vk.kv_store(k_src.addr(), v_src.addr(), kc_full.addr(), vc_full.addr(), kw, pos0 + nt, step_b.addr(), hd).unwrap();
+            let mut k_ring_raw = vec![0f32; ring * kw];
+            let mut v_ring_raw = vec![0f32; ring * kw];
+            for pos_i in (pos0 - ring)..pos0 {
+                let dst = (pos_i % ring) * kw;
+                let src = pos_i * kw;
+                k_ring_raw[dst..dst + kw].copy_from_slice(&k_raw[src..src + kw]);
+                v_ring_raw[dst..dst + kw].copy_from_slice(&v_raw[src..src + kw]);
+            }
+            let k_ring_src = vk.alloc(k_ring_raw.len() * 4).unwrap();
+            let v_ring_src = vk.alloc(v_ring_raw.len() * 4).unwrap();
+            vk.htod(to_bytes(&k_ring_raw), &k_ring_src, 0).unwrap();
+            vk.htod(to_bytes(&v_ring_raw), &v_ring_src, 0).unwrap();
+            let kc_ring = vk.alloc(ring * row_b).unwrap();
+            let vc_ring = vk.alloc(ring * row_b).unwrap();
+            let kc_new = vk.alloc(nt * row_b).unwrap();
+            let vc_new = vk.alloc(nt * row_b).unwrap();
+            let zero_step = [0i32, 0i32];
+            let zero_step_b = vk.alloc(8).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(zero_step.as_ptr().cast::<u8>(), 8) }, &zero_step_b, 0).unwrap();
+            vk.kv_store(k_ring_src.addr(), v_ring_src.addr(), kc_ring.addr(), vc_ring.addr(), kw, ring, zero_step_b.addr(), hd).unwrap();
+            vk.kv_store(k_src.addr() + (pos0 * kw * 4) as u64, v_src.addr() + (pos0 * kw * 4) as u64, kc_new.addr(), vc_new.addr(), kw, nt, zero_step_b.addr(), hd).unwrap();
+            let sc_b = vk.alloc(nt * nh * 32 * (hd + 2) * 4).unwrap();
+            let out_ref = vk.alloc(nt * qd * 4).unwrap();
+            let out_got = vk.alloc(nt * qd * 4).unwrap();
+            let xq_ref = vk.alloc(nt * qd * 9 / 8).unwrap();
+            let xq_got = vk.alloc(nt * qd * 9 / 8).unwrap();
+            for &(is_swa, kc_a, vc_a, kn_a, vn_a, rg, win) in &[
+                (false, kc_full.addr(), vc_full.addr(), 0u64, 0u64, pos0 + nt, 0usize),
+                (true, kc_ring.addr(), vc_ring.addr(), kc_new.addr(), vc_new.addr(), ring, ring),
+            ] {
+                for &sp in &[8usize, 32usize] {
+                    vk.ink_attn_verify(
+                        q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                        bias_b.addr(), sc_b.addr(), out_ref.addr(), xq_ref.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, sp,
+                    ).unwrap().unwrap();
+                    vk.ink_attn_verify(
+                        q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                        bias_b.addr(), sc_b.addr(), out_got.addr(), xq_got.addr(), 0, pos0, nt, nh, nkv, hd, nr, ext, rg, win, 1,
+                    ).unwrap().unwrap();
+                    let r = read_f32(&vk, &out_ref, nt * qd);
+                    let g = read_f32(&vk, &out_got, nt * qd);
+                    let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(max_diff <= 1e-5, "ink_attn_verify_1p kv={kv_mode} swa={is_swa} sp={sp} max_diff={max_diff}");
+                    let mut xqr = vec![0u8; nt * qd * 9 / 8];
+                    let mut xqg = vec![0u8; nt * qd * 9 / 8];
+                    vk.dtoh(&xq_ref, 0, &mut xqr).unwrap();
+                    vk.dtoh(&xq_got, 0, &mut xqg).unwrap();
+                    let max_qdiff = xqr[..nt * qd].iter().zip(&xqg[..nt * qd])
+                        .map(|(&a, &b)| ((a as i8) as i32 - (b as i8) as i32).abs()).max().unwrap_or(0);
+                    assert!(max_qdiff <= 1, "ink_attn_verify_1p xq kv={kv_mode} swa={is_swa} sp={sp} max_qdiff={max_qdiff}");
+                }
+            }
+            let ds_steps: Vec<i32> = (0..nt).flat_map(|_| [(pos0 + nt - 1) as i32, 0]).collect();
+            let ds_step_b = vk.alloc(ds_steps.len() * 4).unwrap();
+            vk.htod(unsafe { std::slice::from_raw_parts(ds_steps.as_ptr().cast::<u8>(), ds_steps.len() * 4) }, &ds_step_b, 0).unwrap();
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            for &win in &[0usize, 128usize] {
+                for &sp in &[4usize, 32usize] {
+                    vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_ref.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_ref.addr(), win, sp).unwrap();
+                    vk.dspark_attn_q(q_b.addr(), kc_full.addr(), vc_full.addr(), out_got.addr(), sc_b.addr(), ds_step_b.addr(), nh, nkv, hd, scale, nt, xq_got.addr(), win, 1).unwrap();
+                    let r = read_f32(&vk, &out_ref, nt * qd);
+                    let g = read_f32(&vk, &out_got, nt * qd);
+                    let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(max_diff <= 1e-5, "dspark_attn_1p kv={kv_mode} win={win} sp={sp} max_diff={max_diff}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_ink_attn_prefill_tile_matches_ref() {
+        let mut s = 0x51a7_c0de_1234_9876u64;
+        let next = |s: &mut u64| -> u64 { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; *s };
+        let rand_f32 = |s: &mut u64, n: usize, sc: f32| -> Vec<f32> {
+            (0..n).map(|_| ((next(s) % 10001) as f32 / 5000.0 - 1.0) * sc).collect()
+        };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; n * 4];
+            vk.dtoh(b, 0, &mut raw).unwrap();
+            raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        for &(kv_mode, row_b_per_head) in &[(0u32, 256usize), (2u32, 72usize), (3u32, 48usize)] {
+            let Ok(vk) = Vk::new_kv(0, kv_mode, kv_mode) else { eprintln!("SKIP: no Vulkan device"); return; };
+            let (nh, nkv, hd, nr, ext, ring) = (24usize, 8usize, 128usize, 16usize, 128usize, 256usize);
+            let (pos0, nt) = (320usize, 73usize);
+            let qd = nh * hd;
+            let row_b = nkv * row_b_per_head;
+            let q_v = rand_f32(&mut s, nt * qd, 0.5);
+            let r_v = rand_f32(&mut s, nt * nh * nr, 0.4);
+            let sink_v = rand_f32(&mut s, nt * nh, 0.3);
+            let gate_v = rand_f32(&mut s, nt * qd, 1.0);
+            let bias_v = rand_f32(&mut s, ext * nr, 0.2);
+            let mut rand_kv = |rows: usize| -> Vec<u8> {
+                let mut v = vec![0u8; rows * row_b];
+                for r in 0..rows {
+                    for kh in 0..nkv {
+                        let base = r * row_b + kh * row_b_per_head;
+                        if kv_mode == 0 {
+                            for i in 0..hd {
+                                let h = half::f16::from_f32(((next(&mut s) % 1001) as f32 / 500.0 - 1.0) * 0.5).to_le_bytes();
+                                v[base + 2 * i] = h[0];
+                                v[base + 2 * i + 1] = h[1];
+                            }
+                        } else if kv_mode == 2 {
+                            for i in 0..64 { v[base + i] = (next(&mut s) & 0xff) as u8; }
+                            for g in 0..4 {
+                                let d = half::f16::from_f32(0.05 + (next(&mut s) % 10) as f32 * 0.01).to_le_bytes();
+                                v[base + 64 + 2 * g] = d[0];
+                                v[base + 64 + 2 * g + 1] = d[1];
+                            }
+                        } else {
+                            for i in 0..32 { v[base + i] = (next(&mut s) & 0xff) as u8; }
+                            for g in 0..4 {
+                                let d = half::f16::from_f32(0.05 + (next(&mut s) % 10) as f32 * 0.01).to_le_bytes();
+                                let mn = half::f16::from_f32(-0.1 + (next(&mut s) % 10) as f32 * 0.02).to_le_bytes();
+                                v[base + 32 + 2 * g] = d[0];
+                                v[base + 32 + 2 * g + 1] = d[1];
+                                v[base + 40 + 2 * g] = mn[0];
+                                v[base + 40 + 2 * g + 1] = mn[1];
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            let up = |bytes: &[u8]| -> Buf { let b = vk.alloc(bytes.len()).unwrap(); vk.htod(bytes, &b, 0).unwrap(); b };
+            let q_b = up(to_bytes(&q_v));
+            let r_b = up(to_bytes(&r_v));
+            let sink_b = up(to_bytes(&sink_v));
+            let gate_b = up(to_bytes(&gate_v));
+            let bias_b = up(to_bytes(&bias_v));
+            let kc_full = up(&rand_kv(pos0 + nt));
+            let vc_full = up(&rand_kv(pos0 + nt));
+            let kc_ring = up(&rand_kv(ring));
+            let vc_ring = up(&rand_kv(ring));
+            let kc_new = up(&rand_kv(nt));
+            let vc_new = up(&rand_kv(nt));
+            let out_ref = vk.alloc(nt * qd * 4).unwrap();
+            let out_got = vk.alloc(nt * qd * 4).unwrap();
+            for &(is_swa, kc_a, vc_a, kn_a, vn_a, rg, win) in &[
+                (false, kc_full.addr(), vc_full.addr(), 0u64, 0u64, pos0 + nt, 0usize),
+                (true, kc_ring.addr(), vc_ring.addr(), kc_new.addr(), vc_new.addr(), ring, ring),
+            ] {
+                vk.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
+                    &q_b.addr(), &r_b.addr(), &sink_b.addr(), &gate_b.addr(), &kc_a, &vc_a, &kn_a, &vn_a, &bias_b.addr(), &out_ref.addr(), &0u64,
+                    &(pos0 as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(rg as u32), &(win as u32),
+                ]).unwrap();
+                vk.ink_attn_prefill(
+                    q_b.addr(), r_b.addr(), sink_b.addr(), gate_b.addr(), kc_a, vc_a, kn_a, vn_a,
+                    bias_b.addr(), out_got.addr(), pos0, nt, nh, nkv, hd, nr, ext, rg, win,
+                ).unwrap();
+                let r = read_f32(&vk, &out_ref, nt * qd);
+                let g = read_f32(&vk, &out_got, nt * qd);
+                let max_diff = r.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_diff <= 1e-4, "ink_attn_prefill_tile kv={kv_mode} swa={is_swa} max_diff={max_diff}");
+            }
         }
     }
 }
