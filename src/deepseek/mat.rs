@@ -110,6 +110,126 @@ pub(crate) mod dev {
         seen: std::collections::HashMap<usize, f32>,
         /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
         pinned: std::collections::HashSet<usize>,
+        /// Homes in host-visible memory for streamed experts (`--arena`, `set_expert_arena`), filled at load (`arena_fill`) or on
+        /// first use.
+        arena: Mutex<Arena>,
+    }
+    /// Streamed experts' homes in host memory the GPU copies from (`Backend::alloc_host_mapped`), so a staged expert
+    /// goes to its slot by a GPU copy instead of a host memcpy into the staging ring. Blocks of up to `ARENA_BLOCK`,
+    /// taken as experts arrive while the size cap and free RAM allow; an expert that does not fit keeps the old path.
+    #[derive(Default)]
+    pub(crate) struct Arena {
+        /// (buffer, host address) per block; the last one fills.
+        blocks: Vec<(Buf, usize)>,
+        /// Bytes used in the last block, all blocks' bytes, experts (matrices) placed.
+        used: usize, bytes: usize, n: usize,
+        /// The size cap (bytes) and RAM reserve, decided at first use; None before.
+        cap: Option<(usize, usize)>,
+        /// No more blocks: the cap, RAM or the driver said no.
+        full: bool,
+    }
+    /// An arena block's size: an expert matrix never spans two.
+    const ARENA_BLOCK: usize = 1 << 30;
+    /// Whether any expert lives in the arena: `arena_view` costs one load until then.
+    static ARENA_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Mapped-file address of an expert matrix -> (its host address in the arena, its bytes).
+    static ARENA_MAP: LazyLock<std::sync::RwLock<std::collections::HashMap<usize, (usize, usize)>>> = LazyLock::new(Default::default);
+    /// Bytes of staged experts copied to their slots from the arena (0) and from the host through the staging ring
+    /// (1), for `STRATA_DS_PROF`.
+    pub static STAGE_BYTES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+    /// Nanoseconds the arena spent taking blocks from the driver (0) and filling homes (1).
+    pub static ARENA_NS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+    /// The arena's home of the matrix at `data` (an expert of the mapped file), when it has one: the CPU paths then
+    /// read it there too, so its file pages are not needed in the page cache.
+    pub fn arena_view(data: &[u8]) -> Option<&[u8]> {
+        if !ARENA_ON.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+        let &(h, n) = ARENA_MAP.read().unwrap_or_else(|e| e.into_inner()).get(&(data.as_ptr() as usize))?;
+        // SAFETY: arena blocks are never written after an expert is placed and live until `free`, which runs after
+        // the model whose matrices point there is dropped.
+        (n == data.len()).then(|| unsafe { std::slice::from_raw_parts(h as *const u8, n) })
+    }
+    /// (experts, bytes, cap) of the arena: matrices placed, bytes of its blocks, the size cap (0 before first use or
+    /// off).
+    pub fn arena_stats() -> (usize, usize, usize) {
+        get().map_or((0, 0, 0), |d| { let d = d.lock().unwrap(); let a = d.arena.lock().unwrap(); (a.n, a.bytes, a.cap.map_or(0, |c| c.0)) })
+    }
+    /// Give the expert matrices `ms` (slices of the mapped file, in the order they should get homes) homes in the arena
+    /// of the first GPU while it takes them (`Dev::arena_srcs`): at load, so every reader, the CPU's included, uses the
+    /// arena from the first token and the file's pages of those experts are not read again. Returns (matrices, bytes)
+    /// placed by this call; (0, 0) without a GPU path or arena.
+    /// `read(i, home)` fills the home of `ms[i]` and returns true (a read from the file), else it is copied from
+    /// `ms[i]`. Also returns which matrices got a home.
+    pub fn arena_fill(ms: &[&[u8]], read: &(dyn Fn(usize, &mut [u8]) -> bool + Sync)) -> (usize, usize, Vec<bool>) {
+        let mut homed = vec![false; ms.len()];
+        let Some(d) = get() else { return (0, 0, homed) };
+        let d = d.lock().unwrap();
+        let Some(p) = d.parts.first() else { return (0, 0, homed) };
+        let mut done = (0, 0);
+        // A layer's worth at a time: the RAM check before each new block sees what the reads just took.
+        for (c, at0) in ms.chunks(1024).zip((0..).step_by(1024)) {
+            for (j, at) in d.arena_srcs_by(p, c, &|i, h| read(at0 + i, h)).into_iter().enumerate() {
+                if at.is_some() { done = (done.0 + 1, done.1 + c[j].len()); homed[at0 + j] = true; }
+            }
+            if d.arena.lock().unwrap().full { break; }
+        }
+        (done.0, done.1, homed)
+    }
+    /// The arena's size cap in bytes, decided now if it was not yet (0: off, or no host-visible heap).
+    pub fn arena_cap_bytes() -> usize {
+        let Some(d) = get() else { return 0 };
+        let d = d.lock().unwrap();
+        let Some(p) = d.parts.first() else { return 0 };
+        let mut a = d.arena.lock().unwrap();
+        a.cap.get_or_insert_with(|| arena_cap(&*p.be)).0
+    }
+    /// The arena's cap as asked (`set_expert_arena`): 0 off, the default.
+    static ARENA_WANT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Let streamed experts have homes in the host-visible arena, up to `cap` bytes (`usize::MAX`: as many as fit; None:
+    /// none, the default). `--arena` turns it on for NemoChonk. Takes effect where the arena's cap is not decided yet
+    /// (at its first use).
+    pub fn set_expert_arena(cap: Option<usize>) {
+        ARENA_WANT.store(cap.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Models alive that loaded with the arena (`ArenaUse`): their experts may be read from its homes.
+    static ARENA_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// A model's hold on the arena (`arena_for_load`), given back when it drops.
+    pub struct ArenaUse(());
+    impl Drop for ArenaUse {
+        fn drop(&mut self) { ARENA_USERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    }
+    /// A model load's arena decision (`set_expert_arena` with `cap`), from a clean state: with no model alive that
+    /// loaded with the arena, its blocks, homes and cap go and the new load decides afresh; the hold it returns
+    /// (Some when `cap` is) keeps the arena for that model. While an earlier model still holds it, the new load gets
+    /// no hold and no expert gets a new home: the earlier model keeps the homes it has, and its file stays mapped, so
+    /// an address of another file can be no key of them (a second model of the same file reads the same homes).
+    /// None without a GPU path.
+    pub fn arena_for_load(cap: Option<usize>) -> Option<ArenaUse> {
+        let d = get()?;
+        let d = d.lock().unwrap();
+        let mut a = d.arena.lock().unwrap();
+        if ARENA_USERS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            if cap.is_some() { crate::say!("arena: an earlier model holds the host-visible arena; this load adds no experts to it"); }
+            a.full = true;
+            return None;
+        }
+        *a = Arena::default();
+        ARENA_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        ARENA_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+        set_expert_arena(cap);
+        cap?;
+        ARENA_USERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(ArenaUse(()))
+    }
+    /// The RAM `--arena` keeps free (`gguf::arena_wanted`'s 6 GB to spare), checked before every block.
+    const ARENA_RESERVE: usize = 6 << 30;
+    /// The arena's size cap and RAM reserve: off unless `set_expert_arena` asked for it; then at most what it asked,
+    /// the free bytes of the host-visible heap the driver reports less 1 GiB, and the available RAM less the reserve,
+    /// which every later block checks again. 0 on another backend or where the driver reports no heap.
+    fn arena_cap(be: &dyn Backend) -> (usize, usize) {
+        let want = ARENA_WANT.load(std::sync::atomic::Ordering::Relaxed);
+        if want == 0 || be.name() != "vulkan" { return (0, ARENA_RESERVE); }
+        let (Some(heap), Some(avail)) = (be.host_heap_free(), crate::memory::available_ram()) else { return (0, ARENA_RESERVE) };
+        (want.min(heap.saturating_sub(1 << 30)).min((avail as usize).saturating_sub(ARENA_RESERVE)), ARENA_RESERVE)
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
     /// VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in `--device` order): empty
@@ -173,6 +293,10 @@ pub(crate) mod dev {
         // Runs from `Drop` too: after a worker panicked (a lost device) the locks are poisoned, and a second panic
         // here would abort the process instead of letting the first error end it.
         let mut on = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        // The arena's blocks go with `DEV`: no matrix may point there after.
+        ARENA_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        ARENA_MAP.write().unwrap_or_else(|e| e.into_inner()).clear();
+        set_expert_arena(None);
         *DEV.lock().unwrap_or_else(|e| e.into_inner()) = Dev::default();
         *on = None;
         // A load that never sets one (before the architecture is known) keeps the other families' old budget.
@@ -1590,6 +1714,60 @@ pub(crate) mod dev {
         pub fn relu2_chunk_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
             self.relu2_core(ups, downs, pairs, Rows::Dev { addr: x, nt }, k, lim, Some(out)).map(|_| ())
         }
+        /// The arena addresses (`Arena`) of the staged matrices `ms` (distinct), None for one that goes through the
+        /// staging ring. A matrix not there yet gets a home while the cap and free RAM allow (a new block is taken
+        /// only with the RAM reserve still free after it), copied in by the host once. A matrix with a VRAM slot gets
+        /// none: its lookups go by its file address, which a home would change.
+        fn arena_srcs(&self, p: &Part, ms: &[&[u8]]) -> Vec<Option<u64>> { self.arena_srcs_by(p, ms, &|_, _| false) }
+        /// `arena_srcs` where `read(i, home)` fills the home of `ms[i]` (from the file, say) and returns true, else the
+        /// host copies it from `ms[i]`.
+        fn arena_srcs_by(&self, p: &Part, ms: &[&[u8]], read: &(dyn Fn(usize, &mut [u8]) -> bool + Sync)) -> Vec<Option<u64>> {
+            let mut a = self.arena.lock().unwrap();
+            let (cap, reserve) = *a.cap.get_or_insert_with(|| arena_cap(&*p.be));
+            if cap == 0 { a.full = true; }
+            let dev_of = |a: &Arena, h: usize| a.blocks.iter().find(|(b, base)| h >= *base && h < base + b.len()).map(|(b, base)| b.addr() + (h - base) as u64);
+            let (mut out, mut fills, mut homes) = (Vec::with_capacity(ms.len()), vec![], vec![]);
+            {
+                let map = ARENA_MAP.read().unwrap_or_else(|e| e.into_inner());
+                for (i, &m) in ms.iter().enumerate() {
+                    let k = m.as_ptr() as usize;
+                    // A view of the arena already (`arena_view`), or a file address with a home.
+                    if let Some(at) = dev_of(&a, k) { out.push(Some(at)); continue; }
+                    if let Some(&(h, n)) = map.get(&k) && n == m.len() { out.push(dev_of(&a, h)); continue; }
+                    let need = m.len().next_multiple_of(256);
+                    if a.full || self.ex.contains_key(&k) || need > ARENA_BLOCK { out.push(None); continue; }
+                    if a.blocks.last().is_none_or(|(b, _)| a.used + need > b.len()) {
+                        let size = ARENA_BLOCK.min(cap.saturating_sub(a.bytes));
+                        let ram = crate::memory::available_ram().map_or(0, |v| v as usize);
+                        let t = std::time::Instant::now();
+                        let block = if size >= need && ram >= size + reserve { p.be.alloc_host_mapped(size).ok().flatten() } else { None };
+                        let Some((b, h)) = block else { a.full = true; out.push(None); continue; };
+                        ARENA_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        a.blocks.push((b, h as usize));
+                        (a.bytes, a.used) = (a.bytes + size, 0);
+                    }
+                    let (b, base) = a.blocks.last().unwrap();
+                    let (h, at) = (base + a.used, b.addr() + a.used as u64);
+                    (a.used, a.n) = (a.used + need, a.n + 1);
+                    fills.push((i, m, h));
+                    homes.push((k, (h, m.len())));
+                    out.push(Some(at));
+                }
+            }
+            drop(a);
+            // SAFETY: each home is `m.len()` bytes of a live block that nothing else reads or writes yet.
+            let t = std::time::Instant::now();
+            fills.par_iter().for_each(|&(i, m, h)| {
+                let home = unsafe { std::slice::from_raw_parts_mut(h as *mut u8, m.len()) };
+                if !read(i, home) { home.copy_from_slice(m); }
+            });
+            ARENA_NS[1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            if !homes.is_empty() {
+                ARENA_MAP.write().unwrap_or_else(|e| e.into_inner()).extend(homes);
+                ARENA_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            out
+        }
         /// `relu2_chunk` with the activations on the host or at a device address (`Rows`), the sums read back or left
         /// in `out`.
         #[allow(clippy::too_many_arguments)]
@@ -1636,9 +1814,16 @@ pub(crate) mod dev {
                 if b.len() < 3 * SLOT { return None; }
                 Some(b.clone())
             } else { None };
-            // Per unit: the weights' addresses, and the copies of its slot group.
+            // The staged matrices' homes in the arena (first GPU only): those go to their slots by a GPU copy.
+            let homes: std::collections::HashMap<usize, u64> = if ng > 0 && d == 0 {
+                let mut ms: Vec<&[u8]> = its.iter().flat_map(|&(i, _)| sides.map(|s| s[i])).filter(|m| m.gpu == Some(STAGED)).map(|m| m.data).collect();
+                ms.sort_by_key(|m| m.as_ptr() as usize);
+                ms.dedup_by_key(|m| m.as_ptr() as usize);
+                ms.iter().zip(self.arena_srcs(p, &ms)).filter_map(|(m, at)| Some((m.as_ptr() as usize, at?))).collect()
+            } else { Default::default() };
+            // Per unit: the weights' addresses, and the copies of its slot group (from the host, or from the arena).
             let mut at_of = vec![0u64; 2 * its.len()];
-            let mut copies: Vec<Vec<(&[u8], usize)>> = vec![vec![]; ng];
+            let mut copies: Vec<Vec<(&[u8], Option<u64>, usize)>> = vec![vec![]; ng];
             for (u, &(a, b)) in units.iter().enumerate() {
                 let mut off = 0;
                 for &i in &order[a..b] {
@@ -1646,7 +1831,7 @@ pub(crate) mod dev {
                         if m.gpu != Some(STAGED) { at_of[2 * i + side] = self.tensor(m.gpu?).ptr; continue; }
                         let at = (group[u]? % 3) * SLOT + off;
                         at_of[2 * i + side] = slots.as_ref()?.addr() + at as u64;
-                        copies[group[u]?].push((m.data, at));
+                        copies[group[u]?].push((m.data, homes.get(&(m.data.as_ptr() as usize)).copied(), at));
                         off += m.data.len().next_multiple_of(256);
                     }
                 }
@@ -1720,7 +1905,15 @@ pub(crate) mod dev {
                         let e = || anyhow::anyhow!("relu2_chunk");
                         if st == 1 { for u in 0..first_staged { run(u).ok_or_else(e)?; } }
                         if st >= 2 { run(first_staged + st - 2).ok_or_else(e)?; }
-                        if st < ng { for &(d, off) in &copies[st] { p.be.htod(d, sl, off)?; } }
+                        if st < ng {
+                            for &(d, home, off) in &copies[st] {
+                                match home {
+                                    Some(h) => p.be.dtod_side(&Buf::new(h, d.len(), ()), 0, sl, off, d.len())?,
+                                    None => p.be.htod(d, sl, off)?,
+                                }
+                                STAGE_BYTES[home.is_none() as usize].fetch_add(d.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
                         Ok(())
                     }));
                     // Joined also when a step failed (a backend without `relu_sqr`, CUDA and HIP, fails the first unit),
@@ -2531,6 +2724,8 @@ pub fn attn_sel_rows(key: usize, new: usize, k: &[f32], v: &[f32], q: &[f32], id
 pub fn forget_rows(keys: &[usize]) {
     if let Some(d) = dev::opened() { d.lock().unwrap_or_else(|e| e.into_inner()).forget_rows(keys) }
 }
+/// The arena of streamed experts (`--arena`): its switch, and its counters for tests and `STRATA_DS_PROF`.
+pub use dev::{ARENA_NS, ArenaUse, STAGE_BYTES, arena_cap_bytes, arena_fill, arena_for_load, arena_stats, set_expert_arena};
 /// `Dev::relu2_chunk` on the open GPU path (None without one).
 pub fn relu2_chunk(ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
     dev::get().and_then(|d| d.lock().unwrap().relu2_chunk(ups, downs, pairs, x, k, lim))
@@ -2856,11 +3051,13 @@ impl<'a> Mat<'a> {
         self
     }
 
-    /// Expert e read from the mapped file, without a VRAM cache lookup.
+    /// Expert e read from the mapped file, without a VRAM cache lookup; from its home in the arena when it has one
+    /// (`dev::arena_view`, `--arena`).
     pub fn expert_host(&self, e: usize, n_expert: usize) -> Mat<'a> {
         let rows = self.rows / n_expert;
         let sz = rows * self.ty.row_bytes(self.cols as u64);
-        Mat { data: &self.data[e * sz..(e + 1) * sz], ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale }
+        let data = &self.data[e * sz..(e + 1) * sz];
+        Mat { data: dev::arena_view(data).unwrap_or(data), ty: self.ty, rows, cols: self.cols, cpu: self.cpu, gpu: None, scale: self.scale }
     }
 
     /// Whether this matrix has no VRAM copy and must be read from the mapped file (CPU or staged expert).

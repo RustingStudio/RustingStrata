@@ -1,6 +1,6 @@
 //! The routed experts of a NemoChonk prompt chunk (`relu2_chunk`) against the host: resident experts in units of at
 //! most 8192 pairs, an expert with more split, staged ones streamed through the three staging slots (once more with
-//! the copies on RADV's transfer queue), F32, the model's MXFP4 and three common quantizations, and the refusal under
+//! the copies on RADV's transfer queue and a part of the experts copied from the host-visible arena), F32, the model's MXFP4 and three common quantizations, and the refusal under
 //! a small shared-memory limit. Its own test binary: it opens the process-wide GPU path through the environment. Vulkan only: CUDA and HIP have
 //! no `relu_sqr`, so `relu2_chunk` returns None there at its first unit and the experts run on the CPU.
 use rusting_strata::backend::Backend;
@@ -20,8 +20,19 @@ fn open() -> bool {
         std::env::set_var("STRATA_DS_GPU", "1");
         std::env::set_var("STRATA_DS_BACKEND", "vulkan");
         std::env::set_var("STRATA_DS_GPU_EXPERTS", "0.05");
+        rusting_strata::deepseek::mat::set_expert_arena(arena_mode());
     });
     true
+}
+
+/// The host-visible expert arena of this process (what `--arena` turns on for NemoChonk), from this test file's own
+/// variable `NEMO_TEST_ARENA`, which the tests set for their child processes: unset off, `full` as many experts as
+/// fit, a number its cap in MiB.
+fn arena_mode() -> Option<usize> {
+    match std::env::var("NEMO_TEST_ARENA").ok()?.as_str() {
+        "full" => Some(usize::MAX),
+        n => n.parse::<usize>().ok().map(|m| m << 20),
+    }
 }
 
 /// `rows` rows of `cols` weights of type `ty` (F32 values of `scale`; for the block types random codes under scales
@@ -92,29 +103,60 @@ fn relu2_rel(ty: GgmlType, shape: (usize, usize), ne: usize, resident: usize, nt
 }
 
 /// 320 F32 experts, 20 resident, 4000 tokens of 8: four resident and four staged experts a token, so the staged ones
-/// fill five slot groups and a slot is reused.
+/// fill five slot groups and a slot is reused. Without the arena (this process) every staged expert streams from the
+/// host; with the arena on (`arena_mode`, the children of the next tests) the staged experts get homes there and are
+/// copied from there, and under a small cap as many as fit, the others streamed from the host.
 #[test]
 fn relu2_chunk_streams_staged_experts() {
     if !open() { return; }
     let resident = 20;
     let tq = rusting_strata::vulkan::Vk::new(0).is_ok_and(|v| v.beside_overlaps());
     eprintln!("copies beside the GEMMs (transfer queue): {tq}");
-    let rel = relu2_rel(GgmlType::F32, (512, 256), 320, resident, 4000, 8,
-        |t, j| if j < 4 { (t * 7 + j * 5) % resident } else { resident + (t * 13 + j * 71) % (320 - resident) });
-    assert!(rel < 5e-3, "relu2_chunk rel err {rel:e}");
+    let mode = arena_mode();
+    use rusting_strata::deepseek::mat::STAGE_BYTES;
+    use std::sync::atomic::Ordering::Relaxed;
+    {
+        let (a0, h0) = (STAGE_BYTES[0].load(Relaxed), STAGE_BYTES[1].load(Relaxed));
+        let rel = relu2_rel(GgmlType::F32, (512, 256), 320, resident, 4000, 8,
+            |t, j| if j < 4 { (t * 7 + j * 5) % resident } else { resident + (t * 13 + j * 71) % (320 - resident) });
+        assert!(rel < 5e-3, "relu2_chunk rel err {rel:e}");
+        let (a, h) = (STAGE_BYTES[0].load(Relaxed) - a0, STAGE_BYTES[1].load(Relaxed) - h0);
+        let (n, bytes, _) = rusting_strata::deepseek::mat::arena_stats();
+        eprintln!("staged {a} bytes from the arena, {h} from the host; arena {n} matrices in {bytes} bytes");
+        match mode {
+            None => assert!(a == 0 && h > 0 && n == 0, "no arena: {a} bytes from it, {h} from the host, {n} matrices in it"),
+            Some(usize::MAX) => assert!(a > 0 && h == 0, "a full arena: {a} bytes from it, {h} from the host"),
+            Some(_) => assert!(a > 0 && h > 0, "a mixed chunk: {a} bytes from the arena, {h} from the host"),
+        }
+    }
 }
 
 /// The same with the copies on RADV's transfer queue (`RADV_EXPERIMENTAL=transfer_queue`), in a child process: the
-/// queue is chosen when the device opens. Where the driver offers no such queue the child runs the plain path.
+/// queue is chosen when the device opens. Where the driver offers no such queue the child runs the plain path. The
+/// child's arena is 100 MiB, a third of the staged experts' 300 MiB: the chunk mixes copies from the arena and
+/// from the host.
 #[test]
 fn relu2_chunk_streams_staged_experts_on_the_transfer_queue() {
     if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "relu2_chunk_streams_staged_experts", "--nocapture", "--test-threads=1"])
-        .env("RADV_EXPERIMENTAL", "transfer_queue").output().unwrap();
+        .env("RADV_EXPERIMENTAL", "transfer_queue").env("NEMO_TEST_ARENA", "100").output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     eprintln!("{err}");
     assert!(out.status.success() && err.contains("rel err"), "the transfer-queue run failed");
+}
+
+/// The same with the arena taking every staged expert (`--arena` with room to spare), in a child process: the
+/// arena's cap is decided once a process.
+#[test]
+fn relu2_chunk_streams_staged_experts_from_a_full_arena() {
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "relu2_chunk_streams_staged_experts", "--nocapture", "--test-threads=1"])
+        .env("NEMO_TEST_ARENA", "full").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    eprintln!("{err}");
+    assert!(out.status.success() && err.contains("rel err"), "the full-arena run failed");
 }
 
 /// The model's expert type and three common quantizations: 64 experts (768 x 512 here), 8 resident, 1000 tokens of 4.

@@ -4,8 +4,9 @@
 //! on a synthetic GGUF built in memory: 4 blocks (recurrent + dense FFN, attention + MoE, recurrent + MoE with q and k
 //! of norm about 1e-3, attention + MoE), 16 query heads on one K/V head, an indexer top-k of 16.
 //! Its own test binary: it opens the process-wide GPU path and switches variables between runs. The test runs itself
-//! again in a child process with a VRAM budget that leaves most routed experts staged (`NEMO_TEST_STAGED`), so the
-//! chunks stream them through the slots and run the rarely used ones on the CPU.
+//! again in child processes with a VRAM budget that leaves most routed experts staged (`NEMO_TEST_STAGED`), so the
+//! chunks stream them through the slots and run the rarely used ones on the CPU: once from the mapped file, once with
+//! the host-visible expert arena (`--arena`), which then also checks that every load decides about the arena afresh.
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
 use std::io::Write;
@@ -35,7 +36,10 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 /// The GGUF, all tensors F32.
-fn build(path: &std::path::Path) {
+fn build(path: &std::path::Path) { build_seeded(path, 7) }
+
+/// `build` with other weights for another `seed`.
+fn build_seeded(path: &std::path::Path, seed0: u64) {
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     write_str(&mut kv, "general.architecture");
@@ -66,7 +70,7 @@ fn build(path: &std::path::Path) {
     n_kv0 += n_kv;
 
     let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
-    let mut seed = 7u64;
+    let mut seed = seed0;
     // Uniform values of `scale` around `bias`.
     let mut t = |name: String, dims: &[usize], scale: f32, bias: f32| {
         let len: usize = dims.iter().product();
@@ -198,8 +202,11 @@ fn gpu_prompt_path_matches_host() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tiny_nemochonk.gguf");
     build(&path);
-    let g = Gguf::open(&path).unwrap();
-    let staged = std::env::var_os("NEMO_TEST_STAGED").is_some();
+    let mode = std::env::var("NEMO_TEST_STAGED").ok();
+    let (staged, with_arena) = (mode.is_some(), mode.as_deref() == Some("arena"));
+    let open = |p: &std::path::Path, arena: bool| Gguf::open_with_moe_options(p,
+        rusting_strata::gguf::MoeOptions { arena, vk_arena: arena, ..Default::default() }).unwrap();
+    let g = open(&path, with_arena);
     if staged {
         // The plain weights and about a quarter of the routed experts fit the budget; the rest are staged.
         let (mut plain, mut exps) = (0usize, 0usize);
@@ -212,6 +219,7 @@ fn gpu_prompt_path_matches_host() {
     let (slots, cpu) = rusting_strata::nemochonk::forward::dev_chunk_staged();
     eprintln!("staged experts of on-card chunks: {slots} through the slots, {cpu} on the CPU");
     if staged { assert!(slots > 0 && cpu > 0, "staged experts: {slots} through the slots, {cpu} on the CPU"); }
+    if with_arena { eprintln!("arena: {:?} (experts, bytes, cap)", rusting_strata::deepseek::mat::arena_stats()); }
     // A stage that fell back to the CPU would make the comparison host against host.
     let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
     assert!(fell.is_empty(), "the GPU session ran {fell:?} on the CPU");
@@ -234,12 +242,44 @@ fn gpu_prompt_path_matches_host() {
         assert!(max <= 0.002 * range, "step {i}: GPU prompt path and host differ by {max} (range {range})");
     }
     drop(m);
+    if with_arena { arena_loads(&g, &dir, open); }
+    drop(g);
     let _ = std::fs::remove_dir_all(&dir);
     if !staged {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", "1").output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        eprintln!("{err}");
-        assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts failed");
+        for mode in ["1", "arena"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{err}");
+            assert!(out.status.success() && err.contains("staged experts of on-card chunks"), "the run with staged experts ({mode}) failed");
+        }
     }
+}
+
+/// After the session with the arena (`g1`, its model dropped): a load without the arena uses none, and a load of
+/// another file with it gets homes of its own bytes. The files stay open, so no mapping reuses an address the GPU
+/// path's expert cache knows from an earlier one.
+fn arena_loads(g1: &Gguf, dir: &std::path::Path, open: impl Fn(&std::path::Path, bool) -> Gguf) {
+    use rusting_strata::deepseek::mat::{STAGE_BYTES, arena_stats};
+    use std::sync::atomic::Ordering::Relaxed;
+    let (n1, _, _) = arena_stats();
+    let from_arena = STAGE_BYTES[0].load(Relaxed);
+    assert!(n1 > 0 && from_arena > 0, "the session with the arena: {n1} experts in it, {from_arena} bytes staged from it");
+    let p2 = dir.join("tiny_nemochonk_2.gguf");
+    build_seeded(&p2, 11);
+    let run = |g: &Gguf| { let mut m = NemoModel::new(g).unwrap(); let n = arena_stats().0; (m.prefill(&toks(300, 5)), n) };
+    // The other file without the arena, after a model that had one: none.
+    let g2 = open(&p2, false);
+    let (want, n) = run(&g2);
+    assert_eq!(n, 0, "a load without the arena kept {n} experts in it");
+    assert_eq!(STAGE_BYTES[0].load(Relaxed), from_arena, "a load without the arena staged experts from it");
+    // The same file with the arena: homes of its bytes, the same logits.
+    let g2a = open(&p2, true);
+    let (got, n) = run(&g2a);
+    assert!(n > 0, "the second load with the arena placed no expert in it");
+    let (one, _) = run(g1);
+    let range = want.iter().cloned().fold(f32::MIN, f32::max) - want.iter().cloned().fold(f32::MAX, f32::min);
+    let diff = |a: &[f32]| a.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!("second file: with the arena {:.4}, the first file {:.4} off its logits without (range {range:.3})", diff(&got), diff(&one));
+    assert!(diff(&got) <= 0.002 * range && diff(&one) > 0.05 * range, "the second file's logits with the arena are not its own");
 }

@@ -170,6 +170,8 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+/// Bytes copied on a second queue beside the kernels (Vulkan's transfer queue inside `beside`), for `STRATA_DS_PROF`.
+pub static SIDE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
@@ -214,6 +216,17 @@ pub trait Backend: Send {
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// Host RAM the device copies from and the host writes and reads at full speed (cached), with its host address:
+    /// a home for streamed experts (`--arena`), not necessarily zeroed. Ok(None) where the backend has no such
+    /// memory (the default).
+    fn alloc_host_mapped(&self, _bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> { Ok(None) }
+    /// Free bytes of the heap `alloc_host_mapped` takes from, as the driver reports them; None when unknown.
+    fn host_heap_free(&self) -> Option<usize> { None }
+    /// `dtod` from `alloc_host_mapped` memory, queued inside `beside` where `htod` goes there (Vulkan: the transfer
+    /// queue). The default is `dtod`.
+    fn dtod_side(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+        self.dtod(src, src_off, dst, dst_off, bytes)
+    }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }

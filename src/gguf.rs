@@ -47,6 +47,10 @@ pub struct MoeOptions {
     /// Defer background page-cache preloading until the caller invokes `Gguf::start_deferred_preload`
     /// (used by `serve` so GPU init, weight upload and warm-up do not contend for NVMe I/O).
     pub defer_preload: bool,
+    /// The GPU path is Vulkan and its first device has the heap for a host-visible arena
+    /// (`vulkan::host_arena_possible`): with `arena`, a model that keeps its routed experts there (NemoChonk) keeps
+    /// the file mapped instead of reading all of it into anonymous memory.
+    pub vk_arena: bool,
 }
 
 pub struct Gguf {
@@ -177,6 +181,9 @@ impl Gguf {
     /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
     pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
         let mut g = Self::open_one(path, 0, true, moe)?;
+        // The later shards carry no architecture: `vk_arena` holds for them as the first shard decided it.
+        let nemo = g.meta.get("general.architecture").and_then(|v| v.as_str()) == Some(crate::nemochonk::ARCH);
+        let moe = MoeOptions { vk_arena: moe.vk_arena && nemo, ..moe };
         let mut ple = ple;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if n > 1 {
@@ -466,7 +473,8 @@ impl Gguf {
         // (`STRATA_PRELOAD_PLE` with `STRATA_PRELOAD=1`, which skips `fits_ram`) counts the model twice.
         if read { crate::weights::ram_budget(); }
         let ple_only = Self::is_ple_only(&tensors);
-        let use_arena = read && !ple_only && moe.arena && arena_wanted(mmap.0.len());
+        let gpu_arena = moe.vk_arena && (file > 0 || meta.get("general.architecture").and_then(|v| v.as_str()) == Some(crate::nemochonk::ARCH));
+        let use_arena = read && !ple_only && moe.arena && !gpu_arena && arena_wanted(mmap.0.len());
         let mut preload_state = PreloadState::default();
         if !ple_only {
             // When `--arena` copies the file into anonymous memory right below, count its bytes in `MAPPED` without

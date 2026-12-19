@@ -671,7 +671,12 @@ impl Engine {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
-            defer_preload,
+            // The GPU path opens (`STRATA_DS_GPU=0` keeps it shut, as `deepseek::mat` reads it), is Vulkan
+            // (`--backend vulkan`, or no backend given and CUDA does not load, as `backend::open` decides) and its
+            // first device, where the arena lives, has the heap for it.
+            defer_preload, vk_arena: self.arena && self.gpu && std::env::var("STRATA_DS_GPU").as_deref() != Ok("0")
+                && self.backend.as_deref().map_or_else(|| rusting_strata::cuda::device_uuids().is_empty(), |b| b == "vulkan")
+                && rusting_strata::vulkan::host_arena_possible(self.device.first().copied().unwrap_or(0)),
         })?;
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");

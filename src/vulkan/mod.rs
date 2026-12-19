@@ -431,6 +431,61 @@ fn supported_subgroup(min: u32, max: u32, default: u32, request: bool) -> bool {
         || (min == max && min == default && matches!(default, 32 | 64))
 }
 
+/// The usable devices (`unusable`) with their names, the reasons of the others, and which of them is GPU index
+/// `device` (`backend::device_order`), if any.
+fn pick_device(instance: &ash::Instance, device: usize) -> (Option<usize>, Vec<(vk::PhysicalDevice, String)>, Vec<String>) {
+    let mut usable = vec![];
+    let mut why = vec![];
+    for pd in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
+        let p = unsafe { instance.get_physical_device_properties(pd) };
+        let name = p.device_name_as_c_str().map_or("?".into(), |s| s.to_string_lossy().into_owned());
+        match unusable(instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
+    }
+    // Discrete GPUs first (stable), so device 0 is the dedicated card, not an integrated GPU that comes first in the driver's list.
+    usable.sort_by_key(|u| match u.2 { vk::PhysicalDeviceType::DISCRETE_GPU => 0, vk::PhysicalDeviceType::INTEGRATED_GPU => 1, _ => 2 });
+    let usable: Vec<_> = usable.into_iter().map(|u| (u.0, u.1)).collect();
+    // `device` counts as CUDA does where CUDA knows the cards, so that an index is the same card on both backends:
+    // CUDA puts the fastest card first and Vulkan does not, so device 1 of a run that fell back from CUDA to
+    // Vulkan for that device only was the card device 0 already ran on.
+    let ids: Vec<_> = usable.iter().map(|u| {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        unsafe { instance.get_physical_device_properties2(u.0, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id)) };
+        id.device_uuid
+    }).collect();
+    let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
+    (pick, usable, why)
+}
+
+/// The heap a host-visible arena takes memory from (`Backend::host_heap_free`, `alloc_host_mapped`): that of the
+/// first memory type `buffer` takes for a host-visible, coherent and cached allocation (`mem_type_ok`: outside device
+/// memory, not AMD's uncached types), on a device that is no iGPU and whose driver has `VK_EXT_memory_budget`. None
+/// otherwise.
+fn arena_heap(mem: &vk::PhysicalDeviceMemoryProperties, igpu: bool, budget: bool) -> Option<usize> {
+    if igpu || !budget { return None; }
+    (0..mem.memory_type_count as usize).map(|i| mem.memory_types[i])
+        .find(|t| mem_type_ok(t.property_flags, HOST[0], false))
+        .map(|t| t.heap_index as usize)
+}
+
+/// Whether GPU index `device` (as `Vk::new` counts it) has the heap a host-visible arena needs (`arena_heap`), asked
+/// before the backend opens: a Vulkan instance and property queries, no logical device. False when it cannot tell.
+pub fn host_arena_possible(device: usize) -> bool {
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else { return false };
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+    let Ok(instance) = (unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }) else { return false };
+    let (pick, usable, _) = pick_device(&instance, device);
+    let ok = pick.is_some_and(|i| {
+        let pd = usable[i].0;
+        let igpu = unsafe { instance.get_physical_device_properties(pd) }.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let budget = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default().iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME));
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        arena_heap(&mem, igpu, budget).is_some()
+    });
+    unsafe { instance.destroy_instance(None) };
+    ok
+}
+
 /// Why `pd` cannot run the kernels, if it cannot.
 fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> {
     let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
@@ -487,25 +542,7 @@ impl Vk {
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
             .context("Vulkan init")?;
-        let mut usable = vec![];
-        let mut why = vec![];
-        for pd in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
-            let p = unsafe { instance.get_physical_device_properties(pd) };
-            let name = p.device_name_as_c_str().map_or("?".into(), |s| s.to_string_lossy().into_owned());
-            match unusable(&instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
-        }
-        // Discrete GPUs first (stable), so device 0 is the dedicated card, not an integrated GPU that comes first in the driver's list.
-        usable.sort_by_key(|u| match u.2 { vk::PhysicalDeviceType::DISCRETE_GPU => 0, vk::PhysicalDeviceType::INTEGRATED_GPU => 1, _ => 2 });
-        let usable: Vec<_> = usable.into_iter().map(|u| (u.0, u.1)).collect();
-        // `device` counts as CUDA does where CUDA knows the cards, so that an index is the same card on both backends:
-        // CUDA puts the fastest card first and Vulkan does not, so device 1 of a run that fell back from CUDA to
-        // Vulkan for that device only was the card device 0 already ran on.
-        let ids: Vec<_> = usable.iter().map(|u| {
-            let mut id = vk::PhysicalDeviceIDProperties::default();
-            unsafe { instance.get_physical_device_properties2(u.0, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut id)) };
-            id.device_uuid
-        }).collect();
-        let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
+        let (pick, usable, why) = pick_device(&instance, device);
         let Some((pd, name)) = pick.map(|i| usable[i].clone()) else {
             unsafe { instance.destroy_instance(None) };
             return Err(anyhow!("no usable Vulkan device {device} ({} usable; {})", usable.len(), why.join("; "))).context("Vulkan init");
@@ -1140,7 +1177,11 @@ impl Vk {
     }
 
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
-    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
+    fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> { self.buf_z(bytes, wants, true) }
+
+    /// `buf`, with host memory left unwritten unless `zero` (a buffer the caller fills completely: zeroing 1 GiB from
+    /// the host takes ~0.1 s, and the expert arena takes tens of them).
+    fn buf_z(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], zero: bool) -> anyhow::Result<(Buf, *mut u8)> {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
@@ -1150,7 +1191,7 @@ impl Vk {
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
-            unsafe { ptr.write_bytes(0, bytes) };
+            if zero { unsafe { ptr.write_bytes(0, bytes) }; }
         } else {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
@@ -1338,6 +1379,42 @@ impl Backend for Vk {
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
+    /// Host-visible, coherent and cached memory only (GTT on a discrete AMD card): the CPU paths read what lives there
+    /// (experts run on the host), and uncached reads would be slow. None on an iGPU, whose device memory is that RAM.
+    /// Not zeroed here: the caller fills what it uses.
+    fn alloc_host_mapped(&self, bytes: usize) -> anyhow::Result<Option<(Buf, *mut u8)>> {
+        if self.0.igpu { return Ok(None); }
+        let (b, p) = self.buf_z(bytes, &HOST[..1], false)?;
+        Ok(Some((b, p)))
+    }
+
+    /// The budget less the usage of the arena's heap (`arena_heap`); None where there is none.
+    fn host_heap_free(&self) -> Option<usize> {
+        let h = arena_heap(&self.0.mem, self.0.igpu, self.0.budget)?;
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+        let _ = p;
+        Some(b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize)
+    }
+
+    /// Inside `beside` with a transfer queue the copy goes there, ordered as `htod`'s copies are (after the compute
+    /// submitted before the step); elsewhere it is `dtod`.
+    fn dtod_side(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        if self.0.tq.is_none() || !st.beside { drop(st); return self.dtod(src, src_off, dst, dst_off, bytes); }
+        ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod_side: {bytes} bytes out of range");
+        if bytes == 0 { return Ok(()); }
+        let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
+        let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
+        let cb = self.0.topen(&mut st)?;
+        unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
+        st.tbytes += bytes;
+        crate::backend::SIDE_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
+        Ok(())
+    }
+
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
@@ -1372,6 +1449,7 @@ impl Backend for Vk {
                 unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
                 st.staged = (at + c.len()).next_multiple_of(256);
                 st.tbytes += c.len();
+                crate::backend::SIDE_BYTES.fetch_add(c.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 if st.tbytes >= SUBMIT_BYTES { self.0.tsubmit(&mut st)?; }
             }
             return Ok(());

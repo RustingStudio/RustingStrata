@@ -834,6 +834,57 @@ fn restore_preload_affinity(mask: Option<[u64; 16]>) {
     }
 }
 
+/// `dst.len()` bytes of `f` from `off` read into `dst`; with `drop`, those bytes then leave the page cache
+/// (POSIX_FADV_DONTNEED), as `gguf::read_anon` does: for weights whose only copy from now on is `dst` (NemoChonk's
+/// expert arena). False when the read fails or the platform has no positioned read.
+pub fn read_into(f: &std::fs::File, dst: &mut [u8], off: u64, drop: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        if f.read_exact_at(dst, off).is_err() { return false; }
+        #[cfg(target_os = "linux")]
+        if drop {
+            unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+            use std::os::fd::AsRawFd;
+            unsafe { posix_fadvise(f.as_raw_fd(), off as i64, dst.len() as i64, 4) };
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    { let _ = (f, dst, off, drop); false }
+}
+
+/// Read the byte ranges (offset, length) of the file at `path` into the page cache now, in `spawn_file_preload`'s
+/// 2 MB pieces on its reader threads, waiting for them: a sequential read instead of the page faults that would bring
+/// them in later at a fraction of the drive's speed. For a model that does not fit in RAM (`fits_ram`), whose
+/// whole-file preload does not run, the parts that will be read (NemoChonk with an expert arena). Returns the bytes
+/// read.
+#[cfg(target_os = "linux")]
+pub fn read_ranges(path: &std::path::Path, ranges: &[(u64, u64)]) -> u64 {
+    use std::os::unix::fs::FileExt;
+    let Ok(f) = std::fs::File::open(path) else { return 0 };
+    let piece = 2u64 << 20;
+    let pieces: Vec<(u64, u64)> = ranges.iter().flat_map(|&(o, n)| (0..n.div_ceil(piece)).map(move |i| (o + i * piece, piece.min(n - i * piece)))).collect();
+    let &(_, avail) = initial_preload_affinity();
+    let k = preload_threads_for(avail, std::env::var("STRATA_PRELOAD_THREADS").ok().as_deref());
+    let (next, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0));
+    std::thread::scope(|s| for _ in 0..k { s.spawn(|| {
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&(mut off, n)) = pieces.get(i) else { break };
+            let end = off + n;
+            while off < end {
+                let take = ((end - off) as usize).min(buf.len());
+                match f.read_at(&mut buf[..take], off) { Ok(0) | Err(_) => break, Ok(got) => { off += got as u64; done.fetch_add(got as u64, std::sync::atomic::Ordering::Relaxed); } }
+            }
+        }
+    }); });
+    done.into_inner()
+}
+#[cfg(not(target_os = "linux"))]
+pub fn read_ranges(_path: &std::path::Path, _ranges: &[(u64, u64)]) -> u64 { 0 }
+
 #[cfg(target_os = "linux")]
 pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {
     if len == 0 || !fits_ram() {

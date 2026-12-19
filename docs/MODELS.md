@@ -235,7 +235,16 @@ How it runs on the GPU:
   experts of a chunk run in one call, the ones not in VRAM streamed through three 64 MB slots. With a transfer-only
   queue family (on RADV `RADV_EXPERIMENTAL=transfer_queue`) a slot fills while the GPU computes on the others; without
   one the copies and the GEMMs take turns. The staged experts that get at most `STRATA_NEMO_CPUMIN` tokens in the
-  chunk run on the CPU instead, at the same time, so their weights do not cross PCIe. A stage that should run on the GPU
+  chunk run on the CPU instead, at the same time, so their weights do not cross PCIe. With `--arena` (Vulkan, a
+  discrete GPU whose driver reports a cached host-visible heap) the experts outside VRAM are read at load into that
+  host-visible memory, as many as fit with 6 GB of RAM to spare, and the GPU copies a streamed expert from there
+  instead of the host copying it through the staging slots; the CPU expert paths read the same copy. The rest of the
+  file stays mapped. It costs RAM for those experts (48 GB of the MXFP4 file's on a 64 GB machine) and load time
+  to read them, and their pages leave the page cache, so before a later run without
+  `--arena`, `cat` the file to `/dev/null`. Experts that do not fit keep the old path. With a transfer queue the copies to the card
+  run at the same time as the compute, so the prompt runs faster; RADV offers it with
+  `RADV_EXPERIMENTAL=transfer_queue` or the driconf option `radv_enable_transfer_queue=true`. On CUDA, HIP and a Vulkan
+  device without such a heap `--arena` reads the whole file into RAM as for every model. A stage that should run on the GPU
   and cannot (a matrix not in VRAM, a shape the kernels refuse) runs on the CPU, with one warning per stage (recurrent
   layers, attention, MoE input, routed experts). The prompt-chunk kernels exist on Vulkan only. The ones added for
   this path need no more than 32 KB of shared memory; the int8 GEMMs of quantized weights need 40 KB (16-wide
@@ -301,7 +310,8 @@ and `tests/nemochonk_forward.rs` a small synthetic model's prompt path against t
 `STRATA_NEMO_NOGPUATT`, `STRATA_NEMO_NOFUSE`): an 18000-token prompt in chunks past the top-k with the indexer
 scores in two blocks, decode tokens and another chunk after them, a reset, a continuation, and two models open at
 once, within 0.2% of the logit range and with no stage fallen back to the CPU, a second time with most routed experts
-staged (streamed through the slots, the rarely used ones on the CPU).
+staged (streamed through the slots, the rarely used ones on the CPU), and a third time with those in the host-visible
+arena, followed by loads without and with it that must each decide about it afresh.
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
 prompt-chunk path (47 of 48 with the CPU path for the recurrent layers and attention); the mean gap of the top token's
 log-probability to the CPU is 0.033 against 0.028. `STRATA_NEMO_CPUMIN` moves a few experts' arithmetic from the

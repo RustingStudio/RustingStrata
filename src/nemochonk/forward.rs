@@ -94,6 +94,8 @@ pub struct NemoModel<'a> {
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
+    /// The hold on the host-visible expert arena when this model loaded with it (`arena_for_load`).
+    _arena: Option<crate::deepseek::mat::ArenaUse>,
 }
 
 /// The prompt chunk when `STRATA_NEMO_CHUNK` is unset (a tensor dump takes the prompt whole).
@@ -305,6 +307,32 @@ impl<'a> NemoModel<'a> {
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
         let t0 = std::time::Instant::now();
+        // `--arena` where the Vulkan device has the heap for it (`MoeOptions::vk_arena`, decided before the file
+        // opened): the routed experts go to the host-visible arena, where the GPU path can take them, and the file
+        // stays mapped. Elsewhere `--arena` read the whole file into anonymous memory and the experts stay there.
+        // With an expert arena the file does not fit next to it
+        // in RAM (no whole-file preload), and the weights `load` uploads would come in by page faults: read them in
+        // one sequential pass first.
+        // Every load decides afresh (`arena_for_load`): a load without `--arena` after one with it uses none.
+        let vk_arena = g.moe.arena && g.moe.vk_arena;
+        let mut arena_use = crate::deepseek::mat::arena_for_load(vk_arena.then_some(usize::MAX));
+        let arena = arena_use.is_some() && crate::deepseek::mat::arena_cap_bytes() > 0;
+        if !arena { arena_use = None; }
+        if vk_arena && crate::deepseek::mat::dev::get().is_none() {
+            crate::say!("arena: the GPU path did not open, so NemoChonk's experts get no host-visible arena: the file stays mapped");
+        } else if vk_arena && crate::deepseek::mat::arena_stats().2 == 0 && !arena {
+            crate::say!("arena: no room in host-visible memory for NemoChonk's experts (6 GB of RAM kept free): the file stays mapped");
+        }
+        if arena {
+            let mut by_file: std::collections::BTreeMap<std::path::PathBuf, Vec<(u64, u64)>> = Default::default();
+            for (name, t) in &g.tensors {
+                if name.contains("_exps") { continue; }
+                let (path, off) = g.file_of(t);
+                by_file.entry(path.to_path_buf()).or_default().push((off, g.bytes(t).len() as u64));
+            }
+            let n: u64 = by_file.iter().map(|(p, r)| crate::weights::read_ranges(p, r)).sum();
+            crate::say!("nemochonk: {:.2} GB of non-expert weights read ahead in {:.1} s", n as f64 / 1e9, t0.elapsed().as_secs_f64());
+        }
         let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -343,6 +371,51 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
+        // The routed experts get homes in host-visible memory the GPU copies from (`--arena`), layer by layer
+        // while the arena takes them; every reader uses the home from now on (`Mat::expert_host`).
+        // Read from the file (`weights::read_into`), whose pages of these experts then leave the page cache; the
+        // experts that get no home are read ahead into the page cache in the same order, while RAM allows.
+        if arena {
+            let t_a = std::time::Instant::now();
+            let mut ms: Vec<&[u8]> = vec![];
+            let mut at: Vec<(usize, u64)> = vec![];  // (file, offset) of each matrix
+            let mut files: Vec<(std::path::PathBuf, std::fs::File)> = vec![];
+            for il in 0..cfg.n_layer {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &layers[il].ffn else { continue };
+                let src = |name: &str, files: &mut Vec<(std::path::PathBuf, std::fs::File)>| -> Option<(usize, u64)> {
+                    let (path, off) = g.file_of(g.tensors.get(&format!("blk.{il}.{name}.weight"))?);
+                    let i = match files.iter().position(|f| f.0 == path) { Some(i) => i, None => { files.push((path.to_path_buf(), std::fs::File::open(path).ok()?)); files.len() - 1 } };
+                    Some((i, off))
+                };
+                let (su, sd) = (src("ffn_up_exps", &mut files), src("ffn_down_exps", &mut files));
+                for e in 0..cfg.n_expert {
+                    for (m, s0) in [(up_exps, su), (down_exps, sd)] {
+                        let x = m.expert_host(e, cfg.n_expert).data;
+                        ms.push(x);
+                        at.push(s0.map_or((usize::MAX, 0), |(f, o)| (f, o + (x.as_ptr() as usize - m.data.as_ptr() as usize) as u64)));
+                    }
+                }
+            }
+            let read = |i: usize, home: &mut [u8]| at[i].0 != usize::MAX && crate::weights::read_into(&files[at[i].0].1, home, at[i].1, true);
+            let (n, bytes, homed) = crate::deepseek::mat::arena_fill(&ms, &read);
+            let all: usize = ms.iter().map(|m| m.len()).sum();
+            let ns = |i: usize| crate::deepseek::mat::ARENA_NS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+            crate::say!("nemochonk: {n} of {} expert matrices ({:.2} of {:.2} GB) in the host-visible arena, {:.1} s (blocks {:.1} s, reads {:.1} s on {} threads)",
+                ms.len(), bytes as f64 / 1e9, all as f64 / 1e9, t_a.elapsed().as_secs_f64(), ns(0), ns(1), rayon::current_num_threads());
+            if n < ms.len() {
+                let t_r = std::time::Instant::now();
+                let mut room = crate::memory::available_ram().unwrap_or(0).saturating_sub(4 << 30);
+                let mut by_file: Vec<Vec<(u64, u64)>> = vec![vec![]; files.len()];
+                for (i, m) in ms.iter().enumerate() {
+                    if homed[i] || at[i].0 == usize::MAX { continue; }
+                    if (m.len() as u64) > room { break; }
+                    room -= m.len() as u64;
+                    by_file[at[i].0].push((at[i].1, m.len() as u64));
+                }
+                let r: u64 = files.iter().zip(&by_file).map(|(f, r)| crate::weights::read_ranges(&f.0, r)).sum();
+                crate::say!("nemochonk: {:.2} GB of experts without a home read ahead in {:.1} s", r as f64 / 1e9, t_r.elapsed().as_secs_f64());
+            }
+        }
         let packs = packs.into_inner();
         if !packs.boxes.is_empty() {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
@@ -370,6 +443,7 @@ impl<'a> NemoModel<'a> {
             chk_mid: vec![],
             id: MODELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             _repacked: packs.boxes,
+            _arena: arena_use,
         })
     }
 
@@ -861,6 +935,11 @@ impl<'a> NemoModel<'a> {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [chunk on the card]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
                 crate::deepseek::mat::TRIPS.swap(0, Relaxed));
+            let (sb, (n, bytes, cap)) = (&crate::deepseek::mat::STAGE_BYTES, crate::deepseek::mat::arena_stats());
+            let (t, r2) = (&crate::deepseek::mat::RELU2_T, R2_NS.swap(0, Relaxed));
+            eprintln!("  relu2_chunk {:.0} ms (host setup {:.0}, queue {:.0}); staged {:.2} GB from the arena, {:.2} GB from the host, {:.2} GB on the transfer queue; arena {n} matrices in {:.2} of {:.2} GB",
+                r2 as f64 / 1e6, t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6,
+                sb[0].swap(0, Relaxed) as f64 / 1e9, sb[1].swap(0, Relaxed) as f64 / 1e9, crate::backend::SIDE_BYTES.swap(0, Relaxed) as f64 / 1e9, bytes as f64 / 1e9, cap as f64 / 1e9);
         }
         Some(logits)
     }
