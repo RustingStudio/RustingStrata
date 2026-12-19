@@ -41,6 +41,9 @@ pub(crate) mod dev {
         /// Chunks the cached experts are carved from (`upload_expert`), with the bytes used of each; the last one
         /// takes the next expert. Counted whole in `bytes`.
         arena: Vec<(Buf, usize)>,
+        /// The chunk dense matrices (`upload_dense`) are carved from. Kept apart from `arena`: `release` frees whole
+        /// `arena` chunks, and a dense matrix is never evicted.
+        dense: Option<(Buf, usize)>,
     }
     /// Bytes of one `arena` chunk. A HIP allocation rounds up to 2 MiB, so a 1.7 MiB expert matrix allocated on its
     /// own took 2 MiB (a 2.46 MiB one 4 MiB) of VRAM; carved from 64 MiB chunks it takes its size.
@@ -555,7 +558,7 @@ pub(crate) mod dev {
         let mut d = Dev::default();
         d.parts.push(Part { be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![] });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
         let id = d.upload_heap(&heap, GgmlType::F32, 1024, 1024, 1.0);
@@ -607,7 +610,7 @@ pub(crate) mod dev {
                 }
                 let empty = || Buf::new(0, 0, ());
                 d.parts.push(Part { be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![] });
+                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
             }
             (d, mem, fail)
         };
@@ -822,7 +825,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![] })
+            Some(Part { device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -965,6 +968,29 @@ pub(crate) mod dev {
             crate::weights::cold(data);
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
+        /// `upload_to` for a dense matrix, as a slice of GPU `d`'s dense chunk (a new one when it is full). None when
+        /// the matrix takes the plain path: arenas off, a type `Backend::upload` converts (F16), a matrix larger than a
+        /// chunk, or no budget left for a chunk. A failed copy is also None, and the caller then retries on its own.
+        #[allow(clippy::too_many_arguments)]
+        fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            if !arena_on() || crate::backend::upload_type(ty) != ty { return None; }
+            self.reclaim();
+            let p = &mut self.parts[d];
+            let len = data.len().next_multiple_of(CHUNK_ALIGN);
+            if !p.dense.as_ref().is_some_and(|(b, used)| used + len <= b.len()) {
+                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
+                let b = p.be.alloc(n).ok()?;
+                p.bytes += n;
+                p.dense = Some((b, 0));
+            }
+            let (chunk, used) = p.dense.as_mut().unwrap();
+            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+            p.be.htod(data, &view, 0).ok()?;
+            *used += len;
+            p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
+            if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
+            Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
+        }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             self.upload_any(data, ty, rows, cols, scale, false)
         }
@@ -979,7 +1005,10 @@ pub(crate) mod dev {
                 return Some(id);
             }
             let d = self.pick(data.len());
-            let id = self.upload_to(d, data, ty, rows, cols, scale, heap)?;
+            let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
+                Some(id) => id,
+                None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
+            };
             self.uploaded.insert(key, id);
             Some(id)
         }
