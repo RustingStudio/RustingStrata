@@ -1212,6 +1212,10 @@ fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names_with(false, true);
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
               "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+    // MXFP4 is compiled HIP-only (`ITYPES_EXTRA` in kernels.cu); the names match `kernel_names_with`'s list for one type.
+    v.extend(["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].iter().map(|p| format!("{p}_mxfp4")));
+    v.extend(["gemv", "gemvn", "moe_gemv", "gemvr"].iter().flat_map(|p| [format!("{p}_mxfp4"), format!("{p}_mxfp4_p")]));
+    v.extend(["gemmi_mxfp4", "gemmis_mxfp4"].map(String::from));
     v
 }
 
