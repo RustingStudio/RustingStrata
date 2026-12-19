@@ -141,6 +141,30 @@ The 515 quantizes a chunk still runs are the routed down projections'.
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
 
+QSA prompt attention past `STRATA_QSA_GATHER` positions (the gather of each query's selected cells) can run on the f16
+WMMA matrix cores on gfx12 with `STRATA_QSA_GATHER_WMMA=1` (off by default, the output is not bit-identical; `attn_prefill_gather_wmma`, after
+hipfire's gathered WMMA kernel): the query heads of a KV head are the rows of a 16-row tile, scores and P V are WMMA over 64-cell tiles, V goes through shared memory, and the
+softmax stays fp32. An f16 or q8 cache (a q8 K row is dequantized to f16 fragments in registers, a q8 V row while
+staged to shared memory), head_dim 256 and up to 16 query heads a KV head take it; a q4, q2 or turbo cache keeps
+the scalar fp32 gather. Qwen4-35B-A3B UD-Q4_K_XL, `--mtp 0`, three rounds against the fp32 gather: prefill
++12.1 % at pp 16384 and +13.9 % at 32768; decode after the prompt -0.8 % at 16K (hit rate 0.3 points lower) and
+within noise at 32K. Qwen3.8-Flash-Next UD-IQ4_XS with `--kv q8`, chunk 8192, three rounds: prefill +14.4 % at pp 32768 and +14.3 % at 65536, decode within noise. Without the variable the fp32 gather runs.
+
+The output is not bit-identical, so it was compared with `--fixed-experts` and both kernels from 1024 positions on.
+Mean KLD per scored token (the second half of each chunk, decoded after the first half was prefilled):
+
+| text, context | fp32 gather vs WMMA gather | llama.cpp (CPU) vs fp32 gather | llama.cpp vs WMMA gather |
+|---|---|---|---|
+| prose (wikitext-2), 32K, 2 chunks | 0.0151 | 0.0171 | 0.0172 |
+| code (llama.cpp sources), 32K, 2 chunks | 0.0072 | 0.0080 | 0.0081 |
+| prose, 64K | 0.0129 | 0.0153 | 0.0157 |
+| code, 64K | 0.0059 | 0.0068 | 0.0069 |
+
+Two runs of the fp32 gather with the same flags differ by as much as fp32 and WMMA do (0.015-0.019 on prose): the
+engine is not run-to-run deterministic with the CPU computing part of the experts, while the kernel itself returns
+the same bits launch after launch (`attn_prefill_gather_wmma_matches`). Against llama.cpp both kernels are equally
+close. A passphrase placed at 35 % of a 32K and a 64K prompt was recalled in 3 of 3 runs with either kernel.
+
 ## Qwen4-35B-A3B on a 16 GB card
 
 `Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB in two files) does not fit in VRAM; most experts run on the CPU. On the RX 9070 XT,
@@ -415,6 +439,7 @@ Environment variables for tests and tuning.
 | `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
 | `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
 | `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
+| `STRATA_QSA_GATHER_WMMA=1` | The QSA prefill gather runs the WMMA kernel instead of the fp32 one (gfx12, f16 or q8 cache, head_dim 256). Prefill 12-14 % faster at 16-32K; output not bit-identical. |
 | `STRATA_CUDA_QSA_GATHER=N` | Experimental CUDA-only QSA gather opt-in: from prompt position N on, eligible selected cells use the gather kernel. Unset or `0` preserves masked attention. `65536` is a measured starting threshold for Qwen4 GSQ on Ampere; measure other models and GPUs before use. Not with a turbo K/V cache. |
 | `STRATA_QSA_PAR=N` | QSA decode: from N positions on, a step selects its blocks with 5 short launches spread over the card instead of one block a row (default: every step whose rows select, `0` off). Same cells; the select goes from 87 us to 20 us at 229K positions. |
 | `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
@@ -451,6 +476,9 @@ and causal/chunk boundaries and currently requires relative RMS error below 0.02
 The compatibility shim `src/hip/compat.h` follows the structure and several implementations of
 `include/strata/hip_compat/intrinsics.hpp` from the Strata project (MIT, (c) 2025 Niko1221,
 https://github.com/Niko1221/Strata). See [THANKS.md](../THANKS.md).
+
+`attn_prefill_gather_wmma` in `src/cuda/kernels.cu` follows the design of hipfire's
+`indexed_attention_gathered_wmma_f16_gfx1201` (Apache-2.0, https://github.com/warpfront/hipfire).
 
 Strata also has prompt attention on the matrix cores (`src/kernels/cuda/qsa_prompt_attn.cu`) and a chunked gated
 delta-rule scan (`gdn_chunk.cu`, `gdn_tc.cuh`, `gdn_wmma12.inc`). The matrix-core attention in this backend was
