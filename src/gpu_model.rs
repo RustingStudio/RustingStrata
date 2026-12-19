@@ -177,7 +177,7 @@ const QSA_ROWS: usize = 64;
 /// CUDA and HIP backends can select the QSA gather kernel from an eligible prompt position; a windowed slot or a
 /// backend without a compatible gather implementation stays on the masked/tile path. HIP retains its existing
 /// `STRATA_QSA_GATHER` policy and default. CUDA is experimental and opt-in through `STRATA_CUDA_QSA_GATHER`; unset
-/// or zero leaves masked attention as the default. Vulkan has no gather implementation and always uses the tile path.
+/// or zero leaves masked attention as the default. Vulkan follows HIP's policy (from 8K on, `STRATA_QSA_GATHER`).
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
