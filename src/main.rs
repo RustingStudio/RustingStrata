@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
 use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
-use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
+use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
@@ -250,7 +250,8 @@ struct Engine {
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
-    /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins.
+    /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins. `chat` of
+    /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
@@ -1176,12 +1177,12 @@ impl Engine {
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
     /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
-    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2) decode greedily and
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2 and NemoChonk) decode greedily and
     /// never read the sampler, so they print neither line.
     fn take_sampling(&mut self, g: &Gguf) {
         self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) { return; }
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
         if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
     }
@@ -1761,12 +1762,6 @@ fn log_probs(logits: &[f32], tok: u32, row: &mut Vec<u16>) -> f64 {
     row.extend(logits.iter().map(|&x| if scale != 0.0 && x > min { ((x - min) * (1.0 / scale)).round_ties_even() as u16 } else { 0 }));
     if logits.len() % 2 == 1 { row.push(0); }
     (max + lse - logits[tok as usize]) as f64
-}
-
-/// A nonzero xorshift state from `s`, or from the clock.
-fn seed(s: Option<u64>) -> u64 {
-    s.unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64))
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
 }
 
 /// Whether a load failed for VRAM: the driver's out-of-memory error (CUDA, HIP, Vulkan) or `GpuModel::load`'s check
@@ -2894,7 +2889,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n);
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3337,7 +3332,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, think);
+                let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -5165,18 +5161,6 @@ fn calibrate(model: &Path, engine: &Engine, margins_mb: &[usize]) -> anyhow::Res
 }
 
 
-/// Which tokens end a DRY match: those whose text has a newline, colon, double quote or asterisk (llama.cpp's
-/// default breakers). Built once per model, as decoding the whole vocabulary takes a moment.
-fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
-    static CACHE: std::sync::Mutex<Option<(String, std::sync::Arc<Vec<bool>>)>> = std::sync::Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((m, b)) = c.as_ref() { if m == model { return b.clone(); } }
-    let b: Vec<bool> = (0..tok.vocab_size() as u32)
-        .map(|i| tok.decode(&[i]).is_ok_and(|s| s.contains(['\n', ':', '"', '*']))).collect();
-    let b = std::sync::Arc::new(b);
-    *c = Some((model.to_owned(), b.clone()));
-    b
-}
 
 /// Keep the EOS only when decode stopped on it. A later draft may also contain
 /// EOS after a length limit or a stop string, past text the caller saw.
@@ -6219,7 +6203,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
@@ -6765,7 +6749,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
                 if let Err(err) = serve::Usage::add(&usage_file(), key_name, last) { say!("stats: {err:#}"); }
             };
-            // A model outside the main engine answers the request itself (greedy; it fails before it writes).
+            // A model outside the main engine answers the request itself (it fails before it writes).
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }

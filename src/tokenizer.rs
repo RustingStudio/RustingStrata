@@ -295,12 +295,16 @@ mod tests {
     }
 
     /// Ids from llama.cpp `llama-tokenize --ids` (BOS first) for the NemoChonk-Nano GGUF, `tokenizer.ggml.pre = tekken-num3`.
-    /// Skipped when the GGUF is not on this machine.
+    /// `STRATA_TEST_TEKKEN_GGUF` names another GGUF with the same vocabulary. Skipped when the GGUF is not on this machine.
     #[test]
     fn tekken_num3_matches_llama_cpp() {
-        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("models/NemoChonk-Nano-IQ2_M/NemoChonk-Nano-IQ2_M.gguf");
-        if !path.exists() { eprintln!("skipped: {} not found", path.display()); return; }
+        let path = std::env::var_os("STRATA_TEST_TEKKEN_GGUF").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("models/NemoChonk-Nano-IQ2_M/NemoChonk-Nano-IQ2_M.gguf"));
+        if !path.exists() {
+            // Past the test harness's capture, so a plain `cargo test` shows it.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("SKIPPED tekken_num3_matches_llama_cpp: needs the full tekken vocabulary, {} not found (set STRATA_TEST_TEKKEN_GGUF to a NemoChonk Nano GGUF)\n", path.display()));
+            return;
+        }
         let tok = super::Tokenizer::from_gguf(&crate::gguf::Gguf::open(&path).unwrap()).unwrap();
         let cases: &[(&str, &[u32])] = &[
         ("Hello, world!", &[1, 21424, 1044, 7451, 1033]),

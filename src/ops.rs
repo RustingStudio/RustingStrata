@@ -162,6 +162,25 @@ pub struct Sampler {
 const DRY_WINDOW: usize = 4096;
 const DRY_MAX_MATCH: usize = 64;
 
+/// A nonzero xorshift state from `s`, or from the clock.
+pub fn seed(s: Option<u64>) -> u64 {
+    s.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+}
+
+/// Which tokens end a DRY match: those whose text has a newline, colon, double quote or asterisk (llama.cpp's
+/// default breakers). Built once per model, as decoding the whole vocabulary takes a moment.
+pub fn dry_breakers(tok: &crate::tokenizer::Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
+    static CACHE: std::sync::Mutex<Option<(String, std::sync::Arc<Vec<bool>>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((m, b)) = c.as_ref() { if m == model { return b.clone(); } }
+    let b: Vec<bool> = (0..tok.vocab_size() as u32)
+        .map(|i| tok.decode(&[i]).is_ok_and(|s| s.contains(['\n', ':', '"', '*']))).collect();
+    let b = std::sync::Arc::new(b);
+    *c = Some((model.to_owned(), b.clone()));
+    b
+}
+
 impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
