@@ -222,6 +222,26 @@ pub(super) struct Device {
     /// Positions whose rows both sides hold, and whether the device has run tokens after them.
     synced: usize,
     ahead: bool,
+    /// LoRA scratch: `nt` rows of the padded rank and of the largest output projection; empty without an adapter.
+    lora_tmp: Buf,
+    lora_delta: Buf,
+}
+
+/// Add the LoRA delta `mult * B (A x)` onto `y` (rows of `p.out_dim`), using the GPU path.
+fn lora_proj(be: &dyn Backend, d: &dev::Dev, p: &super::LoraProj, x: u64, xs: usize, y: u64, nt: usize, small: bool,
+             tmp: u64, delta: u64) -> Result<()> {
+    let (Some(ai), Some(bi)) = (p.a_gpu, p.b_gpu) else {
+        anyhow::bail!("inkling2: LoRA adapter is not on the device");
+    };
+    let (a, b) = (d.tensor(ai), d.tensor(bi));
+    if small {
+        be.gemvq(a, x, xs, 0, tmp, p.rank_pad, nt)?;
+        be.gemvq(b, tmp, p.rank_pad, 0, delta, p.out_dim, nt)?;
+    } else {
+        be.gemm_dense(a, nt, x, xs, tmp, p.rank_pad, 0)?;
+        be.gemm_dense(b, nt, tmp, p.rank_pad, delta, p.out_dim, 0)?;
+    }
+    be.add(y, delta, nt * p.out_dim)
 }
 
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
@@ -373,7 +393,7 @@ impl Device {
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
         }
         let made = (|| -> Result<Self> {
-            let (mut layers, loops, slots, out_query, out_norm, scr, sc_buf) = {
+                let (mut layers, loops, slots, out_query, out_norm, scr, sc_buf, lora_tmp, lora_delta) = {
                 let d = dev::get().unwrap().lock().unwrap();
                 let be = &*d.parts[0].be;
                 let layers = m.layers.iter().map(|l| Ok(DLayer {
@@ -398,8 +418,15 @@ impl Device {
                     Ok(DSlot { k: be.alloc(2 * rows * kwk)?, v: be.alloc(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
                 }).collect::<Result<Vec<_>>>()?;
                 let sc_buf = be.alloc(sc_bytes(c, (pos + 1).max(64)))?;
+                let (lora_tmp, lora_delta) = match m.lora_dims() {
+                    Some((rp, om)) => {
+                        let nt = pf_tokens();
+                        (be.alloc(4 * nt * rp)?, be.alloc(4 * nt * om)?)
+                    }
+                    None => (Buf::new(0, 0, ()), Buf::new(0, 0, ())),
+                };
                 let (out_query, out_norm, scr) = (up(be, &m.out_query)?, up(be, &m.out_norm)?, be.alloc(Scratch::at(0, c, rank, m.output.rows).end as usize)?);
-                (layers, loops, slots, out_query, out_norm, scr, sc_buf)
+                (layers, loops, slots, out_query, out_norm, scr, sc_buf, lora_tmp, lora_delta)
             };
             let s = Scratch::at(scr.addr(), c, rank, m.output.rows);
 
@@ -527,7 +554,7 @@ impl Device {
                 && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, lora_tmp, lora_delta })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
@@ -1494,6 +1521,12 @@ impl Device {
             if let Some([_, vp]) = &ml.conv_proj {
                 Self::proj_n(be, w(vp), small, nt, inp(2), norm_xq(2), p.vp, sx)?;
             }
+            if let Some(lo) = &ml.lora {
+                let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
+                if let Some(pr) = &lo.q { lora_proj(be, &d, pr, inp(0), n, p.q, nt, small, tmp, delta)?; }
+                if let Some(pr) = &lo.k { lora_proj(be, &d, pr, inp(1), n, p.k, nt, small, tmp, delta)?; }
+                if let Some(pr) = &lo.v { lora_proj(be, &d, pr, inp(2), n, p.v, nt, small, tmp, delta)?; }
+            }
             if verify_mode {
                 be.dtod(&pf.buf, (p.k - buf_o) as usize, &pf.conv_log, log_base, 4 * nt * kw)?;
                 be.dtod(&pf.buf, (p.v - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * kw, 4 * nt * kw)?;
@@ -1558,6 +1591,10 @@ impl Device {
                 }
             }
             Self::proj_n(be, w(&ml.wo), small, nt, p.att, 0, p.proj, 0)?;
+            if let Some(pr) = ml.lora.as_ref().and_then(|l| l.o.as_ref()) {
+                let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
+                lora_proj(be, &d, pr, p.att, ml.wo.cols, p.proj, nt, small, tmp, delta)?;
+            }
             if verify_mode {
                 be.dtod(&pf.buf, (p.proj - buf_o) as usize, &pf.conv_log, log_base + 4 * VERIFY_MAX * 2 * kw, 4 * nt * n)?;
             }
@@ -1922,6 +1959,13 @@ impl Device {
             }
             Ok(())
         })?;
+        if let Some(lo) = &ml.lora {
+            let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
+            let (kx, vx) = (if n_n == 1 { inp(0) } else { inp(1) }, if n_n == 1 { inp(0) } else { inp(2) });
+            if let Some(p) = &lo.q { lora_proj(be, d, p, inp(0), n, s.q, 1, true, tmp, delta)?; }
+            if let Some(p) = &lo.k { lora_proj(be, d, p, kx, n, s.k, 1, true, tmp, delta)?; }
+            if let Some(p) = &lo.v { lora_proj(be, d, p, vx, n, s.v, 1, true, tmp, delta)?; }
+        }
         let taps = if ml.conv_proj.is_some() { [s.kp, s.vp] } else { [0, 0] };
         be.batch(&mut || {
             be.ink_conv(s.k, l.convs[0].addr(), taps[0], hist(0), s.k, kw, nc, hd)?;
@@ -1950,6 +1994,10 @@ impl Device {
             be.ink_attn(s.q, s.r, s.sink, s.og, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, rows, at, nh, nkv, hd, nr, c.rel_extent)?;
         }
         be.gemv(w(&ml.wo), s.att, s.proj)?;
+        if let Some(p) = ml.lora.as_ref().and_then(|l| l.o.as_ref()) {
+            let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
+            lora_proj(be, d, p, s.att, ml.wo.cols, s.proj, 1, true, tmp, delta)?;
+        }
         be.ink_conv(s.proj, l.convs[2].addr(), 0, hist(2), s.x, n, nc, hd)?;
         // The first layer of each block starts a new residual stream; the earlier one joins the mixed blocks.
         if ip % c.block_size == 0 {

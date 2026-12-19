@@ -18,12 +18,15 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
 | `--lora PATH[:SCALE]` | scale 1.0 | The adapter and its strength. Repeatable; adapters add up. |
 
 - It works on the CPU and the GPU (CUDA and Vulkan), in `generate`, `chat`, `serve`, `bench`, `perplexity` and `score`.
-  `calibrate` accepts the flag and ignores it.
+  `calibrate` accepts the flag and ignores it. For Inkling 2 it is applied in `generate`, `chat`, `serve` and `bench`;
+  `score` and `perplexity` still score the base model.
 - Windows paths with a drive letter (`C:\adapters\a.gguf`) work with and without a scale.
-- Only the Qwen-family models take adapters: `qwen3`, `qwen3moe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`.
-  `gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`, `gigachat4`, `inkling2_loop`, `inkling2` and `raon1`
+- Only the Qwen-family models and Inkling 2 (`inkling2_loop`, `inkling2`) take adapters: `qwen3`, `qwen3moe`,
+  `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp`, `inkling2_loop`, `inkling2`.
+  `gemma4`, `glm5-next`, `deepseek41`, `hy_v4_flash`, `kolibri1`, `gigachat4` and `raon1`
   do not apply `--lora`: the run warns and goes on without it. To use an adapter with them, merge it into the model
-  first with llama.cpp's `llama-export-lora`.
+  first with llama.cpp's `llama-export-lora`. Inkling 2 applies dense attention targets (`attn_q`, `attn_k`, `attn_v`,
+  `attn_output`) on the CPU and the GPU, and names any other adapter targets it skips.
 
 ## Adapter format
 

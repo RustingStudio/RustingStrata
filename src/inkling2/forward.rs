@@ -22,8 +22,32 @@ mod worker;
 /// Epsilon of the norms without a weight (depth mix, loop controllers).
 const MIX_EPS: f32 = 1e-6;
 
+/// One LoRA adapter projection for an Inkling 2 attention weight:
+/// `y += mult * B (A x)`, with `A` padded to `rank_pad` rows and `B` padded to `rank_pad` columns so both fit the
+/// 64-wide GEMM kernels. Host arrays are f32 (CPU path); `a_gpu`/`b_gpu` index device copies (F32 with `a.scale =
+/// mult`) for the Vulkan path.
+struct LoraProj {
+    mult: f32,
+    rank_pad: usize,
+    in_dim: usize,
+    out_dim: usize,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    a_gpu: Option<u32>,
+    b_gpu: Option<u32>,
+}
+
+struct LayerLora {
+    q: Option<LoraProj>,
+    k: Option<LoraProj>,
+    v: Option<LoraProj>,
+    o: Option<LoraProj>,
+}
+
 struct Layer<'a> {
     swa: bool,
+    /// Attention LoRA projections, when `--lora` was given for an Inkling 2 model.
+    lora: Option<LayerLora>,
     /// Depth-mix queries of the attention inputs: one (sliding window) or three (Q, K, V). Layer 0 has none.
     res_query: Option<Vec<f32>>,
     /// Input norms: one (sliding window) or three (Q, K, V).
@@ -151,6 +175,48 @@ fn f32s(g: &Gguf, name: &str) -> Result<Vec<f32>> {
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
+}
+
+/// Host fallback of the GPU LoRA delta: `y += mult * B (A x)`.
+fn lora_delta_cpu(p: &LoraProj, x: &[f32], y: &mut [f32]) {
+    let (in_dim, out_dim, rp) = (p.in_dim, p.out_dim, p.rank_pad);
+    debug_assert!(x.len() >= in_dim && y.len() >= out_dim);
+    for r in 0..rp {
+        let row = &p.a[r * in_dim..(r + 1) * in_dim];
+        let a = row[..in_dim].iter().zip(&x[..in_dim]).map(|(a, x)| a * x).sum::<f32>();
+        if a == 0.0 { continue; }
+        let c = a * p.mult;
+        for (o, yv) in y.iter_mut().take(out_dim).enumerate() { *yv += c * p.b[o * rp + r]; }
+    }
+}
+
+/// Take one adapter target out of `entries` as a padded [`LoraProj`]; `None` when the adapter does not name it.
+fn take_lora_proj(entries: &mut std::collections::HashMap<String, crate::model::LoraEntry>, name: &str, rows: usize, cols: usize,
+                  scale: f32, alpha: f32) -> Result<Option<LoraProj>> {
+    let Some(e) = entries.remove(name) else { return Ok(None) };
+    ensure!(e.n_expert == 1, "lora: target {name} has {} experts; Inkling 2 adapters must be dense", e.n_expert);
+    ensure!(e.in_dim == cols && e.out_dim == rows, "lora: target {name} is {rows}x{cols}, adapter is {}x{}", e.out_dim, e.in_dim);
+    let mult = if alpha > 0.0 { scale * alpha / e.rank as f32 } else { scale };
+    let rp = e.rank.next_multiple_of(64);
+    let mut a = vec![0f32; rp * cols];
+    for r in 0..e.rank { a[r * cols..(r + 1) * cols].copy_from_slice(&e.a[0][r * cols..(r + 1) * cols]); }
+    let mut b = vec![0f32; rows * rp];
+    for o in 0..rows { b[o * rp..o * rp + e.rank].copy_from_slice(&e.b[0][o * e.rank..(o + 1) * e.rank]); }
+    Ok(Some(LoraProj { mult, rank_pad: rp, in_dim: cols, out_dim: rows, a, b, a_gpu: None, b_gpu: None }))
+}
+
+fn upload_lora_proj(p: &mut LoraProj, d: &mut crate::deepseek::mat::dev::Dev) -> Result<()> {
+    let ab: Vec<u8> = p.a.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let g = d.pick(ab.len());
+    let a = d.upload_on(g, &ab, GgmlType::F32, p.rank_pad, p.in_dim, p.mult)
+        .with_context(|| format!("lora: could not upload A ({} x {}) to GPU", p.rank_pad, p.in_dim))?;
+    let bb: Vec<u8> = p.b.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let g = d.pick(bb.len());
+    let b = d.upload_on(g, &bb, GgmlType::F32, p.out_dim, p.rank_pad, 1.0)
+        .with_context(|| format!("lora: could not upload B ({} x {}) to GPU", p.out_dim, p.rank_pad))?;
+    p.a_gpu = Some(a);
+    p.b_gpu = Some(b);
+    Ok(())
 }
 
 /// e^x to 2 ulp (cephes `expf`) with no branch and no table, so a loop of it compiles to vector code. libm's `exp`
@@ -473,6 +539,11 @@ impl<'a> Inkling2Model<'a> {
 
     /// Load the model with a context limit up to `cfg.ctx`.
     pub fn new_with_ctx(g: &'a Gguf, max_ctx: usize) -> Result<Self> {
+        Self::new_with_ctx_lora(g, max_ctx, &[])
+    }
+
+    /// Load the model and apply LoRA adapters (`--lora`) to the Inkling 2 attention projections.
+    pub fn new_with_ctx_lora(g: &'a Gguf, max_ctx: usize, lora: &[(String, f32)]) -> Result<Self> {
         if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() {
             unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
         }
@@ -495,6 +566,7 @@ impl<'a> Inkling2Model<'a> {
                 } else {
                     vec![v("attn_q_inp_norm.weight")?, v("attn_k_inp_norm.weight")?, v("attn_v_inp_norm.weight")?]
                 },
+                lora: None,
                 wq: m("attn_q.weight")?,
                 wk: m("attn_k.weight")?,
                 wv: m("attn_v.weight")?,
@@ -576,11 +648,62 @@ impl<'a> Inkling2Model<'a> {
             ds_gate: DraftGate::default(),
             cfg,
         };
+        if !lora.is_empty() { m.apply_lora(lora)?; }
         if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
             m.device = device::Device::new(&m).map(Box::new);
             m.no_device = m.device.is_none();
         }
         Ok(m)
+    }
+
+    /// Apply `--lora` adapters to the Inkling 2 attention projections (`attn_q`, `attn_k`, `attn_v`, `attn_output`).
+    /// The adapter factors stay padded on the host for the CPU path and are uploaded (F32) for the GPU path.
+    fn apply_lora(&mut self, specs: &[(String, f32)]) -> Result<()> {
+        ensure!(specs.len() == 1, "lora: Inkling 2 applies one adapter at a time (got {})", specs.len());
+        let (path, scale) = &specs[0];
+        let mut lora = crate::model::load_lora(path, *scale)?;
+        let (scale, alpha) = (lora.scale, lora.alpha);
+        let mut per_layer = Vec::with_capacity(self.layers.len());
+        let mut applied = 0usize;
+        for il in 0..self.layers.len() {
+            let l = &self.layers[il];
+            let take = |entries: &mut std::collections::HashMap<String, crate::model::LoraEntry>, suffix: &str, rows: usize, cols: usize|
+                take_lora_proj(entries, &format!("blk.{il}.{suffix}.weight"), rows, cols, scale, alpha);
+            let q = take(&mut lora.entries, "attn_q", l.wq.rows, l.wq.cols)?;
+            let k = take(&mut lora.entries, "attn_k", l.wk.rows, l.wk.cols)?;
+            let v = take(&mut lora.entries, "attn_v", l.wv.rows, l.wv.cols)?;
+            let o = take(&mut lora.entries, "attn_output", l.wo.rows, l.wo.cols)?;
+            applied += [q.as_ref().is_some(), k.as_ref().is_some(), v.as_ref().is_some(), o.as_ref().is_some()].iter().filter(|x| **x).count();
+            per_layer.push(LayerLora { q, k, v, o });
+        }
+        ensure!(applied > 0, "lora: {path} has no attn_q, attn_k, attn_v or attn_output target for Inkling 2");
+        if !lora.entries.is_empty() {
+            let mut rest: Vec<&str> = lora.entries.keys().map(String::as_str).collect();
+            rest.sort();
+            crate::say!("lora: {} target(s) not applied by Inkling 2: {}", rest.len(), rest.join(", "));
+        }
+        let mut uploaded = 0usize;
+        if let Some(dev) = crate::deepseek::mat::dev::get() {
+            let mut d = dev.lock().unwrap();
+            for ll in &mut per_layer {
+                for p in [&mut ll.q, &mut ll.k, &mut ll.v, &mut ll.o].into_iter().flatten() {
+                    upload_lora_proj(p, &mut d)?;
+                    uploaded += 1;
+                }
+            }
+        }
+        for (il, ll) in per_layer.into_iter().enumerate() { self.layers[il].lora = Some(ll); }
+        crate::say!("lora: applied {applied} attention targets ({path}), {uploaded} on the device");
+        Ok(())
+    }
+
+    /// `(max rank_pad, max output dimension)` of the attention LoRA projections, or `None` without an adapter.
+    pub(super) fn lora_dims(&self) -> Option<(usize, usize)> {
+        let mut dims: Option<(usize, usize)> = None;
+        for p in self.layers.iter().filter_map(|l| l.lora.as_ref()).flat_map(|l| [&l.q, &l.k, &l.v, &l.o]).flatten() {
+            dims = Some(match dims { Some((r, o)) => (r.max(p.rank_pad), o.max(p.out_dim)), None => (p.rank_pad, p.out_dim) });
+        }
+        dims
     }
 
     pub fn reset(&mut self) {
@@ -693,7 +816,7 @@ impl<'a> Inkling2Model<'a> {
         let mut ms = vec![(l.wq, 0), (l.rel, 0), (l.sink, 0), (l.gate, 0), (l.wk, 1), (l.wv, 2)];
         if let Some([kp, vp]) = l.conv_proj { ms.extend([(kp, 1), (vp, 2)]); }
         let inp = |t: usize, j: usize| &ins[t][j.min(ins[t].len() - 1)][..];
-        let ys = if nt == 1 {
+        let mut ys = if nt == 1 {
             let mats: Vec<Mat> = ms.iter().map(|m| m.0).collect();
             if ins[0].len() == 1 {
                 matvec_many(&mats, inp(0, 0), 0)
@@ -709,6 +832,13 @@ impl<'a> Inkling2Model<'a> {
         };
         // Matrix after matrix, each a row a token.
         let at: Vec<usize> = ms.iter().scan(0, |a, m| { *a += nt * m.0.rows; Some(*a - nt * m.0.rows) }).collect();
+        if let Some(lo) = &l.lora {
+            for t in 0..nt {
+                if let Some(p) = &lo.q { let r = &mut ys[at[0] + t * ms[0].0.rows..at[0] + (t + 1) * ms[0].0.rows]; lora_delta_cpu(p, inp(t, 0), r); }
+                if let Some(p) = &lo.k { let r = &mut ys[at[4] + t * ms[4].0.rows..at[4] + (t + 1) * ms[4].0.rows]; lora_delta_cpu(p, inp(t, 1), r); }
+                if let Some(p) = &lo.v { let r = &mut ys[at[5] + t * ms[5].0.rows..at[5] + (t + 1) * ms[5].0.rows]; lora_delta_cpu(p, inp(t, 2), r); }
+            }
+        }
         let row = |m: usize, t: usize| { let w = ms[m].0.rows; &ys[at[m] + t * w..at[m] + (t + 1) * w] };
         let t0 = self.lap(1, t);
         // A sliding-window layer sees the last `n_swa` positions; drop the older rows now and then.
@@ -795,9 +925,16 @@ impl<'a> Inkling2Model<'a> {
         let proj = if nt == 1 {
             let mut proj = vec![0f32; l.wo.rows];
             l.wo.matvec(&out, &mut proj);
+            if let Some(p) = l.lora.as_ref().and_then(|l| l.o.as_ref()) { lora_delta_cpu(p, &out, &mut proj); }
             proj
         } else {
-            matvec_rows(&l.wo, &out.chunks_exact(nh * hd).collect::<Vec<_>>())
+            let mut proj = matvec_rows(&l.wo, &out.chunks_exact(nh * hd).collect::<Vec<_>>());
+            if let Some(p) = l.lora.as_ref().and_then(|l| l.o.as_ref()) {
+                for (t, r) in proj.chunks_exact_mut(l.wo.rows).enumerate() {
+                    lora_delta_cpu(p, &out[t * nh * hd..(t + 1) * nh * hd], r);
+                }
+            }
+            proj
         };
         self.lap(3, t0);
         convolve_rows(&proj.chunks_exact(l.wo.rows).collect::<Vec<_>>(), &l.convs[2], None, &mut slot.hist[2], nc)
