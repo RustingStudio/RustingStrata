@@ -54,8 +54,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
+    ("hc_mix_q", include_bytes!("spv/hc_mix_q.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
+    ("hc_write_norm", include_bytes!("spv/hc_write_norm.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
@@ -117,6 +119,8 @@ const SPV: &[(&str, &[u8])] = &[
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
+    ("hc_mix_q", include_bytes!("spv/hc_mix_q_nofp64.spv")),
+    ("hc_write_norm", include_bytes!("spv/hc_write_norm_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
@@ -1651,7 +1655,7 @@ impl Backend for Vk {
         };
         let split = self.gemv_split(w.rows, w.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
@@ -1668,7 +1672,24 @@ impl Backend for Vk {
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
-            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &0.0f32])
+    }
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt) {
+            return Ok(false);
+        }
+        let Ok(nc) = gemv_cols(self.0.llama, a.ty, a.cols) else { return Ok(false); };
+        let spec = [&self.wspec(a.ty)[..], &[nt as u32]].concat();
+        let xq = if xq != 0 { xq } else {
+            if nt * a.cols * 9 / 8 > XQ { return Ok(false); }
+            self.quant_xq(x, a.cols, a.cols, nt, self.1.addr())?;
+            self.1.addr()
+        };
+        let split = self.gemv_split(a.rows + b.rows, a.cols);
+        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &sc])?;
+        Ok(true)
     }
     fn supports_gemv_rows(&self) -> bool { true }
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
@@ -1683,7 +1704,7 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &0.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
@@ -1704,6 +1725,15 @@ impl Backend for Vk {
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
+    }
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        if hc == 0 || nt == 0 { return Ok(()); }
+        let inline_xq = xq != 0 && n % 32 == 0 && (self.0.llama == 0 || n % 256 == 0);
+        let q = if inline_xq { xq } else { 0u64 };
+        self.run("hc_write_norm", &[self.0.llama], [hc, nt, 1],
+            &[&x, &0u64, &0u64, &w, &out, &q, &0u64, &(n as u32), &(hc as u32), &0u32, &eps])?;
+        if xq != 0 && !inline_xq { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
+        Ok(())
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
@@ -2073,6 +2103,29 @@ impl Backend for Vk {
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
     }
+    // The norm quantizes each stream row of n on its own, so its rows are quant_xq's only when n is whole 32-blocks.
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
+        if hc == 0 || nt == 0 { return Ok(()); }
+        if hc >= 256 || (clear && cnt == 0) {
+            self.hc_write(r, out, inj, n, hc, nt, clear)?;
+            return self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq);
+        }
+        let inline_xq = xq != 0 && n % 32 == 0 && (self.0.llama == 0 || n % 256 == 0);
+        let q = if inline_xq { xq } else { 0u64 };
+        self.run("hc_write_norm", &[self.0.llama], [hc, nt, 1],
+            &[&r, &out, &inj, &w, &xn, &q, &cnt, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        if xq != 0 && !inline_xq { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
+        Ok(())
+    }
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if xq == 0 || hc >= 256 || n % 32 != 0 || (self.0.llama != 0 && n % 256 != 0) {
+            self.hc_mix(xn, g, out, n, hc, nt)?;
+            if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
+            return Ok(());
+        }
+        self.run("hc_mix_q", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &xq, &(n as u32), &(hc as u32)])
+    }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
     }
@@ -2395,6 +2448,136 @@ mod tests {
             let expect = &idx[..k];
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
+        }
+    }
+    #[test]
+    fn hc_fusion_shared_memory_fits_16kb() {
+        assert!(spv_smem::shared_bytes("hc_write_norm", &[0], 0).unwrap() <= 16384);
+        assert!(spv_smem::shared_bytes("hc_mix_q", &[0], 0).unwrap() <= 16384);
+    }
+
+    #[test]
+    fn vulkan_hc_fusions_bit_exact() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut s_q = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng_f32 = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                (((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * scale
+            }).collect()
+        };
+        let to_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+        let read_f32 = |vk: &Vk, b: &Buf, n: usize| -> Vec<f32> {
+            let mut out = vec![0f32; n];
+            let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * 4) };
+            vk.dtoh(b, 0, dst).unwrap();
+            out
+        };
+        let read_u8 = |vk: &Vk, b: &Buf, n: usize| -> Vec<u8> {
+            let mut out = vec![0u8; n];
+            vk.dtoh(b, 0, &mut out).unwrap();
+            out
+        };
+
+        let (n, hc, cols, eps) = (256usize, 4usize, 256usize, 1e-6f32);
+        let d = hc * n;
+        for &nt in &[1usize, 4usize] {
+            let r_init = rng_f32(nt * d, 1.5);
+            let out_init = rng_f32(nt * n, 1.0);
+            let inj_vals = rng_f32(nt * hc, 2.0);
+            let w_vals = rng_f32(d, 1.2);
+
+            let inj_b = vk.alloc(nt * hc * 4).unwrap();
+            let w_b = vk.alloc(d * 4).unwrap();
+            vk.htod(to_bytes(&inj_vals), &inj_b, 0).unwrap();
+            vk.htod(to_bytes(&w_vals), &w_b, 0).unwrap();
+
+            // 1. hc_write_norm (clear=true, xq!=0) vs hc_write + per-stream rms_norm + quant_xq
+            let xq_bytes = nt * d * 9 / 8;
+            let r_ref = vk.alloc(nt * d * 4).unwrap();
+            let o_ref = vk.alloc(nt * n * 4).unwrap();
+            let xn_ref = vk.alloc(nt * d * 4).unwrap();
+            let xq_ref = vk.alloc(xq_bytes).unwrap();
+            vk.htod(to_bytes(&r_init), &r_ref, 0).unwrap();
+            vk.htod(to_bytes(&out_init), &o_ref, 0).unwrap();
+            vk.hc_write(r_ref.addr(), o_ref.addr(), inj_b.addr(), n, hc, nt, true).unwrap();
+            for st in 0..hc {
+                let off = 4 * (st * n) as u64;
+                vk.rms_norm(r_ref.addr() + off, d, w_b.addr() + off, xn_ref.addr() + off, d, n, nt, eps).unwrap();
+            }
+            vk.quant_xq(xn_ref.addr(), d, d, nt, xq_ref.addr()).unwrap();
+
+            let r_f = vk.alloc(nt * d * 4).unwrap();
+            let o_f = vk.alloc(nt * n * 4).unwrap();
+            let xn_f = vk.alloc(nt * d * 4).unwrap();
+            let xq_f = vk.alloc(xq_bytes).unwrap();
+            let cnt_b = vk.alloc(nt * 4).unwrap();
+            vk.memset(&cnt_b).unwrap();
+            vk.htod(to_bytes(&r_init), &r_f, 0).unwrap();
+            vk.htod(to_bytes(&out_init), &o_f, 0).unwrap();
+            vk.hc_write_norm(r_f.addr(), o_f.addr(), inj_b.addr(), w_b.addr(), xn_f.addr(), n, hc, nt, true, eps, cnt_b.addr(), xq_f.addr()).unwrap();
+
+            assert_eq!(read_f32(&vk, &r_f, nt * d), read_f32(&vk, &r_ref, nt * d), "hc_write_norm r mismatch nt={nt}");
+            assert_eq!(read_f32(&vk, &o_f, nt * n), vec![0f32; nt * n], "hc_write_norm clear mismatch nt={nt}");
+            assert_eq!(read_u8(&vk, &cnt_b, nt * 4), vec![0u8; nt * 4], "hc_write_norm cnt reset mismatch nt={nt}");
+            assert_eq!(read_f32(&vk, &xn_f, nt * d), read_f32(&vk, &xn_ref, nt * d), "hc_write_norm xn mismatch nt={nt}");
+            assert_eq!(read_u8(&vk, &xq_f, xq_bytes), read_u8(&vk, &xq_ref, xq_bytes), "hc_write_norm xq mismatch nt={nt}");
+
+            // rms_norm_streams (no hc_write)
+            let xn_s = vk.alloc(nt * d * 4).unwrap();
+            let xq_s = vk.alloc(xq_bytes).unwrap();
+            vk.rms_norm_streams(r_ref.addr(), w_b.addr(), xn_s.addr(), n, hc, nt, eps, xq_s.addr()).unwrap();
+            assert_eq!(read_f32(&vk, &xn_s, nt * d), read_f32(&vk, &xn_ref, nt * d), "rms_norm_streams xn mismatch nt={nt}");
+            assert_eq!(read_u8(&vk, &xq_s, xq_bytes), read_u8(&vk, &xq_ref, xq_bytes), "rms_norm_streams xq mismatch nt={nt}");
+
+            // 2. hc_mix_q vs hc_mix + quant_xq
+            let g_vals = rng_f32(nt * d, 2.0);
+            let g_b = vk.alloc(nt * d * 4).unwrap();
+            vk.htod(to_bytes(&g_vals), &g_b, 0).unwrap();
+            let hq_bytes = nt * n * 9 / 8;
+            let h_ref = vk.alloc(nt * n * 4).unwrap();
+            let hq_ref = vk.alloc(hq_bytes).unwrap();
+            vk.hc_mix(xn_ref.addr(), g_b.addr(), h_ref.addr(), n, hc, nt).unwrap();
+            vk.quant_xq(h_ref.addr(), n, n, nt, hq_ref.addr()).unwrap();
+            let h_f = vk.alloc(nt * n * 4).unwrap();
+            let hq_f = vk.alloc(hq_bytes).unwrap();
+            vk.hc_mix_q(xn_ref.addr(), g_b.addr(), h_f.addr(), n, hc, nt, hq_f.addr()).unwrap();
+            assert_eq!(read_f32(&vk, &h_f, nt * n), read_f32(&vk, &h_ref, nt * n), "hc_mix_q out mismatch nt={nt}");
+            assert_eq!(read_u8(&vk, &hq_f, hq_bytes), read_u8(&vk, &hq_ref, hq_bytes), "hc_mix_q xq mismatch nt={nt}");
+
+            // 3. gemvq2_silu with real quantized Q8_0 weights
+            let make_q8_0 = |rows: usize, cols: usize, rng: &mut u64| -> Vec<u8> {
+                let nb = cols / 32;
+                let mut raw = vec![0u8; rows * nb * 34];
+                for blk in raw.chunks_exact_mut(34) {
+                    *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
+                    let d_f16 = half::f16::from_f32((((*rng >> 40) as f32 / (1u64 << 24) as f32) * 0.1) + 0.01);
+                    blk[0..2].copy_from_slice(&d_f16.to_le_bytes());
+                    for b in &mut blk[2..] {
+                        *rng ^= *rng << 13; *rng ^= *rng >> 7; *rng ^= *rng << 17;
+                        *b = (*rng >> 56) as u8;
+                    }
+                }
+                raw
+            };
+            let wa_bytes = make_q8_0(cols, d, &mut s_q);
+            let wb_bytes = make_q8_0(hc, d, &mut s_q);
+            let wa_b = vk.alloc(wa_bytes.len()).unwrap();
+            let wb_b = vk.alloc(wb_bytes.len()).unwrap();
+            vk.htod(&wa_bytes, &wa_b, 0).unwrap();
+            vk.htod(&wb_bytes, &wb_b, 0).unwrap();
+            let ta = GpuTensor::new(GgmlType::Q8_0, cols, d, wa_b);
+            let tb = GpuTensor::new(GgmlType::Q8_0, hc, d, wb_b);
+            let ya_ref = vk.alloc(nt * cols * 4).unwrap();
+            let yb_ref = vk.alloc(nt * hc * 4).unwrap();
+            let ya_f = vk.alloc(nt * cols * 4).unwrap();
+            let yb_f = vk.alloc(nt * hc * 4).unwrap();
+            vk.gemvq2(&ta, &tb, xn_ref.addr(), d, xq_ref.addr(), ya_ref.addr(), yb_ref.addr(), nt).unwrap();
+            vk.hc_silu(ya_ref.addr(), 1.0 / hc as f32, nt * cols).unwrap();
+            assert!(vk.gemvq2_silu(&ta, &tb, xn_ref.addr(), xq_ref.addr(), ya_f.addr(), yb_f.addr(), 1.0 / hc as f32, nt).unwrap());
+            assert_eq!(read_f32(&vk, &ya_f, nt * cols), read_f32(&vk, &ya_ref, nt * cols), "gemvq2_silu ya mismatch nt={nt}");
+            assert_eq!(read_f32(&vk, &yb_f, nt * hc), read_f32(&vk, &yb_ref, nt * hc), "gemvq2_silu yb mismatch nt={nt}");
         }
     }
 }

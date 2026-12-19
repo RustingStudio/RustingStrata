@@ -1,0 +1,82 @@
+#version 460
+// Per-stream RMSNorm of nt stacks of hc rows of n (rms_norm_streams), optionally fused with a preceding
+// hc_write (when out_ != 0) and inline Q8_0 quantization (when xq != 0).
+// Grid = (hc, nt, 1): workgroup (c, t) owns stream c of token t.
+// With out_ != 0 and clear != 0, the last stream of token t to finish (ticket counter cnt[t]) zeroes out_[t]
+// and resets cnt[t] to 0.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
+layout(push_constant) uniform P {
+    F32 r;
+    F32 out_;
+    F32 inj;
+    F32 w;
+    F32 xn;
+    U32 xq;
+    U32C cnt;
+    uint n;
+    uint hc;
+    uint clear;
+    float eps;
+} p;
+
+shared uint s_ticket;
+
+void main() {
+    uint c = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint row = t * p.hc + c;
+    uint ro = row * p.n, oo = t * p.n;
+    float s = 0.0;
+    uint i = gl_LocalInvocationID.x;
+    if (uint64_t(p.out_) != 0ul) {
+        float gc = 2.0 * sigmoid(fdiv(p.inj.v[row], float(p.hc)));
+        for (; i + 768u < p.n; i += 1024u) {
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) v[j] = p.r.v[ro + i + 256u * j] + p.out_.v[oo + i + 256u * j] * gc;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) { p.r.v[ro + i + 256u * j] = v[j]; s += v[j] * v[j]; }
+        }
+        for (; i < p.n; i += 256u) {
+            float a = p.r.v[ro + i] + p.out_.v[oo + i] * gc;
+            p.r.v[ro + i] = a;
+            s += a * a;
+        }
+        // quant_x below reads elements written by other invocations in this workgroup.
+        memoryBarrierBuffer();
+        barrier();
+    } else {
+        for (; i + 768u < p.n; i += 1024u) {
+            float a = p.r.v[ro + i], b = p.r.v[ro + i + 256u], c0 = p.r.v[ro + i + 512u], e = p.r.v[ro + i + 768u];
+            s += a * a; s += b * b; s += c0 * c0; s += e * e;
+        }
+        for (; i < p.n; i += 256u) s += p.r.v[ro + i] * p.r.v[ro + i];
+    }
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    F32 w = F32(uint64_t(p.w) + uint64_t(c) * uint64_t(p.n) * 4ul);
+    if (uint64_t(p.xq) != 0ul) {
+        quant_x(p.r, ro, p.n, w, sc, F32(0ul),
+                p.xq, row * p.n / 4u,
+                F32(uint64_t(p.xq) + uint64_t(gl_NumWorkGroups.y) * uint64_t(p.hc) * uint64_t(p.n)),
+                row * (p.n / 32u), p.xn, ro);
+    } else {
+        for (i = gl_LocalInvocationID.x; i + 768u < p.n; i += 1024u) {
+            float v[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) v[j] = p.r.v[ro + i + 256u * j] * sc * w.v[i + 256u * j];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) p.xn.v[ro + i + 256u * j] = v[j];
+        }
+        for (; i < p.n; i += 256u) p.xn.v[ro + i] = p.r.v[ro + i] * sc * w.v[i];
+    }
+    if (uint64_t(p.out_) != 0ul && p.clear != 0u) {
+        // Every invocation finished reading out_[t] before workgroup 0 signals completion via cnt[t].
+        memoryBarrierBuffer();
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) s_ticket = atomicAdd(p.cnt.v[t], 1u);
+        memoryBarrierShared();
+        barrier();
+        if (s_ticket == p.hc - 1u) {
+            for (uint j = gl_LocalInvocationID.x; j < p.n; j += 256u) p.out_.v[oo + j] = 0.0;
+            if (gl_LocalInvocationID.x == 0u) p.cnt.v[t] = 0u;
+        }
+    }
+}
