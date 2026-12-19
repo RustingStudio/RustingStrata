@@ -779,8 +779,41 @@ pub const SNAP_STRIDE: usize = 4;
 #[derive(Clone, Copy)]
 struct PfAuto { min: usize, max: usize }
 
+/// The thread registering the expert pages after load: told to stop and joined on drop, so it never registers into
+/// a backend that is gone.
+struct ExpertRegistration {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ExpertRegistration {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+/// Register each layer's expert tensors (`pin_host`) until one is refused or `stop` is set, then say how much.
+fn register_expert_pages<'d>(pages: impl Iterator<Item = (usize, &'d [u8])>, pin: &dyn Fn(&[u8]) -> anyhow::Result<bool>,
+                             stop: &std::sync::atomic::AtomicBool, how: &str) {
+    let t0 = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for (il, data) in pages {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
+        match pin(data) {
+            Ok(true) => bytes += data.len(),
+            Ok(false) => break,
+            Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break; }
+        }
+    }
+    if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s{how} (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+}
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    /// The expert pages' registration after load (`pin_host_bg`), held for its drop: declared before `gpu`, so it
+    /// stops first.
+    _expert_reg: Option<ExpertRegistration>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -1884,25 +1917,43 @@ impl<'a> GpuModel<'a> {
         // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
         // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
         // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
-        if let Some(cache) = cache.as_ref().filter(|_| {
-            crate::weights::mlock_experts_on()
-                && crate::weights::fits_ram()
-                && !(gpu.host_share() && !m.w.g.anon_spans().is_empty())
-        }) {
-            let t0 = std::time::Instant::now();
-            let mut bytes = 0usize;
+        let mut expert_reg = None;
+        let asked = cache.is_some() && crate::weights::mlock_experts_on();
+        let skip = if !asked { "" } else if !crate::weights::fits_ram() { "the model does not fit in RAM" }
+            else if gpu.host_share() && !m.w.g.anon_spans().is_empty() { "the experts are in the pinned arena" } else { "" };
+        if !skip.is_empty() { crate::say!("expert pages: not registered with the device ({skip}); staging copies go through the ring"); }
+        if let Some(cache) = cache.as_ref().filter(|_| asked && skip.is_empty()) {
             let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
-            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
-                for name in crate::expert_cache::MATS {
-                    let Ok(w) = m.w.layer(il, name) else { continue };
-                    match gpu.pin_host(w.data) {
-                        Ok(true) => bytes += w.data.len(),
-                        Ok(false) => break 'pin,
-                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+            let pages: Vec<(usize, &[u8])> = range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il)))
+                .flat_map(|il| crate::expert_cache::MATS.iter().filter_map(move |name| m.w.layer(il, name).ok().map(|w| (il, w.data))))
+                .collect();
+            match std::env::var("STRATA_REGISTER_EXPERTS").ok().as_deref() {
+                Some("0") => crate::say!("expert pages: not registered (STRATA_REGISTER_EXPERTS=0); staging copies go through the ring"),
+                _ if pages.is_empty() => {}
+                v => match gpu.pin_host_bg().filter(|_| v != Some("load")) {
+                    Some(pin) => {
+                        let mb = pages.iter().map(|p| p.1.len()).sum::<usize>() >> 20;
+                        crate::say!("expert pages: registering {mb} MB with the device in the background; staging copies go through the ring until then (STRATA_REGISTER_EXPERTS=load: at load)");
+                        // The thread holds the model's mapping (`Gguf::mapping`), so the pages stay mapped for as long
+                        // as it reads them, even if the model and this part are dropped or forgotten meanwhile.
+                        // `ExpertRegistration` stops and joins it before the backend goes.
+                        let mapping = m.w.g.mapping();
+                        let pages: Vec<(usize, usize, usize)> = pages.iter().map(|&(il, d)| (il, d.as_ptr() as usize, d.len())).collect();
+                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let halt = stop.clone();
+                        let thread = std::thread::Builder::new().name("strata-register".into()).spawn(move || {
+                            let _mapping = mapping;
+                            crate::weights::unpin_this_thread();
+                            // SAFETY: each range lies in the model's mapped shards, which `_mapping` keeps mapped
+                            // until this closure returns.
+                            let pages = pages.iter().map(|&(il, p, n)| (il, unsafe { std::slice::from_raw_parts(p as *const u8, n) }));
+                            register_expert_pages(pages, &*pin, &halt, " in the background");
+                        })?;
+                        expert_reg = Some(ExpertRegistration { stop, thread: Some(thread) });
                     }
-                }
+                    None => register_expert_pages(pages.into_iter(), &|d| gpu.pin_host(d), &std::sync::atomic::AtomicBool::new(false), ""),
+                },
             }
-            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
         }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
@@ -1962,7 +2013,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, _expert_reg: expert_reg, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })

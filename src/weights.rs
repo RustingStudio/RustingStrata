@@ -834,6 +834,13 @@ fn restore_preload_affinity(mask: Option<[u64; 16]>) {
     }
 }
 
+/// Widen the calling thread back to the mask the process started with: a thread spawned after `--pin` would
+/// otherwise share the main thread's core (the expert pages' background registration).
+#[cfg(target_os = "linux")]
+pub(crate) fn unpin_this_thread() { restore_preload_affinity(initial_preload_affinity().0) }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unpin_this_thread() {}
+
 #[cfg(target_os = "linux")]
 pub fn spawn_file_preload(path: std::path::PathBuf, len: usize, permit: Option<PreloadPermit>) -> Option<PreloadHandle> {
     if len == 0 || !fits_ram() {
