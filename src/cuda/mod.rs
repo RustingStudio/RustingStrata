@@ -1036,6 +1036,24 @@ impl Gpu {
 
     pub fn ptr<T>(&self, s: &CudaSlice<T>) -> u64 { s.device_ptr(&self.stream).0 }
 
+    /// Device addresses of the scratch buffers made or grown on demand, 0 for one not made yet. They are allocated in
+    /// stream order, so inside a graph capture the graph holds the allocation (see `graph`).
+    fn lazy_bufs(&self) -> [u64; 10] {
+        let p = |b: Option<u64>| b.unwrap_or(0);
+        [
+            self.ptr(&self.q8.lock().unwrap().0),
+            p(self.moe_gate_q8.lock().unwrap().as_ref().map(|g| self.ptr(&g.0))),
+            p(self.gd.get().map(|b| self.ptr(b))),
+            p(self.sk.get().map(|b| self.ptr(b))),
+            p(self.xh.get().map(|b| self.ptr(b))),
+            p(self.skc.get().map(|b| self.ptr(b))),
+            p(self.tk_part.get().map(|b| self.ptr(b))),
+            p(self.tk_out.get().map(|b| self.ptr(b))),
+            p(self.cs.get().map(|b| self.ptr(b))),
+            p(self.mla_part.lock().unwrap().as_ref().map(|b| b.addr())),
+        ]
+    }
+
     pub fn zeros_slice<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(&self, n: usize) -> anyhow::Result<CudaSlice<T>> {
         Ok(self.stream.alloc_zeros::<T>(n.max(1))?)
     }
@@ -1916,14 +1934,21 @@ impl Backend for Gpu {
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || *KPROF || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX
             || self.graphs_full.load(Relaxed) { return f(); }
+        let lazy = self.lazy_bufs();
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         self.capturing.store(true, Relaxed);
         let r = f();
         self.capturing.store(false, Relaxed);
-        let g = match self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) {
+        let mut ended = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+        // STRATA_TEST_GRAPH_OOM: every instantiation finds no device memory (tests/graph_oom.rs).
+        if ended.is_ok() && std::env::var_os("STRATA_TEST_GRAPH_OOM").is_some() {
+            ended = Err(cudarc::driver::DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY));
+        }
+        let g = match ended {
             // No device memory for one more graph: this forward runs uncaptured, as do new shapes until a graph is
-            // dropped. The capture ran nothing, and each caller's `f` starts from the same host state.
-            Err(e) if r.is_ok() && e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY => {
+            // dropped. The capture ran nothing, and each caller's `f` starts from the same host state, unless the
+            // capture made or grew a scratch buffer: that one is memory the failed graph never got, so the error stands.
+            Err(e) if r.is_ok() && e.0 == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY && self.lazy_bufs() == lazy => {
                 if !self.graphs_full.swap(true, Relaxed) {
                     crate::say!("CUDA graphs: no device memory for another ({} kept), new forward shapes run without one", self.graphs.lock().unwrap().len());
                 }
