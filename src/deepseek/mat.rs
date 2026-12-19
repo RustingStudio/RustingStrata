@@ -47,6 +47,9 @@ pub(crate) mod dev {
     const CHUNK: usize = 64 << 20;
     /// Offset alignment of an expert in its chunk.
     const CHUNK_ALIGN: usize = 256;
+    /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
+    const SMALL_MAX: usize = 1 << 20;
+    const SMALL_CHUNK: usize = 4 << 20;
     /// The size of a new chunk for an expert of `len` bytes when `left` bytes of budget remain: `CHUNK`, or the 2 MiB
     /// multiples left below it. None when the expert does not fit.
     fn chunk_size(left: usize, len: usize) -> Option<usize> {
@@ -114,6 +117,8 @@ pub(crate) mod dev {
         uploaded: std::collections::HashMap<(usize, usize), u32>,
         slabs: std::collections::HashMap<(usize, usize), std::sync::Weak<SlabBuf>>,
         freed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The chunk `small_f32` carves its buffers from and the bytes used of it.
+        small: Mutex<Option<(Buf, usize)>>,
         now: u64,
         cur: usize,
         lookups: u64,
@@ -1754,11 +1759,29 @@ pub(crate) mod dev {
             RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Some(y)
         }
+        /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
+        /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise
+        /// take ~870 MiB for 84 MiB of data. Larger vectors get their own allocation.
+        pub fn small_f32(&self, v: &[f32]) -> Option<Buf> {
+            let p = self.parts.first()?;
+            let bytes = 4 * v.len().max(1);
+            let b = if bytes > SMALL_MAX || !arena_on() { p.be.alloc(bytes).ok()? } else {
+                let mut cur = self.small.lock().unwrap();
+                let len = bytes.next_multiple_of(CHUNK_ALIGN);
+                if !cur.as_ref().is_some_and(|(c, used)| used + len <= c.len()) { *cur = Some((p.be.alloc(SMALL_CHUNK).ok()?, 0)); }
+                let (chunk, used) = cur.as_mut().unwrap();
+                let view = Buf::new(chunk.addr() + *used as u64, bytes, chunk.clone());
+                *used += len;
+                view
+            };
+            if !v.is_empty() { p.be.put(v, &b, 0).ok()?; } else { p.be.put(&[0f32], &b, 0).ok()?; }
+            Some(b)
+        }
         /// Device copy of one NemoChonk recurrent layer's state and small weights (`nemo_gdp_step`), on the first GPU.
         /// `conv_w` is `[channel][tap]`; `a`, `dtb` and `norm` are the layer's f32 vectors.
         pub fn nemo_gdp_new(&self, conv_w: &[f32], a: &[f32], dtb: &[f32], norm: &[f32], conv_len: usize, state_len: usize, work_len: usize) -> Option<NemoGdp> {
-            let p = self.parts.first()?;
-            let up = |v: &[f32]| -> Option<Buf> { let b = p.be.alloc(4 * v.len()).ok()?; p.be.put(v, &b, 0).ok()?; Some(b) };
+            self.parts.first()?;
+            let up = |v: &[f32]| self.small_f32(v);
             let zero = |n: usize| -> Option<Buf> { up(&vec![0f32; n]) };
             Some(NemoGdp { conv_w: up(conv_w)?, a: up(a)?, dtb: up(dtb)?, norm: up(norm)?, conv: zero(conv_len)?, state: zero(state_len)?, work: zero(work_len)? })
         }
