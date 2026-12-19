@@ -365,9 +365,9 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
-        // Only Vulkan implements the recurrent kernels. Other backends can
+        // Only Vulkan and HIP implement the recurrent kernels. Other backends can
         // still run the projections while the host maintains recurrent state.
-        if d.info().0 != "vulkan" { return; }
+        if !matches!(d.info().0, "vulkan" | "hip") { return; }
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));

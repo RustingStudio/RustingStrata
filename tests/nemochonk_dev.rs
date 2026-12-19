@@ -1,5 +1,6 @@
-//! The Vulkan kernels of NemoChonk's all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) against plain
-//! f32 host code that follows `src/nemochonk/forward.rs`.
+//! The GPU kernels of NemoChonk: the all-device decode (`nemo_read`, `nemo_write`, `nemo_kv`, `nemo_attn`) and the
+//! prompt-chunk path (`nemo_attn_chunk`, `nemo_conv_chunk`, `nemo_gdp_scan`) against plain f32 host code that follows
+//! `src/nemochonk/forward.rs`. Every backend that opens: Vulkan and HIP (CUDA does not implement these kernels yet).
 mod common;
 use half::f16;
 use rusting_strata::backend::Backend;
@@ -15,8 +16,9 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn nemo_read_write_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (n, eps) = (3072usize, 1e-5f32);
     let mut s = 7;
     let x = rand(3 * n, &mut s, 2.0);
@@ -34,12 +36,14 @@ fn nemo_read_write_match_host() {
     let mut want = vec![0f32; 3 * n];
     for o in 0..3 { for e in 0..n { want[o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[i * n + e]).sum::<f32>() + wr[o] * u[e]; } }
     assert!(rel(&got, &want) < 1e-6, "nemo_write rel err {:e}", rel(&got, &want));
+    }
 }
 
 #[test]
 fn nemo_kv_and_attention_match_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (nh, hd, id, steps, eps) = (16usize, 256usize, 128usize, 40usize, 1e-5f32);
     let mut s = 11;
     let (nw, nb) = (rand(id, &mut s, 1.0), rand(id, &mut s, 0.3));
@@ -78,13 +82,15 @@ fn nemo_kv_and_attention_match_host() {
         for (j, x) in p.iter().enumerate() { let w = x / z; for d in 0..hd { want[h * hd + d] += w * hv[j * hd + d]; } }
     }
     assert!(rel(&got, &want) < 1e-5, "nemo_attn rel err {:e}", rel(&got, &want));
+    }
 }
 
 /// Attention of a chunk of queries (`nemo_attn_chunk`): plain causal attention over all preceding keys, f16-rounded K/V.
 #[test]
 fn nemo_attn_chunk_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (nh, hd) = (16usize, 256usize);
     let mut s = 31;
     for (p0, nt) in [(19usize, 37usize), (0, 5)] {
@@ -115,14 +121,16 @@ fn nemo_attn_chunk_matches_host() {
         eprintln!("nemo_attn_chunk p0={p0} nt={nt}: rel err {e:e}");
         assert!(e < 1e-4, "nemo_attn_chunk p0={p0} nt={nt} rel err {e:e}");
     }
+    }
 }
 
 /// A chunk of the recurrent layer (`nemo_conv_chunk`, `nemo_conv_state`, `nemo_gdp_scan`) against the host's per-token code of
 /// `NemoModel::gdp`, over two chunks so that the conv state and the delta-net state carry over.
 #[test]
 fn nemo_gdp_chunk_matches_host() {
-    let Ok(vk) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device") };
-    let g: &dyn Backend = &vk;
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+    eprintln!("backend {bk}");
+    let g: &dyn Backend = &*gpu;
     let (h, dk, dv, r, eps) = (4usize, 128usize, 64usize, 3usize, 1e-5f32);
     let ch = h * (dk + r * (dk + dv));
     let mut s = 21;
@@ -174,5 +182,6 @@ fn nemo_gdp_chunk_matches_host() {
         assert!(rel(&got, &want) < 1e-4, "chunk of {nt}: output rel err {:e}", rel(&got, &want));
         assert!(rel(&gs, &hs) < 1e-4, "chunk of {nt}: state rel err {:e}", rel(&gs, &hs));
         assert!(rel(&gc, &hc) < 1e-6, "chunk of {nt}: conv state rel err {:e}", rel(&gc, &hc));
+    }
     }
 }
