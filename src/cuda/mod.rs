@@ -200,6 +200,8 @@ pub struct Gpu {
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
     done: CudaEvent,
+    /// Host wait policy for `Gpu::wait` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    wait_policy: WaitPolicy,
     /// The side stream after the last `beside`'s copies; the next `beside` makes the stream wait for it.
     lag: std::sync::Mutex<Option<CudaEvent>>,
     /// rope_freq tables by (base bits, n_rot), and the ones a graph capture asked for (see `rope_fr`).
@@ -218,6 +220,37 @@ const RING: usize = 64 << 20;
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
 const RING_MIN: usize = 256 << 10;
+
+/// Spin rounds in `WaitPolicy::Adaptive` before falling back to `CU_EVENT_BLOCKING_SYNC` wait.
+const ADAPTIVE_SPIN_ROUNDS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPolicy {
+    Spin,
+    Blocking,
+    Adaptive,
+}
+
+impl WaitPolicy {
+    fn parse(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("blocking") => Self::Blocking,
+            Some("adaptive") => Self::Adaptive,
+            _ => Self::Spin,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("STRATA_CUDA_WAIT").ok().as_deref())
+    }
+
+    fn event_flags(self) -> Option<sys::CUevent_flags> {
+        match self {
+            Self::Spin => None,
+            Self::Blocking | Self::Adaptive => Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC),
+        }
+    }
+}
 /// `nb` inside `beside`: launches stay on the main stream, copies go to the side stream.
 const BESIDE: usize = usize::MAX - 1;
 /// `gemmd_*` splits the columns of a matrix of at most this many rows between blocks. Measured on an RTX 3060
@@ -980,9 +1013,10 @@ impl Gpu {
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = ctx.new_event(None)?;
+        let wait_policy = WaitPolicy::from_env();
+        let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1382,14 +1416,30 @@ impl Gpu {
         Ok(())
     }
 
-    /// Stream sync that polls an event with long pauses between queries. The driver's own sync (and the sync inside
-    /// a copy to pageable memory) queries in a tight loop, which slows the CPU expert threads (+2% decode with many
-    /// expert misses, 35B on a 7600X; blocking gains 4% but adds its wake-up latency to every token and prefill layer).
+    /// Stream sync using `WaitPolicy` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    /// `spin` polls `self.done` with pauses between queries (`7f3bb303`); `blocking` calls `synchronize()` on a
+    /// `CU_EVENT_BLOCKING_SYNC` event; `adaptive` polls briefly before falling back to `synchronize()`.
     fn wait(&self) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
-        while !self.done.try_is_complete()? {
-            for _ in 0..256 { std::hint::spin_loop(); }
+        match self.wait_policy {
+            WaitPolicy::Spin => {
+                while !self.done.try_is_complete()? {
+                    for _ in 0..256 { std::hint::spin_loop(); }
+                }
+            }
+            WaitPolicy::Blocking => {
+                self.done.synchronize()?;
+            }
+            WaitPolicy::Adaptive => {
+                for _ in 0..ADAPTIVE_SPIN_ROUNDS {
+                    if self.done.try_is_complete()? {
+                        return Ok(());
+                    }
+                    for _ in 0..256 { std::hint::spin_loop(); }
+                }
+                self.done.synchronize()?;
+            }
         }
         Ok(())
     }
@@ -1616,7 +1666,8 @@ impl Backend for Gpu {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = self.ctx.new_event(None)?;
+        let wait_policy = self.wait_policy;
+        let done = self.ctx.new_event(wait_policy.event_flags())?;
         let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
@@ -1654,6 +1705,7 @@ impl Backend for Gpu {
             ring,
             marks: Default::default(),
             done,
+            wait_policy,
             lag: Default::default(),
             fr: Default::default(),
             cs: Default::default(),
@@ -2861,6 +2913,37 @@ mod tests {
         for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+    }
+
+    #[test]
+    fn wait_policy_parses_env_and_preserves_spin_default() {
+        assert_eq!(WaitPolicy::parse(None), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("spin")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("SPIN")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("unknown")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("blocking")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some(" Blocking ")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some("adaptive")), WaitPolicy::Adaptive);
+        assert_eq!(WaitPolicy::parse(Some("ADAPTIVE")), WaitPolicy::Adaptive);
+
+        assert_eq!(WaitPolicy::Spin.event_flags(), None);
+        assert_eq!(WaitPolicy::Blocking.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+        assert_eq!(WaitPolicy::Adaptive.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+    }
+
+    #[test]
+    fn wait_policy_gpu_sync_and_dtoh_smoke() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA wait policy test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let src = g.alloc(16).unwrap();
+        g.put(&[1.0f32, 2.0, 3.0, 4.0], &src, 0).unwrap();
+        g.sync().unwrap();
+        let got = g.get::<f32>(&src, 0, 4).unwrap();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
