@@ -688,10 +688,15 @@ static UE4M3_LUT: [f32; 256] = {
 #[inline]
 pub fn ue4m3(x: u8) -> f32 { UE4M3_LUT[x as usize] }
 
+// The E2M1 table is doubled, so halve the shared E8M0 scale.
+#[inline]
+pub(crate) fn mxfp4_scale(e: u8) -> f32 {
+    let exponent = u32::from(e);
+    f32::from_bits(if exponent < 2 { 0x0020_0000 << exponent } else { (exponent - 1) << 23 })
+}
+
 pub(crate) fn unpack_mxfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32)) {
-    // The E2M1 table is doubled, so halve the shared E8M0 scale.
-    let exponent = u32::from(b[0]);
-    let d = f32::from_bits(if exponent < 2 { 0x0020_0000 << exponent } else { (exponent - 1) << 23 });
+    let d = mxfp4_scale(b[0]);
     for (j, &q) in b[1..17].iter().enumerate() {
         emit(j, KVALUES_FP4[(q & 15) as usize] as i16, d, 0.0);
         emit(j + 16, KVALUES_FP4[(q >> 4) as usize] as i16, d, 0.0);

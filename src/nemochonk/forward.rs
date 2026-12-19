@@ -191,6 +191,18 @@ fn l2_norm(x: &mut [f32], eps: f32) {
     for v in x { *v *= inv; }
 }
 
+// Keep the exact routing order (including ties) without sorting unused experts.
+fn top_experts(probs: &[f32], bias: &[f32], used: usize) -> Vec<usize> {
+    let mut ids: Vec<_> = (0..probs.len()).collect();
+    let rank = |&a: &usize, &b: &usize| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])).then(a.cmp(&b));
+    if used < ids.len() {
+        ids.select_nth_unstable_by(used, rank);
+        ids.truncate(used);
+    }
+    ids.sort_unstable_by(rank);
+    ids
+}
+
 fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
 
 fn relu_sqr(x: f32) -> f32 {
@@ -353,6 +365,9 @@ impl<'a> NemoModel<'a> {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let d = d.lock().unwrap();
+        // Only Vulkan implements the recurrent kernels. Other backends can
+        // still run the projections while the host maintains recurrent state.
+        if d.info().0 != "vulkan" { return; }
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
@@ -360,7 +375,7 @@ impl<'a> NemoModel<'a> {
         let mut out = vec![];
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
-            if [q, k, v, o, gate, alpha, beta].iter().any(|m| m.gpu.is_none() || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
+            if [q, k, v, o, gate, alpha, beta].iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
             match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work) {
                 Some(g) => out.push(Some(g)),
                 None => return,
@@ -1115,9 +1130,7 @@ impl<'a> NemoModel<'a> {
         let t_route = std::time::Instant::now();
         let sels: Vec<Vec<(usize, f32)>> = logits.par_chunks_exact(ne).map(|lg| {
             let probs: Vec<f32> = lg.iter().map(|&x| sigmoid(x)).collect();
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])).then(a.cmp(&b)));
-            idx.truncate(cfg.n_used);
+            let idx = top_experts(&probs, bias, cfg.n_used);
             let mut w: Vec<f32> = idx.iter().map(|&e| probs[e]).collect();
             if cfg.weights_norm {
                 let sum = w.iter().sum::<f32>().max(6.103515625e-5);
@@ -1277,6 +1290,17 @@ impl<'a> NemoModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_matches_full_sort_at_ties() {
+        let p: Vec<_> = (0..256).map(|i| (i * 13 % 16) as f32 / 16.0).collect();
+        let b: Vec<_> = (0..256).map(|i| (i % 3) as f32 / 8.0).collect();
+        let mut ids: Vec<usize> = (0..256).collect();
+        ids.sort_by(|&i, &j| (p[j] + b[j]).total_cmp(&(p[i] + b[i])));
+        for n in [0, 1, 8, 24, 255, 256] {
+            assert_eq!(top_experts(&p, &b, n), ids[..n]);
+        }
+    }
 
     #[test]
     fn f16_runs_as_a_plain_matrix_only() {
